@@ -320,6 +320,39 @@ cpp_examples = [
         "True",
         "True",
     ),
+    (
+        "nr-v2x-west-to-east-highway --enableSensing=1 --simTag=testpy-sensing --saveDb=0",
+        "True",
+        "True",
+    ),
+    (
+        "nr-v2x-west-to-east-highway --enableSensing=0 --simTag=testpy-nosensing --saveDb=0",
+        "True",
+        "True",
+    ),
+    (
+        "nr-v2x-west-to-east-highway --useIPv6=1 --simTag=testpy-ipv6 --saveDb=0",
+        "True",
+        "True",
+    ),
+    ("cttc-nr-v2x-demo-simple --simTag=testpy --saveDb=0", "True", "True"),
+    ("nr-sl-harq-example --writeTraces=0", "True", "True"),
+    ("nr-sl-example --enableLogging=0 --writeTraces=0", "True", "True"),
+    ("nr-sl-error-model-example --writeTraces=false", "True", "True"),
+    ("nr-sl-error-model-interp-example --writeTraces=false", "True", "True"),
+    ("nr-sl-ideal-mcs-controller-example", "True", "True"),
+    (
+        "nr-sl-ideal-mcs-controller-sweep --minDistance=400 --maxDistance=600 --writeTraces=false",
+        "True",
+        "True",
+    ),
+    ("nr-sl-olla-mcs-controller-example --writeTraces=false", "True", "True"),
+    (
+        "nr-sl-thompson-sampling-mcs-controller-example --simTime=10s --writeTraces=false",
+        "True",
+        "True",
+    ),
+    ("nr-sl-multi-lc-example --testing=1 --writeTraces=false", "True", "True"),
 ]
 
 # A list of Python examples to run in order to ensure that they remain

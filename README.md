@@ -142,7 +142,8 @@ sudo apt-get install libc6-dev
 ```
 
 Install sqlite (enables optional examples `lena-lte-comparison`,
-`cttc-nr-3gpp-calibration` and `cttc-realistic-beamforming`):
+`cttc-nr-3gpp-calibration` and `cttc-realistic-beamforming`; required for
+NR sidelink):
 
 ```
 apt-get install sqlite sqlite3 libsqlite3-dev
@@ -292,6 +293,19 @@ Eigen3 support                : ON
 
 If that is not the case, return to "ns-3 and nr prerequisites" section, and install all prerequisites.
 After the installation of the missing packages run again `./ns3 configure --enable-tests --enable-examples`.
+
+### Enabling NR sidelink
+
+NR sidelink support is not built by default. To build it, pass the CMake
+option `NR_SIDELINK` to the configuration:
+
+```
+./ns3 configure --enable-examples --enable-tests -- -DNR_SIDELINK=ON
+```
+
+The configuration output then contains the line `nr: sidelink support ON`.
+Sidelink requires SQLite; if SQLite support is OFF, the configuration stops
+with an error message.
 
 To compile the ns-3 with nr you can run the following command:
 

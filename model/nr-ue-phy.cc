@@ -390,7 +390,12 @@ NrUePhy::SetDlAmc(const Ptr<const NrAmc>& amc)
 void
 NrUePhy::SetSubChannelsForTransmission(const std::vector<int>& mask, uint32_t numSym)
 {
-    Ptr<SpectrumValue> txPsd = GetTxPowerSpectralDensity(mask);
+    ApplyTxPowerSpectralDensity(GetTxPowerSpectralDensity(mask), numSym);
+}
+
+void
+NrUePhy::ApplyTxPowerSpectralDensity(Ptr<SpectrumValue> txPsd, uint32_t numSym)
+{
     NS_ASSERT(txPsd);
 
     m_reportPowerSpectralDensity(m_currentSlot,

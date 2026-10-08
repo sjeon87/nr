@@ -684,6 +684,13 @@ class NR_EXPORT NrUePhy : public NrPhy
     void SetSubChannelsForTransmission(const std::vector<int>& mask, uint32_t numSym);
 
     /**
+     * @brief Set the given Tx power spectral density and report it
+     * @param txPsd the Tx power spectral density
+     * @param numSym number of symbols of the transmission
+     */
+    void ApplyTxPowerSpectralDensity(Ptr<SpectrumValue> txPsd, uint32_t numSym);
+
+    /**
      * @brief Finish the StartSlot processing
      *
      * Update the current slot object, insert DL/UL CTRL allocations

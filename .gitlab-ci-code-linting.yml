@@ -164,7 +164,7 @@ clang-tidy-19:
     - git clone -b $NS3_RELEASE_VERSION --depth=1 $NS3_REPOSITORY_URL
     - ln -s ${PWD} ns-3-dev/contrib/nr
     - pushd ns-3-dev
-    - ./ns3 configure -d debug --enable-examples --enable-tests --enable-asserts --disable-precompiled-headers
+    - ./ns3 configure -d debug --enable-examples --enable-tests --enable-asserts --disable-precompiled-headers -- -DNR_SIDELINK=ON
     - echo "Trimming compile_commands.json to filter out non-nr code"
     - ./contrib/nr/tools/trim_compile_commands.py ./cmake-cache/compile_commands.json
     - echo "Running full clang-tidy for nr"

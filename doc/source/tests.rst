@@ -447,3 +447,5 @@ the original location:
  - the RRC state at the UE is CONNECTED_NORMALLY
  - the UE context at the gNB is present
  - the RRC state of the UE Context at the gNB is CONNECTED_NORMALLY
+
+.. include:: nr-sl-tests.inc

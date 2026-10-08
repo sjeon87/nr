@@ -67,6 +67,7 @@ In this section, we present the design of the different features and procedures 
    helpers
    application-layer
    extensions
+   sidelink
 
 Usage
 -----

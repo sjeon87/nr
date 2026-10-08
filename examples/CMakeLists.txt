@@ -215,3 +215,48 @@ if(opengym
                       ${libflow-monitor}
   )
 endif()
+
+if(${NR_SIDELINK})
+  set(sidelink_examples
+      nr-sl-error-model-example
+      nr-sl-error-model-interp-example
+      nr-sl-error-model-sweep
+      nr-sl-example
+      nr-sl-harq-example
+      nr-sl-ideal-mcs-controller-example
+      nr-sl-ideal-mcs-controller-sweep
+      nr-sl-multi-lc-example
+      nr-sl-olla-mcs-controller-example
+      nr-sl-thompson-sampling-mcs-controller-example
+  )
+  foreach(
+    example
+    ${sidelink_examples}
+  )
+    build_lib_example(
+      NAME ${example}
+      SOURCE_FILES sidelink/${example}.cc
+      LIBRARIES_TO_LINK ${libnr}
+    )
+  endforeach()
+
+  set(nr-v2x_examples
+      cttc-nr-v2x-demo-simple
+      nr-v2x-west-to-east-highway
+  )
+  foreach(
+    example
+    ${nr-v2x_examples}
+  )
+    build_lib_example(
+      NAME ${example}
+      SOURCE_FILES sidelink/${example}.cc
+                   sidelink/v2x-kpi.cc
+      LIBRARIES_TO_LINK
+        ${libnr}
+        ${libflow-monitor}
+        ${libstats}
+        ${SQLite3_LIBRARIES}
+    )
+  endforeach()
+endif()

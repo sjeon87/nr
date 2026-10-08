@@ -70,6 +70,11 @@ us a note on ns-developers mailing list.
 - Add ``NrUeCphySapProvider::StartRadioLinkMonitoring()`` and ``NrUeCphySapProvider::StopRadioLinkMonitoring()``, with which the RRC chooses the UE PHY that monitors the radio link.
 - Add the ``NrUeRrc::BwpInactivityTimer`` attribute (100 ms by default) and ``NrUeCphySapProvider::GetLastDciTime()``.
 - Add ``NrGnbPhy::GetUePhy()``, which returns the PHY of a UE on the carrier of the gNB PHY, found by ARFCN.
+- Add NR sidelink (PC5), built only with the CMake option ``NR_SIDELINK``. The public API comprises ``NrSlHelper`` (a subclass of ``NrHelper``, with ``InstallPc5UeDevice()``, ``InstallUuPc5UeDevice()``, ``ActivateNrSlBearer()``, the ``SetPc5...Attribute()``, ``SetUu...Attribute()``, ``SetSlScheduler...()``, ``SetSlMcsController...()`` and ``SetSlErrorModel...()`` settings, and ``GetPc5Mac()``, ``GetPc5Phy()``, ``GetSlScheduler()`` and ``GetSlMcsController()``), ``NrSlTraceHelper``, and the SQLite output classes of ``nr-sl-stats-helper.h`` (such as ``UeMacPsschTxOutputStats`` and ``UePhyPsschRxOutputStats``); the sidelink UE stack classes ``NrSlUeMac``, ``NrSlUePhy``, ``NrSlSpectrumPhy``, ``NrSlUeRrc``, ``NrSlEpcUeNas``, ``NrSlPdcp`` and ``NrSlRlcUm``; the scheduler ``NrSlUeMacSchedulerDefault``; the MCS controllers ``NrSlIdealMcsController``, ``NrSlOllaMcsController`` and ``NrSlThompsonSamplingMcsController``; the error models ``NrSlStaticErrorModel`` and ``NrSlEpaErrorModel``; ``NrSlPreconfigurationFactory`` and the ``NrSlRrcSap`` preconfiguration structures; and ``SidelinkInfo`` and ``NrSlQosRule``.
+- Add protected ``NrUePhy::ApplyTxPowerSpectralDensity()``, which ``NrUePhy::SetSubChannelsForTransmission()`` now calls, so that a sidelink PHY can apply its own transmit power spectral density.
+
+### Changes to build system
+- Add the CMake option ``NR_SIDELINK`` (default OFF) to build NR sidelink. It requires SQLite: if ``NS3_SQLITE`` is OFF, the configuration stops with an error.
 
 ### Changed Behavior
 - A source gNB whose X2 HANDOVER REQUEST is answered neither with an ACK nor with a preparation failure within ``HandoverPreparationTimeoutDuration`` sends a HANDOVER CANCEL and keeps serving the UE, instead of leaving it in handover preparation until its radio link fails. An answer that arrives after the timeout is ignored.

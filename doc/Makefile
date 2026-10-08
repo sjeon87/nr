@@ -22,6 +22,8 @@ IMAGES_DIA = \
     $(FIGURES)/sap-diagrams/nr-ue-ctrl-plane.dia \
     $(FIGURES)/sap-diagrams/nr-gnb-ctrl-plane.dia \
     $(FIGURES)/sap-diagrams/nr-gnb-data-plane.dia \
+    $(FIGURES)/nr-sl-arch-ue-data-plane.dia \
+    $(FIGURES)/nr-sl-arch-ue-ctrl-plane.dia \
 
 # specify eps figures from which .png and .pdf figures need to be built
 

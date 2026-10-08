@@ -61,9 +61,153 @@ if(opengym
   )
 endif()
 
+option(NR_SIDELINK "Build NR sidelink" OFF)
+message(STATUS "nr: sidelink support ${NR_SIDELINK}")
+
+set(sidelink_sources)
+set(sidelink_headers)
+set(sidelink_tests)
+if(${NR_SIDELINK})
+  if(NOT ${ENABLE_SQLITE})
+    message(
+      FATAL_ERROR
+        "NR_SIDELINK=ON requires SQLite: install the SQLite3 development package and keep NS3_SQLITE=ON"
+    )
+  endif()
+  set(sidelink_sources
+      helper/sidelink/nr-sl-helper.cc
+      helper/sidelink/nr-sl-preconfiguration-factory.cc
+      helper/sidelink/nr-sl-stats-helper.cc
+      helper/sidelink/nr-sl-trace-helper.cc
+      model/sidelink/nr-sl-bwp-lookup.cc
+      model/sidelink/nr-sl-bwp-manager-ue.cc
+      model/sidelink/nr-sl-chunk-processor.cc
+      model/sidelink/nr-sl-comm-resource-pool.cc
+      model/sidelink/nr-sl-control-messages.cc
+      model/sidelink/nr-sl-epa-error-model.cc
+      model/sidelink/nr-sl-epc-ue-nas.cc
+      model/sidelink/nr-sl-error-model.cc
+      model/sidelink/nr-sl-harq-phy.cc
+      model/sidelink/nr-sl-ideal-mcs-controller.cc
+      model/sidelink/nr-sl-interference.cc
+      model/sidelink/nr-sl-mac-pdu-tag.cc
+      model/sidelink/nr-sl-mac-sap.cc
+      model/sidelink/nr-sl-mcs-controller.cc
+      model/sidelink/nr-sl-olla-mcs-controller.cc
+      model/sidelink/nr-sl-pdcp-header.cc
+      model/sidelink/nr-sl-pdcp-sap.cc
+      model/sidelink/nr-sl-pdcp.cc
+      model/sidelink/nr-sl-phy-mac-common.cc
+      model/sidelink/nr-sl-qos-rule.cc
+      model/sidelink/nr-sl-radio-bearer-info.cc
+      model/sidelink/nr-sl-rlc-sap.cc
+      model/sidelink/nr-sl-rlc-um.cc
+      model/sidelink/nr-sl-rlc.cc
+      model/sidelink/nr-sl-rrc-sap.cc
+      model/sidelink/nr-sl-sci-f1a-header.cc
+      model/sidelink/nr-sl-sci-f2-header.cc
+      model/sidelink/nr-sl-sci-f2a-header.cc
+      model/sidelink/nr-sl-spectrum-phy.cc
+      model/sidelink/nr-sl-spectrum-signal-parameters.cc
+      model/sidelink/nr-sl-static-error-model.cc
+      model/sidelink/nr-sl-thompson-sampling-mcs-controller.cc
+      model/sidelink/nr-sl-ue-bwpm-rrc-sap.cc
+      model/sidelink/nr-sl-ue-cmac-sap.cc
+      model/sidelink/nr-sl-ue-cphy-sap.cc
+      model/sidelink/nr-sl-ue-mac-harq.cc
+      model/sidelink/nr-sl-ue-mac-scheduler-default.cc
+      model/sidelink/nr-sl-ue-mac-scheduler-dst-info.cc
+      model/sidelink/nr-sl-ue-mac-scheduler-lcg.cc
+      model/sidelink/nr-sl-ue-mac-scheduler.cc
+      model/sidelink/nr-sl-ue-mac.cc
+      model/sidelink/nr-sl-ue-phy-sap.cc
+      model/sidelink/nr-sl-ue-phy.cc
+      model/sidelink/nr-sl-ue-rrc.cc
+      model/sidelink/nr-sl-ue-svc-nas-sap.cc
+      model/sidelink/nr-sl-ue-svc-rrc-sap.cc
+  )
+  set(sidelink_headers
+      helper/sidelink/nr-sl-helper.h
+      helper/sidelink/nr-sl-preconfiguration-factory.h
+      helper/sidelink/nr-sl-stats-helper.h
+      helper/sidelink/nr-sl-trace-helper.h
+      model/sidelink/nr-sl-as-sap.h
+      model/sidelink/nr-sl-bwp-lookup.h
+      model/sidelink/nr-sl-bwp-manager-ue.h
+      model/sidelink/nr-sl-chunk-processor.h
+      model/sidelink/nr-sl-comm-resource-pool.h
+      model/sidelink/nr-sl-control-messages.h
+      model/sidelink/nr-sl-epa-error-model.h
+      model/sidelink/nr-sl-epc-ue-nas.h
+      model/sidelink/nr-sl-error-model.h
+      model/sidelink/nr-sl-harq-phy.h
+      model/sidelink/nr-sl-ideal-mcs-controller.h
+      model/sidelink/nr-sl-interference.h
+      model/sidelink/nr-sl-mac-pdu-tag.h
+      model/sidelink/nr-sl-mac-sap.h
+      model/sidelink/nr-sl-mcs-controller.h
+      model/sidelink/nr-sl-olla-mcs-controller.h
+      model/sidelink/nr-sl-pdcp-header.h
+      model/sidelink/nr-sl-pdcp-sap.h
+      model/sidelink/nr-sl-pdcp.h
+      model/sidelink/nr-sl-phy-mac-common.h
+      model/sidelink/nr-sl-qos-rule.h
+      model/sidelink/nr-sl-radio-bearer-info.h
+      model/sidelink/nr-sl-rlc-sap.h
+      model/sidelink/nr-sl-rlc-um.h
+      model/sidelink/nr-sl-rlc.h
+      model/sidelink/nr-sl-rrc-sap.h
+      model/sidelink/nr-sl-sci-f1a-header.h
+      model/sidelink/nr-sl-sci-f2-header.h
+      model/sidelink/nr-sl-sci-f2a-header.h
+      model/sidelink/nr-sl-spectrum-phy.h
+      model/sidelink/nr-sl-spectrum-signal-parameters.h
+      model/sidelink/nr-sl-static-error-model.h
+      model/sidelink/nr-sl-thompson-sampling-mcs-controller.h
+      model/sidelink/nr-sl-ue-bwpm-rrc-sap.h
+      model/sidelink/nr-sl-ue-cmac-sap.h
+      model/sidelink/nr-sl-ue-cphy-sap.h
+      model/sidelink/nr-sl-ue-mac-harq.h
+      model/sidelink/nr-sl-ue-mac-scheduler-default.h
+      model/sidelink/nr-sl-ue-mac-scheduler-dst-info.h
+      model/sidelink/nr-sl-ue-mac-scheduler-lcg.h
+      model/sidelink/nr-sl-ue-mac-scheduler.h
+      model/sidelink/nr-sl-ue-mac.h
+      model/sidelink/nr-sl-ue-phy-sap.h
+      model/sidelink/nr-sl-ue-phy.h
+      model/sidelink/nr-sl-ue-rrc.h
+      model/sidelink/nr-sl-ue-svc-nas-sap.h
+      model/sidelink/nr-sl-ue-svc-rrc-sap.h
+  )
+  set(sidelink_tests
+      test/sidelink/nr-sl-bwp-identity-test.cc
+      test/sidelink/nr-sl-epc-ue-nas-test.cc
+      test/sidelink/nr-sl-error-model-test.cc
+      test/sidelink/nr-sl-harq-test.cc
+      test/sidelink/nr-sl-helper-uu-pc5-test.cc
+      test/sidelink/nr-sl-ideal-mcs-controller-test.cc
+      test/sidelink/nr-sl-interference-test.cc
+      test/sidelink/nr-sl-multi-lc-scheduler-test.cc
+      test/sidelink/nr-sl-olla-mcs-controller-test.cc
+      test/sidelink/nr-sl-preconfiguration-factory-test.cc
+      test/sidelink/nr-sl-rlc-um-test.cc
+      test/sidelink/nr-sl-scheduler-test.cc
+      test/sidelink/nr-sl-scheduler-verification-test.cc
+      test/sidelink/nr-sl-sensing-test.cc
+      test/sidelink/nr-sl-stats-helper-test.cc
+      test/sidelink/nr-sl-test-mock-objects.cc
+      test/sidelink/nr-sl-sensing-verification-test.cc
+      test/sidelink/nr-sl-thompson-sampling-mcs-controller-test.cc
+      test/sidelink/nr-sl-transport-block-size-test.cc
+      test/sidelink/nr-sl-verification-test-utils.cc
+      test/sidelink/test-nr-sl-sci-headers.cc
+  )
+endif()
+
 set(source_files
     ${eigen_sources}
     ${opengym_sources}
+    ${sidelink_sources}
     helper/beamforming-helper-base.cc
     helper/cc-bwp-helper.cc
     helper/file-scenario-helper.cc
@@ -260,6 +404,7 @@ set(source_files
 set(header_files
     ${opengym_headers}
     ${sqlite_headers}
+    ${sidelink_headers}
     helper/beamforming-helper-base.h
     helper/cc-bwp-helper.h
     helper/file-scenario-helper.h
@@ -484,6 +629,7 @@ set(test_sources
     ${eigen_tests}
     ${opengym_tests}
     ${sqlite_tests}
+    ${sidelink_tests}
     test/nr-amc-tb-size-test.cc
     test/nr-antenna-3gpp-model-conf.cc
     test/nr-cc-bwp-configuration.cc

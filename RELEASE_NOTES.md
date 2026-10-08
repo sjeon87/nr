@@ -18,6 +18,21 @@ API and behavior across releases.
 Release NR-v5.4 (under development)
 -----------------------------------
 
+New user-visible features
+-------------------------
+- Added NR sidelink (PC5), which supersedes the NR-V2X extension that was
+  distributed in a separate branch (5G-LENA v3.1, ns-3.42). It supports Mode 2
+  (UE-selected) resource allocation out of coverage, with broadcast,
+  groupcast and unicast; sensing-based and random resource selection;
+  dynamic and semi-persistent grants with logical channel prioritization;
+  blind retransmissions and PSFCH-based HARQ feedback; static (AWGN) and EPA
+  error models; fixed MCS and the Ideal, OLLA and Thompson Sampling MCS
+  controllers; the TR 37.885 V2X scenarios; and a V2X KPI framework with
+  SQLite traces. Sidelink is not built by default: it is enabled with
+  ``./ns3 configure -- -DNR_SIDELINK=ON`` and requires SQLite. The design,
+  scope and limitations, usage and tests are described in the NR sidelink
+  chapter of the manual.
+
 Bugs fixed
 ----------
 - Fixed the simulation aborting with "overwriting a pre-existing entry in

@@ -53,6 +53,12 @@ source/figures/sap-diagrams/nr-gnb-ctrl-plane.pdf
 source/figures/sap-diagrams/nr-gnb-data-plane.eps
 source/figures/sap-diagrams/nr-gnb-data-plane.png
 source/figures/sap-diagrams/nr-gnb-data-plane.pdf
+source/figures/nr-sl-arch-ue-data-plane.eps
+source/figures/nr-sl-arch-ue-data-plane.png
+source/figures/nr-sl-arch-ue-data-plane.pdf
+source/figures/nr-sl-arch-ue-ctrl-plane.eps
+source/figures/nr-sl-arch-ue-ctrl-plane.png
+source/figures/nr-sl-arch-ue-ctrl-plane.pdf
 # From .seqdiag:
 source/figures/nr-ue-context-removal-from-epc.png
 source/figures/nr-ue-context-removal-from-epc.pdf

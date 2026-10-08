@@ -726,3 +726,5 @@ To execute it:
 .. sourcecode:: bash
 
     $ ./ns3 run gsoc-leo-demo-example -- --application=vsat --realisticPower --duration=4
+
+.. include:: nr-sl-usage.inc

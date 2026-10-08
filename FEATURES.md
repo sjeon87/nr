@@ -36,7 +36,7 @@ It is meant to be a compact, “at-a-glance” view, complementary to the detail
   - [Calibration & Deployment Models](#calibration--deployment-models)
   - [CI & Testing Framework](#ci--testing-framework)
 - [5G-LENA Extensions (Sidelink and V2X, O-RAN, NR-U)](#5g-lena-extensions-sidelink-and-v2x-o-ran-nr-u):
-  - [Sidelink and NR-V2X](#sidelink-and-nr-v2x-extension)
+  - [Sidelink](#sidelink)
   - [O-RAN integration (LORI)](#o-ran-integration-lori)
   - [NR-U (Unlicensed NR)](#nr-u-unlicensed-nr)
 - [Planned Roadmap](#-planned-roadmap-2025--2028)
@@ -182,29 +182,33 @@ It is meant to be a compact, “at-a-glance” view, complementary to the detail
 
 # 5G-LENA Extensions (Sidelink and V2X, O-RAN, NR-U)
 
-The following features are provided as separate branches/repos.
+Except for sidelink, the following features are provided as separate branches/repos.
 
-## Sidelink and NR-V2X extension
+## Sidelink
 
-The sidelink and NR-V2X are **under active development** and are available in a separate branch of 5G-LENA. The latest
-release of the sidelink and NR V2X extension is compatible with 5G-LENA Release v3.1 and ns-3 Release 42 (available
-since July 30, 2024). A new release will be available soon.
+NR sidelink (PC5) is part of the nr module. In the NR module manual, the design and traces are
+described in the "NR sidelink" section of the Design chapter, the configuration and examples in the
+"NR sidelink usage" and "NR sidelink examples" sections of the Usage chapter, and the tests in the
+"NR sidelink tests" section of the Validation chapter. It supersedes the earlier NR-V2X
+extension that was distributed in a separate branch (compatible with 5G-LENA v3.1 and ns-3.42).
 
-Sidelink and NR V2X extension documentation can be
-found [here](https://5g-lena.cttc.es/static/archive/NR_V2X_V0.1_doc.pdf) Section
-2.16. For the installation follow the [instructions](https://gitlab.com/cttc-lena/nr/-/blob/nr-v2x-dev/README.md).
+| Feature                          | Status                      | Notes                                                                                                                                             |
+|----------------------------------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------|
+| Cast types                       | ✅ Supported                 | Broadcast, groupcast and unicast                                                                                                                  |
+| Out-of-coverage operation        | ✅ Supported                 | Pre-configured; no gNB required                                                                                                                   |
+| In-coverage (Mode 1) scheduling  | ❌ Not supported             | gNB-scheduled resource allocation                                                                                                                 |
+| PSCCH/PSSCH                      | ✅ Supported                 | Time multiplexing of PSCCH and PSSCH; SCI formats 1-A and 2-A                                                                                     |
+| Resource allocation              | ✅ Supported                 | Mode 2 (UE-selected): sensing-based and random selection                                                                                          |
+| UE-to-Network relay              | ✅ Supported (with nr-prose) | nr provides SD-RSRP/SL-RSRP measurement, L3 filtering and the relay (re)selection eligibility check; the relay function is in the nr-prose module |
+| Scheduling                       | ✅ Supported                 | Dynamic and semi-persistent (SPS) grants; logical channel prioritization                                                                          |
+| Blind retransmissions            | ✅ Supported                 | No feedback                                                                                                                                       |
+| HARQ feedback                    | ✅ Supported                 | PSFCH-based, unicast and groupcast; groupcast uses negative-only acknowledgement without range; positive-negative acknowledgement not supported   |
+| PHY error models                 | ✅ Supported                 | Sidelink link-to-system models: static (AWGN) and EPA                                                                                             |
+| Link adaptation                  | ✅ Supported                 | Fixed MCS (default); Ideal, OLLA and Thompson Sampling MCS controllers                                                                            |
+| V2X scenarios and channel models | ✅ Supported                 | 3GPP TR 37.885 urban grid and highway scenarios                                                                                                   |
+| KPIs and traces                  | ✅ Supported                 | V2X KPI framework; sensing and scheduling traces                                                                                                  |
 
-| Feature                          | Status           | Notes                                  |
-|----------------------------------|------------------|----------------------------------------|
-| Broadcast                        | ✅ Supported     | Mode 4-like broadcast                 |
-| Out-of-coverage                  | ✅ Supported     | V2V communication, No gNB required    |
-| PSCCH/PSSCH                      | ✅ Supported     | Time multiplexing of PSCCH and PSSCH  |
-| Resource allocation              | ✅ Supported     | Mode 2: UE-selected, sensing-based    |
-| Semi-persistent scheduling (SPS) | ✅ Supported     | Sensing-based and random SPS          |
-| Blind retransmissions            | ✅ Supported     | No feedback                           |
-| HARQ feedback                    | ❌ Not supported | Ongoing                               |
-| Sidelink control information     | ✅ Supported     | SCI update                            |
-| 3GPP TR 38.885 compliant         | ✅ Supported     | TR 38.885 scenario and channel models |
+Limitations are listed in the scope and limitations section of the NR sidelink chapter.
 
 ---
 
@@ -256,13 +260,12 @@ but it may get updated. (If interested in contributing, contact us.)
 | **Antenna**   | Improved polarization; near-field blocking models for handheld devices |
 | **PHY**       | Precoding Type-II and MU-MIMO; SSB blocks transmission and scheduling  |
 | **PHY**       | NTN maturation; TN-NTN integration                                     |
-| **MAC**       | SL HARQ; LTM; MU-MIMO schedulers; network slicing                      |
+| **MAC**       | LTM; MU-MIMO schedulers; network slicing                               |
 | **RLC**       | RLC implementations for high-throughput and ultra-low latency          |
 | **SDAP**      | Add 5G SDAP layer (ongoing)                                            |
 | **RRC**       | Handover (ongoing); Dual Connectivity; advanced mobility procedures    |
 | **O-RAN**     | Remaining E2SM-RC actions (slicing, handover control)                  |
 | **NR-U**      | Directional LBT                                                        |
-| **V2X**       | HARQ feedback; multicast/unicast                                       |
 | **Framework** | SDAP layer; 5GC; Network Digital Twin                                  |
 | **6G-LENA**   | NTN; ISAC; FFS; RIS; AI                                                |
 
