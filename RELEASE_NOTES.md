@@ -30,12 +30,18 @@ Bugs fixed
   source gNB cancels the handover after the new
   ``NrGnbRrc::HandoverPreparationTimeoutDuration`` (TRELOCprep, 1 s by default)
   and keeps serving the UE.
+- Fixed the simulation aborting with "Returned bwp has no UL slot" in an
+  inter-frequency handover between FDD cells: the UE PHY of the DL carrier of
+  the source cell kept its RNTI, so it still took the DCIs of that cell and
+  tried to send their HARQ feedback. A UE PHY that is reset has no RNTI until
+  the RRC gives it one, and drops the HARQ feedback of transmissions it received
+  before. Covered by the ``nr-ue-carrier-order-fdd`` test suite.
 - Fixed a UE with more carriers than the cell it attaches to, in another order
   (e.g., one per frequency, for inter-frequency handover), staying in random
   access forever: the UE PHY and the primary UL of the first UE carrier were
   used instead of those of the carrier of the cell. Its measurement reports are
   also triggered by the measurements of the carrier it is served on. Covered by
-  the new ``nr-ue-carrier-order`` test suite.
+  the new ``nr-ue-carrier-order-*`` test suites (TDD patterns and FDD).
 - Fixed a UE with a carrier per frequency staying in random access forever after
   a cell search (e.g., after a radio link failure) that selected a TDD cell on a
   carrier other than the one it was served on: its primary UL stayed on that

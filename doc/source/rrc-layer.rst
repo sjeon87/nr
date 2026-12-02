@@ -58,7 +58,7 @@ The UE must also have a bandwidth part configured on each candidate carrier freq
 as it re-tunes the corresponding BWP to the target cell upon handover. The NR PHY measures
 all configured BWPs simultaneously, so no measurement gaps are required.
 The carriers of the UE need not be in the order of those of any cell: the UE carrier of a
-cell is found by its ARFCN (``nr-ue-carrier-order`` test).
+cell is found by its ARFCN (``nr-ue-carrier-order-*`` tests, in TDD and FDD).
 The measurement-driven inter-frequency handover is verified in the
 ``nr-inter-freq-handover`` test, which also asserts end-to-end downlink data continuity
 both before and (for a sustained period) after the inter-BWP re-tune. All four

@@ -6,9 +6,11 @@
  * @ingroup test
  * @file nr-test-ue-carrier-order.cc
  *
- * @brief Test suite `nr-ue-carrier-order`: a UE with one carrier per frequency (2.8 and
- * 3.5 GHz, in this order) served by single-carrier TDD cells on its second carrier, whose
- * index at the UE (1) differs from its index at the gNB (0). The UE must attach to such a
+ * @brief Test suites `nr-ue-carrier-order-*`: a UE with the carriers of two frequencies (2.8
+ * and 3.5 GHz, in this order) served by cells of the second frequency, whose carriers have
+ * other indexes at the UE than at the gNB. There is a suite per duplexing of the cells: TDD
+ * with a pattern of DL and UL slots, with DL, flexible and UL slots, with flexible slots
+ * only, and FDD (a DL and an UL carrier per cell). The UE must attach to such a
  * cell, be handed over from it (to a cell of the same frequency and to one of the other
  * frequency, both triggered by its measurement reports), and find it again in a cell search
  * after a radio link failure, each time with its primary downlink and uplink on the carrier
@@ -39,26 +41,44 @@ NS_LOG_COMPONENT_DEFINE("NrUeCarrierOrderTest");
 class NrUeCarrierOrderTestCase : public TestCase
 {
   public:
+    /// Duplexing of the cells
+    enum class Duplex
+    {
+        TDD_DL_UL,    ///< TDD, pattern of DL and UL slots
+        TDD_MIXED,    ///< TDD, pattern of DL, flexible and UL slots
+        TDD_FLEXIBLE, ///< TDD, pattern of flexible slots
+        FDD           ///< FDD, a DL carrier and an UL carrier per cell
+    };
+
     /**
      * Constructor.
      *
      * @param name the test case name
+     * @param duplex the duplexing of the cells
      * @param useIdealRrc whether to use the ideal RRC protocol
      */
-    NrUeCarrierOrderTestCase(const std::string& name, bool useIdealRrc);
+    NrUeCarrierOrderTestCase(const std::string& name, Duplex duplex, bool useIdealRrc);
+
+    /**
+     * @param duplex the duplexing of the cells
+     * @return its name
+     */
+    static std::string ToString(Duplex duplex);
 
   protected:
     /**
-     * Build the scenario. The UE carriers are 0 (2.8 GHz) and 1 (3.5 GHz).
+     * Build the scenario. The UE has the carriers of the first frequency (2.8 GHz), then
+     * the ones of the second (3.5 GHz): one per frequency in TDD, a DL and an UL carrier
+     * per frequency in FDD.
      *
-     * @param gnbCarriers the UE carrier index of the frequency of each of the two gNBs
+     * @param gnbFrequencies the index of the frequency (0 or 1) of each of the two gNBs
      * @param handoverAlgorithm the TypeId name of the handover algorithm
      * @param attachIndex the index of the gNB the UE attaches to
      * @param uePosition the initial x coordinate of the UE (the first gNB is at 0)
      * @param ueSpeed the speed of the UE along the x axis, in m/s
      * @param gnbDistance the x coordinate of the second gNB, in m
      */
-    void CreateScenario(const std::array<uint8_t, 2>& gnbCarriers,
+    void CreateScenario(const std::array<uint8_t, 2>& gnbFrequencies,
                         const std::string& handoverAlgorithm,
                         uint32_t attachIndex,
                         double uePosition,
@@ -95,35 +115,56 @@ class NrUeCarrierOrderTestCase : public TestCase
      */
     void HandoverEndOk(std::string context, uint64_t imsi, uint16_t cellId, uint16_t rnti);
 
-    bool m_useIdealRrc;                   ///< whether to use the ideal RRC protocol
-    Ptr<NrHelper> m_nrHelper;             ///< the NR helper
-    NodeContainer m_gnbNodes;             ///< the gNB nodes
-    NetDeviceContainer m_gnbDevices;      ///< the gNB devices
-    Ptr<NrUeNetDevice> m_ueDevice;        ///< the UE device
-    std::array<uint8_t, 2> m_gnbCarriers; ///< the UE carrier index of each gNB
-    Ptr<PacketSink> m_dlSink;             ///< the downlink sink of the UE
-    uint64_t m_lastRx{0};                 ///< downlink bytes at the last CheckDataFlowing()
-    uint32_t m_handoverEndOk{0};          ///< number of successful handovers
-    uint16_t m_handoverTargetCell{0};     ///< target cell of the last handover
-    uint32_t m_previousSeed{1};           ///< RNG seed to restore
-    uint64_t m_previousRun{1};            ///< RNG run to restore
+    Duplex m_duplex;                         ///< the duplexing of the cells
+    bool m_useIdealRrc;                      ///< whether to use the ideal RRC protocol
+    Ptr<NrHelper> m_nrHelper;                ///< the NR helper
+    NodeContainer m_gnbNodes;                ///< the gNB nodes
+    NetDeviceContainer m_gnbDevices;         ///< the gNB devices
+    Ptr<NrUeNetDevice> m_ueDevice;           ///< the UE device
+    std::array<uint8_t, 2> m_gnbFrequencies; ///< the index of the frequency of each gNB
+    Ptr<PacketSink> m_dlSink;                ///< the downlink sink of the UE
+    uint64_t m_lastRx{0};                    ///< downlink bytes at the last CheckDataFlowing()
+    uint32_t m_handoverEndOk{0};             ///< number of successful handovers
+    uint16_t m_handoverTargetCell{0};        ///< target cell of the last handover
+    uint32_t m_previousSeed{1};              ///< RNG seed to restore
+    uint64_t m_previousRun{1};               ///< RNG run to restore
 };
 
-NrUeCarrierOrderTestCase::NrUeCarrierOrderTestCase(const std::string& name, bool useIdealRrc)
+NrUeCarrierOrderTestCase::NrUeCarrierOrderTestCase(const std::string& name,
+                                                   Duplex duplex,
+                                                   bool useIdealRrc)
     : TestCase(name + (useIdealRrc ? ", ideal RRC" : ", real RRC")),
+      m_duplex(duplex),
       m_useIdealRrc(useIdealRrc)
 {
 }
 
+std::string
+NrUeCarrierOrderTestCase::ToString(Duplex duplex)
+{
+    switch (duplex)
+    {
+    case Duplex::TDD_DL_UL:
+        return "TDD with DL and UL slots";
+    case Duplex::TDD_MIXED:
+        return "TDD with DL, flexible and UL slots";
+    case Duplex::TDD_FLEXIBLE:
+        return "TDD with flexible slots";
+    case Duplex::FDD:
+        return "FDD";
+    }
+    return "";
+}
+
 void
-NrUeCarrierOrderTestCase::CreateScenario(const std::array<uint8_t, 2>& gnbCarriers,
+NrUeCarrierOrderTestCase::CreateScenario(const std::array<uint8_t, 2>& gnbFrequencies,
                                          const std::string& handoverAlgorithm,
                                          uint32_t attachIndex,
                                          double uePosition,
                                          double ueSpeed,
                                          double gnbDistance)
 {
-    m_gnbCarriers = gnbCarriers;
+    m_gnbFrequencies = gnbFrequencies;
     m_previousSeed = RngSeedManager::GetSeed();
     m_previousRun = RngSeedManager::GetRun();
     RngSeedManager::SetSeed(1);
@@ -168,11 +209,13 @@ NrUeCarrierOrderTestCase::CreateScenario(const std::array<uint8_t, 2>& gnbCarrie
     Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
     channelHelper->ConfigurePropagationFactory(FriisPropagationLossModel::GetTypeId());
 
+    // In FDD a band has two carriers of 20 MHz: the DL one, then the UL one
+    const uint8_t carriersPerBand = m_duplex == Duplex::FDD ? 2 : 1;
     CcBwpCreator ccBwpCreator;
-    CcBwpCreator::SimpleOperationBandConf bandConf0(2.8e9, 20e6, static_cast<uint8_t>(1));
+    CcBwpCreator::SimpleOperationBandConf bandConf0(2.8e9, 20e6 * carriersPerBand, carriersPerBand);
     OperationBandInfo band0 = ccBwpCreator.CreateOperationBandContiguousCc(bandConf0);
     channelHelper->AssignChannelsToBands({band0});
-    CcBwpCreator::SimpleOperationBandConf bandConf1(3.5e9, 20e6, static_cast<uint8_t>(1));
+    CcBwpCreator::SimpleOperationBandConf bandConf1(3.5e9, 20e6 * carriersPerBand, carriersPerBand);
     OperationBandInfo band1 = ccBwpCreator.CreateOperationBandContiguousCc(bandConf1);
     channelHelper->AssignChannelsToBands({band1});
     std::array<BandwidthPartInfoPtrVector, 2> bwps{CcBwpCreator::GetAllBwps({band0}),
@@ -180,16 +223,34 @@ NrUeCarrierOrderTestCase::CreateScenario(const std::array<uint8_t, 2>& gnbCarrie
 
     for (uint32_t i = 0; i < 2; ++i)
     {
-        m_gnbDevices.Add(m_nrHelper->InstallGnbDevice(m_gnbNodes.Get(i), bwps[gnbCarriers[i]]));
+        auto gnbDevice = m_nrHelper->InstallGnbDevice(m_gnbNodes.Get(i), bwps[gnbFrequencies[i]]);
+        switch (m_duplex)
+        {
+        case Duplex::TDD_DL_UL:
+            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("DL|DL|DL|DL|UL");
+            break;
+        case Duplex::TDD_MIXED:
+            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("DL|F|F|F|UL");
+            break;
+        case Duplex::TDD_FLEXIBLE:
+            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("F|F|F|F|F");
+            break;
+        case Duplex::FDD:
+            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("DL|DL|DL|DL|DL");
+            NrHelper::GetGnbPhy(gnbDevice.Get(0), 1)->SetPattern("UL|UL|UL|UL|UL");
+            break;
+        }
+        m_gnbDevices.Add(gnbDevice);
     }
     // The UE carriers are in the order of the frequencies, whichever the
     // frequency of the cell it attaches to.
-    NetDeviceContainer ueDevices =
-        m_nrHelper->InstallUeDevice(ueNodes.Get(0), {bwps[0].front(), bwps[1].front()});
+    BandwidthPartInfoPtrVector ueBwps = bwps[0];
+    ueBwps.insert(ueBwps.end(), bwps[1].begin(), bwps[1].end());
+    NetDeviceContainer ueDevices = m_nrHelper->InstallUeDevice(ueNodes.Get(0), ueBwps);
     m_ueDevice = ueDevices.Get(0)->GetObject<NrUeNetDevice>();
     m_nrHelper->AssignStreams({.gnbDevs = m_gnbDevices, .ueDevs = ueDevices});
 
-    if (gnbCarriers[0] != gnbCarriers[1])
+    if (gnbFrequencies[0] != gnbFrequencies[1])
     {
         // Each gNB has its UEs measure the frequency of the other
         auto gnb0 = m_gnbDevices.Get(0)->GetObject<NrGnbNetDevice>();
@@ -279,15 +340,20 @@ NrUeCarrierOrderTestCase::CheckConnected(uint32_t gnbIndex)
                           NrUeManager::CONNECTED_NORMALLY,
                           "UE context not connected normally at " << Simulator::Now().As(Time::MS));
 
+    // The UE carriers of the cell: the first of its frequency, and in FDD
+    // the next one for the uplink
+    const bool fdd = m_duplex == Duplex::FDD;
+    const uint16_t dlCarrier = m_gnbFrequencies[gnbIndex] * (fdd ? 2 : 1);
+    const uint16_t ulCarrier = dlCarrier + (fdd ? 1 : 0);
     NS_TEST_ASSERT_MSG_EQ(m_ueDevice->GetArfcnBwpId(gnbDevice->GetBwpArfcn(0)),
-                          m_gnbCarriers[gnbIndex],
+                          dlCarrier,
                           "unexpected UE carrier for the frequency of gNB " << gnbIndex);
     NS_TEST_ASSERT_MSG_EQ(ueRrc->GetPrimaryDlIndex(),
-                          m_gnbCarriers[gnbIndex],
+                          dlCarrier,
                           "primary downlink not on the carrier of the serving cell at "
                               << Simulator::Now().As(Time::MS));
     NS_TEST_ASSERT_MSG_EQ(ueRrc->GetPrimaryUlIndex(),
-                          m_gnbCarriers[gnbIndex],
+                          ulCarrier,
                           "primary uplink not on the carrier of the serving cell at "
                               << Simulator::Now().As(Time::MS));
 }
@@ -329,10 +395,11 @@ class NrUeSecondCarrierHandoverTestCase : public NrUeCarrierOrderTestCase
     /**
      * Constructor.
      *
+     * @param duplex the duplexing of the cells
      * @param useIdealRrc whether to use the ideal RRC protocol
      * @param interFrequency whether the target cell is on the other frequency
      */
-    NrUeSecondCarrierHandoverTestCase(bool useIdealRrc, bool interFrequency);
+    NrUeSecondCarrierHandoverTestCase(Duplex duplex, bool useIdealRrc, bool interFrequency);
 
   private:
     void DoRun() override;
@@ -340,10 +407,12 @@ class NrUeSecondCarrierHandoverTestCase : public NrUeCarrierOrderTestCase
     bool m_interFrequency; ///< whether the target cell is on the other frequency
 };
 
-NrUeSecondCarrierHandoverTestCase::NrUeSecondCarrierHandoverTestCase(bool useIdealRrc,
+NrUeSecondCarrierHandoverTestCase::NrUeSecondCarrierHandoverTestCase(Duplex duplex,
+                                                                     bool useIdealRrc,
                                                                      bool interFrequency)
-    : NrUeCarrierOrderTestCase(std::string("Attach on the second UE carrier and ") +
+    : NrUeCarrierOrderTestCase(ToString(duplex) + ", attach on the second UE carrier and " +
                                    (interFrequency ? "inter" : "intra") + "-frequency handover",
+                               duplex,
                                useIdealRrc),
       m_interFrequency(interFrequency)
 {
@@ -396,16 +465,20 @@ class NrUeCellSearchAcrossCarriersTestCase : public NrUeCarrierOrderTestCase
     /**
      * Constructor.
      *
+     * @param duplex the duplexing of the cells
      * @param useIdealRrc whether to use the ideal RRC protocol
      */
-    NrUeCellSearchAcrossCarriersTestCase(bool useIdealRrc);
+    NrUeCellSearchAcrossCarriersTestCase(Duplex duplex, bool useIdealRrc);
 
   private:
     void DoRun() override;
 };
 
-NrUeCellSearchAcrossCarriersTestCase::NrUeCellSearchAcrossCarriersTestCase(bool useIdealRrc)
-    : NrUeCarrierOrderTestCase("Cell search after a radio link failure, across UE carriers",
+NrUeCellSearchAcrossCarriersTestCase::NrUeCellSearchAcrossCarriersTestCase(Duplex duplex,
+                                                                           bool useIdealRrc)
+    : NrUeCarrierOrderTestCase(ToString(duplex) +
+                                   ", cell search after a radio link failure, across UE carriers",
+                               duplex,
                                useIdealRrc)
 {
 }
@@ -444,27 +517,47 @@ NrUeCellSearchAcrossCarriersTestCase::DoRun()
 /**
  * @ingroup nr-test
  *
- * @brief Test suite of UEs served on a carrier other than their first one.
+ * @brief Test suite of UEs served on a carrier other than their first one, for one duplexing
+ * of the cells.
  */
 class NrUeCarrierOrderTestSuite : public TestSuite
 {
   public:
-    NrUeCarrierOrderTestSuite();
+    /**
+     * Constructor.
+     *
+     * @param name the name of the test suite
+     * @param duplex the duplexing of the cells
+     */
+    NrUeCarrierOrderTestSuite(const std::string& name, NrUeCarrierOrderTestCase::Duplex duplex);
 };
 
-NrUeCarrierOrderTestSuite::NrUeCarrierOrderTestSuite()
-    : TestSuite("nr-ue-carrier-order", Type::SYSTEM)
+NrUeCarrierOrderTestSuite::NrUeCarrierOrderTestSuite(const std::string& name,
+                                                     NrUeCarrierOrderTestCase::Duplex duplex)
+    : TestSuite(name, Type::SYSTEM)
 {
     for (bool useIdealRrc : {true, false})
     {
-        AddTestCase(new NrUeSecondCarrierHandoverTestCase(useIdealRrc, false), Duration::QUICK);
-        AddTestCase(new NrUeSecondCarrierHandoverTestCase(useIdealRrc, true), Duration::QUICK);
-        AddTestCase(new NrUeCellSearchAcrossCarriersTestCase(useIdealRrc), Duration::QUICK);
+        AddTestCase(new NrUeSecondCarrierHandoverTestCase(duplex, useIdealRrc, false),
+                    Duration::QUICK);
+        AddTestCase(new NrUeSecondCarrierHandoverTestCase(duplex, useIdealRrc, true),
+                    Duration::QUICK);
+        AddTestCase(new NrUeCellSearchAcrossCarriersTestCase(duplex, useIdealRrc), Duration::QUICK);
     }
 }
 
 /**
  * @ingroup nr-test
- * Static variable for test initialization.
+ * Static variables for test initialization, one test suite per duplexing.
  */
-static NrUeCarrierOrderTestSuite g_nrUeCarrierOrderTestSuiteInstance;
+static NrUeCarrierOrderTestSuite g_nrUeCarrierOrderTddSuite(
+    "nr-ue-carrier-order-tdd",
+    NrUeCarrierOrderTestCase::Duplex::TDD_DL_UL);
+static NrUeCarrierOrderTestSuite g_nrUeCarrierOrderTddMixedSuite(
+    "nr-ue-carrier-order-tdd-mixed",
+    NrUeCarrierOrderTestCase::Duplex::TDD_MIXED);
+static NrUeCarrierOrderTestSuite g_nrUeCarrierOrderTddFlexibleSuite(
+    "nr-ue-carrier-order-tdd-flexible",
+    NrUeCarrierOrderTestCase::Duplex::TDD_FLEXIBLE);
+static NrUeCarrierOrderTestSuite g_nrUeCarrierOrderFddSuite("nr-ue-carrier-order-fdd",
+                                                            NrUeCarrierOrderTestCase::Duplex::FDD);

@@ -1480,12 +1480,26 @@ NrUePhy::EnqueueDlHarqFeedback(const DlHarqInfo& m)
     Time event = m_lastSlotStart + (GetSlotPeriod() * k1It->second);
     if (event <= Simulator::Now())
     {
-        Simulator::ScheduleNow(&NrUePhy::DoSendControlMessageNow, this, msg);
+        Simulator::ScheduleNow(&NrUePhy::SendDlHarqFeedback, this, msg);
     }
     else
     {
-        Simulator::Schedule(event - Simulator::Now(), &NrUePhy::DoSendControlMessageNow, this, msg);
+        Simulator::Schedule(event - Simulator::Now(), &NrUePhy::SendDlHarqFeedback, this, msg);
     }
+}
+
+void
+NrUePhy::SendDlHarqFeedback(Ptr<NrDlHarqFeedbackMessage> msg)
+{
+    NS_LOG_FUNCTION(this);
+    // The PHY may have left the cell of the transmission since it was received
+    if (msg->GetDlHarqFeedback().m_rnti != m_rnti)
+    {
+        NS_LOG_INFO("HARQ feedback of RNTI " << msg->GetDlHarqFeedback().m_rnti
+                                             << " dropped: the PHY has RNTI " << m_rnti);
+        return;
+    }
+    DoSendControlMessageNow(msg);
 }
 
 void
@@ -1519,6 +1533,12 @@ NrUePhy::DoReset()
     m_isConnected = false;
     ResetCsiMeasurements();
     PurgeStaleSlotAllocInfo();
+    // The PHY leaves its cell: it has no RNTI until the RRC gives it one
+    // again, so the DCIs that cell still sends to the UE are ignored, and the
+    // control messages queued for the slots ahead (e.g. HARQ feedback) are
+    // dropped. Their UL carrier may no longer be the one of this PHY.
+    m_rnti = 0;
+    InitializeMessageList();
 }
 
 void

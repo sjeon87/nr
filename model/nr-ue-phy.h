@@ -314,6 +314,13 @@ class NR_EXPORT NrUePhy : public NrPhy
     void EnqueueDlHarqFeedback(const DlHarqInfo& m);
 
     /**
+     * @brief Send a DL HARQ feedback, unless the PHY left the cell of the
+     * transmission (its RNTI changed) since the transmission was received
+     * @param msg the DL HARQ feedback message
+     */
+    void SendDlHarqFeedback(Ptr<NrDlHarqFeedbackMessage> msg);
+
+    /**
      *  TracedCallback signature for DL CTRL SINR trace callback
      *
      * @param [in] cellId
