@@ -36,6 +36,10 @@ Bugs fixed
   used instead of those of the carrier of the cell. Its measurement reports are
   also triggered by the measurements of the carrier it is served on. Covered by
   the new ``nr-ue-carrier-order`` test suite.
+- Fixed a UE with a carrier per frequency staying in random access forever after
+  a cell search (e.g., after a radio link failure) that selected a TDD cell on a
+  carrier other than the one it was served on: its primary UL stayed on that
+  carrier.
 
 Release NR-v5.3
 ---------------

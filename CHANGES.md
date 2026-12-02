@@ -66,6 +66,7 @@ us a note on ns-developers mailing list.
 - Add ``NrUePhy::AssignStreams()``, which forwards to a new protected virtual ``NrUePhy::DoAssignStreams()``, and call it from ``NrHelper::AssignStreams()``, so that UE PHY subclasses can assign streams to their random variables. The base implementation assigns no streams.
 - Add the ``NrGnbRrc::HandoverPreparationTimeoutDuration`` attribute (TRELOCprep, 1 s by default), the ``NrGnbRrc::HandoverFailurePreparation`` trace source, fired when a handover preparation times out, and ``NrUeManager::CancelHandoverPreparation()``.
 - Add ``NrUeRrc::ForceRadioLinkFailure()`` and the radio link failure cause ``NrUeRrc::RLF_FORCED``. It declares a radio link failure at once and leaves connected mode without reestablishment, for a UE moved out of reach of its cell in an instant. It does nothing unless the UE is connected normally.
+- Add ``NrUeRrc::FollowPrimaryDlWithUl()``, which sets the primary UL to the primary DL carrier unless that carrier is DL-only (the DL of an FDD pair).
 
 ### Changed Behavior
 - A source gNB whose X2 HANDOVER REQUEST is answered neither with an ACK nor with a preparation failure within ``HandoverPreparationTimeoutDuration`` sends a HANDOVER CANCEL and keeps serving the UE, instead of leaving it in handover preparation until its radio link fails. An answer that arrives after the timeout is ignored.

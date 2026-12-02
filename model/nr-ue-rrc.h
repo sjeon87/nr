@@ -345,6 +345,12 @@ class NR_EXPORT NrUeRrc : public Object
     void SetPrimaryUlIndex(uint16_t primaryIndex);
 
     /**
+     * @brief Set the primary UL index to the primary DL one (TDD), unless the
+     * primary DL carrier is DL-only (the DL of an FDD pair).
+     */
+    void FollowPrimaryDlWithUl();
+
+    /**
      * @brief Returns the primary index
      */
     uint16_t GetPrimaryUlIndex() const;

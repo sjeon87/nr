@@ -9,9 +9,10 @@
  * @brief Test suite `nr-ue-carrier-order`: a UE with one carrier per frequency (2.8 and
  * 3.5 GHz, in this order) served by single-carrier TDD cells on its second carrier, whose
  * index at the UE (1) differs from its index at the gNB (0). The UE must attach to such a
- * cell and be handed over from it (to a cell of the same frequency and to one of the other
- * frequency, both triggered by its measurement reports), each time with its primary downlink
- * and uplink on the carrier of the serving cell.
+ * cell, be handed over from it (to a cell of the same frequency and to one of the other
+ * frequency, both triggered by its measurement reports), and find it again in a cell search
+ * after a radio link failure, each time with its primary downlink and uplink on the carrier
+ * of the serving cell.
  */
 
 #include "ns3/core-module.h"
@@ -378,6 +379,71 @@ NrUeSecondCarrierHandoverTestCase::DoRun()
 /**
  * @ingroup nr-test
  *
+ * @brief Cell searches after radio link failures, between cells on different UE carriers.
+ *
+ * The UE is attached to a cell on its second carrier, then moved next to the cell on its
+ * first carrier and back, twice, with a radio link failure declared after each move (once the
+ * measurements of the UE are those of its new position). After
+ * each cell search it must connect to the cell next to it, with its random access (hence its
+ * primary uplink) on the carrier of that cell.
+ *
+ * The cells are out of range of each other (500 km): which cell a UE selects when it detects
+ * cells on several of its carriers is not what is tested here.
+ */
+class NrUeCellSearchAcrossCarriersTestCase : public NrUeCarrierOrderTestCase
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param useIdealRrc whether to use the ideal RRC protocol
+     */
+    NrUeCellSearchAcrossCarriersTestCase(bool useIdealRrc);
+
+  private:
+    void DoRun() override;
+};
+
+NrUeCellSearchAcrossCarriersTestCase::NrUeCellSearchAcrossCarriersTestCase(bool useIdealRrc)
+    : NrUeCarrierOrderTestCase("Cell search after a radio link failure, across UE carriers",
+                               useIdealRrc)
+{
+}
+
+void
+NrUeCellSearchAcrossCarriersTestCase::DoRun()
+{
+    // gNB 0 on the first UE carrier, gNB 1 (the one attached to) on the second
+    const double gnbDistance = 500e3;
+    CreateScenario({0, 1}, "ns3::NrNoOpHandoverAlgorithm", 1, gnbDistance - 50, 0, gnbDistance);
+
+    uint32_t servingIndex = 1;
+    for (uint32_t period = 0; period < 5; ++period)
+    {
+        // At the end of each period of 1 s, the UE is connected to the gNB
+        // next to it; it is then moved next to the other one, and 300 ms
+        // later, with no measurement of its previous position left, its
+        // radio link fails.
+        Simulator::Schedule(MilliSeconds(900 + 1000 * period),
+                            [this]() { m_lastRx = m_dlSink->GetTotalRx(); });
+        Simulator::Schedule(MilliSeconds(1000 + 1000 * period), [=, this]() {
+            CheckConnected(servingIndex);
+            CheckDataFlowing();
+            m_ueDevice->GetNode()->GetObject<MobilityModel>()->SetPosition(
+                Vector(servingIndex == 1 ? 50 : gnbDistance - 50, 0, 0));
+        });
+        Simulator::Schedule(MilliSeconds(1300 + 1000 * period),
+                            [this]() { m_ueDevice->GetRrc()->ForceRadioLinkFailure(); });
+        servingIndex = 1 - servingIndex;
+    }
+
+    RunScenario(MilliSeconds(5010));
+    NS_TEST_ASSERT_MSG_EQ(m_handoverEndOk, 0, "unexpected handover");
+}
+
+/**
+ * @ingroup nr-test
+ *
  * @brief Test suite of UEs served on a carrier other than their first one.
  */
 class NrUeCarrierOrderTestSuite : public TestSuite
@@ -393,6 +459,7 @@ NrUeCarrierOrderTestSuite::NrUeCarrierOrderTestSuite()
     {
         AddTestCase(new NrUeSecondCarrierHandoverTestCase(useIdealRrc, false), Duration::QUICK);
         AddTestCase(new NrUeSecondCarrierHandoverTestCase(useIdealRrc, true), Duration::QUICK);
+        AddTestCase(new NrUeCellSearchAcrossCarriersTestCase(useIdealRrc), Duration::QUICK);
     }
 }
 

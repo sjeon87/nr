@@ -1055,6 +1055,18 @@ NrUeRrc::DoStartCellSelection()
 }
 
 void
+NrUeRrc::FollowPrimaryDlWithUl()
+{
+    // TDD: the UL is on the primary DL carrier. Not onto a DL-only carrier
+    // (the DL of an FDD pair), whose cell receives on its own UL carrier.
+    auto ulCapableIt = m_bwpUlCapable.find(GetPrimaryDlIndex());
+    if (ulCapableIt == m_bwpUlCapable.end() || ulCapableIt->second)
+    {
+        SetPrimaryUlIndex(GetPrimaryDlIndex());
+    }
+}
+
+void
 NrUeRrc::CampOnGnb(uint16_t cellId, uint32_t arfcn)
 {
     m_cellId = cellId;
@@ -1062,6 +1074,7 @@ NrUeRrc::CampOnGnb(uint16_t cellId, uint32_t arfcn)
     TrackCellArfcn(cellId, arfcn);
     auto bwpId = GetArfcnBwpId(arfcn);
     SetPrimaryDlIndex(bwpId);
+    FollowPrimaryDlWithUl();
     m_cphySapProvider.at(bwpId)->SetNumerology(0);
     m_cphySapProvider.at(bwpId)->SynchronizeWithGnb(m_cellId, m_initDlArfcn);
     m_cmacSapProvider.at(GetPrimaryUlIndex())->RegisterToGnb(m_cellId);
@@ -1856,6 +1869,7 @@ NrUeRrc::SynchronizeToStrongestCell()
                       "ARFCN from gNB should have been configured as a BWP/CC on UE at setup time");
         auto dlBwp = std::distance(m_cphySapProvider.begin(), dlIt);
         SetPrimaryDlIndex(dlBwp);
+        FollowPrimaryDlWithUl();
         m_cmacSapProvider.at(dlBwp)->Reset();
         m_cphySapProvider.at(dlBwp)->Reset();
         m_cphySapProvider.at(dlBwp)->SynchronizeWithGnb(maxRsrpCellId, m_initDlArfcn);
