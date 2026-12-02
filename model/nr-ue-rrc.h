@@ -116,7 +116,8 @@ class NR_EXPORT NrUeRrc : public Object
         RLF_DURING_HANDOVER, ///< failure while in CONNECTED_HANDOVER (handover execution failure)
         RLF_CONNECTION_RELEASE, ///< network-initiated RRC connection release (not a radio failure)
         RLF_CONNECTION_TIMEOUT, ///< RRC connection (re)establishment/setup attempts exhausted
-        RLF_RLC_MAX_RETX ///< RLC-AM reached maxRetxThreshold (TS 38.331 5.3.10.3 RLF trigger)
+        RLF_RLC_MAX_RETX, ///< RLC-AM reached maxRetxThreshold (TS 38.331 5.3.10.3 RLF trigger)
+        RLF_FORCED        ///< declared by ForceRadioLinkFailure() (e.g. the UE moved far away)
     };
 
     /**
@@ -285,6 +286,16 @@ class NR_EXPORT NrUeRrc : public Object
      * @return the CellId of the attached Gnb
      */
     uint16_t GetCellId() const;
+
+    /**
+     * Declare a radio link failure at once and leave connected mode without
+     * reestablishment, for a UE moved far away in an instant (e.g. by hand in
+     * a visualizer): out of reach of its cell and of the cells that know its
+     * context, and without the downlink that would let it detect the failure
+     * itself. The UE can then be attached to a cell where it is now. Does
+     * nothing unless the UE is connected normally.
+     */
+    void ForceRadioLinkFailure();
 
     /**
      * @param cellId cell identifier

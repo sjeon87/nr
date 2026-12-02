@@ -4435,6 +4435,26 @@ NrUeRrc::DoNotifyRlcMaxRetx()
 }
 
 void
+NrUeRrc::ForceRadioLinkFailure()
+{
+    NS_LOG_FUNCTION(this << m_imsi);
+    if (m_state != CONNECTED_NORMALLY)
+    {
+        NS_LOG_INFO("IMSI " << m_imsi << " is not connected normally (" << ToString(m_state)
+                            << "): no radio link failure forced");
+        return;
+    }
+    // No reestablishment: the UE is out of reach of its cell, and of the
+    // cells that know its context.
+    m_radioLinkFailureTrace(m_imsi, m_cellId, m_rnti);
+    m_rlfCause = RLF_FORCED;
+    m_rrcSapUser->SendIdealUeContextRemoveRequest(m_rnti);
+    m_asSapUser->NotifyConnectionReleased();
+    // Resets PHY, MAC and bearers, and starts the cell selection.
+    LeaveConnectedMode();
+}
+
+void
 NrUeRrc::RadioLinkFailureDetected(RadioLinkFailureCause cause)
 {
     NS_LOG_FUNCTION(this << "IMSI " << m_imsi << m_rnti << ", cellId " << m_cellId);
@@ -4479,6 +4499,8 @@ ToString(NrUeRrc::RadioLinkFailureCause cause)
         return "CONNECTION_TIMEOUT";
     case NrUeRrc::RLF_RLC_MAX_RETX:
         return "RLC_MAX_RETX";
+    case NrUeRrc::RLF_FORCED:
+        return "FORCED";
     case NrUeRrc::RLF_NONE:
     default:
         return "NONE";
