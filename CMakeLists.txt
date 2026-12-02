@@ -593,6 +593,7 @@ set(test_sources
     test/nr-test-handover-metrics-guards.cc
     test/nr-test-handover-target-admission.cc
     test/nr-test-handover-x2-races.cc
+    test/nr-test-ue-carrier-order.cc
     test/nr-test-mib-wait-reselection.cc
     test/nr-test-stray-rrc-request.cc
     test/nr-test-mobility-state-ttt.cc

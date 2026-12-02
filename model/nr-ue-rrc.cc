@@ -1306,16 +1306,10 @@ NrUeRrc::DoReportUeMeasurements(NrUeCphySapUser::UeMeasurementsParameters params
 
     // layer 3 filtering does not apply in IDLE mode
     bool useLayer3Filtering = (m_state == CONNECTED_NORMALLY);
-    bool triggering = true;
     for (auto newMeasIt = params.m_ueMeasurementsList.begin();
          newMeasIt != params.m_ueMeasurementsList.end();
          ++newMeasIt)
     {
-        if (params.m_componentCarrierId != 0)
-        {
-            triggering = false; // report is triggered only when an event is on the primary carrier
-            // in this case the measurement received is related to secondary carriers
-        }
         SaveUeMeasurements(newMeasIt->m_cellId,
                            newMeasIt->m_rsrp,
                            newMeasIt->m_rsrq,
@@ -1330,11 +1324,19 @@ NrUeRrc::DoReportUeMeasurements(NrUeCphySapUser::UeMeasurementsParameters params
     }
     else
     {
-        if (triggering)
+        // The measurements of a carrier evaluate the measurement identities
+        // of its frequency (found by ARFCN: the UE's carriers need not be in
+        // the order of any cell's); those of the primary carrier, which
+        // update the serving cell, all of them.
+        const bool primary = params.m_componentCarrierId == GetPrimaryDlIndex();
+        const uint32_t arfcn = m_cphySapProvider.at(params.m_componentCarrierId)->GetArfcn();
+        for (auto measIdIt = m_varMeasConfig.measIdList.begin();
+             measIdIt != m_varMeasConfig.measIdList.end();
+             ++measIdIt)
         {
-            for (auto measIdIt = m_varMeasConfig.measIdList.begin();
-                 measIdIt != m_varMeasConfig.measIdList.end();
-                 ++measIdIt)
+            auto measObjectIt = m_varMeasConfig.measObjectList.find(measIdIt->second.measObjectId);
+            if (primary || (measObjectIt != m_varMeasConfig.measObjectList.end() &&
+                            measObjectIt->second.measObjectEutra.carrierFreq == arfcn))
             {
                 MeasurementReportTriggering(measIdIt->first);
             }

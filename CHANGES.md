@@ -69,6 +69,8 @@ us a note on ns-developers mailing list.
 
 ### Changed Behavior
 - A source gNB whose X2 HANDOVER REQUEST is answered neither with an ACK nor with a preparation failure within ``HandoverPreparationTimeoutDuration`` sends a HANDOVER CANCEL and keeps serving the UE, instead of leaving it in handover preparation until its radio link fails. An answer that arrives after the timeout is ignored.
+- ``NrHelper::AttachToGnb()`` registers the UE PHY on the frequency of each gNB carrier, found by ARFCN, instead of the UE PHY with the index of the gNB carrier, and in TDD sets the primary UL of the UE to its primary DL carrier.
+- The UE measurements of a carrier evaluate the measurement identities whose measurement object is on the frequency of that carrier, and those of the primary DL carrier evaluate all of them. Before, only the measurements of the first UE carrier triggered measurement reports.
 
 ## Changes from NR-v5.2 to v5.3
 

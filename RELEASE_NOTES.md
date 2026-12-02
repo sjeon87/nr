@@ -30,6 +30,12 @@ Bugs fixed
   source gNB cancels the handover after the new
   ``NrGnbRrc::HandoverPreparationTimeoutDuration`` (TRELOCprep, 1 s by default)
   and keeps serving the UE.
+- Fixed a UE with more carriers than the cell it attaches to, in another order
+  (e.g., one per frequency, for inter-frequency handover), staying in random
+  access forever: the UE PHY and the primary UL of the first UE carrier were
+  used instead of those of the carrier of the cell. Its measurement reports are
+  also triggered by the measurements of the carrier it is served on. Covered by
+  the new ``nr-ue-carrier-order`` test suite.
 
 Release NR-v5.3
 ---------------

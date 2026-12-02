@@ -1257,6 +1257,9 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
         NS_FATAL_ERROR("The gNB primary carrier (CC0) cannot be UL-only: it broadcasts MIB/SIB");
     }
     ueNetDev->GetRrc()->SetPrimaryDlIndex(ueNetDev->GetArfcnBwpId(gnbNetDev->GetBwpArfcn(0)));
+    // TDD: the UL on the same carrier, which is not the UE's first one when
+    // it has more (e.g. one per frequency, for inter-frequency handover).
+    ueNetDev->GetRrc()->SetPrimaryUlIndex(ueNetDev->GetArfcnBwpId(gnbNetDev->GetBwpArfcn(0)));
     if (!gnbNetDev->GetPhy(0)->HasUlSlot())
     {
         for (uint32_t i = 0; i < gnbNetDev->GetCcMapSize(); ++i)
@@ -1272,13 +1275,15 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
 
     for (uint32_t i = 0; i < gnbNetDev->GetCcMapSize(); ++i)
     {
-        ueNetDev->GetPhy(i)->RegisterToGnb(gnbNetDev->GetCellId());
         const auto& gnbSched = gnbNetDev->GetScheduler(i);
         const auto& gnbPhy = gnbNetDev->GetPhy(i);
 
         // Search BWP (j) with equivalent frequency on UE that of the configured gNB (i)
         auto gnbArfcn = gnbNetDev->GetBwpArfcn(i);
         auto ueBwpId = ueNetDev->GetArfcnBwpId(gnbArfcn);
+        // The UE PHY is found by frequency: a UE with more carriers than the
+        // gNB (e.g. for inter-frequency handover) has them in another order.
+        ueNetDev->GetPhy(ueBwpId)->RegisterToGnb(gnbNetDev->GetCellId());
 
         ueNetDev->GetRrc()->ReconfigureFromSib1(ueBwpId,
                                                 gnbNetDev->GetCellId(),
