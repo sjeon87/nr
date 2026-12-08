@@ -14,7 +14,8 @@
  * cell, be handed over from it (to a cell of the same frequency and to one of the other
  * frequency, both triggered by its measurement reports), and find it again in a cell search
  * after a radio link failure, each time with its primary downlink and uplink on the carrier
- * of the serving cell.
+ * of the serving cell. It must also attach to a cell with carriers on both frequencies, the
+ * primary one on the second frequency, and camp once, on the primary carrier of the cell.
  */
 
 #include "ns3/core-module.h"
@@ -77,13 +78,18 @@ class NrUeCarrierOrderTestCase : public TestCase
      * @param uePosition the initial x coordinate of the UE (the first gNB is at 0)
      * @param ueSpeed the speed of the UE along the x axis, in m/s
      * @param gnbDistance the x coordinate of the second gNB, in m
+     * @param bothFrequencies whether each gNB also has the carriers of its other frequency,
+     * after those of its own (the primary ones)
+     * @param cellSearchFirst whether the UE starts a cell search before it is attached
      */
     void CreateScenario(const std::array<uint8_t, 2>& gnbFrequencies,
                         const std::string& handoverAlgorithm,
                         uint32_t attachIndex,
                         double uePosition,
                         double ueSpeed,
-                        double gnbDistance = 1000);
+                        double gnbDistance = 1000,
+                        bool bothFrequencies = false,
+                        bool cellSearchFirst = false);
 
     /**
      * Run the simulation and restore the global state.
@@ -162,7 +168,9 @@ NrUeCarrierOrderTestCase::CreateScenario(const std::array<uint8_t, 2>& gnbFreque
                                          uint32_t attachIndex,
                                          double uePosition,
                                          double ueSpeed,
-                                         double gnbDistance)
+                                         double gnbDistance,
+                                         bool bothFrequencies,
+                                         bool cellSearchFirst)
 {
     m_gnbFrequencies = gnbFrequencies;
     m_previousSeed = RngSeedManager::GetSeed();
@@ -223,22 +231,31 @@ NrUeCarrierOrderTestCase::CreateScenario(const std::array<uint8_t, 2>& gnbFreque
 
     for (uint32_t i = 0; i < 2; ++i)
     {
-        auto gnbDevice = m_nrHelper->InstallGnbDevice(m_gnbNodes.Get(i), bwps[gnbFrequencies[i]]);
-        switch (m_duplex)
+        BandwidthPartInfoPtrVector gnbBwps = bwps[gnbFrequencies[i]];
+        if (bothFrequencies)
         {
-        case Duplex::TDD_DL_UL:
-            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("DL|DL|DL|DL|UL");
-            break;
-        case Duplex::TDD_MIXED:
-            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("DL|F|F|F|UL");
-            break;
-        case Duplex::TDD_FLEXIBLE:
-            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("F|F|F|F|F");
-            break;
-        case Duplex::FDD:
-            NrHelper::GetGnbPhy(gnbDevice.Get(0), 0)->SetPattern("DL|DL|DL|DL|DL");
-            NrHelper::GetGnbPhy(gnbDevice.Get(0), 1)->SetPattern("UL|UL|UL|UL|UL");
-            break;
+            const auto& otherBwps = bwps[1 - gnbFrequencies[i]];
+            gnbBwps.insert(gnbBwps.end(), otherBwps.begin(), otherBwps.end());
+        }
+        auto gnbDevice = m_nrHelper->InstallGnbDevice(m_gnbNodes.Get(i), gnbBwps);
+        for (uint32_t carrier = 0; carrier < gnbBwps.size(); carrier += carriersPerBand)
+        {
+            switch (m_duplex)
+            {
+            case Duplex::TDD_DL_UL:
+                NrHelper::GetGnbPhy(gnbDevice.Get(0), carrier)->SetPattern("DL|DL|DL|DL|UL");
+                break;
+            case Duplex::TDD_MIXED:
+                NrHelper::GetGnbPhy(gnbDevice.Get(0), carrier)->SetPattern("DL|F|F|F|UL");
+                break;
+            case Duplex::TDD_FLEXIBLE:
+                NrHelper::GetGnbPhy(gnbDevice.Get(0), carrier)->SetPattern("F|F|F|F|F");
+                break;
+            case Duplex::FDD:
+                NrHelper::GetGnbPhy(gnbDevice.Get(0), carrier)->SetPattern("DL|DL|DL|DL|DL");
+                NrHelper::GetGnbPhy(gnbDevice.Get(0), carrier + 1)->SetPattern("UL|UL|UL|UL|UL");
+                break;
+            }
         }
         m_gnbDevices.Add(gnbDevice);
     }
@@ -278,6 +295,11 @@ NrUeCarrierOrderTestCase::CreateScenario(const std::array<uint8_t, 2>& gnbFreque
     internet.Install(ueNodes);
     Ipv4InterfaceContainer ueIpIfaces = epcHelper->AssignUeIpv4Address(ueDevices);
 
+    if (cellSearchFirst)
+    {
+        auto gnbDevice = m_gnbDevices.Get(attachIndex)->GetObject<NrGnbNetDevice>();
+        m_ueDevice->GetNas()->StartCellSelection(gnbDevice->GetBwpArfcn(0));
+    }
     m_nrHelper->AttachToGnb(m_ueDevice, m_gnbDevices.Get(attachIndex));
 
     uint16_t dlPort = 10000;
@@ -517,6 +539,134 @@ NrUeCellSearchAcrossCarriersTestCase::DoRun()
 /**
  * @ingroup nr-test
  *
+ * @brief Attach to a cell with carriers on both frequencies, in another order than at the UE.
+ *
+ * The cell has its primary carrier on 3.5 GHz and another one on 2.8 GHz; the UE has them in
+ * the opposite order. NrHelper::AttachToGnb() goes through the carriers of the cell: the UE
+ * must be registered on each of them and camp once, on the primary carrier of the cell, also
+ * when it was already searching for a cell. It must then connect, with its primary downlink
+ * and uplink on that carrier.
+ */
+class NrUeMultiCarrierAttachTestCase : public NrUeCarrierOrderTestCase
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param duplex the duplexing of the cells
+     * @param useIdealRrc whether to use the ideal RRC protocol
+     * @param cellSearchFirst whether the UE starts a cell search before it is attached
+     */
+    NrUeMultiCarrierAttachTestCase(Duplex duplex, bool useIdealRrc, bool cellSearchFirst);
+
+  private:
+    void DoRun() override;
+
+    /**
+     * Count the times the UE camps on a cell (trace sink of NrUeRrc::StateTransition).
+     *
+     * @param imsi the IMSI of the UE
+     * @param cellId the cell of the UE
+     * @param rnti the RNTI of the UE
+     * @param oldState the state the UE leaves
+     * @param newState the state the UE enters
+     */
+    void StateTransition(uint64_t imsi,
+                         uint16_t cellId,
+                         uint16_t rnti,
+                         NrUeRrc::State oldState,
+                         NrUeRrc::State newState);
+
+    bool m_cellSearchFirst; ///< whether the UE starts a cell search before it is attached
+    uint32_t m_camped{0};   ///< number of times the UE camped on a cell
+};
+
+NrUeMultiCarrierAttachTestCase::NrUeMultiCarrierAttachTestCase(Duplex duplex,
+                                                               bool useIdealRrc,
+                                                               bool cellSearchFirst)
+    : NrUeCarrierOrderTestCase(ToString(duplex) + ", attach to a cell with carriers on both " +
+                                   "frequencies" +
+                                   (cellSearchFirst ? ", during a cell search" : ""),
+                               duplex,
+                               useIdealRrc),
+      m_cellSearchFirst(cellSearchFirst)
+{
+}
+
+void
+NrUeMultiCarrierAttachTestCase::StateTransition(uint64_t /* imsi */,
+                                                uint16_t /* cellId */,
+                                                uint16_t /* rnti */,
+                                                NrUeRrc::State /* oldState */,
+                                                NrUeRrc::State newState)
+{
+    if (newState == NrUeRrc::IDLE_WAIT_MIB)
+    {
+        ++m_camped;
+    }
+}
+
+void
+NrUeMultiCarrierAttachTestCase::DoRun()
+{
+    // The other gNB is out of range
+    const double gnbDistance = 500e3;
+    const uint32_t servingIndex = 1;
+    CreateScenario({0, 1},
+                   "ns3::NrNoOpHandoverAlgorithm",
+                   servingIndex,
+                   gnbDistance - 50,
+                   0,
+                   gnbDistance,
+                   true,
+                   m_cellSearchFirst);
+
+    auto gnbDevice = m_gnbDevices.Get(servingIndex)->GetObject<NrGnbNetDevice>();
+    Ptr<NrUeRrc> ueRrc = m_ueDevice->GetRrc();
+    const bool fdd = m_duplex == Duplex::FDD;
+    const uint16_t dlCarrier = m_ueDevice->GetArfcnBwpId(gnbDevice->GetBwpArfcn(0));
+    const uint16_t ulCarrier = dlCarrier + (fdd ? 1 : 0);
+
+    // Once attached, before the simulation starts
+    NS_TEST_ASSERT_MSG_EQ(ueRrc->GetState(),
+                          NrUeRrc::IDLE_WAIT_MIB,
+                          "UE not camped on a cell once attached");
+    NS_TEST_ASSERT_MSG_EQ(ueRrc->GetCellId(), gnbDevice->GetCellId(), "UE camped on another cell");
+    NS_TEST_ASSERT_MSG_EQ(ueRrc->GetPrimaryDlIndex(),
+                          dlCarrier,
+                          "UE not camped on the primary carrier of the cell");
+    NS_TEST_ASSERT_MSG_EQ(ueRrc->GetPrimaryUlIndex(),
+                          ulCarrier,
+                          "primary uplink not on the primary carrier of the cell");
+    NS_TEST_ASSERT_MSG_EQ(gnbDevice->GetCcMapSize(),
+                          m_ueDevice->GetCcMapSize(),
+                          "the cell and the UE should have the same number of carriers");
+    for (uint32_t i = 0; i < gnbDevice->GetCcMapSize(); ++i)
+    {
+        const uint16_t ueCarrier = m_ueDevice->GetArfcnBwpId(gnbDevice->GetBwpArfcn(i));
+        NS_TEST_ASSERT_MSG_NE(ueCarrier, i, "carrier " << i << " has the same index at the UE");
+        NS_TEST_ASSERT_MSG_EQ(m_ueDevice->GetPhy(ueCarrier)->GetCellId(),
+                              gnbDevice->GetCellId(),
+                              "UE carrier " << ueCarrier << " not registered to the cell");
+    }
+
+    ueRrc->TraceConnectWithoutContext(
+        "StateTransition",
+        MakeCallback(&NrUeMultiCarrierAttachTestCase::StateTransition, this));
+    Simulator::Schedule(MilliSeconds(900), [this]() { m_lastRx = m_dlSink->GetTotalRx(); });
+    Simulator::Schedule(MilliSeconds(1000), [=, this]() {
+        CheckConnected(servingIndex);
+        CheckDataFlowing();
+    });
+
+    RunScenario(MilliSeconds(1010));
+    NS_TEST_ASSERT_MSG_EQ(m_camped, 0, "the UE camped on a cell again after it was attached");
+    NS_TEST_ASSERT_MSG_EQ(m_handoverEndOk, 0, "unexpected handover");
+}
+
+/**
+ * @ingroup nr-test
+ *
  * @brief Test suite of UEs served on a carrier other than their first one, for one duplexing
  * of the cells.
  */
@@ -543,6 +693,9 @@ NrUeCarrierOrderTestSuite::NrUeCarrierOrderTestSuite(const std::string& name,
         AddTestCase(new NrUeSecondCarrierHandoverTestCase(duplex, useIdealRrc, true),
                     Duration::QUICK);
         AddTestCase(new NrUeCellSearchAcrossCarriersTestCase(duplex, useIdealRrc), Duration::QUICK);
+        AddTestCase(new NrUeMultiCarrierAttachTestCase(duplex, useIdealRrc, false),
+                    Duration::QUICK);
+        AddTestCase(new NrUeMultiCarrierAttachTestCase(duplex, useIdealRrc, true), Duration::QUICK);
     }
 }
 
