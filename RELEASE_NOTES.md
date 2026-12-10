@@ -56,6 +56,10 @@ Bugs fixed
   on faded, and, when T310 ran, could not get in sync again on the new BWP. The
   PHY of the primary DL BWP monitors the radio link, and the switch moves it.
   Covered by the ``nr-same-cell-bwp-switch`` test suite.
+- Fixed a UE handed over to a cell on the carriers of its previous cell switching
+  to the weaker carrier of the new cell: the same-cell BWP switch compared the
+  RSRP measured on each carrier, whatever the cell it was measured from. Covered
+  by the ``nr-same-cell-bwp-switch`` test suite.
 
 Release NR-v5.3
 ---------------

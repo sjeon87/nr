@@ -1373,18 +1373,20 @@ class NR_EXPORT NrUeRrc : public Object
     std::map<uint16_t, std::set<uint32_t>> m_cellIdToArfcn;
 
     /**
-     * @brief Per-carrier RSRP, keyed by ARFCN, layer-3 filtered.
+     * @brief Per-carrier RSRP of each cell, keyed by cellId and ARFCN, layer-3
+     * filtered.
      *
      * Because all BWPs of a single gNB share one cellId, the cellId-keyed
      * #m_storedMeasValues store (used by A3 / SynchronizeToStrongestCell) cannot
      * tell one BWP from another of the same cell: the last-measured carrier
      * simply overwrites the previous one. To drive a SAME-CELL primary-BWP
-     * switch we therefore track RSRP SEPARATELY per carrier (ARFCN). This is
+     * switch we therefore track RSRP SEPARATELY per carrier (ARFCN), and per
+     * cell, since other cells may be measured on the same carriers. This is
      * updated additively (same alpha as #m_storedMeasValues) inside
      * SaveUeMeasurements and consulted only by the same-cell switch policy; it
      * never feeds the cellId-keyed handover machinery.
      */
-    std::map<uint32_t, double> m_rsrpPerArfcn;
+    std::map<uint16_t, std::map<uint32_t, double>> m_rsrpPerCellArfcn;
 
     /**
      * @brief Per-BWP uplink capability, keyed by BWP index.
@@ -1757,7 +1759,7 @@ class NR_EXPORT NrUeRrc : public Object
     /**
      * @brief Same-cell BWP-switch POLICY: pick the best same-cell BWP by RSRP.
      *
-     * Examines the per-carrier RSRP (#m_rsrpPerArfcn) of every BWP tuned to the
+     * Examines the per-carrier RSRP (#m_rsrpPerCellArfcn) of every BWP tuned to the
      * CURRENT serving cell (#m_cellId). If a non-serving same-cell BWP beats the
      * serving BWP by at least #m_bwpSwitchHysteresisDb, it requests a switch to
      * it via SwitchPrimaryBwpSameCell. Does nothing unless connected. This is

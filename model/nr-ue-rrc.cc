@@ -2116,8 +2116,11 @@ NrUeRrc::EvaluateSameCellBwpSwitch()
     {
         return;
     }
-    auto servIt = m_rsrpPerArfcn.find(servingArfcn);
-    if (servIt == m_rsrpPerArfcn.end())
+    // Only the RSRP of the serving cell on each carrier: another cell on the
+    // same carrier (e.g., the source of a handover) says nothing of it
+    const auto& rsrpPerArfcn = m_rsrpPerCellArfcn[m_cellId];
+    auto servIt = rsrpPerArfcn.find(servingArfcn);
+    if (servIt == rsrpPerArfcn.end())
     {
         return;
     }
@@ -2132,8 +2135,8 @@ NrUeRrc::EvaluateSameCellBwpSwitch()
         {
             continue;
         }
-        auto rit = m_rsrpPerArfcn.find(arfcn);
-        if (rit == m_rsrpPerArfcn.end())
+        auto rit = rsrpPerArfcn.find(arfcn);
+        if (rit == rsrpPerArfcn.end())
         {
             continue;
         }
@@ -2906,14 +2909,16 @@ NrUeRrc::SaveUeMeasurements(uint16_t cellId,
     const uint32_t arfcn = m_cphySapProvider.at(componentCarrierId)->GetArfcn();
     TrackCellArfcn(cellId, arfcn);
 
-    // Per-carrier RSRP, tracked ADDITIVELY (same L3 alpha as the cellId-keyed
-    // store). This is the only RSRP that can distinguish two BWPs of the same
-    // cell (which share a cellId), so it is what drives the same-cell switch.
+    // Per-carrier RSRP of each cell, tracked ADDITIVELY (same L3 alpha as the
+    // cellId-keyed store). This is the only RSRP that can distinguish two BWPs
+    // of the same cell (which share a cellId), so it is what drives the
+    // same-cell switch.
     {
-        auto rit = m_rsrpPerArfcn.find(arfcn);
-        if (rit == m_rsrpPerArfcn.end() || !useLayer3Filtering)
+        auto& rsrpPerArfcn = m_rsrpPerCellArfcn[cellId];
+        auto rit = rsrpPerArfcn.find(arfcn);
+        if (rit == rsrpPerArfcn.end() || !useLayer3Filtering)
         {
-            m_rsrpPerArfcn[arfcn] = rsrp;
+            rsrpPerArfcn[arfcn] = rsrp;
         }
         else
         {

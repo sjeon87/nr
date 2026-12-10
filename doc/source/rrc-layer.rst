@@ -108,7 +108,8 @@ serving cell.
 
 A connected UE can also switch its primary BWP between BWPs of the *same* serving cell at
 runtime. The policy, ``NrUeRrc::EvaluateSameCellBwpSwitch``, runs on each UE measurement update:
-it compares the per-carrier RSRP of the serving cell's carriers and, when another same-cell
+it compares the RSRP of the serving cell on each of its carriers (not that of other cells
+measured on the same carriers, e.g., the source of a handover) and, when another same-cell
 carrier is stronger than the serving one by more than the ``BwpSwitchHysteresis`` margin
 (default 3 dB), it triggers the switch and notifies the gNB. The mechanism,
 ``NrUeRrc::SwitchPrimaryBwpSameCell``, re-points the primary DL/UL index and re-binds the RNTI,
