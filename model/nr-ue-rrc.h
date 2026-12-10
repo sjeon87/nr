@@ -1780,6 +1780,33 @@ class NR_EXPORT NrUeRrc : public Object
     /// to avoid resending the same indication every measurement.
     uint32_t m_reportedPrimaryArfcn{0};
 
+    /// Time without any DCI on a primary DL BWP other than #m_defaultDlBwp after which the UE
+    /// switches back to it (bwp-InactivityTimer of TS 38.321), or 0
+    Time m_bwpInactivityTimer;
+    /// BWP the UE falls back to: the primary DL BWP of the connection setup or of the
+    /// handover, which carries the MIB of the cell
+    std::size_t m_defaultDlBwp{0};
+    Time m_bwpSwitchTime;         ///< Time of the last same-cell BWP switch
+    EventId m_bwpInactivityEvent; ///< Next check of the BWP inactivity timer
+
+    /**
+     * @brief Tell the gNB the primary BWP of the UE, unless it already knows it.
+     * @param bwpId the BWP/CC index of the primary DL BWP
+     */
+    void NotifyGnbOfPrimaryBwp(std::size_t bwpId);
+
+    /**
+     * @brief Get the time of the last DCI addressed to the UE on its primary carriers.
+     * @return the time of the last DCI received by the PHY of the primary DL or UL BWP
+     */
+    Time GetPrimaryLastDciTime() const;
+
+    /**
+     * @brief Switch back to #m_defaultDlBwp if the UE got no DCI on its primary
+     * carriers for #m_bwpInactivityTimer, or check again when it would expire.
+     */
+    void CheckBwpInactivity();
+
     // Multi-BWP RACH lock
     /** True while a RACH procedure is in progress on any BWP. */
     bool m_rachInProgress{false};

@@ -11,6 +11,7 @@
 #include "nr-rrc-sap.h"
 
 #include "ns3/nr-export.h"
+#include "ns3/nstime.h"
 
 #include <stdint.h>
 
@@ -205,6 +206,13 @@ class NR_EXPORT NrUeCphySapProvider
     virtual void StopRadioLinkMonitoring() = 0;
 
     /**
+     * @brief Get the time of the last DCI addressed to the UE (a DL assignment or an UL
+     * grant with its RNTI) received by this PHY, which tells whether its BWP is scheduled
+     * @return the time of the last DCI
+     */
+    virtual Time GetLastDciTime() = 0;
+
+    /**
      * @brief A method call by UE RRC to communicate the IMSI to the UE PHY
      * @param imsi the IMSI of the UE
      */
@@ -347,6 +355,7 @@ class MemberNrUeCphySapProvider : public NrUeCphySapProvider
     void StartInSyncDetection() override;
     void StartRadioLinkMonitoring() override;
     void StopRadioLinkMonitoring() override;
+    Time GetLastDciTime() override;
     void SetImsi(uint64_t imsi) override;
     void SetSymbolsPerSlot(uint32_t symbolsPerSlot) override;
     void SetPattern(std::string tddPattern) override;
@@ -502,6 +511,13 @@ void
 MemberNrUeCphySapProvider<C>::StopRadioLinkMonitoring()
 {
     m_owner->DoStopRadioLinkMonitoring();
+}
+
+template <class C>
+Time
+MemberNrUeCphySapProvider<C>::GetLastDciTime()
+{
+    return m_owner->DoGetLastDciTime();
 }
 
 template <class C>

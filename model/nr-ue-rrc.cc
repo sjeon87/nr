@@ -178,6 +178,7 @@ void
 NrUeRrc::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    m_bwpInactivityEvent.Cancel();
     for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
     {
         delete m_cphySapUser.at(i);
@@ -220,6 +221,16 @@ NrUeRrc::GetTypeId()
                           DoubleValue(3.0),
                           MakeDoubleAccessor(&NrUeRrc::m_bwpSwitchHysteresisDb),
                           MakeDoubleChecker<double>(0.0))
+            .AddAttribute("BwpInactivityTimer",
+                          "Time without any DCI addressed to the UE on its primary BWP, when "
+                          "this is not the BWP of the connection (the one that carries the MIB "
+                          "of the cell), after which the UE switches back to that one, as with "
+                          "the bwp-InactivityTimer of TS 38.321. The same-cell BWP switch "
+                          "policy then leaves that BWP only once the UE is scheduled on it. "
+                          "Zero disables the fallback.",
+                          TimeValue(MilliSeconds(100)),
+                          MakeTimeAccessor(&NrUeRrc::m_bwpInactivityTimer),
+                          MakeTimeChecker(Time(0)))
             .AddAttribute("Srb0",
                           "SignalingRadioBearerInfo for SRB0",
                           PointerValue(),
@@ -1459,6 +1470,10 @@ NrUeRrc::NotifyPrimaryCarriersConnected()
         m_cmacSapProvider.at(GetPrimaryDlIndex())->NotifyConnectionSuccessful();
     }
     m_cphySapProvider.at(GetPrimaryDlIndex())->StartRadioLinkMonitoring();
+    // The BWP of the connection, which carries the MIB of the cell, is the one
+    // the UE falls back to when another one is not scheduled
+    m_defaultDlBwp = GetPrimaryDlIndex();
+    m_bwpInactivityEvent.Cancel();
 }
 
 void
@@ -2110,6 +2125,14 @@ NrUeRrc::SwitchPrimaryBwpSameCell(std::size_t targetBwpId)
         }
     }
 
+    m_bwpSwitchTime = Simulator::Now();
+    m_bwpInactivityEvent.Cancel();
+    if (!m_bwpInactivityTimer.IsZero() && GetPrimaryDlIndex() != m_defaultDlBwp)
+    {
+        m_bwpInactivityEvent =
+            Simulator::Schedule(m_bwpInactivityTimer, &NrUeRrc::CheckBwpInactivity, this);
+    }
+
     // TODO: this is the MECHANISM only. A same-cell BWP-switching POLICY (e.g.
     // RSRP/load-driven selection of which same-cell BWP to make primary, plus
     // re-application of the dedicated RadioResourceConfigDedicated / bearer
@@ -2149,6 +2172,14 @@ NrUeRrc::EvaluateSameCellBwpSwitch()
     }
     const double servingRsrp = servIt->second;
 
+    // The UE leaves the BWP of the connection only while it is scheduled
+    // there: the inactivity timer would bring it back otherwise
+    if (!m_bwpInactivityTimer.IsZero() && GetPrimaryDlIndex() == m_defaultDlBwp &&
+        Simulator::Now() - GetPrimaryLastDciTime() >= m_bwpInactivityTimer)
+    {
+        return;
+    }
+
     // Find the strongest same-cell carrier (other than the serving one).
     uint32_t bestArfcn = 0;
     double bestRsrp = -std::numeric_limits<double>::infinity();
@@ -2183,14 +2214,53 @@ NrUeRrc::EvaluateSameCellBwpSwitch()
 
     if (SwitchPrimaryBwpSameCell(targetBwp))
     {
-        // Inform the gNB so its DL scheduling follows the UE's new primary BWP.
-        // Without this the gNB would keep scheduling the old BWP and DL data
-        // would stall (the UE/gNB would be desynchronized).
-        if (m_reportedPrimaryArfcn != bestArfcn && m_rrcSapUser != nullptr)
-        {
-            m_rrcSapUser->SendIdealBwpSwitchIndication(m_rnti, static_cast<uint8_t>(targetBwp));
-            m_reportedPrimaryArfcn = bestArfcn;
-        }
+        NotifyGnbOfPrimaryBwp(targetBwp);
+    }
+}
+
+void
+NrUeRrc::NotifyGnbOfPrimaryBwp(std::size_t bwpId)
+{
+    NS_LOG_FUNCTION(this << bwpId);
+    // Inform the gNB so its DL scheduling follows the UE's new primary BWP.
+    // Without this the gNB would keep scheduling the old BWP and DL data
+    // would stall (the UE/gNB would be desynchronized).
+    const uint32_t arfcn = m_cphySapProvider.at(bwpId)->GetArfcn();
+    if (m_reportedPrimaryArfcn != arfcn && m_rrcSapUser != nullptr)
+    {
+        m_rrcSapUser->SendIdealBwpSwitchIndication(m_rnti, static_cast<uint8_t>(bwpId));
+        m_reportedPrimaryArfcn = arfcn;
+    }
+}
+
+Time
+NrUeRrc::GetPrimaryLastDciTime() const
+{
+    return std::max(m_cphySapProvider.at(GetPrimaryDlIndex())->GetLastDciTime(),
+                    m_cphySapProvider.at(GetPrimaryUlIndex())->GetLastDciTime());
+}
+
+void
+NrUeRrc::CheckBwpInactivity()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_state != CONNECTED_NORMALLY || GetPrimaryDlIndex() == m_defaultDlBwp)
+    {
+        return;
+    }
+    const Time expiry = std::max(m_bwpSwitchTime, GetPrimaryLastDciTime()) + m_bwpInactivityTimer;
+    if (Simulator::Now() < expiry)
+    {
+        m_bwpInactivityEvent =
+            Simulator::Schedule(expiry - Simulator::Now(), &NrUeRrc::CheckBwpInactivity, this);
+        return;
+    }
+    NS_LOG_INFO("No DCI on BWP " << GetPrimaryDlIndex() << " for "
+                                 << m_bwpInactivityTimer.As(Time::MS) << ": back to BWP "
+                                 << m_defaultDlBwp);
+    if (SwitchPrimaryBwpSameCell(m_defaultDlBwp))
+    {
+        NotifyGnbOfPrimaryBwp(m_defaultDlBwp);
     }
 }
 

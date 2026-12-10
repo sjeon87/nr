@@ -839,6 +839,14 @@ class NR_EXPORT NrUePhy : public NrPhy
     void DoSendControlMessageNow(Ptr<NrControlMessage> msg);
 
     /**
+     * @brief Trace a received DL or UL DCI, and record its time if it schedules data of the UE
+     * @param msg the control message with the DCI
+     * @param dci the DCI
+     * @return whether the DCI is for this UE: it has the RNTI of the UE, or none
+     */
+    bool ReceiveDci(const Ptr<NrControlMessage>& msg, const DciInfoElementTdma& dci);
+
+    /**
      * @brief Process a received data Dci
      * @param ulSfnSf The slot to which the Dci refers to
      * @param dciInfoElem the DCI
@@ -963,6 +971,13 @@ class NR_EXPORT NrUePhy : public NrPhy
      * NrUeCphySapProvider::StopRadioLinkMonitoring()
      */
     void DoStopRadioLinkMonitoring();
+
+    /**
+     * @brief Get the time of the last DCI addressed to the UE, see
+     * NrUeCphySapProvider::GetLastDciTime()
+     * @return the time of the last DL or UL DCI with the RNTI of the UE
+     */
+    Time DoGetLastDciTime() const;
 
     /**
      * @brief Set IMSI
@@ -1209,6 +1224,7 @@ class NR_EXPORT NrUePhy : public NrPhy
     bool m_enableRlfDetection;       ///< Flag to enable/disable RLF detection
     bool m_monitorsRadioLink{false}; ///< Whether this PHY monitors the radio link, see
                                      ///< NrUeCphySapProvider::StartRadioLinkMonitoring()
+    Time m_lastDciTime;              ///< Time of the last DCI with the RNTI of the UE
     uint8_t m_csiFeedbackType;       ///< CSI feedback type configured by NrHelper
 };
 

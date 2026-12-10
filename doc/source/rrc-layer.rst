@@ -122,6 +122,15 @@ follows the UE to the new BWP, and the UE moves SRB1 to the MACs of its new prim
 that the RRC messages (e.g., a handover command) reach it. Re-applying the dedicated radio
 configuration of the data bearers to the new BWP is still left as a TODO.
 
+As with the ``bwp-InactivityTimer`` of TS 38.321, a UE whose primary BWP is not the one of its
+connection (the BWP that carries the MIB of the cell) switches back to that one when it gets no
+DCI addressed to it (a DL assignment or an UL grant) for ``NrUeRrc::BwpInactivityTimer`` (100 ms
+by default, zero disables it), and notifies the gNB. The policy then leaves the BWP of the
+connection only while the UE is scheduled on it, so that an idle UE does not bounce between the
+BWPs. A UE out of reach of its cell thus monitors the radio link of the BWP that carries the MIB,
+where it gets out of sync and declares a radio link failure, rather than staying on a BWP the gNB
+no longer schedules and that sends no downlink control to measure.
+
 Figures :ref:`fig-bwpSwitchSeq` and :ref:`fig-bwpSwitchFsm` show the switch sequence and the
 decision logic. The end-to-end behaviour - that the cell does not change (it is an intra-cell
 switch, not a handover) and that the gNB tracks the new primary BWP - is verified by the

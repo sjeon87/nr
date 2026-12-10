@@ -64,6 +64,12 @@ Bugs fixed
   being lost with the real RRC protocol, so that, e.g., a handover failed: the
   gNB sent them on the new BWP, but SRB1 stayed on the MAC of the BWP the UE
   left. Covered by the ``nr-same-cell-bwp-switch`` test suite.
+- Fixed a UE out of reach of its cell never declaring a radio link failure when
+  served on a BWP other than the one that carries the MIB: that BWP sent it no
+  more downlink control to monitor. As with the bwp-InactivityTimer of TS 38.321,
+  the UE switches back to the BWP of its connection after the new
+  ``NrUeRrc::BwpInactivityTimer`` (100 ms by default) without being scheduled.
+  Covered by the ``nr-same-cell-bwp-switch`` test suite.
 
 Release NR-v5.3
 ---------------

@@ -610,6 +610,26 @@ NrUePhy::InsertFutureAllocation(const SfnSf& sfnSf, const std::shared_ptr<DciInf
     }
 }
 
+bool
+NrUePhy::ReceiveDci(const Ptr<NrControlMessage>& msg, const DciInfoElementTdma& dci)
+{
+    NS_LOG_FUNCTION(this);
+
+    m_phyRxedCtrlMsgsTrace(m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
+
+    if (dci.m_rnti != 0 && dci.m_rnti != m_rnti)
+    {
+        return false;
+    }
+    // A DL assignment or an UL grant, as for the bwp-InactivityTimer of TS 38.321:
+    // not an allocation of SRS
+    if (dci.m_rnti == m_rnti && dci.m_type == DciInfoElementTdma::DATA)
+    {
+        m_lastDciTime = Simulator::Now();
+    }
+    return true;
+}
+
 void
 NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
 {
@@ -620,9 +640,7 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
         auto dciMsg = DynamicCast<NrDlDciMessage>(msg);
         auto dciInfoElem = dciMsg->GetDciInfoElement();
 
-        m_phyRxedCtrlMsgsTrace(m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
-
-        if (dciInfoElem->m_rnti != 0 && dciInfoElem->m_rnti != m_rnti)
+        if (!ReceiveDci(msg, *dciInfoElem))
         {
             return; // DCI not for me
         }
@@ -669,9 +687,7 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
         auto dciMsg = DynamicCast<NrUlDciMessage>(msg);
         auto dciInfoElem = dciMsg->GetDciInfoElement();
 
-        m_phyRxedCtrlMsgsTrace(m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
-
-        if (dciInfoElem->m_rnti != 0 && dciInfoElem->m_rnti != m_rnti)
+        if (!ReceiveDci(msg, *dciInfoElem))
         {
             return; // DCI not for me
         }
@@ -2039,6 +2055,12 @@ NrUePhy::DoStartRadioLinkMonitoring()
     NS_LOG_FUNCTION(this);
     m_monitorsRadioLink = true;
     InitializeRlfParams();
+}
+
+Time
+NrUePhy::DoGetLastDciTime() const
+{
+    return m_lastDciTime;
 }
 
 void
