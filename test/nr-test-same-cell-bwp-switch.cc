@@ -577,12 +577,7 @@ NrSameCellBwpSwitchTestSuite::NrSameCellBwpSwitchTestSuite()
     for (auto variant : {Variant::SWITCH, Variant::LINK_LOSS, Variant::HANDOVER})
     {
         AddTestCase(new NrSameCellBwpSwitchTestCase(true, variant), Duration::QUICK);
-        // With the real RRC protocol, the handover command is lost: SRB1 stays on the MAC of
-        // the BWP the UE left
-        if (variant != Variant::HANDOVER)
-        {
-            AddTestCase(new NrSameCellBwpSwitchTestCase(false, variant), Duration::QUICK);
-        }
+        AddTestCase(new NrSameCellBwpSwitchTestCase(false, variant), Duration::QUICK);
     }
 }
 

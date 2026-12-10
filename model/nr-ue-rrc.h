@@ -1039,6 +1039,10 @@ class NR_EXPORT NrUeRrc : public Object
      * The `Srb1` attribute. SignalingRadioBearerInfo for SRB1.
      */
     Ptr<NrSignalingRadioBearerInfo> m_srb1;
+    /// MAC SAP user of SRB1, to add its logical channel to the MAC of a new primary carrier
+    NrMacSapUser* m_srb1MacSapUser{nullptr};
+    /// Logical channel configuration of SRB1, see #m_srb1MacSapUser
+    NrUeCmacSapProvider::LogicalChannelConfig m_srb1LcConfig;
     /**
      * SRB1 configuration before RRC connection reconfiguration. To be deleted
      * soon by DisposeOldSrb1().

@@ -2061,6 +2061,7 @@ NrUeRrc::SwitchPrimaryBwpSameCell(std::size_t targetBwpId)
     const bool targetUlCapable = ulCapableIt == m_bwpUlCapable.end() || ulCapableIt->second;
     const bool ulFollowsDl = (GetPrimaryUlIndex() == GetPrimaryDlIndex()) && targetUlCapable;
     const auto previousDlIndex = GetPrimaryDlIndex();
+    const auto previousUlIndex = GetPrimaryUlIndex();
     SetPrimaryDlIndex(targetBwpId);
     if (ulFollowsDl)
     {
@@ -2074,6 +2075,28 @@ NrUeRrc::SwitchPrimaryBwpSameCell(std::size_t targetBwpId)
         {
             m_cphySapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
             m_cmacSapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
+        }
+        // SRB1 is on the MACs of the primary carriers, where the gNB sends and
+        // expects the RRC messages of the UE: it moves with them
+        if (m_srb1)
+        {
+            const std::set<std::size_t> before{previousDlIndex, previousUlIndex};
+            const std::set<std::size_t> after{GetPrimaryDlIndex(), GetPrimaryUlIndex()};
+            const uint8_t srb1Lcid = 1;
+            for (const auto index : before)
+            {
+                if (!after.contains(index))
+                {
+                    m_cmacSapProvider.at(index)->RemoveLc(srb1Lcid);
+                }
+            }
+            for (const auto index : after)
+            {
+                if (!before.contains(index))
+                {
+                    m_cmacSapProvider.at(index)->AddLc(srb1Lcid, m_srb1LcConfig, m_srb1MacSapUser);
+                }
+            }
         }
         // The radio link is monitored on the active DL BWP (TS 38.133): the
         // PHY of the new primary DL BWP takes over, looking for in-sync
@@ -2499,6 +2522,8 @@ NrUeRrc::ApplyRadioResourceConfigDedicated(NrRrcSap::RadioResourceConfigDedicate
             {
                 m_cmacSapProvider.at(GetPrimaryDlIndex())->AddLc(lcid, lcConfig, msu);
             }
+            m_srb1MacSapUser = msu;
+            m_srb1LcConfig = lcConfig;
             ++stamIt;
             NS_ASSERT_MSG(stamIt == rrcd.srbToAddModList.end(), "at most one SrbToAdd supported");
 

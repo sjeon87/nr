@@ -118,8 +118,9 @@ the active DL BWP (``NrUeCphySapProvider::StartRadioLinkMonitoring``, which star
 detection right away if T310 is running); it is guarded so it can only move between BWPs tuned to the current serving cell (moving to a
 different cell would be a handover, or - if kept simultaneously - dual connectivity). The gNB
 mirrors the change (``NrUeManager::SetPrimaryBwp`` -> ``BwpManagerGnb``) so downlink scheduling
-follows the UE to the new BWP. Re-applying the dedicated radio configuration and bearer mapping
-to the new BWP is still left as a TODO.
+follows the UE to the new BWP, and the UE moves SRB1 to the MACs of its new primary carriers, so
+that the RRC messages (e.g., a handover command) reach it. Re-applying the dedicated radio
+configuration of the data bearers to the new BWP is still left as a TODO.
 
 Figures :ref:`fig-bwpSwitchSeq` and :ref:`fig-bwpSwitchFsm` show the switch sequence and the
 decision logic. The end-to-end behaviour - that the cell does not change (it is an intra-cell

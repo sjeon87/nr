@@ -60,6 +60,10 @@ Bugs fixed
   to the weaker carrier of the new cell: the same-cell BWP switch compared the
   RSRP measured on each carrier, whatever the cell it was measured from. Covered
   by the ``nr-same-cell-bwp-switch`` test suite.
+- Fixed the RRC messages of a UE that switched its primary BWP within its cell
+  being lost with the real RRC protocol, so that, e.g., a handover failed: the
+  gNB sent them on the new BWP, but SRB1 stayed on the MAC of the BWP the UE
+  left. Covered by the ``nr-same-cell-bwp-switch`` test suite.
 
 Release NR-v5.3
 ---------------
