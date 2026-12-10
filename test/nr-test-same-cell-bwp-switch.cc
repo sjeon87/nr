@@ -13,7 +13,11 @@
  * overtakes BWP A. The test asserts that the UE switches its primary DL BWP to B while the
  * serving cellId stays unchanged (no handover), that the gNB tracks the UE's new primary BWP, and
  * that downlink data keeps flowing after the switch; both the ideal and the real RRC protocol are
- * exercised.
+ * exercised. The UE monitors the radio link on its primary DL BWP: it never gets out of sync while
+ * served on BWP B. In a second case, once the UE switched to BWP B, BWP B is dropped so low that
+ * the UE gets out of sync; it may switch back to BWP A, which takes over the radio link monitoring
+ * while T310 runs, and BWP B is restored before T310 expires: the UE gets in sync again instead of
+ * declaring a radio link failure.
  */
 
 #include "ns3/core-module.h"
@@ -62,19 +66,50 @@ NS_LOG_COMPONENT_DEFINE("NrSameCellBwpSwitchTest");
 class NrSameCellBwpSwitchTestCase : public TestCase
 {
   public:
+    /// What happens once the UE switched to BWP B
+    enum class Variant : uint8_t
+    {
+        SWITCH,    ///< nothing: the UE stays on BWP B
+        LINK_LOSS, ///< BWP B is dropped below Qout, and restored before T310 expires
+    };
+
     /**
      * @brief Constructor.
      * @param useIdealRrc whether to use the ideal RRC protocol
+     * @param variant what happens once the UE switched to BWP B
      */
-    NrSameCellBwpSwitchTestCase(bool useIdealRrc);
+    NrSameCellBwpSwitchTestCase(bool useIdealRrc, Variant variant);
 
   private:
     /**
      * @brief Build the test case name.
      * @param useIdealRrc whether to use the ideal RRC protocol
+     * @param variant what happens once the UE switched to BWP B
      * @return the name string
      */
-    static std::string BuildNameString(bool useIdealRrc);
+    static std::string BuildNameString(bool useIdealRrc, Variant variant);
+
+    /**
+     * @brief Count the indications of the UE PHY (trace sink of NrUeRrc::PhySyncDetection).
+     * @param imsi the IMSI of the UE
+     * @param rnti the RNTI of the UE
+     * @param cellId the cell of the UE
+     * @param type the indication
+     * @param count the number of consecutive indications
+     */
+    void PhySyncDetection(uint64_t imsi,
+                          uint16_t rnti,
+                          uint16_t cellId,
+                          std::string type,
+                          uint8_t count);
+
+    /**
+     * @brief Count a radio link failure (trace sink of NrUeRrc::RadioLinkFailure).
+     * @param imsi the IMSI of the UE
+     * @param cellId the cell of the UE
+     * @param rnti the RNTI of the UE
+     */
+    void RadioLinkFailure(uint64_t imsi, uint16_t cellId, uint16_t rnti);
 
     void DoRun() override;
 
@@ -90,28 +125,66 @@ class NrSameCellBwpSwitchTestCase : public TestCase
      */
     void SampleAfterDrop(Ptr<NetDevice> ueDevice, Ptr<NetDevice> gnbDevice, uint16_t bwpB);
 
-    bool m_useIdealRrc;             ///< whether to use the ideal RRC protocol
-    Ptr<PacketSink> m_dlSink;       ///< downlink packet sink on the UE
-    uint32_t m_rxBeforeDrop{0};     ///< DL bytes delivered before the power drop
-    uint32_t m_rxAfterSwitch{0};    ///< DL bytes delivered right after the switch sample
-    bool m_sampled{false};          ///< whether SampleAfterDrop already ran
-    uint16_t m_uePrimaryAfter{0};   ///< UE primary DL BWP sampled after the drop
-    uint16_t m_ueCellAfter{0};      ///< UE serving cellId sampled after the drop
-    uint8_t m_gnbPrimaryAfter{255}; ///< gNB-tracked primary BWP sampled after the drop
+    bool m_useIdealRrc; ///< whether to use the ideal RRC protocol
+    Variant m_variant;  ///< what happens once the UE switched to BWP B
+    /// gNB BWP-A TX power that makes RSRP_B overtake RSRP_A (dBm)
+    const double m_switchTxPower{1};
+    /// gNB BWP-B TX power that puts the UE out of sync on BWP B (dBm)
+    const double m_linkLossTxPower{-60};
+    /// gNB TX power, to which BWP B is restored (dBm)
+    const double m_gnbTxPower{40};
+    uint32_t m_outOfSync{0};         ///< out-of-sync indications of the UE
+    uint32_t m_inSync{0};            ///< in-sync indications of the UE
+    uint32_t m_radioLinkFailures{0}; ///< radio link failures of the UE
+    Ptr<PacketSink> m_dlSink;        ///< downlink packet sink on the UE
+    uint32_t m_rxBeforeDrop{0};      ///< DL bytes delivered before the power drop
+    uint32_t m_rxAfterSwitch{0};     ///< DL bytes delivered right after the switch sample
+    bool m_sampled{false};           ///< whether SampleAfterDrop already ran
+    uint16_t m_uePrimaryAfter{0};    ///< UE primary DL BWP sampled after the drop
+    uint16_t m_ueCellAfter{0};       ///< UE serving cellId sampled after the drop
+    uint8_t m_gnbPrimaryAfter{255};  ///< gNB-tracked primary BWP sampled after the drop
 };
 
 std::string
-NrSameCellBwpSwitchTestCase::BuildNameString(bool useIdealRrc)
+NrSameCellBwpSwitchTestCase::BuildNameString(bool useIdealRrc, Variant variant)
 {
     std::ostringstream oss;
-    oss << "Same-cell BWP switch" << (useIdealRrc ? ", ideal RRC" : ", real RRC");
+    oss << "Same-cell BWP switch"
+        << (variant == Variant::LINK_LOSS ? ", radio link lost and restored" : "")
+        << (useIdealRrc ? ", ideal RRC" : ", real RRC");
     return oss.str();
 }
 
-NrSameCellBwpSwitchTestCase::NrSameCellBwpSwitchTestCase(bool useIdealRrc)
-    : TestCase(BuildNameString(useIdealRrc)),
-      m_useIdealRrc(useIdealRrc)
+NrSameCellBwpSwitchTestCase::NrSameCellBwpSwitchTestCase(bool useIdealRrc, Variant variant)
+    : TestCase(BuildNameString(useIdealRrc, variant)),
+      m_useIdealRrc(useIdealRrc),
+      m_variant(variant)
 {
+}
+
+void
+NrSameCellBwpSwitchTestCase::PhySyncDetection(uint64_t imsi,
+                                              uint16_t rnti,
+                                              uint16_t cellId,
+                                              std::string type,
+                                              uint8_t count)
+{
+    NS_LOG_INFO("PHY sync detection at " << Simulator::Now().As(Time::MS) << ": " << type);
+    if (type == "Notify out of sync")
+    {
+        ++m_outOfSync;
+    }
+    else if (type == "Notify in sync")
+    {
+        ++m_inSync;
+    }
+}
+
+void
+NrSameCellBwpSwitchTestCase::RadioLinkFailure(uint64_t imsi, uint16_t cellId, uint16_t rnti)
+{
+    NS_LOG_INFO("Radio link failure at " << Simulator::Now().As(Time::MS));
+    ++m_radioLinkFailures;
 }
 
 void
@@ -147,9 +220,19 @@ NrSameCellBwpSwitchTestCase::DoRun()
     RngSeedManager::SetSeed(1);
     RngSeedManager::SetRun(1);
 
-    Config::SetDefault("ns3::NrGnbPhy::TxPower", DoubleValue(40));
+    Config::SetDefault("ns3::NrGnbPhy::TxPower", DoubleValue(m_gnbTxPower));
     Config::SetDefault("ns3::NrUePhy::TxPower", DoubleValue(23));
     Config::SetDefault("ns3::NrUePhy::EnableUplinkPowerControl", BooleanValue(false));
+    if (m_variant != Variant::SWITCH)
+    {
+        // One out-of-sync indication, after two undecodable frames, starts T310;
+        // one in-sync indication, after a decodable frame, stops it
+        Config::SetDefault("ns3::NrUePhy::NumQoutEvalSf", UintegerValue(20));
+        Config::SetDefault("ns3::NrUePhy::NumQinEvalSf", UintegerValue(10));
+        Config::SetDefault("ns3::NrUeRrc::N310", UintegerValue(1));
+        Config::SetDefault("ns3::NrUeRrc::N311", UintegerValue(1));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(1.5)));
+    }
 
     Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
     Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
@@ -216,6 +299,12 @@ NrSameCellBwpSwitchTestCase::DoRun()
 
     Ptr<NrGnbNetDevice> gnb = gnbDevices.Get(0)->GetObject<NrGnbNetDevice>();
     Ptr<NrUeNetDevice> ue = ueDevices.Get(0)->GetObject<NrUeNetDevice>();
+    ue->GetRrc()->TraceConnectWithoutContext(
+        "PhySyncDetection",
+        MakeCallback(&NrSameCellBwpSwitchTestCase::PhySyncDetection, this));
+    ue->GetRrc()->TraceConnectWithoutContext(
+        "RadioLinkFailure",
+        MakeCallback(&NrSameCellBwpSwitchTestCase::RadioLinkFailure, this));
 
     // Resolve the BWP indices for carrier A and carrier B on the UE.
     uint32_t arfcnA = gnb->GetBwpArfcn(0);
@@ -304,19 +393,33 @@ NrSameCellBwpSwitchTestCase::DoRun()
     // Drop BWP-A PHY TX power well below BWP B so RSRP_B overtakes RSRP_A and the
     // RSRP-driven policy switches the primary BWP A->B.
     Simulator::Schedule(Seconds(1.0), [&]() {
-        NrHelper::GetGnbPhy(gnbDevices.Get(0), 0)->SetTxPower(1.0);
+        NrHelper::GetGnbPhy(gnbDevices.Get(0), 0)->SetTxPower(m_switchTxPower);
         NS_LOG_INFO("Dropped gNB BWP-A TX power; expecting UE to switch A->B");
     });
+    // With the radio link lost, BWP B is dropped once the UE switched to it
+    // (at 1.2 s), and restored before T310 expires
+    const Time linkLoss = Seconds(1.5);
+    if (m_variant == Variant::LINK_LOSS)
+    {
+        Simulator::Schedule(linkLoss,
+                            &NrGnbPhy::SetTxPower,
+                            NrHelper::GetGnbPhy(gnbDevices.Get(0), 1),
+                            m_linkLossTxPower);
+        Simulator::Schedule(Seconds(2.2),
+                            &NrGnbPhy::SetTxPower,
+                            NrHelper::GetGnbPhy(gnbDevices.Get(0), 1),
+                            m_gnbTxPower);
+    }
 
     // Sample steady state after RSRP_B has overtaken and the switch settled.
-    Simulator::Schedule(Seconds(2.5),
+    Simulator::Schedule(m_variant == Variant::LINK_LOSS ? linkLoss - MilliSeconds(1) : Seconds(2.5),
                         &NrSameCellBwpSwitchTestCase::SampleAfterDrop,
                         this,
                         ueDevices.Get(0),
                         gnbDevices.Get(0),
                         ueBwpB);
 
-    Simulator::Stop(Seconds(3.0));
+    Simulator::Stop(m_variant == Variant::SWITCH ? Seconds(3.0) : Seconds(3.5));
     Simulator::Run();
 
     // Pre-conditions: data plane was up before the drop.
@@ -349,6 +452,23 @@ NrSameCellBwpSwitchTestCase::DoRun()
                                 "Insufficient sustained downlink traffic after the same-cell BWP "
                                 "switch");
 
+    if (m_variant == Variant::SWITCH)
+    {
+        NS_TEST_ASSERT_MSG_EQ(m_outOfSync, 0, "UE out of sync while served on BWP B");
+    }
+    if (m_variant == Variant::LINK_LOSS)
+    {
+        NS_TEST_ASSERT_MSG_GT(m_outOfSync, 0, "UE not out of sync with BWP B dropped");
+        NS_TEST_ASSERT_MSG_GT(m_inSync, 0, "UE not in sync again");
+        NS_TEST_ASSERT_MSG_EQ(m_radioLinkFailures,
+                              0,
+                              "radio link failure although the UE got a good BWP back before "
+                              "T310 expired");
+        NS_TEST_ASSERT_MSG_EQ(ue->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE not connected at the end");
+    }
+
     Simulator::Destroy();
 
     Config::Reset();
@@ -374,8 +494,12 @@ class NrSameCellBwpSwitchTestSuite : public TestSuite
 NrSameCellBwpSwitchTestSuite::NrSameCellBwpSwitchTestSuite()
     : TestSuite("nr-same-cell-bwp-switch", Type::SYSTEM)
 {
-    AddTestCase(new NrSameCellBwpSwitchTestCase(true), Duration::QUICK);
-    AddTestCase(new NrSameCellBwpSwitchTestCase(false), Duration::QUICK);
+    using Variant = NrSameCellBwpSwitchTestCase::Variant;
+    for (auto variant : {Variant::SWITCH, Variant::LINK_LOSS})
+    {
+        AddTestCase(new NrSameCellBwpSwitchTestCase(true, variant), Duration::QUICK);
+        AddTestCase(new NrSameCellBwpSwitchTestCase(false, variant), Duration::QUICK);
+    }
 }
 
 /**

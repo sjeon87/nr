@@ -192,6 +192,19 @@ class NR_EXPORT NrUeCphySapProvider
     virtual void StartInSyncDetection() = 0;
 
     /**
+     * @brief Make this PHY monitor the radio link, from scratch: it evaluates
+     * the downlink quality for out-of-sync and in-sync indications. The RRC
+     * makes the PHY of the primary DL carrier monitor it.
+     */
+    virtual void StartRadioLinkMonitoring() = 0;
+
+    /**
+     * @brief Make this PHY stop monitoring the radio link, e.g., when the
+     * primary DL carrier moves to another BWP of the cell
+     */
+    virtual void StopRadioLinkMonitoring() = 0;
+
+    /**
      * @brief A method call by UE RRC to communicate the IMSI to the UE PHY
      * @param imsi the IMSI of the UE
      */
@@ -332,6 +345,8 @@ class MemberNrUeCphySapProvider : public NrUeCphySapProvider
     void ResetPhyAfterRlf() override;
     void ResetRlfParams() override;
     void StartInSyncDetection() override;
+    void StartRadioLinkMonitoring() override;
+    void StopRadioLinkMonitoring() override;
     void SetImsi(uint64_t imsi) override;
     void SetSymbolsPerSlot(uint32_t symbolsPerSlot) override;
     void SetPattern(std::string tddPattern) override;
@@ -473,6 +488,20 @@ void
 MemberNrUeCphySapProvider<C>::StartInSyncDetection()
 {
     m_owner->DoStartInSyncDetection();
+}
+
+template <class C>
+void
+MemberNrUeCphySapProvider<C>::StartRadioLinkMonitoring()
+{
+    m_owner->DoStartRadioLinkMonitoring();
+}
+
+template <class C>
+void
+MemberNrUeCphySapProvider<C>::StopRadioLinkMonitoring()
+{
+    m_owner->DoStopRadioLinkMonitoring();
 }
 
 template <class C>

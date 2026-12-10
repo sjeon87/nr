@@ -111,8 +111,10 @@ runtime. The policy, ``NrUeRrc::EvaluateSameCellBwpSwitch``, runs on each UE mea
 it compares the per-carrier RSRP of the serving cell's carriers and, when another same-cell
 carrier is stronger than the serving one by more than the ``BwpSwitchHysteresis`` margin
 (default 3 dB), it triggers the switch and notifies the gNB. The mechanism,
-``NrUeRrc::SwitchPrimaryBwpSameCell``, re-points the primary DL/UL index and re-binds the RNTI;
-it is guarded so it can only move between BWPs tuned to the current serving cell (moving to a
+``NrUeRrc::SwitchPrimaryBwpSameCell``, re-points the primary DL/UL index and re-binds the RNTI,
+and moves the radio link monitoring to the PHY of the new primary DL BWP, as TS 38.133 monitors
+the active DL BWP (``NrUeCphySapProvider::StartRadioLinkMonitoring``, which starts the in-sync
+detection right away if T310 is running); it is guarded so it can only move between BWPs tuned to the current serving cell (moving to a
 different cell would be a handover, or - if kept simultaneously - dual connectivity). The gNB
 mirrors the change (``NrUeManager::SetPrimaryBwp`` -> ``BwpManagerGnb``) so downlink scheduling
 follows the UE to the new BWP. Re-applying the dedicated radio configuration and bearer mapping

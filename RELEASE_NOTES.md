@@ -51,6 +51,11 @@ Bugs fixed
   the UE PHY of the UL carrier of the random access was told the handover
   succeeded, not the one of the DL carrier, which monitors the radio link.
   Covered by the ``nr-handover-rach-config`` test suite.
+- Fixed a UE that switched its primary BWP within its cell monitoring the radio
+  link of the BWP it left: it did not get out of sync when the BWP it was served
+  on faded, and, when T310 ran, could not get in sync again on the new BWP. The
+  PHY of the primary DL BWP monitors the radio link, and the switch moves it.
+  Covered by the ``nr-same-cell-bwp-switch`` test suite.
 
 Release NR-v5.3
 ---------------

@@ -1531,6 +1531,7 @@ NrUePhy::DoReset()
     NS_LOG_FUNCTION(this);
     m_raPreambleId = 255; // value out of range
     m_isConnected = false;
+    m_monitorsRadioLink = false;
     ResetCsiMeasurements();
     PurgeStaleSlotAllocInfo();
     // The PHY leaves its cell: it has no RNTI until the RRC gives it one
@@ -1850,9 +1851,9 @@ NrUePhy::ReportDlCtrlSinr(const SpectrumValue& sinr)
     m_ctrlSinrForRlf = sinr;
     m_dlCtrlSinrTrace(GetCellId(), m_rnti, sinrSum / rbUsed, GetBwpId());
 
-    // trigger RLF detection only when UE has an active RRC connection
-    // and RLF detection attribute is set to true
-    if (m_isConnected && m_enableRlfDetection)
+    // trigger RLF detection only when this PHY monitors the radio link of an
+    // active RRC connection and RLF detection attribute is set to true
+    if (m_monitorsRadioLink && m_enableRlfDetection)
     {
         RlfDetection(10 * log10(ComputeAvgSinr(m_ctrlSinrForRlf)));
     }
@@ -2030,6 +2031,21 @@ NrUePhy::DoStartInSyncDetection()
     NS_LOG_FUNCTION(this);
     // indicates that the downlink radio link quality has to be monitored for in-sync indications
     m_downlinkInSync = false;
+}
+
+void
+NrUePhy::DoStartRadioLinkMonitoring()
+{
+    NS_LOG_FUNCTION(this);
+    m_monitorsRadioLink = true;
+    InitializeRlfParams();
+}
+
+void
+NrUePhy::DoStopRadioLinkMonitoring()
+{
+    NS_LOG_FUNCTION(this);
+    m_monitorsRadioLink = false;
 }
 
 void

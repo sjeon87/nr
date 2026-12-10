@@ -953,6 +953,18 @@ class NR_EXPORT NrUePhy : public NrPhy
     void DoStartInSyncDetection();
 
     /**
+     * @brief Start monitoring the radio link, see
+     * NrUeCphySapProvider::StartRadioLinkMonitoring()
+     */
+    void DoStartRadioLinkMonitoring();
+
+    /**
+     * @brief Stop monitoring the radio link, see
+     * NrUeCphySapProvider::StopRadioLinkMonitoring()
+     */
+    void DoStopRadioLinkMonitoring();
+
+    /**
      * @brief Set IMSI
      *
      * @param imsi the IMSI of the UE
@@ -1192,10 +1204,12 @@ class NR_EXPORT NrUePhy : public NrPhy
     ///< quality is estimated
     uint16_t m_numOfFrames; ///< count the number of frames for which the downlink radio link
     ///< quality is estimated
-    double m_sinrDbFrame;           ///< the average SINR per radio frame
-    SpectrumValue m_ctrlSinrForRlf; ///< the CTRL SINR used for RLF detection
-    bool m_enableRlfDetection;      ///< Flag to enable/disable RLF detection
-    uint8_t m_csiFeedbackType;      ///< CSI feedback type configured by NrHelper
+    double m_sinrDbFrame;            ///< the average SINR per radio frame
+    SpectrumValue m_ctrlSinrForRlf;  ///< the CTRL SINR used for RLF detection
+    bool m_enableRlfDetection;       ///< Flag to enable/disable RLF detection
+    bool m_monitorsRadioLink{false}; ///< Whether this PHY monitors the radio link, see
+                                     ///< NrUeCphySapProvider::StartRadioLinkMonitoring()
+    uint8_t m_csiFeedbackType;       ///< CSI feedback type configured by NrHelper
 };
 
 } // namespace ns3

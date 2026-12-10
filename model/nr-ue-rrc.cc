@@ -1458,6 +1458,7 @@ NrUeRrc::NotifyPrimaryCarriersConnected()
     {
         m_cmacSapProvider.at(GetPrimaryDlIndex())->NotifyConnectionSuccessful();
     }
+    m_cphySapProvider.at(GetPrimaryDlIndex())->StartRadioLinkMonitoring();
 }
 
 void
@@ -2059,6 +2060,7 @@ NrUeRrc::SwitchPrimaryBwpSameCell(std::size_t targetBwpId)
     auto ulCapableIt = m_bwpUlCapable.find(targetBwpId);
     const bool targetUlCapable = ulCapableIt == m_bwpUlCapable.end() || ulCapableIt->second;
     const bool ulFollowsDl = (GetPrimaryUlIndex() == GetPrimaryDlIndex()) && targetUlCapable;
+    const auto previousDlIndex = GetPrimaryDlIndex();
     SetPrimaryDlIndex(targetBwpId);
     if (ulFollowsDl)
     {
@@ -2072,6 +2074,16 @@ NrUeRrc::SwitchPrimaryBwpSameCell(std::size_t targetBwpId)
         {
             m_cphySapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
             m_cmacSapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
+        }
+        // The radio link is monitored on the active DL BWP (TS 38.133): the
+        // PHY of the new primary DL BWP takes over, looking for in-sync
+        // indications if T310 is running
+        m_cphySapProvider.at(previousDlIndex)->StopRadioLinkMonitoring();
+        m_cmacSapProvider.at(GetPrimaryDlIndex())->NotifyConnectionSuccessful();
+        m_cphySapProvider.at(GetPrimaryDlIndex())->StartRadioLinkMonitoring();
+        if (m_radioLinkFailureDetected.IsPending())
+        {
+            m_cphySapProvider.at(GetPrimaryDlIndex())->StartInSyncDetection();
         }
     }
 
