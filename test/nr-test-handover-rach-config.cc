@@ -14,7 +14,9 @@
  * system information; before this was applied, the UE MAC kept whatever RACH configuration
  * it had from the source cell's SIB2. Once the handover completes, the UE monitors the radio
  * link of the target cell, also in FDD, where it does so on the DL carrier rather than on the
- * UL carrier of the random access: moved far away, it gets out of sync.
+ * UL carrier of the random access: moved far away, it gets out of sync. A handover that starts
+ * while T310 runs on the source cell (with the default Tr36839HandoverFailure off) stops it: the
+ * UE declares no radio link failure when it would have expired.
  */
 
 #include "ns3/boolean.h"
@@ -68,11 +70,14 @@ class NrHandoverRachConfigTestCase : public TestCase
      * @param useIdealRrc if true, use the ideal RRC
      * @param fdd if true, use FDD carriers with UL/DL roles inverted between the
      *            two gNBs; otherwise a single TDD carrier shared by both
+     * @param t310AtHandover if true, the source cell is dropped below Qout before the
+     *            handover, so that T310 runs when the handover starts
      */
-    NrHandoverRachConfigTestCase(std::string name, bool useIdealRrc, bool fdd)
+    NrHandoverRachConfigTestCase(std::string name, bool useIdealRrc, bool fdd, bool t310AtHandover)
         : TestCase(name),
           m_useIdealRrc(useIdealRrc),
-          m_fdd(fdd)
+          m_fdd(fdd),
+          m_t310AtHandover(t310AtHandover)
     {
     }
 
@@ -112,7 +117,8 @@ class NrHandoverRachConfigTestCase : public TestCase
     void CheckUeMacRachConfig();
 
     /**
-     * UE PHY sync indication callback, counting the out-of-sync indications after the handover
+     * UE PHY sync indication callback, counting the out-of-sync indications before the handover
+     * and once the UE lost the target cell
      * @param context the context string
      * @param imsi the IMSI
      * @param rnti the RNTI
@@ -132,11 +138,28 @@ class NrHandoverRachConfigTestCase : public TestCase
      */
     void MoveUeAway();
 
+    /**
+     * UE radio link failure callback
+     * @param context the context string
+     * @param imsi the IMSI
+     * @param cellId the cell ID
+     * @param rnti the RNTI
+     */
+    void UeRadioLinkFailureCallback(std::string context,
+                                    uint64_t imsi,
+                                    uint16_t cellId,
+                                    uint16_t rnti);
+
     Ptr<NrUeNetDevice> m_ueDev; ///< the UE device under test
     Ptr<Node> m_ueNode;         ///< the UE node
     /// Where the UE is moved after the handover, out of reach of both gNBs
     const Vector m_farAway{100e3, 0, 0};
-    uint32_t m_outOfSyncAfterHandover{0}; ///< out-of-sync indications after the handover
+    bool m_targetLost{false};              ///< whether the UE was moved away from the target
+    uint32_t m_outOfSyncAfterLoss{0};      ///< out-of-sync indications once the target is lost
+    uint32_t m_outOfSyncBeforeHandover{0}; ///< out-of-sync indications before the handover
+    uint32_t m_radioLinkFailures{0};       ///< radio link failures of the UE
+    /// gNB TX power that puts the UE below Qout on the source cell (dBm)
+    const double m_belowQoutTxPower{-60};
 
     static constexpr uint8_t targetNumberOfRaPreambles = 40; ///< target numberOfRaPreambles
     static constexpr uint8_t targetPreambleTransMax = 100;   ///< target preambleTransMax
@@ -145,6 +168,7 @@ class NrHandoverRachConfigTestCase : public TestCase
 
     bool m_useIdealRrc;                 ///< use ideal RRC?
     bool m_fdd;                         ///< FDD carriers with inverted UL/DL roles?
+    bool m_t310AtHandover;              ///< T310 running on the source when the handover starts?
     bool m_hasHandoverOccurred{false};  ///< whether the handover command reached the UE
     bool m_hasHandoverCompleted{false}; ///< whether the handover completed successfully
 };
@@ -177,13 +201,19 @@ NrHandoverRachConfigTestCase::DoRun()
     Config::SetDefault("ns3::NrUePhy::TxPower", DoubleValue(23));
     Config::SetDefault("ns3::NrUePhy::EnableUplinkPowerControl", BooleanValue(false));
 
-    // Disable RLF detection for real RRC to prevent premature RLF while the UE
-    // is connecting far from the target cell (same approach as the X2 handover suite)
-    if (!m_useIdealRrc)
+    // Prevent a premature RLF while the UE is connecting far from the target cell (same
+    // approach as the X2 handover suite). T310 starts only after 20 out-of-sync indications,
+    // so that once the UE loses the target cell its PHY keeps sending them, instead of
+    // looking for in-sync indications.
+    Config::SetDefault("ns3::NrUeRrc::N310", UintegerValue(20));
+    Config::SetDefault("ns3::NrUeRrc::N311", UintegerValue(10));
+    Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(2)));
+    if (m_t310AtHandover)
     {
-        Config::SetDefault("ns3::NrUeRrc::N310", UintegerValue(20));
-        Config::SetDefault("ns3::NrUeRrc::N311", UintegerValue(10));
-        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(2)));
+        // T310 starts on the first out-of-sync indication of the source cell, and would
+        // expire before the end of the simulation
+        Config::SetDefault("ns3::NrUeRrc::N310", UintegerValue(1));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(1)));
     }
     Config::SetDefault("ns3::NrGnbRrc::HandoverTriggeringDelay", TimeValue(Seconds(0)));
     // An out-of-sync indication after two undecodable frames, so that the UE moved away after
@@ -294,8 +324,17 @@ NrHandoverRachConfigTestCase::DoRun()
                     MakeCallback(&NrHandoverRachConfigTestCase::UeHandoverStartCallback, this));
     Config::Connect("/NodeList/*/DeviceList/*/NrUeRrc/PhySyncDetection",
                     MakeCallback(&NrHandoverRachConfigTestCase::UePhySyncDetectionCallback, this));
+    Config::Connect("/NodeList/*/DeviceList/*/NrUeRrc/RadioLinkFailure",
+                    MakeCallback(&NrHandoverRachConfigTestCase::UeRadioLinkFailureCallback, this));
     m_ueNode = ueNode;
     Simulator::Schedule(Seconds(1.5), &NrHandoverRachConfigTestCase::MoveUeAway, this);
+    if (m_t310AtHandover)
+    {
+        Simulator::Schedule(Seconds(0.6),
+                            &NrGnbPhy::SetTxPower,
+                            NrHelper::GetGnbPhy(gnbDevs.Get(0), 0),
+                            m_belowQoutTxPower);
+    }
 
     nrHelper->AddX2Interface(gnbNodes);
     nrHelper->AttachToGnb(ueDev, gnbDevs.Get(0));
@@ -315,9 +354,18 @@ NrHandoverRachConfigTestCase::DoRun()
 
     NS_TEST_ASSERT_MSG_EQ(m_hasHandoverOccurred, true, "handover did not start");
     NS_TEST_ASSERT_MSG_EQ(m_hasHandoverCompleted, true, "handover did not complete");
-    NS_TEST_ASSERT_MSG_GT(m_outOfSyncAfterHandover,
+    NS_TEST_ASSERT_MSG_GT(m_outOfSyncAfterLoss,
                           0,
                           "the UE does not monitor the radio link of the target cell");
+    if (m_t310AtHandover)
+    {
+        NS_TEST_ASSERT_MSG_GT(m_outOfSyncBeforeHandover,
+                              0,
+                              "T310 not running on the source when the handover started");
+        NS_TEST_ASSERT_MSG_EQ(m_radioLinkFailures,
+                              0,
+                              "the T310 of the source cell expired after the handover");
+    }
 
     Simulator::Destroy();
     m_ueDev = nullptr;
@@ -349,6 +397,9 @@ NrHandoverRachConfigTestCase::UeHandoverEndOkCallback(std::string context,
 {
     NS_LOG_FUNCTION(this << context << imsi << cellId << rnti);
     m_hasHandoverCompleted = true;
+    // Back to the T310 of the other cases, so that the target cell, lost later, gets as
+    // many out-of-sync indications
+    m_ueDev->GetRrc()->SetAttribute("N310", UintegerValue(20));
 }
 
 void
@@ -360,16 +411,35 @@ NrHandoverRachConfigTestCase::UePhySyncDetectionCallback(std::string context,
                                                          uint8_t count)
 {
     NS_LOG_FUNCTION(this << context << imsi << rnti << cellId << type << +count);
-    if (m_hasHandoverCompleted && type == "Notify out of sync")
+    if (type != "Notify out of sync")
     {
-        ++m_outOfSyncAfterHandover;
+        return;
     }
+    if (!m_hasHandoverOccurred)
+    {
+        ++m_outOfSyncBeforeHandover;
+    }
+    if (m_hasHandoverCompleted && m_targetLost)
+    {
+        ++m_outOfSyncAfterLoss;
+    }
+}
+
+void
+NrHandoverRachConfigTestCase::UeRadioLinkFailureCallback(std::string context,
+                                                         uint64_t imsi,
+                                                         uint16_t cellId,
+                                                         uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << context << imsi << cellId << rnti);
+    ++m_radioLinkFailures;
 }
 
 void
 NrHandoverRachConfigTestCase::MoveUeAway()
 {
     m_ueNode->GetObject<MobilityModel>()->SetPosition(m_farAway);
+    m_targetLost = true;
 }
 
 void
@@ -404,24 +474,29 @@ class NrHandoverRachConfigTestSuite : public TestSuite
     NrHandoverRachConfigTestSuite()
         : TestSuite("nr-handover-rach-config", Type::SYSTEM)
     {
-        AddTestCase(new NrHandoverRachConfigTestCase("Target RACH config applied, TDD, ideal RRC",
-                                                     true,
-                                                     false),
-                    TestCase::Duration::QUICK);
-        AddTestCase(new NrHandoverRachConfigTestCase("Target RACH config applied, TDD, real RRC",
-                                                     false,
-                                                     false),
-                    TestCase::Duration::QUICK);
-        AddTestCase(new NrHandoverRachConfigTestCase(
-                        "Target RACH config applied, FDD inverted UL-DL, ideal RRC",
-                        true,
-                        true),
-                    TestCase::Duration::QUICK);
-        AddTestCase(new NrHandoverRachConfigTestCase(
-                        "Target RACH config applied, FDD inverted UL-DL, real RRC",
-                        false,
-                        true),
-                    TestCase::Duration::QUICK);
+        for (bool t310AtHandover : {false, true})
+        {
+            for (bool fdd : {false, true})
+            {
+                for (bool useIdealRrc : {true, false})
+                {
+                    if (t310AtHandover && !useIdealRrc)
+                    {
+                        // The real RRC cannot get the handover command through a source
+                        // cell below Qout
+                        continue;
+                    }
+                    const std::string name =
+                        std::string("Target RACH config applied, ") +
+                        (fdd ? "FDD inverted UL-DL" : "TDD") +
+                        (t310AtHandover ? ", T310 running at the handover" : "") +
+                        (useIdealRrc ? ", ideal RRC" : ", real RRC");
+                    AddTestCase(
+                        new NrHandoverRachConfigTestCase(name, useIdealRrc, fdd, t310AtHandover),
+                        TestCase::Duration::QUICK);
+                }
+            }
+        }
     }
 };
 
