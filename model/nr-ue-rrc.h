@@ -944,6 +944,13 @@ class NR_EXPORT NrUeRrc : public Object
      * in turn triggers the reset methods of UE PHY and MAC layers.
      */
     void LeaveConnectedMode();
+
+    /**
+     * @brief Tell the MACs, and through them the PHYs, of the primary UL and DL
+     * carriers that the connection succeeded, on the connection setup or at the
+     * end of a handover: the PHYs start monitoring the radio link.
+     */
+    void NotifyPrimaryCarriersConnected();
     /// Dispose old SRB1
     void DisposeOldSrb1();
     /**

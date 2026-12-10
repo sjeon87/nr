@@ -46,6 +46,11 @@ Bugs fixed
   a cell search (e.g., after a radio link failure) that selected a TDD cell on a
   carrier other than the one it was served on: its primary UL stayed on that
   carrier.
+- Fixed a UE handed over to an FDD cell no longer monitoring its radio link, so
+  that it never got out of sync nor declared a radio link failure there: only
+  the UE PHY of the UL carrier of the random access was told the handover
+  succeeded, not the one of the DL carrier, which monitors the radio link.
+  Covered by the ``nr-handover-rach-config`` test suite.
 
 Release NR-v5.3
 ---------------

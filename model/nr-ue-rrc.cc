@@ -933,8 +933,8 @@ NrUeRrc::DoNotifyRandomAccessSuccessful()
         }
 
         SwitchToState(CONNECTED_NORMALLY);
-        m_cmacSapProvider.at(GetPrimaryUlIndex())
-            ->NotifyConnectionSuccessful(); // RA successful during handover
+        // RA successful during handover
+        NotifyPrimaryCarriersConnected();
         m_handoverEndOkTrace(m_imsi, m_cellId, m_rnti);
         m_lastHoSuccessTime = Simulator::Now();
         if (m_mseEnable)
@@ -1447,6 +1447,20 @@ NrUeRrc::DoRecvSystemInformation(NrRrcSap::SystemInformation msg)
 }
 
 void
+NrUeRrc::NotifyPrimaryCarriersConnected()
+{
+    NS_LOG_FUNCTION(this << "primary UL " << GetPrimaryUlIndex() << ", primary DL "
+                         << GetPrimaryDlIndex());
+    // In FDD the primary DL carrier, whose PHY monitors the radio link, is not
+    // the primary UL one, which did the random access
+    m_cmacSapProvider.at(GetPrimaryUlIndex())->NotifyConnectionSuccessful();
+    if (GetPrimaryDlIndex() != GetPrimaryUlIndex())
+    {
+        m_cmacSapProvider.at(GetPrimaryDlIndex())->NotifyConnectionSuccessful();
+    }
+}
+
+void
 NrUeRrc::DoRecvRrcConnectionSetup(NrRrcSap::RrcConnectionSetup msg)
 {
     NS_LOG_FUNCTION(this << " RNTI " << m_rnti << ", primary UL " << GetPrimaryUlIndex()
@@ -1463,13 +1477,7 @@ NrUeRrc::DoRecvRrcConnectionSetup(NrRrcSap::RrcConnectionSetup msg)
         msg2.rrcTransactionIdentifier = msg.rrcTransactionIdentifier;
         m_rrcSapUser->SendRrcConnectionSetupCompleted(msg2);
         m_asSapUser->NotifyConnectionSuccessful();
-        const auto primaryUlIndex = GetPrimaryUlIndex();
-        const auto primaryDlIndex = GetPrimaryDlIndex();
-        m_cmacSapProvider.at(primaryUlIndex)->NotifyConnectionSuccessful();
-        if (primaryDlIndex != primaryUlIndex)
-        {
-            m_cmacSapProvider.at(primaryDlIndex)->NotifyConnectionSuccessful();
-        }
+        NotifyPrimaryCarriersConnected();
         m_connectionEstablishedTrace(m_imsi, m_cellId, m_rnti);
         NS_ABORT_MSG_IF(m_noOfSyncIndications > 0,
                         "Sync indications should be zero "

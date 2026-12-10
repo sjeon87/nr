@@ -12,7 +12,9 @@
  * target cell's RACH configuration to the UE MAC. The handover command carries the target
  * cell's RachConfigCommon precisely because the UE may never have decoded the target's
  * system information; before this was applied, the UE MAC kept whatever RACH configuration
- * it had from the source cell's SIB2.
+ * it had from the source cell's SIB2. Once the handover completes, the UE monitors the radio
+ * link of the target cell, also in FDD, where it does so on the DL carrier rather than on the
+ * UL carrier of the random access: moved far away, it gets out of sync.
  */
 
 #include "ns3/boolean.h"
@@ -109,7 +111,32 @@ class NrHandoverRachConfigTestCase : public TestCase
      */
     void CheckUeMacRachConfig();
 
+    /**
+     * UE PHY sync indication callback, counting the out-of-sync indications after the handover
+     * @param context the context string
+     * @param imsi the IMSI
+     * @param rnti the RNTI
+     * @param cellId the cell ID
+     * @param type the indication
+     * @param count the number of consecutive indications
+     */
+    void UePhySyncDetectionCallback(std::string context,
+                                    uint64_t imsi,
+                                    uint16_t rnti,
+                                    uint16_t cellId,
+                                    std::string type,
+                                    uint8_t count);
+
+    /**
+     * @brief Move the UE far from both gNBs, so that it gets out of sync
+     */
+    void MoveUeAway();
+
     Ptr<NrUeNetDevice> m_ueDev; ///< the UE device under test
+    Ptr<Node> m_ueNode;         ///< the UE node
+    /// Where the UE is moved after the handover, out of reach of both gNBs
+    const Vector m_farAway{100e3, 0, 0};
+    uint32_t m_outOfSyncAfterHandover{0}; ///< out-of-sync indications after the handover
 
     static constexpr uint8_t targetNumberOfRaPreambles = 40; ///< target numberOfRaPreambles
     static constexpr uint8_t targetPreambleTransMax = 100;   ///< target preambleTransMax
@@ -159,6 +186,9 @@ NrHandoverRachConfigTestCase::DoRun()
         Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(2)));
     }
     Config::SetDefault("ns3::NrGnbRrc::HandoverTriggeringDelay", TimeValue(Seconds(0)));
+    // An out-of-sync indication after two undecodable frames, so that the UE moved away after
+    // the handover gets one before the simulation ends
+    Config::SetDefault("ns3::NrUePhy::NumQoutEvalSf", UintegerValue(20));
 
     nrHelper->SetUeAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
     nrHelper->SetGnbAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
@@ -262,6 +292,10 @@ NrHandoverRachConfigTestCase::DoRun()
                     MakeCallback(&NrHandoverRachConfigTestCase::UeHandoverEndOkCallback, this));
     Config::Connect("/NodeList/*/DeviceList/*/NrUeRrc/HandoverStart",
                     MakeCallback(&NrHandoverRachConfigTestCase::UeHandoverStartCallback, this));
+    Config::Connect("/NodeList/*/DeviceList/*/NrUeRrc/PhySyncDetection",
+                    MakeCallback(&NrHandoverRachConfigTestCase::UePhySyncDetectionCallback, this));
+    m_ueNode = ueNode;
+    Simulator::Schedule(Seconds(1.5), &NrHandoverRachConfigTestCase::MoveUeAway, this);
 
     nrHelper->AddX2Interface(gnbNodes);
     nrHelper->AttachToGnb(ueDev, gnbDevs.Get(0));
@@ -281,9 +315,13 @@ NrHandoverRachConfigTestCase::DoRun()
 
     NS_TEST_ASSERT_MSG_EQ(m_hasHandoverOccurred, true, "handover did not start");
     NS_TEST_ASSERT_MSG_EQ(m_hasHandoverCompleted, true, "handover did not complete");
+    NS_TEST_ASSERT_MSG_GT(m_outOfSyncAfterHandover,
+                          0,
+                          "the UE does not monitor the radio link of the target cell");
 
     Simulator::Destroy();
     m_ueDev = nullptr;
+    m_ueNode = nullptr;
     RngSeedManager::SetSeed(previousSeed);
     RngSeedManager::SetRun(previousRun);
 }
@@ -311,6 +349,27 @@ NrHandoverRachConfigTestCase::UeHandoverEndOkCallback(std::string context,
 {
     NS_LOG_FUNCTION(this << context << imsi << cellId << rnti);
     m_hasHandoverCompleted = true;
+}
+
+void
+NrHandoverRachConfigTestCase::UePhySyncDetectionCallback(std::string context,
+                                                         uint64_t imsi,
+                                                         uint16_t rnti,
+                                                         uint16_t cellId,
+                                                         std::string type,
+                                                         uint8_t count)
+{
+    NS_LOG_FUNCTION(this << context << imsi << rnti << cellId << type << +count);
+    if (m_hasHandoverCompleted && type == "Notify out of sync")
+    {
+        ++m_outOfSyncAfterHandover;
+    }
+}
+
+void
+NrHandoverRachConfigTestCase::MoveUeAway()
+{
+    m_ueNode->GetObject<MobilityModel>()->SetPosition(m_farAway);
 }
 
 void
