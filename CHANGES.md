@@ -69,6 +69,7 @@ us a note on ns-developers mailing list.
 - Add ``NrUeRrc::FollowPrimaryDlWithUl()``, which sets the primary UL to the primary DL carrier unless that carrier is DL-only (the DL of an FDD pair).
 - Add ``NrUeCphySapProvider::StartRadioLinkMonitoring()`` and ``NrUeCphySapProvider::StopRadioLinkMonitoring()``, with which the RRC chooses the UE PHY that monitors the radio link.
 - Add the ``NrUeRrc::BwpInactivityTimer`` attribute (100 ms by default) and ``NrUeCphySapProvider::GetLastDciTime()``.
+- Add ``NrGnbPhy::GetUePhy()``, which returns the PHY of a UE on the carrier of the gNB PHY, found by ARFCN.
 
 ### Changed Behavior
 - A source gNB whose X2 HANDOVER REQUEST is answered neither with an ACK nor with a preparation failure within ``HandoverPreparationTimeoutDuration`` sends a HANDOVER CANCEL and keeps serving the UE, instead of leaving it in handover preparation until its radio link fails. An answer that arrives after the timeout is ignored.
@@ -78,6 +79,7 @@ us a note on ns-developers mailing list.
 - At the end of a handover to an FDD cell, the UE PHY of the primary DL carrier is told the connection succeeded, as on a connection setup, so it monitors the radio link of the new cell: the UE can get out of sync and declare a radio link failure there.
 - The radio link is monitored by the UE PHY of the primary DL BWP only, chosen by the RRC, instead of by every UE PHY told the connection succeeded. A same-cell BWP switch moves the monitoring to the PHY of the new primary DL BWP, which looks for in-sync indications if T310 is running.
 - A UE whose primary BWP is not the one of its connection switches back to it after ``NrUeRrc::BwpInactivityTimer`` (100 ms by default) without a DCI addressed to it, and the same-cell BWP switch policy leaves the BWP of the connection only while the UE is scheduled on it. Set the attribute to zero for the previous behaviour.
+- The gNB PHY, the beamforming helpers and the setup of the precoding matrix search for MIMO feedback use the UE PHY on the frequency of the gNB carrier, found by ARFCN, instead of the UE PHY with the index of the gNB carrier.
 
 ## Changes from NR-v5.2 to v5.3
 

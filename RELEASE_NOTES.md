@@ -70,6 +70,11 @@ Bugs fixed
   the UE switches back to the BWP of its connection after the new
   ``NrUeRrc::BwpInactivityTimer`` (100 ms by default) without being scheduled.
   Covered by the ``nr-same-cell-bwp-switch`` test suite.
+- Fixed the beamforming and MIMO feedback of a UE served on a carrier that has
+  another index at the UE than at the gNB (e.g., with a carrier per frequency,
+  for inter-frequency handover): the gNB did not find the beam of the UE from its
+  RNTI, and the UE beam and precoding matrix search were set on the UE PHY of
+  another carrier. Covered by the new ``nr-gnb-ue-phy-pairing`` test suite.
 
 Release NR-v5.3
 ---------------

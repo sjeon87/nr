@@ -577,6 +577,7 @@ set(test_sources
     test/nr-test-x2-handover-measures.cc
     test/nr-test-same-cell-bwp-switch.cc
     test/nr-test-inter-freq-handover.cc
+    test/nr-test-gnb-ue-phy-pairing.cc
     test/nr-test-handover-delay.cc
     test/nr-test-handover-failure.cc
     test/nr-test-handover-rach-config.cc

@@ -629,7 +629,7 @@ NrGnbPhy::GetBeamId(uint16_t rnti) const
     for (const auto& i : m_deviceMap)
     {
         Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
-        uint64_t ueRnti = (DynamicCast<NrUePhy>(ueDev->GetPhy(GetBwpId())))->GetRnti();
+        uint64_t ueRnti = GetUePhy(ueDev)->GetRnti();
 
         if (ueRnti == rnti && DynamicCast<UniformPlanarArray>(m_spectrumPhy->GetAntenna()))
         {
@@ -638,6 +638,12 @@ NrGnbPhy::GetBeamId(uint16_t rnti) const
         }
     }
     return BeamId(0, 0);
+}
+
+Ptr<NrUePhy>
+NrGnbPhy::GetUePhy(const Ptr<const NrUeNetDevice>& ueDev) const
+{
+    return ueDev->GetPhy(ueDev->GetArfcnBwpId(DoGetArfcn()));
 }
 
 void
@@ -1459,7 +1465,7 @@ void
 NrGnbPhy::TransmitCsiRsPerUe(Ptr<NrUeNetDevice> ueDev)
 {
     NS_LOG_FUNCTION(this);
-    uint64_t rnti = (DynamicCast<NrUePhy>(ueDev->GetPhy(GetBwpId())))->GetRnti();
+    uint64_t rnti = GetUePhy(ueDev)->GetRnti();
     if (rnti == 0)
     {
         // The UE is registered at attachment, but it has no RNTI until it connects
@@ -1580,7 +1586,7 @@ NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
     for (auto& i : m_deviceMap)
     {
         Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
-        uint64_t ueRnti = (DynamicCast<NrUePhy>(ueDev->GetPhy(GetBwpId())))->GetRnti();
+        uint64_t ueRnti = GetUePhy(ueDev)->GetRnti();
         if (dci->m_rnti == ueRnti)
         {
             // Even if we change the beamforming vector, we hope that the scheduler
@@ -1649,7 +1655,7 @@ NrGnbPhy::UlSrs(const std::shared_ptr<DciInfoElementTdma>& dci)
     for (auto& i : m_deviceMap)
     {
         Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
-        uint64_t ueRnti = (DynamicCast<NrUePhy>(ueDev->GetPhy(GetBwpId())))->GetRnti();
+        uint64_t ueRnti = GetUePhy(ueDev)->GetRnti();
         if (dci->m_rnti == ueRnti)
         {
             // Even if we change the beamforming vector, we hope that the scheduler
@@ -1780,7 +1786,7 @@ NrGnbPhy::SendDataChannels(const Ptr<PacketBurst>& pb,
         for (auto& i : m_deviceMap)
         {
             Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
-            uint64_t ueRnti = (DynamicCast<NrUePhy>(ueDev->GetPhy(GetBwpId())))->GetRnti();
+            uint64_t ueRnti = GetUePhy(ueDev)->GetRnti();
             if (dci->m_rnti == ueRnti)
             {
                 if (DynamicCast<UniformPlanarArray>(m_spectrumPhy->GetAntenna()))

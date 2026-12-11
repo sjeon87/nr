@@ -77,7 +77,7 @@ IdealBeamformingHelper::AddBeamformingTask(const Ptr<NrGnbNetDevice>& gnbDev,
     for (std::size_t ccId = 0; ccId < gnbDev->GetCcMapSize(); ccId++)
     {
         Ptr<NrSpectrumPhy> gnbSpectrumPhy = gnbDev->GetPhy(ccId)->GetSpectrumPhy();
-        Ptr<NrSpectrumPhy> ueSpectrumPhy = ueDev->GetPhy(ccId)->GetSpectrumPhy();
+        Ptr<NrSpectrumPhy> ueSpectrumPhy = gnbDev->GetPhy(ccId)->GetUePhy(ueDev)->GetSpectrumPhy();
 
         m_spectrumPhyPair.emplace_back(gnbSpectrumPhy, ueSpectrumPhy);
         RunTask(gnbSpectrumPhy, ueSpectrumPhy);

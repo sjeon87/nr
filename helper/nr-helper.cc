@@ -1326,11 +1326,11 @@ NrHelper::RegisterUeAtGnb(const Ptr<NrUeNetDevice>& ueNetDev, const Ptr<NrGnbNet
         {
             // Initialize parameters for MIMO precoding matrix search (PMI feedback)
             auto pmSearch = m_pmSearchFactory.Create<NrPmSearch>();
-            ueNetDev->GetPhy(i)->SetPmSearch(pmSearch);
+            auto uePhy = gnbNetDev->GetPhy(i)->GetUePhy(ueNetDev);
+            uePhy->SetPmSearch(pmSearch);
             auto gnbAnt =
                 gnbNetDev->GetPhy(i)->GetSpectrumPhy()->GetAntenna()->GetObject<PhasedArrayModel>();
-            auto ueAnt =
-                ueNetDev->GetPhy(i)->GetSpectrumPhy()->GetAntenna()->GetObject<PhasedArrayModel>();
+            auto ueAnt = uePhy->GetSpectrumPhy()->GetAntenna()->GetObject<PhasedArrayModel>();
             pmSearch->SetGnbParams(gnbAnt->IsDualPol(),
                                    gnbAnt->GetNumHorizontalPorts(),
                                    gnbAnt->GetNumVerticalPorts());

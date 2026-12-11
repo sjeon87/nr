@@ -216,6 +216,19 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     BeamId GetBeamId(uint16_t rnti) const override;
 
     /**
+     * @brief Get the PHY of a UE on the carrier of this PHY
+     *
+     * The bandwidth part indices of the gNB and of the UE are independent: a UE with
+     * bandwidth parts on several carriers, as for an inter-frequency handover, can have
+     * this carrier at another index. The UE PHY is the one whose bandwidth part has the
+     * ARFCN of this PHY's bandwidth part.
+     *
+     * @param ueDev the UE
+     * @return the UE PHY on the carrier of this PHY
+     */
+    Ptr<NrUePhy> GetUePhy(const Ptr<const NrUeNetDevice>& ueDev) const;
+
+    /**
      * @brief Set the channel access manager interface for this instance of the PHY
      * @param s the pointer to the interface
      */

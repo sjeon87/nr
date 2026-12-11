@@ -46,7 +46,7 @@ RealisticBeamformingHelper::AddBeamformingTask(const Ptr<NrGnbNetDevice>& gNbDev
     for (std::size_t ccId = 0; ccId < gNbDev->GetCcMapSize(); ccId++)
     {
         Ptr<NrSpectrumPhy> gnbSpectrumPhy = gNbDev->GetPhy(ccId)->GetSpectrumPhy();
-        Ptr<NrSpectrumPhy> ueSpectrumPhy = ueDev->GetPhy(ccId)->GetSpectrumPhy();
+        Ptr<NrSpectrumPhy> ueSpectrumPhy = gNbDev->GetPhy(ccId)->GetUePhy(ueDev)->GetSpectrumPhy();
 
         auto itAlgorithms =
             m_spectrumPhyPairToAlgorithm.find(std::make_pair(gnbSpectrumPhy, ueSpectrumPhy));
