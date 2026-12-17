@@ -37,7 +37,7 @@ It is meant to be a compact, “at-a-glance” view, complementary to the detail
   - [CI & Testing Framework](#ci--testing-framework)
 - [5G-LENA Extensions (Sidelink and V2X, O-RAN, NR-U)](#5g-lena-extensions-sidelink-and-v2x-o-ran-nr-u):
   - [Sidelink and NR-V2X](#sidelink-and-nr-v2x-extension)
-  - [Fronthaul / O-RAN integration](#fronthaul--o-ran-integration)
+  - [O-RAN integration (LORI)](#o-ran-integration-lori)
   - [NR-U (Unlicensed NR)](#nr-u-unlicensed-nr)
 - [Planned Roadmap](#-planned-roadmap-2025--2028)
 ---
@@ -155,6 +155,7 @@ It is meant to be a compact, “at-a-glance” view, complementary to the detail
 
 | Feature                                                                                                      | Status    | Notes                                                               | Version     | Date         |
 |--------------------------------------------------------------------------------------------------------------|-----------|---------------------------------------------------------------------|-------------|--------------|
+| CI LORI end-to-end                                                                                       | ✅ Checked | Daily job running the LORI examples and tests with and without the Near-RT RIC | **NR-v5.3** | Nov 25, 2026 |
 | CI AI schedulers                                                                                         | ✅ Checked | Weekly job running every RL agent against the AI schedulers                 | **NR-v5.2** | Oct 11, 2026 |
 | CI Valgrind memcheck                                                                                     | ✅ Checked | Weekly valgrind memcheck job                                                | **NR-v5.1** | Jul 29, 2026 |
 | CI MemorySanitizer                                                                                       | ✅ Checked | Weekly MemorySanitizer job                                                  | **NR-v5.1** | Jul 22, 2026 |
@@ -181,7 +182,7 @@ It is meant to be a compact, “at-a-glance” view, complementary to the detail
 
 # 5G-LENA Extensions (Sidelink and V2X, O-RAN, NR-U)
 
-The following features are NOT yet available in the nr master.
+The following features are provided as separate branches/repos.
 
 ## Sidelink and NR-V2X extension
 
@@ -207,15 +208,22 @@ found [here](https://5g-lena.cttc.es/static/archive/NR_V2X_V0.1_doc.pdf) Section
 
 ---
 
-## Fronthaul / O-RAN integration
+## O-RAN integration (LORI)
 
-Ongoing and **under active development**. Not yet publicly available.
+O-RAN integration is provided by the 5G-LENA O-RAN Interface (LORI), a separate ns-3 module that connects the 5G-LENA
+gNBs to the O-RAN Software Community (OSC) Near-RT RIC (L release) over the E2 interface. LORI is openly
+available [here](https://gitlab.com/cttc-lena/lori), and the installation instructions are in the LORI README.md.
+The O-RAN extension is available since **NR-v5.3** (with ns-3.49, November 25, 2026), together with LORI-v1.0. The nr
+module includes the O-RAN control hooks used by LORI, which have no effect when no RIC is connected.
 
-| Feature     | Status     | Notes                 |
-|-------------|------------|-----------------------|
-| near-RT RIC | ⚙️ Ongoing | Integration & Testing |
-| xApps       | ⚙️ Ongoing | Integration & Testing |
-| E2          | ⚙️ Ongoing | Integration & Testing |
+| Feature                 | Status       | Notes                                                                                                              |
+|-------------------------|--------------|--------------------------------------------------------------------------------------------------------------------|
+| Near-RT RIC             | ✅ Supported | O-RAN SC Near-RT RIC (L release), run with Docker Compose                                                          |
+| E2 interface            | ✅ Supported | E2 Setup, RIC Subscription, RIC Indication, RIC Control and E2 Removal; multiple gNBs, each one an E2 node         |
+| E2SM-KPM                | ✅ Supported | Report Style 1, per cell and per UE: throughput, PDCP volume and delay, PRB usage and availability, TB errors, MCS |
+| E2SM-RC                 | ✅ Supported | Style 2/Action 6 per-UE maximum PRB ratio (scheduler); Style 3/Action 4 cell switch restriction list (handover)    |
+| E2SM-RC, other actions  | ⚙️ Partial   | Style 2/Actions 1 and 2 (slice PRB quota, UE weight) and Style 3/Action 1 (handover control) not applied yet       |
+| xApps                   | ✅ Supported | Python xApps for KPM monitoring, RC control and handover restriction                                               |
 
 ---
 
@@ -248,14 +256,14 @@ but it may get updated. (If interested in contributing, contact us.)
 | **Antenna**   | Improved polarization; near-field blocking models for handheld devices |
 | **PHY**       | Precoding Type-II and MU-MIMO; SSB blocks transmission and scheduling  |
 | **PHY**       | NTN maturation; TN-NTN integration                                     |
-| **MAC**       | SL HARQ; LTM; MU-MIMO schedulers; O-RAN xApp hooks; network slicing    |
+| **MAC**       | SL HARQ; LTM; MU-MIMO schedulers; network slicing                      |
 | **RLC**       | RLC implementations for high-throughput and ultra-low latency          |
 | **SDAP**      | Add 5G SDAP layer (ongoing)                                            |
 | **RRC**       | Handover (ongoing); Dual Connectivity; advanced mobility procedures    |
-| **O-RAN**     | O-RAN xApp hooks; network slicing (ongoing)                            |
+| **O-RAN**     | Remaining E2SM-RC actions (slicing, handover control)                  |
 | **NR-U**      | Directional LBT                                                        |
 | **V2X**       | HARQ feedback; multicast/unicast                                       |
-| **Framework** | SDAP layer; 5GC; Network Digital Twin; O-RAN integration               |
+| **Framework** | SDAP layer; 5GC; Network Digital Twin                                  |
 | **6G-LENA**   | NTN; ISAC; FFS; RIS; AI                                                |
 
 ---
