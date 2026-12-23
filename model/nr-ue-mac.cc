@@ -289,6 +289,13 @@ NrUeMac::GetTypeId()
                           UintegerValue(64),
                           MakeUintegerAccessor(&NrUeMac::m_srTransMax),
                           MakeUintegerChecker<uint32_t>(1))
+            .AddAttribute("UseRealisticRachContention",
+                          "If true, contention-based RA uses the uniformly selected preamble in "
+                          "[0, numberOfRaPreambles - 1] instead of overwriting with the legacy "
+                          "monotonic collision-avoidance counter.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrUeMac::m_useRealisticRachContention),
+                          MakeBooleanChecker())
             .AddTraceSource("UeMacRxedCtrlMsgsTrace",
                             "Ue MAC Control Messages Traces.",
                             MakeTraceSourceAccessor(&NrUeMac::m_macRxedCtrlMsgsTrace),
@@ -1392,9 +1399,9 @@ NrUeMac::SendRaPreamble(bool contention)
 {
     NS_LOG_FUNCTION(this << (uint32_t)m_raPreambleId << contention << ", cellId " << GetCellId());
 
-    if (contention)
+    if (contention && !m_useRealisticRachContention)
     {
-        // m_raPreambleId = m_raPreambleUniformVariable->GetInteger (0, 64 - 1);
+        // Legacy collision-avoidance counter preserved when UseRealisticRachContention == false
         m_raPreambleId = g_raPreambleId++;
         bool preambleOverflow = m_raPreambleId == 255;
         m_raPreambleId += preambleOverflow;

@@ -1622,7 +1622,7 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
                                         targetScc.ulCtrlSymsNum,
                                         targetScc.symbolsPerSlot,
                                         targetScc.ulNumerology,
-                                        "F",
+                                        "UL",
                                         targetScc.rbgSize);
                 }
                 // The output links describe the previous cell's UL/DL carrier
@@ -1654,6 +1654,14 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
             }
             m_cphySapProvider.at(GetPrimaryUlIndex())
                 ->ConfigureUplink(mci.carrierFreq.ulCarrierFreq, mci.carrierBandwidth.ulBandwidth);
+            if (GetPrimaryDlIndex() != GetPrimaryUlIndex())
+            {
+                // FDD DL PHY also requires ConfigureUplink() so m_ulConfigured becomes true
+                // and DL CQI feedback continues after inter-frequency FDD handover.
+                m_cphySapProvider.at(GetPrimaryDlIndex())
+                    ->ConfigureUplink(mci.carrierFreq.ulCarrierFreq,
+                                      mci.carrierBandwidth.ulBandwidth);
+            }
             m_rnti = msg.mobilityControlInfo.newUeIdentity;
             m_srb0->m_rlc->SetRnti(m_rnti);
             NS_ASSERT_MSG(

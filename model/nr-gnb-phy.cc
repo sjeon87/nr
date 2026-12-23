@@ -500,7 +500,7 @@ NrGnbPhy::SetTddPattern(const std::vector<LteNrTddSlotType>& pattern)
                                   &m_generateDl,
                                   &m_generateUl,
                                   &m_dlHarqfbPosition,
-                                  0,
+                                  GetN0Delay(),
                                   GetN2Delay(),
                                   GetN1Delay(),
                                   GetL1L2CtrlLatency());
@@ -1273,7 +1273,7 @@ NrGnbPhy::RetrieveDciFromAllocation(const SlotAllocInfo& alloc,
                                    << "k1Delay:" << k1Delay);
             ulMsg3DciMsg->SetSourceBwpArfcn(DoGetArfcn());
         }
-        if (kDelay != 0)
+        if (format == DciInfoElementTdma::UL)
         {
             ctrlMsgs.emplace_back(ulMsg3DciMsg);
         }

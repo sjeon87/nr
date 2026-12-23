@@ -1377,6 +1377,8 @@ NrSpectrumPhy::StartRxDlCtrl(const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& p
         NS_ASSERT(m_rxControlMessageList.empty());
         NS_LOG_LOGIC(this << "receiving DL CTRL from cellId:" << params->cellId
                           << "and scheduling EndRx with delay " << params->duration);
+        // Track actual received DL CTRL end time (accounts for non-zero propagation delay)
+        m_ctrlEndTime = Simulator::Now() + params->duration;
         // store the DCIs
         m_rxControlMessageList = params->ctrlMsgList;
         Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxCtrl, this);

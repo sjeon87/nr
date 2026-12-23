@@ -41,6 +41,7 @@
 #include "ns3/nr-ue-mac.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
+#include "ns3/nr-ue-power-control.h"
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/nr-wraparound-utils.h"
 #include "ns3/nyu-channel-model.h"
@@ -1284,6 +1285,8 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
         // The UE PHY is found by frequency: a UE with more carriers than the
         // gNB (e.g. for inter-frequency handover) has them in another order.
         ueNetDev->GetPhy(ueBwpId)->RegisterToGnb(gnbNetDev->GetCellId());
+        // Synchronize UE MAC HARQ process count with the gNB MAC (e.g., 32 processes for NTN)
+        ueNetDev->GetMac(ueBwpId)->SetNumHarqProcess(gnbNetDev->GetMac(i)->GetNumHarqProcess());
 
         ueNetDev->GetRrc()->ReconfigureFromSib1(ueBwpId,
                                                 gnbNetDev->GetCellId(),
@@ -1296,6 +1299,19 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
 
         Ptr<NrEpcUeNas> ueNas = ueNetDev->GetNas();
         ueNas->Connect(gnbNetDev->GetCellId(), gnbNetDev->GetBwpArfcn(i));
+    }
+
+    // For FDD cells, share the UL BWP's NrUePowerControl with the paired DL BWP so DL RSRP/TPC
+    // measurements update the UL power control loop.
+    const auto primaryDlIdx = ueNetDev->GetRrc()->GetPrimaryDlIndex();
+    const auto primaryUlIdx = ueNetDev->GetRrc()->GetPrimaryUlIndex();
+    if (primaryDlIdx != primaryUlIdx)
+    {
+        auto ulPowerControl = ueNetDev->GetPhy(primaryUlIdx)->GetUplinkPowerControl();
+        if (ulPowerControl)
+        {
+            ueNetDev->GetPhy(primaryDlIdx)->SetUplinkPowerControl(ulPowerControl);
+        }
     }
 
     // The default QoS flow is an IP PDU session, whose rule classifies packets by

@@ -1370,7 +1370,7 @@ NrRlcAm::DoTransmitBufferStatusReport()
     r.lcid = m_lcid;
     r.txQueueSize = m_txonBufferSize;
     r.txQueueHolDelay = txonQueueHolDelay.GetMilliSeconds();
-    r.retxQueueSize = m_retxBufferSize + m_txedBufferSize;
+    r.retxQueueSize = m_retxBufferSize;
     r.retxQueueHolDelay = retxQueueHolDelay.GetMilliSeconds();
 
     if (m_statusPduRequested && !m_statusProhibitTimer.IsPending())
@@ -1493,6 +1493,10 @@ void
 NrRlcAm::ExpireStatusProhibitTimer()
 {
     NS_LOG_FUNCTION(this);
+    if (m_statusPduRequested)
+    {
+        DoTransmitBufferStatusReport();
+    }
 }
 
 void
@@ -1500,7 +1504,8 @@ NrRlcAm::ExpireBsrTimer()
 {
     NS_LOG_LOGIC("BSR Timer expires");
 
-    if (m_txonBufferSize + m_txedBufferSize + m_retxBufferSize > 0)
+    if (m_txonBufferSize + m_retxBufferSize > 0 ||
+        (m_statusPduRequested && !m_statusProhibitTimer.IsPending()))
     {
         DoTransmitBufferStatusReport();
         m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
