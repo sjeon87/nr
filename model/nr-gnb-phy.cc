@@ -768,6 +768,69 @@ NrGnbPhy::QueueSib()
     EnqueueCtrlMsgNow(msg);
 }
 
+void
+NrGnbPhy::SetSib19(const NrRrcSap::SystemInformationBlockType19& sib19)
+{
+    m_sib19 = sib19;
+    m_hasSib19 = true;
+}
+
+NrRrcSap::SystemInformationBlockType19
+NrGnbPhy::GetSib19() const
+{
+    return m_sib19;
+}
+
+bool
+NrGnbPhy::HasSib19() const
+{
+    return m_hasSib19;
+}
+
+void
+NrGnbPhy::SetSib19Periodicity(Time periodicity)
+{
+    m_sib19Periodicity = periodicity;
+}
+
+void
+NrGnbPhy::SetAutoUpdateSib19Ephemeris(bool enable)
+{
+    m_autoUpdateSib19Ephemeris = enable;
+}
+
+void
+NrGnbPhy::SetSib19EphemerisProvider(Sib19ProviderCallback cb)
+{
+    m_sib19ProviderCallback = cb;
+}
+
+void
+NrGnbPhy::QueueSib19()
+{
+    NS_LOG_FUNCTION(this);
+    NrRrcSap::SystemInformationBlockType19 sib19 = m_sib19;
+    sib19.epochTime = Simulator::Now();
+    sib19.cellSpecificKoffsetSlots = m_cellSpecificKoffset;
+    sib19.kMacSlots = m_kMac;
+    if (!m_sib19ProviderCallback.IsNull())
+    {
+        m_sib19ProviderCallback(sib19);
+    }
+    else if (m_autoUpdateSib19Ephemeris && m_spectrumPhy && m_spectrumPhy->GetMobility())
+    {
+        Ptr<MobilityModel> mob = m_spectrumPhy->GetMobility();
+        sib19.satPositionEcef = mob->GetPosition();
+        sib19.satVelocityEcef = mob->GetVelocity();
+    }
+    m_sib19 = sib19;
+    Ptr<NrSib19Message> msg = Create<NrSib19Message>();
+    msg->SetSib19(sib19);
+    msg->SetSourceBwpArfcn(DoGetArfcn());
+    EnqueueCtrlMsgNow(msg);
+    m_lastSib19TxTime = Simulator::Now();
+}
+
 bool
 NrGnbPhy::IsDlCapableSlot(LteNrTddSlotType slotType) const
 {
@@ -850,7 +913,11 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
                 m_pendingSib = true;
             }
 
-            const bool hasPendingSystemInfo = m_pendingMib || m_pendingSib;
+            const bool sib19Due =
+                m_hasSib19 &&
+                (m_lastSib19TxTime == Time::Min() ||
+                 (Simulator::Now() - m_lastSib19TxTime >= m_sib19Periodicity));
+            const bool hasPendingSystemInfo = m_pendingMib || m_pendingSib || sib19Due;
             const bool canSendSystemInfo =
                 hasPendingSystemInfo && IsDlCapableSlot(GetCurrentSlotType());
             if (canSendSystemInfo)
@@ -874,6 +941,10 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
                 {
                     QueueSib();
                     m_pendingSib = false;
+                }
+                if (sib19Due)
+                {
+                    QueueSib19();
                 }
             }
         }
@@ -1630,7 +1701,8 @@ NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
                                   false,
                                   dci->m_symStart,
                                   dci->m_numSym,
-                                  m_currentSlot});
+                                  m_currentSlot,
+                                  dci->m_harqFeedbackDisabled});
 
     bool found = false;
     for (auto& i : m_deviceMap)

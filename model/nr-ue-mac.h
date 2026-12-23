@@ -557,10 +557,14 @@ class NR_EXPORT NrUeMac : public Object
         m_macUeStateMachine;
 
     void StartWaitingForRaResponse();
+    void RaContentionResolutionTimeout();
     bool m_rachConfigured = false;                  ///< is RACH configured?
     NrUeCmacSapProvider::RachConfig m_rachConfig{}; ///< RACH configuration
     uint8_t m_preambleTransmissionCounter{0};       ///< preamble transmission counter
     EventId m_noRaResponseReceivedEvent;            ///< no RA response received event ID
+    bool m_enableMsg4ContentionResolution{false};   ///< Enable TS 38.321 ra-ContentionResolutionTimer
+    Time m_raContentionResolutionTimer{MilliSeconds(64)}; ///< ra-ContentionResolutionTimer value
+    EventId m_raContentionResolutionEvent;          ///< Contention resolution timer event
 };
 
 } // namespace ns3

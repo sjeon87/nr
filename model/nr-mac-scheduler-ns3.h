@@ -19,6 +19,8 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace ns3
 {
@@ -312,6 +314,23 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
      * @return the DL AMC
      */
     Ptr<const NrAmc> GetDlAmc() const;
+
+    /**
+     * @brief Configure per-UE 3GPP Rel-17 NTN HARQ feedback disabling bitmasks.
+     * Bit h == 1 disables HARQ feedback for HARQ process h.
+     */
+    void SetUeDlHarqFeedbackDisabledMask(uint16_t rnti, uint32_t mask);
+    void SetUeUlHarqFeedbackDisabledMask(uint16_t rnti, uint32_t mask);
+
+    /**
+     * @brief Mark a UE as Half-Duplex FDD (HD-FDD) so DL and UL are never co-scheduled
+     *        in the same slot across paired FDD schedulers.
+     */
+    void SetUeHalfDuplexFdd(uint16_t rnti, bool hdFdd);
+
+    using HdFddSlotMap = std::unordered_map<uint64_t, std::unordered_set<uint16_t>>;
+    void SetHdFddSlotReservationMap(std::shared_ptr<HdFddSlotMap> map);
+    std::shared_ptr<HdFddSlotMap> GetHdFddSlotReservationMap() const;
 
     /**
      * @brief Point in the Frequency/Time plane
@@ -1162,7 +1181,25 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
         0}; //!< HARQ feedback timeout in scheduling triggers (0 = NumHarqProcess legacy default)
     bool m_enableNtnInflightBsrAccounting{
         false}; //!< Subtract in-flight UL HARQ grants from stale BSR reports under long NTN RTT
-    mutable uint64_t m_nextTbGenId{0}; //!< Monotonic TB generation ID counter
+    bool m_disableDlHarqFeedback{false}; //!< 3GPP Rel-17 downlinkHARQ-FeedbackDisabled-r17
+    bool m_disableUlHarqFeedback{false}; //!< 3GPP Rel-17 uplinkHARQ-Mode-r17
+    uint8_t m_blindHarqRetxCount{0};     //!< Blind HARQ repetitions when feedback is disabled
+    bool m_enableOlla{false};            //!< Outer-Loop Link Adaptation (OLLA) for stale NTN CSI
+    double m_ollaTargetBler{0.1};        //!< OLLA target BLER (default 10%)
+    double m_ollaStepSizeDb{0.5};        //!< OLLA step size [dB]
+    bool m_allUesHalfDuplexFdd{false};   //!< Treat all UEs on this BWP as HD-FDD
+    mutable uint64_t m_nextTbGenId{0};   //!< Monotonic TB generation ID counter
+    SfnSf m_currentSchedSlot{};          //!< Target slot currently being scheduled (for HD-FDD)
+    std::shared_ptr<HdFddSlotMap> m_hdFddReservationMap; //!< Shared across paired FDD DL/UL BWPs
+    std::unordered_map<uint16_t, uint32_t> m_pendingDlHarqDisabledMasks;
+    std::unordered_map<uint16_t, uint32_t> m_pendingUlHarqDisabledMasks;
+    std::unordered_map<uint16_t, bool> m_pendingHdFddUes;
+
+    uint8_t ApplyOllaToMcs(uint8_t baseMcs,
+                           double ollaOffsetDb,
+                           Ptr<const NrAmc> amc,
+                           uint8_t maxMcs) const;
+    void RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInfo& allocInfo);
 
     uint8_t m_rachUlGrantMcs{0}; //!< The MCS that will be used for UL RACH grant
     uint8_t m_ulRachBwpIndex{

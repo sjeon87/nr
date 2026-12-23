@@ -518,6 +518,45 @@ NrGnbMac::SetConnEstFailCount(uint8_t connEstFailCount)
 }
 
 void
+NrGnbMac::SendTimingAdvanceCommand(uint16_t rnti, uint8_t taCommand6Bit)
+{
+    NS_LOG_FUNCTION(this << rnti << +taCommand6Bit);
+    NS_ABORT_MSG_IF(!m_phySapProvider, "PHY SAP provider not set on NrGnbMac");
+    Ptr<NrTaCommandMessage> msg = Create<NrTaCommandMessage>();
+    msg->SetRnti(rnti);
+    msg->SetTaCommand(taCommand6Bit);
+    msg->SetSourceBwpArfcn(m_phySapProvider->GetArfcn());
+    m_macTxedCtrlMsgsTrace(0, m_currentSlot, GetCellId(), rnti, GetBwpId(), msg);
+    m_phySapProvider->SendControlMessage(msg);
+}
+
+void
+NrGnbMac::SetRarTaCommandCallback(RarTaCommandCallback cb)
+{
+    m_rarTaCommandCallback = cb;
+}
+
+void
+NrGnbMac::SetFixedRarTaCommand(uint16_t ta12Bit, bool enable)
+{
+    m_fixedRarTaCommand = ta12Bit;
+    m_hasFixedRarTaCommand = enable;
+}
+
+Time
+NrGnbMac::GetUeReportedTa(uint16_t rnti) const
+{
+    auto it = m_ueReportedTaMap.find(rnti);
+    return (it != m_ueReportedTaMap.end()) ? it->second : Seconds(0);
+}
+
+bool
+NrGnbMac::HasUeReportedTa(uint16_t rnti) const
+{
+    return m_ueReportedTaMap.contains(rnti);
+}
+
+void
 NrGnbMac::SetNumRbPerRbg(uint32_t rbgSize)
 {
     NS_ABORT_MSG_IF(m_numRbPerRbg != 0, "This attribute can not be reconfigured");
@@ -1047,6 +1086,13 @@ NrGnbMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
         DoDlHarqFeedback(dlharq->GetDlHarqFeedback());
         break;
     }
+    case (NrControlMessage::NTN_TA_REPORT): {
+        Ptr<NrNtnTaReportMessage> taReport = DynamicCast<NrNtnTaReportMessage>(msg);
+        m_ueReportedTaMap[taReport->GetRnti()] = taReport->GetReportedTa();
+        NS_LOG_INFO("Received NTN TA Report from RNTI "
+                    << taReport->GetRnti() << " TA=" << taReport->GetReportedTa().As(Time::MS));
+        break;
+    }
     default:
         NS_LOG_WARN("Control message not supported/expected " << msg->GetMessageType());
     }
@@ -1174,6 +1220,17 @@ NrGnbMac::DoBuildRarList(SlotAllocInfo& slotAllocInfo)
                                    << rarElement.ulMsg3Dci->m_rnti << " RA preamble ID "
                                    << itRaPreambleId->second << " at:" << Simulator::Now());
             rarElement.raPreambleId = itRaPreambleId->second; //!< set RA preamble ID
+            if (!m_rarTaCommandCallback.IsNull())
+            {
+                rarElement.timingAdvanceCommand =
+                    m_rarTaCommandCallback(rarElement.ulMsg3Dci->m_rnti);
+                rarElement.hasTimingAdvanceCommand = true;
+            }
+            else if (m_hasFixedRarTaCommand)
+            {
+                rarElement.timingAdvanceCommand = m_fixedRarTaCommand;
+                rarElement.hasTimingAdvanceCommand = true;
+            }
             // K2 will be set by phy
             slotAllocInfo.m_buildRarList.push_back(rarElement);
         }

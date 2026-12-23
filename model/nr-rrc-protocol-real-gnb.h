@@ -212,6 +212,7 @@ class NR_EXPORT NrGnbRrcProtocolReal : public Object
 
     uint16_t m_rnti;                                                ///< the RNTI
     uint16_t m_cellId;                                              ///< the cell ID
+    bool m_useRealAirDelayForSib2{false};                           ///< Apply Tp air delay to SIB2
     NrGnbRrcSapProvider* m_gnbRrcSapProvider;                       ///< gNB RRC SAP provider
     NrGnbRrcSapUser* m_gnbRrcSapUser;                               ///< gNB RRC SAP user
     std::map<uint16_t, NrUeRrcSapProvider*> m_gnbRrcSapProviderMap; ///< gNB RRC SAP provider map

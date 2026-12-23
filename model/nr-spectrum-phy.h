@@ -26,6 +26,7 @@ namespace ns3
 {
 
 class UniformPlanarArray;
+class NrNtnDopplerModel;
 
 /**
  * @ingroup ue-phy
@@ -588,6 +589,21 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
      */
     bool IsGnb() const;
 
+    /**
+     * @brief Attach an optional NTN Doppler/residual-CFO model for OFDM ICI modeling.
+     */
+    void SetNtnDopplerModel(Ptr<NrNtnDopplerModel> model);
+    Ptr<NrNtnDopplerModel> GetNtnDopplerModel() const;
+
+    /**
+     * @brief Optional transparent-payload feeder-link SNR (linear, 0 = infinite/disabled).
+     */
+    typedef Callback<double, Ptr<const MobilityModel>, Ptr<const MobilityModel>> FeederSnrCallback;
+    void SetFeederSnrCallback(FeederSnrCallback cb);
+    void SetFixedFeederSnrLinear(double snrLinear);
+    double GetFeederSnrLinear(Ptr<const MobilityModel> txMob,
+                              Ptr<const MobilityModel> rxMob) const;
+
   protected:
     /**
      * @brief DoDispose method inherited from Object
@@ -926,6 +942,9 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     bool m_isGnb = false;
     uint8_t m_numPanels{1};        //!< Number of panels in this spectrum
     uint8_t m_activePanelIndex{0}; //!< Active panel's index
+    Ptr<NrNtnDopplerModel> m_ntnDopplerModel{nullptr}; //!< Optional NTN Doppler / ICI model
+    FeederSnrCallback m_feederSnrCallback; //!< Optional transparent feeder-link SNR provider
+    double m_fixedFeederSnrLinear{0.0};    //!< Optional fixed feeder SNR (linear, 0 = disabled)
 };
 
 } // namespace ns3

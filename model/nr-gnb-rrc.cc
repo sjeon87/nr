@@ -21,6 +21,7 @@
 #include "nr-qos-flow-tag.h"
 #include "nr-radio-bearer-info.h"
 #include "nr-rlc-am.h"
+#include "ntn/nr-ntn-rlc-am.h"
 #include "nr-rlc-tm.h"
 #include "nr-rlc-um.h"
 #include "nr-rlc.h"
@@ -565,7 +566,7 @@ NrUeManager::SetupDataRadioBearer(NrQosFlow flow,
         m_rrc->m_ccmRrcSapProvider->AddLc(lcinfo, msu);
     }
 
-    if (rlcTypeId == NrRlcAm::GetTypeId())
+    if (rlcTypeId == NrRlcAm::GetTypeId() || rlcTypeId == NrNtnRlcAm::GetTypeId())
     {
         drbInfo->m_rlcConfig.choice = NrRrcSap::RlcConfig::AM;
     }
@@ -2207,7 +2208,9 @@ NrGnbRrc::GetTypeId()
                                 RLC_AM_ALWAYS,
                                 "RlcAmAlways",
                                 PER_BASED,
-                                "PacketErrorRateBased"))
+                                "PacketErrorRateBased",
+                                RLC_NTN_AM_ALWAYS,
+                                "RlcNtnAmAlways"))
             .AddAttribute("SystemInformationPeriodicity",
                           "The interval for sending system information (Time value)",
                           TimeValue(MilliSeconds(80)),
@@ -3947,6 +3950,9 @@ NrGnbRrc::GetRlcType(NrQosFlow flow)
 
     case RLC_AM_ALWAYS:
         return NrRlcAm::GetTypeId();
+
+    case RLC_NTN_AM_ALWAYS:
+        return NrNtnRlcAm::GetTypeId();
 
     case PER_BASED:
         if (flow.GetPacketErrorLossRate() > 1.0e-5)

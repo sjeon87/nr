@@ -1059,6 +1059,7 @@ class NR_EXPORT NrUeRrc : public Object
      * Can be modified using SetUseRlcSm().
      */
     bool m_useRlcSm;
+    bool m_useNtnRlcAm{false}; ///< If true, instantiate 12/18-bit NrNtnRlcAm for AM DRBs
 
     /**
      * True if RRC connection reestablishment is enabled, false if the UE

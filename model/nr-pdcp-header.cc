@@ -34,9 +34,21 @@ NrPdcpHeader::SetDcBit(uint8_t dcBit)
 }
 
 void
-NrPdcpHeader::SetSequenceNumber(uint16_t sequenceNumber)
+NrPdcpHeader::SetSequenceNumber(uint32_t sequenceNumber)
 {
-    m_sequenceNumber = sequenceNumber & 0x0FFF;
+    m_sequenceNumber = sequenceNumber & (m_snBits >= 18 ? 0x3FFFFU : 0x0FFFU);
+}
+
+void
+NrPdcpHeader::SetSnFieldLength(uint8_t snBits)
+{
+    m_snBits = (snBits >= 18) ? 18 : 12;
+}
+
+uint8_t
+NrPdcpHeader::GetSnFieldLength() const
+{
+    return m_snBits;
 }
 
 uint8_t
@@ -45,7 +57,7 @@ NrPdcpHeader::GetDcBit() const
     return m_dcBit;
 }
 
-uint16_t
+uint32_t
 NrPdcpHeader::GetSequenceNumber() const
 {
     return m_sequenceNumber;
@@ -77,7 +89,7 @@ NrPdcpHeader::Print(std::ostream& os) const
 uint32_t
 NrPdcpHeader::GetSerializedSize() const
 {
-    return 2;
+    return (m_snBits >= 18) ? 3 : 2;
 }
 
 void
@@ -85,23 +97,44 @@ NrPdcpHeader::Serialize(Buffer::Iterator start) const
 {
     Buffer::Iterator i = start;
 
-    i.WriteU8((m_dcBit << 7) | (m_sequenceNumber & 0x0F00) >> 8);
-    i.WriteU8(m_sequenceNumber & 0x00FF);
+    if (m_snBits >= 18)
+    {
+        // TS 38.323 Sec. 6.2.2.2: D/C (bit 7), R, 18-bit SN across 3 bytes (bit 6 marks 18-bit)
+        i.WriteU8((m_dcBit << 7) | 0x40U | ((m_sequenceNumber >> 16) & 0x03U));
+        i.WriteU8((m_sequenceNumber >> 8) & 0xFFU);
+        i.WriteU8(m_sequenceNumber & 0xFFU);
+    }
+    else
+    {
+        i.WriteU8((m_dcBit << 7) | ((m_sequenceNumber & 0x0F00U) >> 8));
+        i.WriteU8(m_sequenceNumber & 0x00FFU);
+    }
 }
 
 uint32_t
 NrPdcpHeader::Deserialize(Buffer::Iterator start)
 {
     Buffer::Iterator i = start;
-    uint8_t byte_1;
-    uint8_t byte_2;
-
-    byte_1 = i.ReadU8();
-    byte_2 = i.ReadU8();
-    m_dcBit = (byte_1 & 0x80) > 7;
+    uint8_t byte_1 = i.ReadU8();
+    m_dcBit = (byte_1 & 0x80U) >> 7;
     // For now, we just support DATA PDUs
     NS_ASSERT(m_dcBit == DATA_PDU);
-    m_sequenceNumber = ((byte_1 & 0x0F) << 8) | byte_2;
+
+    if (m_snBits >= 18 || ((byte_1 & 0x40U) != 0))
+    {
+        m_snBits = 18;
+        uint8_t byte_2 = i.ReadU8();
+        uint8_t byte_3 = i.ReadU8();
+        m_sequenceNumber =
+            (static_cast<uint32_t>(byte_1 & 0x03U) << 16) | (static_cast<uint32_t>(byte_2) << 8) |
+            static_cast<uint32_t>(byte_3);
+    }
+    else
+    {
+        m_snBits = 12;
+        uint8_t byte_2 = i.ReadU8();
+        m_sequenceNumber = ((byte_1 & 0x0FU) << 8) | byte_2;
+    }
 
     return GetSerializedSize();
 }

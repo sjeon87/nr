@@ -70,12 +70,17 @@ set(ntn_tests)
 set(ntn_libraries)
 if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
   set(ntn_sources
+      model/ntn/nr-ntn-doppler-model.cc
+      model/ntn/nr-ntn-rlc-am.cc
       model/ntn/nr-ntn-timing-advance.cc
   )
   set(ntn_headers
+      model/ntn/nr-ntn-doppler-model.h
+      model/ntn/nr-ntn-rlc-am.h
       model/ntn/nr-ntn-timing-advance.h
   )
   set(ntn_tests
+      test/ntn/nr-ntn-phase2-test.cc
       test/ntn/nr-ntn-timing-sync-test.cc
   )
   set(ntn_libraries

@@ -526,6 +526,17 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      */
     uint16_t GetNumAntennaPorts() const;
 
+    /**
+     * @brief Configure 3GPP Rel-17 NTN SIB19 broadcast parameters on this cell.
+     */
+    void SetSib19(const NrRrcSap::SystemInformationBlockType19& sib19);
+    NrRrcSap::SystemInformationBlockType19 GetSib19() const;
+    bool HasSib19() const;
+    void SetSib19Periodicity(Time periodicity);
+    void SetAutoUpdateSib19Ephemeris(bool enable);
+    typedef Callback<void, NrRrcSap::SystemInformationBlockType19&> Sib19ProviderCallback;
+    void SetSib19EphemerisProvider(Sib19ProviderCallback cb);
+
   protected:
     /**
      * @brief DoDispose method inherited from Object
@@ -912,6 +923,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     std::vector<Ptr<NrUeNetDevice>> m_deviceMap; //!< Vector of UE devices
 
     NrRrcSap::SystemInformationBlockType1 m_sib1; //!< SIB1 message
+    NrRrcSap::SystemInformationBlockType19 m_sib19{}; //!< 3GPP Rel-17 NTN SIB19 message
+    bool m_hasSib19{false};                           //!< True when SIB19 broadcasting is enabled
+    bool m_autoUpdateSib19Ephemeris{true};            //!< Auto-refresh position/velocity from mobility
+    Time m_sib19Periodicity{MilliSeconds(80)};        //!< SIB19 broadcast interval
+    Time m_lastSib19TxTime{Time::Min()};              //!< Last time SIB19 was broadcast
+    Sib19ProviderCallback m_sib19ProviderCallback;    //!< Optional custom SIB19 updater
+    void QueueSib19();                                //!< Enqueue wireless SIB19 broadcast
     Time m_lastSlotStart;                         //!< Time at which the last slot started
     uint8_t m_currSymStart{0}; //!< Symbol at which the current allocation started
     std::unordered_map<uint8_t, std::vector<bool>>

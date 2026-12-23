@@ -113,7 +113,22 @@ NrRlcAm::GetTypeId()
                           "configured, the buffer is unlimited.",
                           UintegerValue(10 * 1024),
                           MakeUintegerAccessor(&NrRlcAm::m_maxTxBufferSize),
-                          MakeUintegerChecker<uint32_t>());
+                          MakeUintegerChecker<uint32_t>())
+            .AddAttribute("PollPdu",
+                          "Number of PDUs between RLC AM polls (TS 36.322/38.322 pollPDU).",
+                          UintegerValue(1),
+                          MakeUintegerAccessor(&NrRlcAm::m_pollPdu),
+                          MakeUintegerChecker<uint32_t>(1))
+            .AddAttribute("PollByte",
+                          "Number of bytes between RLC AM polls (TS 36.322/38.322 pollByte).",
+                          UintegerValue(50),
+                          MakeUintegerAccessor(&NrRlcAm::m_pollByte),
+                          MakeUintegerChecker<uint32_t>(1))
+            .AddAttribute("MaxRetxThreshold",
+                          "Maximum RLC AM PDU retransmissions before RLF trigger.",
+                          UintegerValue(5),
+                          MakeUintegerAccessor(&NrRlcAm::m_maxRetxThreshold),
+                          MakeUintegerChecker<uint32_t>(1));
     return tid;
 }
 

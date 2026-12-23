@@ -219,7 +219,8 @@ struct NR_EXPORT DciInfoElementTdma
           m_bwpIndex(o.m_bwpIndex),
           m_harqProcess(o.m_harqProcess),
           m_rbgBitmask(o.m_rbgBitmask),
-          m_tpc(o.m_tpc)
+          m_tpc(o.m_tpc),
+          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled)
     {
     }
 
@@ -248,7 +249,8 @@ struct NR_EXPORT DciInfoElementTdma
           m_bwpIndex(o.m_bwpIndex),
           m_harqProcess(o.m_harqProcess),
           m_rbgBitmask(rbgBitmask),
-          m_tpc(o.m_tpc)
+          m_tpc(o.m_tpc),
+          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled)
     {
     }
 
@@ -271,7 +273,8 @@ struct NR_EXPORT DciInfoElementTdma
           m_bwpIndex(o.m_bwpIndex),
           m_harqProcess(o.m_harqProcess),
           m_rbgBitmask(o.m_rbgBitmask),
-          m_tpc(o.m_tpc)
+          m_tpc(o.m_tpc),
+          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled)
     {
     }
 
@@ -290,6 +293,7 @@ struct NR_EXPORT DciInfoElementTdma
     uint8_t m_harqProcess{0};         //!< HARQ process id
     std::vector<bool> m_rbgBitmask{}; //!< RBG mask: 0 if the RBG is not used, 1 otherwise
     const uint8_t m_tpc{0};           //!< Tx power control command
+    bool m_harqFeedbackDisabled{false}; //!< 3GPP Rel-17 NTN HARQ feedback disabled flag
 };
 
 /**
@@ -339,6 +343,8 @@ struct NR_EXPORT NrBuildRarListElement_s
     uint8_t raPreambleId{255}; //!< RA preamble ID, initialize with out of range values
     uint32_t k2Delay{100}; //!< delay (in slots) between DL/UL DCI reception and subframe to which
                            //!< it applies for reception/transmission of Data (k0/k2)
+    uint16_t timingAdvanceCommand{0}; //!< 12-bit RAR TA command (TS 38.213 Sec. 4.2, 0..3846)
+    bool hasTimingAdvanceCommand{false}; //!< True when closed-loop RAR TA command is active
 };
 
 /**
@@ -571,7 +577,8 @@ struct NR_EXPORT ExpectedTb
                bool isDownlink,
                uint8_t symStart,
                uint8_t numSym,
-               const SfnSf& sfn)
+               const SfnSf& sfn,
+               bool harqFeedbackDisabled = false)
         : m_ndi(ndi),
           m_tbSize(tbSize),
           m_mcs(mcs),
@@ -583,25 +590,27 @@ struct NR_EXPORT ExpectedTb
           m_isDownlink(isDownlink),
           m_symStart(symStart),
           m_numSym(numSym),
-          m_sfn(sfn)
+          m_sfn(sfn),
+          m_harqFeedbackDisabled(harqFeedbackDisabled)
     {
     }
 
     ExpectedTb() = delete;
     ExpectedTb(const ExpectedTb& o) = default;
 
-    uint8_t m_ndi{0};            //!< New data indicator
-    uint32_t m_tbSize{0};        //!< TBSize
-    uint8_t m_mcs{0};            //!< MCS
-    uint8_t m_rank{1};           //!< MIMO rank
-    uint16_t m_rnti{0};          //!< RNTI
-    std::vector<int> m_rbBitmap; //!< RB Bitmap
-    uint8_t m_harqProcessId{0};  //!< HARQ process ID (MAC)
-    uint8_t m_rv{0};             //!< RV
-    bool m_isDownlink{false};    //!< is Downlink?
-    uint8_t m_symStart{0};       //!< Sym start
-    uint8_t m_numSym{0};         //!< Num sym
-    SfnSf m_sfn;                 //!< SFN
+    uint8_t m_ndi{0};                   //!< New data indicator
+    uint32_t m_tbSize{0};               //!< TBSize
+    uint8_t m_mcs{0};                   //!< MCS
+    uint8_t m_rank{1};                  //!< MIMO rank
+    uint16_t m_rnti{0};                 //!< RNTI
+    std::vector<int> m_rbBitmap;        //!< RB Bitmap
+    uint8_t m_harqProcessId{0};         //!< HARQ process ID (MAC)
+    uint8_t m_rv{0};                    //!< RV
+    bool m_isDownlink{false};           //!< is Downlink?
+    uint8_t m_symStart{0};              //!< Sym start
+    uint8_t m_numSym{0};                //!< Num sym
+    SfnSf m_sfn;                        //!< SFN
+    bool m_harqFeedbackDisabled{false}; //!< 3GPP Rel-17 NTN HARQ feedback disabled flag
 };
 
 struct NR_EXPORT TransportBlockInfo

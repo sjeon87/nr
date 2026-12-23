@@ -1205,7 +1205,8 @@ class NR_EXPORT NrGnbRrc : public Object
         RLC_SM_ALWAYS = 1,
         RLC_UM_ALWAYS = 2,
         RLC_AM_ALWAYS = 3,
-        PER_BASED = 4
+        PER_BASED = 4,
+        RLC_NTN_AM_ALWAYS = 5
     };
 
     /**

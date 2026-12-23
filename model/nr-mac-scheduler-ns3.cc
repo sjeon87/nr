@@ -18,6 +18,7 @@
 #include "resource-assignment-matrix.h"
 
 #include "ns3/boolean.h"
+#include "ns3/double.h"
 #include "ns3/enum.h"
 #include "ns3/integer.h"
 #include "ns3/log.h"
@@ -222,6 +223,46 @@ NrMacSchedulerNs3::GetTypeId()
                           "under long NTN RTTs).",
                           BooleanValue(false),
                           MakeBooleanAccessor(&NrMacSchedulerNs3::m_enableNtnInflightBsrAccounting),
+                          MakeBooleanChecker())
+            .AddAttribute("DisableDlHarqFeedback",
+                          "3GPP Rel-17 NTN downlinkHARQ-FeedbackDisabled-r17: disable DL HARQ "
+                          "ACK/NACK feedback and release HARQ processes immediately so long GEO/MEO "
+                          "RTTs do not stall stop-and-wait throughput.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrMacSchedulerNs3::m_disableDlHarqFeedback),
+                          MakeBooleanChecker())
+            .AddAttribute("DisableUlHarqFeedback",
+                          "3GPP Rel-17 NTN uplinkHARQ-Mode-r17: disable UL HARQ feedback and "
+                          "release UL HARQ processes immediately.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrMacSchedulerNs3::m_disableUlHarqFeedback),
+                          MakeBooleanChecker())
+            .AddAttribute("BlindHarqRetxCount",
+                          "Number of blind HARQ retransmissions (0..3) when HARQ feedback is "
+                          "disabled.",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&NrMacSchedulerNs3::m_blindHarqRetxCount),
+                          MakeUintegerChecker<uint8_t>(0, 3))
+            .AddAttribute("EnableOlla",
+                          "Enable Outer-Loop Link Adaptation (OLLA) SINR offset adjustment from "
+                          "HARQ ACK/NACK feedback (mitigates stale CSI under NTN RTT).",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrMacSchedulerNs3::m_enableOlla),
+                          MakeBooleanChecker())
+            .AddAttribute("OllaTargetBler",
+                          "Target BLER for OLLA (default 0.1).",
+                          DoubleValue(0.1),
+                          MakeDoubleAccessor(&NrMacSchedulerNs3::m_ollaTargetBler),
+                          MakeDoubleChecker<double>(0.001, 0.5))
+            .AddAttribute("OllaStepSizeDb",
+                          "OLLA step size in dB (default 0.5 dB).",
+                          DoubleValue(0.5),
+                          MakeDoubleAccessor(&NrMacSchedulerNs3::m_ollaStepSizeDb),
+                          MakeDoubleChecker<double>(0.01, 5.0))
+            .AddAttribute("AllUesHalfDuplexFdd",
+                          "Treat all UEs scheduled on this BWP as Half-Duplex FDD (HD-FDD).",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrMacSchedulerNs3::m_allUesHalfDuplexFdd),
                           MakeBooleanChecker())
             .AddAttribute(
                 "SchedLcAlgorithmType",
@@ -632,6 +673,21 @@ NrMacSchedulerNs3::DoCschedUeConfigReq(
         UeInfoOf(*itUe)->m_dlAmc = m_dlAmc;
         UeInfoOf(*itUe)->m_ulAmc = m_ulAmc;
         UeInfoOf(*itUe)->m_mcsCsiSource = m_mcsCsiSource;
+        UeInfoOf(*itUe)->m_isHalfDuplexFdd = m_allUesHalfDuplexFdd;
+        if (auto itMask = m_pendingDlHarqDisabledMasks.find(params.m_rnti);
+            itMask != m_pendingDlHarqDisabledMasks.end())
+        {
+            UeInfoOf(*itUe)->m_dlHarqFeedbackDisabledMask = itMask->second;
+        }
+        if (auto itMask = m_pendingUlHarqDisabledMasks.find(params.m_rnti);
+            itMask != m_pendingUlHarqDisabledMasks.end())
+        {
+            UeInfoOf(*itUe)->m_ulHarqFeedbackDisabledMask = itMask->second;
+        }
+        if (auto itHd = m_pendingHdFddUes.find(params.m_rnti); itHd != m_pendingHdFddUes.end())
+        {
+            UeInfoOf(*itUe)->m_isHalfDuplexFdd = itHd->second;
+        }
 
         NrMacSchedulerSrs::SrsPeriodicityAndOffset srs = m_schedulerSrs->AddUe();
 
@@ -1006,6 +1062,11 @@ NrMacSchedulerNs3::DoSchedDlCqiInfoReq(
         }
         const std::shared_ptr<NrMacSchedulerUeInfo>& ue = itUe->second;
         m_cqiManagement.DlCqiReported(cqi, ue, expirationTime, m_maxDlMcs, GetBandwidthInRbg());
+        if (m_enableOlla && ue->m_dlOllaOffsetDb != 0.0 && m_dlAmc)
+        {
+            const uint8_t maxMcs = (m_maxDlMcs >= 0) ? static_cast<uint8_t>(m_maxDlMcs) : 28;
+            ue->m_dlMcs = ApplyOllaToMcs(ue->m_dlMcs, ue->m_dlOllaOffsetDb, m_dlAmc, maxMcs);
+        }
         m_csiFeedbackReceived(GetCellId(), GetBwpId(), ue);
     }
 }
@@ -1092,6 +1153,13 @@ NrMacSchedulerNs3::DoSchedUlCqiInfoReq(
                                                 allocation.m_rbgMask,
                                                 m_macSchedSapUser->GetNumRbPerRbg(),
                                                 m_macSchedSapUser->GetSpectrumModel());
+                if (m_enableOlla && UeInfoOf(*itUe)->m_ulOllaOffsetDb != 0.0 && m_ulAmc)
+                {
+                    UeInfoOf(*itUe)->m_ulMcs = ApplyOllaToMcs(UeInfoOf(*itUe)->m_ulMcs,
+                                                              UeInfoOf(*itUe)->m_ulOllaOffsetDb,
+                                                              m_ulAmc,
+                                                              28);
+                }
                 found = true;
                 it = ulAllocations.erase(it);
             }
@@ -1202,10 +1270,28 @@ NrMacSchedulerNs3::ProcessHARQFeedbacks(
         }
         NS_ABORT_IF(ueProcess.m_dciElement == nullptr);
 
-        const uint8_t maxReTx = m_enableHarqReTx ? m_maxHarqReTx : 0;
+        const uint8_t maxReTx = ueProcess.m_dciElement->m_harqFeedbackDisabled
+                                    ? m_blindHarqRetxCount
+                                    : (m_enableHarqReTx ? m_maxHarqReTx : 0);
 
         NS_ASSERT_MSG(ueProcess.m_txAttempts <= maxReTx + 1,
                       "Process has exceeded " << +(maxReTx + 1) << " attempts");
+
+        if (m_enableOlla && !ueProcess.m_dciElement->m_harqFeedbackDisabled)
+        {
+            auto& ueInfo = m_ueMap.find(rnti)->second;
+            double& ollaOffset =
+                (direction == "DL") ? ueInfo->m_dlOllaOffsetDb : ueInfo->m_ulOllaOffsetDb;
+            if (harqFeedbackIt->IsReceivedOk())
+            {
+                ollaOffset = std::min(10.0, ollaOffset + m_ollaStepSizeDb * m_ollaTargetBler);
+            }
+            else
+            {
+                ollaOffset =
+                    std::max(-15.0, ollaOffset - m_ollaStepSizeDb * (1.0 - m_ollaTargetBler));
+            }
+        }
 
         if (harqFeedbackIt->IsReceivedOk() || ueProcess.m_txAttempts > maxReTx)
         {
@@ -1490,6 +1576,16 @@ NrMacSchedulerNs3::ComputeActiveUe(ActiveUeMap* activeUe,
 
         const auto& harqV = GetHarqVector(ue);
 
+        // Half-Duplex FDD (HD-FDD): skip UE if already scheduled in opposite direction this slot
+        if (ue->m_isHalfDuplexFdd && m_hdFddReservationMap)
+        {
+            auto slotIt = m_hdFddReservationMap->find(m_currentSchedSlot.Normalize());
+            if (slotIt != m_hdFddReservationMap->end() && slotIt->second.contains(ue->m_rnti))
+            {
+                continue;
+            }
+        }
+
         if (totBuffer > 0 && harqV.CanInsert())
         {
             auto it = activeUe->find(ue->m_beamId);
@@ -1688,6 +1784,24 @@ NrMacSchedulerNs3::DoScheduleDlData(PointInFTPlane* spoint,
 
             NS_ABORT_IF(slotInfo.m_rlcPduInfo.empty());
 
+            // 3GPP Rel-17 NTN HARQ feedback disabling (downlinkHARQ-FeedbackDisabled-r17)
+            const bool dlHarqFbDisabled =
+                m_disableDlHarqFeedback ||
+                ((id < 32) && ((ue.first->m_dlHarqFeedbackDisabledMask >> id) & 1u));
+            if (dlHarqFbDisabled)
+            {
+                dci->m_harqFeedbackDisabled = true;
+                if (m_blindHarqRetxCount == 0)
+                {
+                    ue.first->m_dlHarq.Erase(id);
+                    const uint8_t nHarq =
+                        std::max<uint8_t>(1, m_macSchedSapUser->GetNumHarqProcess());
+                    dci->m_harqProcess = ue.first->m_nextDisabledDlHarqId % nHarq;
+                    ue.first->m_nextDisabledDlHarqId =
+                        static_cast<uint8_t>((ue.first->m_nextDisabledDlHarqId + 1) % nHarq);
+                }
+            }
+
             slotAlloc->m_varTtiAllocInfo.emplace_back(slotInfo);
         }
         if (assigned)
@@ -1878,6 +1992,25 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
                                        << static_cast<uint32_t>(byteDistribution.m_lcId));
             }
             NS_ASSERT(assignedToLC || bootstrapGrant);
+
+            // 3GPP Rel-17 NTN HARQ feedback disabling (uplinkHARQ-Mode-r17)
+            const bool ulHarqFbDisabled =
+                m_disableUlHarqFeedback ||
+                ((id < 32) && ((ue.first->m_ulHarqFeedbackDisabledMask >> id) & 1u));
+            if (ulHarqFbDisabled)
+            {
+                dci->m_harqFeedbackDisabled = true;
+                if (m_blindHarqRetxCount == 0)
+                {
+                    ue.first->m_ulHarq.Erase(id);
+                    const uint8_t nHarq =
+                        std::max<uint8_t>(1, m_macSchedSapUser->GetNumHarqProcess());
+                    dci->m_harqProcess = ue.first->m_nextDisabledUlHarqId % nHarq;
+                    ue.first->m_nextDisabledUlHarqId =
+                        static_cast<uint8_t>((ue.first->m_nextDisabledUlHarqId + 1) % nHarq);
+                }
+            }
+
             slotAlloc->m_varTtiAllocInfo.emplace_front(slotInfo);
         }
         if (assigned)
@@ -2034,6 +2167,8 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
                                                     << " symbols. ");
     }
 
+    m_currentSchedSlot = params.m_snfSf;
+
     // compute active ue in the current subframe, group them by BeamId
     ActiveHarqMap activeDlHarq;
     ComputeActiveHarq(&activeDlHarq, dlHarqFeedback);
@@ -2050,6 +2185,43 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
                  params.m_snfSf,
                  ulAllocations,
                  &dlSlot.m_slotAllocInfo);
+
+    RecordHdFddAllocations(params.m_snfSf, dlSlot.m_slotAllocInfo);
+
+    // Enqueue blind HARQ retransmissions when feedback is disabled and BlindHarqRetxCount > 0
+    if (m_blindHarqRetxCount > 0)
+    {
+        for (const auto& alloc : dlSlot.m_slotAllocInfo.m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == DciInfoElementTdma::DL &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA &&
+                alloc.m_dci->m_harqFeedbackDisabled)
+            {
+                auto ueIt = m_ueMap.find(alloc.m_dci->m_rnti);
+                if (ueIt != m_ueMap.end())
+                {
+                    auto hIt = ueIt->second->m_dlHarq.Find(alloc.m_dci->m_harqProcess);
+                    if (hIt != ueIt->second->m_dlHarq.End() && hIt->second.m_active)
+                    {
+                        if (hIt->second.m_txAttempts <= m_blindHarqRetxCount)
+                        {
+                            DlHarqInfo blindNack;
+                            blindNack.m_rnti = alloc.m_dci->m_rnti;
+                            blindNack.m_harqProcessId = alloc.m_dci->m_harqProcess;
+                            blindNack.m_bwpIndex = GetBwpId();
+                            blindNack.m_harqStatus = DlHarqInfo::NACK;
+                            blindNack.m_numRetx = alloc.m_dci->m_rv;
+                            m_dlHarqToRetransmit.push_back(blindNack);
+                        }
+                        else
+                        {
+                            ueIt->second->m_dlHarq.Erase(alloc.m_dci->m_harqProcess);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // if the number of allocated symbols is greater than GetUlCtrlSymbols (), then don't
     // delete the allocation, as it will be removed when the CQI will be processed.
@@ -2147,7 +2319,44 @@ NrMacSchedulerNs3::ScheduleUl(const NrMacSchedSapProvider::SchedUlTriggerReqPara
                                                 << " symbols. ");
 
     // Doing UL for slot ulSlot
+    m_currentSchedSlot = params.m_snfSf;
     DoScheduleUl(ulHarqFeedback, params.m_snfSf, &ulSlot.m_slotAllocInfo, params.m_slotType);
+
+    RecordHdFddAllocations(params.m_snfSf, ulSlot.m_slotAllocInfo);
+
+    if (m_blindHarqRetxCount > 0)
+    {
+        for (const auto& alloc : ulSlot.m_slotAllocInfo.m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == DciInfoElementTdma::UL &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA &&
+                alloc.m_dci->m_harqFeedbackDisabled)
+            {
+                auto ueIt = m_ueMap.find(alloc.m_dci->m_rnti);
+                if (ueIt != m_ueMap.end())
+                {
+                    auto hIt = ueIt->second->m_ulHarq.Find(alloc.m_dci->m_harqProcess);
+                    if (hIt != ueIt->second->m_ulHarq.End() && hIt->second.m_active)
+                    {
+                        if (hIt->second.m_txAttempts <= m_blindHarqRetxCount)
+                        {
+                            UlHarqInfo blindNack;
+                            blindNack.m_rnti = alloc.m_dci->m_rnti;
+                            blindNack.m_harqProcessId = alloc.m_dci->m_harqProcess;
+                            blindNack.m_bwpIndex = GetBwpId();
+                            blindNack.m_receptionStatus = UlHarqInfo::NotOk;
+                            blindNack.m_numRetx = alloc.m_dci->m_rv;
+                            m_ulHarqToRetransmit.push_back(blindNack);
+                        }
+                        else
+                        {
+                            ueIt->second->m_ulHarq.Erase(alloc.m_dci->m_harqProcess);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     NS_LOG_INFO("Total DCI for UL : " << ulSlot.m_slotAllocInfo.m_varTtiAllocInfo.size()
                                       << " including UL CTRL");
@@ -3564,6 +3773,100 @@ NrMacSchedulerNs3::SetOranDlSlicePrbLimit(uint32_t sliceId, uint32_t maxPrbs)
     m_oranDlSliceMaxPrb[sliceId] = maxPrbs;
     NS_LOG_INFO("[Scheduler] E2SM-RC Style 2/Action 1: slice=" << sliceId << " DL PRB cap set to "
                                                                << maxPrbs);
+}
+
+void
+NrMacSchedulerNs3::SetUeDlHarqFeedbackDisabledMask(uint16_t rnti, uint32_t mask)
+{
+    m_pendingDlHarqDisabledMasks[rnti] = mask;
+    if (auto it = m_ueMap.find(rnti); it != m_ueMap.end())
+    {
+        it->second->m_dlHarqFeedbackDisabledMask = mask;
+    }
+}
+
+void
+NrMacSchedulerNs3::SetUeUlHarqFeedbackDisabledMask(uint16_t rnti, uint32_t mask)
+{
+    m_pendingUlHarqDisabledMasks[rnti] = mask;
+    if (auto it = m_ueMap.find(rnti); it != m_ueMap.end())
+    {
+        it->second->m_ulHarqFeedbackDisabledMask = mask;
+    }
+}
+
+void
+NrMacSchedulerNs3::SetUeHalfDuplexFdd(uint16_t rnti, bool hdFdd)
+{
+    m_pendingHdFddUes[rnti] = hdFdd;
+    if (auto it = m_ueMap.find(rnti); it != m_ueMap.end())
+    {
+        it->second->m_isHalfDuplexFdd = hdFdd;
+    }
+}
+
+void
+NrMacSchedulerNs3::SetHdFddSlotReservationMap(std::shared_ptr<HdFddSlotMap> map)
+{
+    m_hdFddReservationMap = std::move(map);
+}
+
+std::shared_ptr<NrMacSchedulerNs3::HdFddSlotMap>
+NrMacSchedulerNs3::GetHdFddSlotReservationMap() const
+{
+    return m_hdFddReservationMap;
+}
+
+uint8_t
+NrMacSchedulerNs3::ApplyOllaToMcs(uint8_t baseMcs,
+                                  double ollaOffsetDb,
+                                  Ptr<const NrAmc> amc,
+                                  uint8_t maxMcs) const
+{
+    const int upper =
+        amc ? std::min<int>(maxMcs, static_cast<int>(amc->GetMaxMcs())) : static_cast<int>(maxMcs);
+    const int delta = static_cast<int>(std::lround(ollaOffsetDb));
+    return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(baseMcs) + delta, 0, upper));
+}
+
+void
+NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInfo& allocInfo)
+{
+    if (!m_hdFddReservationMap)
+    {
+        return;
+    }
+    const uint64_t key = sfnSf.Normalize();
+    for (const auto& alloc : allocInfo.m_varTtiAllocInfo)
+    {
+        if (!alloc.m_dci || (alloc.m_dci->m_type != DciInfoElementTdma::DATA &&
+                             alloc.m_dci->m_type != DciInfoElementTdma::MSG3))
+        {
+            continue;
+        }
+        auto ueIt = m_ueMap.find(alloc.m_dci->m_rnti);
+        const bool isHd = (ueIt != m_ueMap.end()) ? ueIt->second->m_isHalfDuplexFdd
+                                                  : m_allUesHalfDuplexFdd;
+        if (isHd)
+        {
+            (*m_hdFddReservationMap)[key].insert(alloc.m_dci->m_rnti);
+        }
+    }
+    // Only prune slots safely behind the current slot (never prune slots within K_offset window)
+    if (m_hdFddReservationMap->size() > 4096)
+    {
+        for (auto it = m_hdFddReservationMap->begin(); it != m_hdFddReservationMap->end();)
+        {
+            if (it->first + 2048 < key)
+            {
+                it = m_hdFddReservationMap->erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
 }
 
 } // namespace ns3

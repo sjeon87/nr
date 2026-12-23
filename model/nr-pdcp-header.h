@@ -45,7 +45,13 @@ class NR_EXPORT NrPdcpHeader : public Header
      *
      * @param sequenceNumber sequence number
      */
-    void SetSequenceNumber(uint16_t sequenceNumber);
+    void SetSequenceNumber(uint32_t sequenceNumber);
+
+    /**
+     * @brief Configure PDCP SN field length: 12 bits (2B header, legacy) or 18 bits (3B NR TS 38.323).
+     */
+    void SetSnFieldLength(uint8_t snBits);
+    uint8_t GetSnFieldLength() const;
 
     /**
      * @brief Get DC bit
@@ -58,7 +64,7 @@ class NR_EXPORT NrPdcpHeader : public Header
      *
      * @returns sequence number
      */
-    uint16_t GetSequenceNumber() const;
+    uint32_t GetSequenceNumber() const;
 
     /// DcBit_t typedef
     enum
@@ -80,7 +86,8 @@ class NR_EXPORT NrPdcpHeader : public Header
 
   private:
     uint8_t m_dcBit;           ///< the DC bit
-    uint16_t m_sequenceNumber; ///< the sequence number
+    uint8_t m_snBits{12};      ///< 12-bit (2B) or 18-bit (3B) SN length
+    uint32_t m_sequenceNumber; ///< the sequence number
 };
 
 } // namespace ns3

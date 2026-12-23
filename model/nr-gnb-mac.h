@@ -177,6 +177,24 @@ class NR_EXPORT NrGnbMac : public Object
     void BeamChangeReport(BeamId beamId, uint8_t rnti);
 
     /**
+     * @brief Send a 3GPP MAC CE (LCID 61) 6-bit Timing Advance Command to a UE over DL CTRL.
+     */
+    void SendTimingAdvanceCommand(uint16_t rnti, uint8_t taCommand6Bit);
+
+    /**
+     * @brief Configure optional 12-bit RAR TA command injection (fixed value or per-RNTI callback).
+     */
+    typedef Callback<uint16_t, uint16_t> RarTaCommandCallback;
+    void SetRarTaCommandCallback(RarTaCommandCallback cb);
+    void SetFixedRarTaCommand(uint16_t ta12Bit, bool enable = true);
+
+    /**
+     * @brief Retrieve the latest NTN TA report received from a UE (Seconds(0) if none).
+     */
+    Time GetUeReportedTa(uint16_t rnti) const;
+    bool HasUeReportedTa(uint16_t rnti) const;
+
+    /**
      * TracedCallback signature for DL and UL data scheduling events.
      *
      * @param [in] frame Frame number
@@ -447,6 +465,11 @@ class NR_EXPORT NrGnbMac : public Object
     void SetPreambleTransMax(uint8_t preambleTransMax);
     void SetRaResponseWindowSize(uint8_t raResponseWindowSize);
     void SetConnEstFailCount(uint8_t connEstFailCount);
+
+    RarTaCommandCallback m_rarTaCommandCallback;
+    uint16_t m_fixedRarTaCommand{0};
+    bool m_hasFixedRarTaCommand{false};
+    std::unordered_map<uint16_t, Time> m_ueReportedTaMap;
 };
 
 } // namespace ns3

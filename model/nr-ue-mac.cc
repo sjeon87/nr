@@ -296,6 +296,17 @@ NrUeMac::GetTypeId()
                           BooleanValue(false),
                           MakeBooleanAccessor(&NrUeMac::m_useRealisticRachContention),
                           MakeBooleanChecker())
+            .AddAttribute("EnableMsg4ContentionResolution",
+                          "If true, run TS 38.321 ra-ContentionResolutionTimer after Msg3 TX and "
+                          "retry RACH if Msg4 is not received within timer + NTN RTT offset.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrUeMac::m_enableMsg4ContentionResolution),
+                          MakeBooleanChecker())
+            .AddAttribute("RaContentionResolutionTimer",
+                          "TS 38.321 ra-ContentionResolutionTimer duration.",
+                          TimeValue(MilliSeconds(64)),
+                          MakeTimeAccessor(&NrUeMac::m_raContentionResolutionTimer),
+                          MakeTimeChecker())
             .AddTraceSource("UeMacRxedCtrlMsgsTrace",
                             "Ue MAC Control Messages Traces.",
                             MakeTraceSourceAccessor(&NrUeMac::m_macRxedCtrlMsgsTrace),
@@ -353,6 +364,7 @@ void
 NrUeMac::DoNotifyConnectionSuccessful()
 {
     NS_LOG_FUNCTION(this);
+    m_raContentionResolutionEvent.Cancel();
     m_phySapProvider->NotifyConnectionSuccessful();
 }
 
@@ -818,6 +830,11 @@ NrUeMac::DoReceivePhyPdu(Ptr<Packet> p)
         return;
     }
 
+    if (m_raContentionResolutionEvent.IsPending())
+    {
+        m_raContentionResolutionEvent.Cancel();
+    }
+
     NrMacHeaderVs header;
     p->RemoveHeader(header);
 
@@ -903,7 +920,24 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
         lc0BsrIt->second.statusPduSize = 0;
         NS_LOG_INFO("BSR erase lcid=" << +lc0Lcid << " reason Msg3 sent");
         m_ulBsrReceived.erase(lc0BsrIt);
+
+        if (m_enableMsg4ContentionResolution)
+        {
+            m_raContentionResolutionEvent.Cancel();
+            Time timeout = m_raContentionResolutionTimer +
+                           (m_phySapProvider ? m_phySapProvider->GetNtnRaWindowOffset() : Time(0));
+            m_raContentionResolutionEvent =
+                Simulator::Schedule(timeout, &NrUeMac::RaContentionResolutionTimeout, this);
+        }
     }
+}
+
+void
+NrUeMac::RaContentionResolutionTimeout()
+{
+    NS_LOG_FUNCTION(this);
+    NS_LOG_WARN("Msg4 ra-ContentionResolutionTimer expired for IMSI " << m_imsi);
+    RaResponseTimeout(true);
 }
 
 void

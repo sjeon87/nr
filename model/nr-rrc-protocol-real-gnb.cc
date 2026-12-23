@@ -13,11 +13,14 @@
 #include "nr-ue-net-device.h"
 #include "nr-ue-rrc.h"
 
+#include "ns3/boolean.h"
 #include "ns3/fatal-error.h"
 #include "ns3/log.h"
+#include "ns3/mobility-model.h"
 #include "ns3/node-list.h"
 #include "ns3/node.h"
 #include "ns3/nstime.h"
+#include "ns3/ntn-common.h"
 #include "ns3/simulator.h"
 
 namespace ns3
@@ -65,7 +68,14 @@ NrGnbRrcProtocolReal::GetTypeId()
     static TypeId tid = TypeId("ns3::NrGnbRrcProtocolReal")
                             .SetParent<Object>()
                             .SetGroupName("Nr")
-                            .AddConstructor<NrGnbRrcProtocolReal>();
+                            .AddConstructor<NrGnbRrcProtocolReal>()
+                            .AddAttribute("UseRealAirDelayForSib2",
+                                          "If true, deliver SIB2 with physical propagation delay "
+                                          "d(gNB, UE)/c instead of 0 ms bypass (NTN realistic mode).",
+                                          BooleanValue(false),
+                                          MakeBooleanAccessor(
+                                              &NrGnbRrcProtocolReal::m_useRealAirDelayForSib2),
+                                          MakeBooleanChecker());
     return tid;
 }
 
@@ -186,6 +196,25 @@ void
 NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemInformation msg)
 {
     NS_LOG_FUNCTION(this << cellId);
+
+    Ptr<MobilityModel> gnbMob;
+    if (m_useRealAirDelayForSib2)
+    {
+        for (auto gi = NodeList::Begin(); gi != NodeList::End() && !gnbMob; ++gi)
+        {
+            Ptr<Node> gNode = *gi;
+            for (uint32_t gj = 0; gj < gNode->GetNDevices(); ++gj)
+            {
+                Ptr<NrGnbNetDevice> gnbDev = gNode->GetDevice(gj)->GetObject<NrGnbNetDevice>();
+                if (gnbDev && gnbDev->GetCellId() == cellId)
+                {
+                    gnbMob = gNode->GetObject<MobilityModel>();
+                    break;
+                }
+            }
+        }
+    }
+
     // walk list of all nodes to get UEs with this cellId
     Ptr<NrUeRrc> ueRrc;
     for (auto i = NodeList::Begin(); i != NodeList::End(); ++i)
@@ -202,10 +231,20 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
                                                     << ueRrc->GetCellId());
                 if (ueRrc->GetCellId() == cellId)
                 {
-                    NS_LOG_LOGIC("sending SI to IMSI " << ueDev->GetImsi());
+                    Time delay = RRC_REAL_MSG_DELAY;
+                    if (m_useRealAirDelayForSib2 && gnbMob)
+                    {
+                        Ptr<MobilityModel> ueMob = node->GetObject<MobilityModel>();
+                        if (ueMob)
+                        {
+                            delay = Seconds(gnbMob->GetDistanceFrom(ueMob) / ntn::SPEED_OF_LIGHT_MPS);
+                        }
+                    }
+                    NS_LOG_LOGIC("sending SI to IMSI " << ueDev->GetImsi()
+                                                       << " with delay " << delay);
 
                     Simulator::ScheduleWithContext(node->GetId(),
-                                                   RRC_REAL_MSG_DELAY,
+                                                   delay,
                                                    &NrUeRrcSapProvider::RecvSystemInformation,
                                                    ueRrc->GetNrUeRrcSapProvider(),
                                                    msg);

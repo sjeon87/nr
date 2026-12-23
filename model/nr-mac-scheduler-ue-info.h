@@ -377,6 +377,15 @@ class NR_EXPORT NrMacSchedulerUeInfo
     Ptr<NrAmc> m_ulAmc;          //!< AMC instance of scheduler associated with UL
     McsCsiSource m_mcsCsiSource; //!< Source of MCS computation based on CSI feedback
 
+    // 3GPP Rel-17 NTN per-UE scheduler state
+    uint32_t m_dlHarqFeedbackDisabledMask{0}; //!< Bitmask of DL HARQ IDs with feedback disabled
+    uint32_t m_ulHarqFeedbackDisabledMask{0}; //!< Bitmask of UL HARQ IDs with feedback disabled
+    uint8_t m_nextDisabledDlHarqId{0};        //!< Rotating HARQ ID when DL feedback disabled
+    uint8_t m_nextDisabledUlHarqId{0};        //!< Rotating HARQ ID when UL feedback disabled
+    double m_dlOllaOffsetDb{0.0};             //!< Outer-Loop Link Adaptation DL SINR offset [dB]
+    double m_ulOllaOffsetDb{0.0};             //!< Outer-Loop Link Adaptation UL SINR offset [dB]
+    bool m_isHalfDuplexFdd{false};            //!< Half-Duplex FDD (HD-FDD) handheld UE flag
+
   protected:
     /**
      * @brief Retrieve the number of RB per RBG

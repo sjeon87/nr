@@ -1,0 +1,953 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "nr-ntn-rlc-am.h"
+
+#include "ns3/log.h"
+#include "ns3/nr-rlc-tag.h"
+#include "ns3/simulator.h"
+#include "ns3/uinteger.h"
+
+#include <algorithm>
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("NrNtnRlcAm");
+
+NS_OBJECT_ENSURE_REGISTERED(NrNtnRlcAmHeader);
+NS_OBJECT_ENSURE_REGISTERED(NrNtnRlcAm);
+
+TypeId
+NrNtnRlcAmHeader::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::NrNtnRlcAmHeader")
+                            .SetParent<Header>()
+                            .SetGroupName("Nr")
+                            .AddConstructor<NrNtnRlcAmHeader>();
+    return tid;
+}
+
+TypeId
+NrNtnRlcAmHeader::GetInstanceTypeId() const
+{
+    return GetTypeId();
+}
+
+void
+NrNtnRlcAmHeader::SetDataPdu(bool is18BitSn)
+{
+    m_isData = true;
+    m_is18BitSn = is18BitSn;
+}
+
+void
+NrNtnRlcAmHeader::SetControlPdu(bool is18BitSn)
+{
+    m_isData = false;
+    m_is18BitSn = is18BitSn;
+}
+
+bool
+NrNtnRlcAmHeader::IsDataPdu() const
+{
+    return m_isData;
+}
+
+bool
+NrNtnRlcAmHeader::Is18BitSn() const
+{
+    return m_is18BitSn;
+}
+
+void
+NrNtnRlcAmHeader::SetPollingBit(bool p)
+{
+    m_poll = p;
+}
+
+bool
+NrNtnRlcAmHeader::GetPollingBit() const
+{
+    return m_poll;
+}
+
+void
+NrNtnRlcAmHeader::SetSegmentationInfo(SegmentationInfo si)
+{
+    m_si = si;
+}
+
+NrNtnRlcAmHeader::SegmentationInfo
+NrNtnRlcAmHeader::GetSegmentationInfo() const
+{
+    return m_si;
+}
+
+void
+NrNtnRlcAmHeader::SetSequenceNumber(uint32_t sn)
+{
+    m_sn = sn & (m_is18BitSn ? 0x3FFFFU : 0xFFFU);
+}
+
+uint32_t
+NrNtnRlcAmHeader::GetSequenceNumber() const
+{
+    return m_sn;
+}
+
+void
+NrNtnRlcAmHeader::SetSegmentOffset(uint16_t so)
+{
+    m_so = so;
+}
+
+uint16_t
+NrNtnRlcAmHeader::GetSegmentOffset() const
+{
+    return m_so;
+}
+
+void
+NrNtnRlcAmHeader::SetAckSn(uint32_t ackSn)
+{
+    m_ackSn = ackSn & (m_is18BitSn ? 0x3FFFFU : 0xFFFU);
+}
+
+uint32_t
+NrNtnRlcAmHeader::GetAckSn() const
+{
+    return m_ackSn;
+}
+
+void
+NrNtnRlcAmHeader::PushNack(uint32_t nackSn)
+{
+    m_nacks.push_back(nackSn & (m_is18BitSn ? 0x3FFFFU : 0xFFFU));
+}
+
+const std::vector<uint32_t>&
+NrNtnRlcAmHeader::GetNacks() const
+{
+    return m_nacks;
+}
+
+void
+NrNtnRlcAmHeader::Print(std::ostream& os) const
+{
+    if (m_isData)
+    {
+        os << "NTN-RLC-AM DATA(" << (m_is18BitSn ? 18 : 12) << "b) P=" << m_poll
+           << " SI=" << static_cast<uint32_t>(m_si) << " SN=" << m_sn << " SO=" << m_so;
+    }
+    else
+    {
+        os << "NTN-RLC-AM STATUS(" << (m_is18BitSn ? 18 : 12) << "b) ACK_SN=" << m_ackSn
+           << " NACKs=" << m_nacks.size();
+    }
+}
+
+uint32_t
+NrNtnRlcAmHeader::GetSerializedSize() const
+{
+    if (m_isData)
+    {
+        // 1B flags (D/C, P, SI, SN-width) + 3B SN (18-bit) or 2B SN (12-bit) + optional 2B SO
+        const uint32_t base = m_is18BitSn ? 4 : 3;
+        const bool hasSo = (m_si == SI_LAST || m_si == SI_MIDDLE);
+        return base + (hasSo ? 2 : 0);
+    }
+    // Control PDU: 1B flags + 3B ACK_SN + 2B NACK count + 3B per NACK
+    return 6 + static_cast<uint32_t>(m_nacks.size()) * 3;
+}
+
+void
+NrNtnRlcAmHeader::Serialize(Buffer::Iterator start) const
+{
+    Buffer::Iterator i = start;
+    if (m_isData)
+    {
+        const uint8_t flags = (1U << 7) | (static_cast<uint8_t>(m_poll) << 6) |
+                              ((static_cast<uint8_t>(m_si) & 0x03U) << 4) |
+                              (static_cast<uint8_t>(m_is18BitSn) << 3);
+        i.WriteU8(flags);
+        if (m_is18BitSn)
+        {
+            i.WriteU8((m_sn >> 16) & 0x03U);
+            i.WriteU8((m_sn >> 8) & 0xFFU);
+            i.WriteU8(m_sn & 0xFFU);
+        }
+        else
+        {
+            i.WriteU8((m_sn >> 8) & 0x0FU);
+            i.WriteU8(m_sn & 0xFFU);
+        }
+        if (m_si == SI_LAST || m_si == SI_MIDDLE)
+        {
+            i.WriteHtonU16(m_so);
+        }
+    }
+    else
+    {
+        const uint8_t flags = (static_cast<uint8_t>(m_is18BitSn) << 3);
+        i.WriteU8(flags);
+        i.WriteU8((m_ackSn >> 16) & 0x03U);
+        i.WriteU8((m_ackSn >> 8) & 0xFFU);
+        i.WriteU8(m_ackSn & 0xFFU);
+        i.WriteHtonU16(static_cast<uint16_t>(m_nacks.size()));
+        for (uint32_t nack : m_nacks)
+        {
+            i.WriteU8((nack >> 16) & 0x03U);
+            i.WriteU8((nack >> 8) & 0xFFU);
+            i.WriteU8(nack & 0xFFU);
+        }
+    }
+}
+
+uint32_t
+NrNtnRlcAmHeader::Deserialize(Buffer::Iterator start)
+{
+    Buffer::Iterator i = start;
+    const uint8_t flags = i.ReadU8();
+    m_isData = ((flags & 0x80U) != 0);
+    m_is18BitSn = ((flags & 0x08U) != 0);
+    m_nacks.clear();
+    m_so = 0;
+
+    if (m_isData)
+    {
+        m_poll = ((flags & 0x40U) != 0);
+        m_si = static_cast<SegmentationInfo>((flags >> 4) & 0x03U);
+        if (m_is18BitSn)
+        {
+            uint32_t b0 = i.ReadU8();
+            uint32_t b1 = i.ReadU8();
+            uint32_t b2 = i.ReadU8();
+            m_sn = ((b0 & 0x03U) << 16) | (b1 << 8) | b2;
+        }
+        else
+        {
+            uint32_t b0 = i.ReadU8();
+            uint32_t b1 = i.ReadU8();
+            m_sn = ((b0 & 0x0FU) << 8) | b1;
+        }
+        if (m_si == SI_LAST || m_si == SI_MIDDLE)
+        {
+            m_so = i.ReadNtohU16();
+        }
+    }
+    else
+    {
+        uint32_t a0 = i.ReadU8();
+        uint32_t a1 = i.ReadU8();
+        uint32_t a2 = i.ReadU8();
+        m_ackSn = ((a0 & 0x03U) << 16) | (a1 << 8) | a2;
+        uint16_t count = i.ReadNtohU16();
+        m_nacks.reserve(count);
+        for (uint16_t k = 0; k < count; ++k)
+        {
+            uint32_t n0 = i.ReadU8();
+            uint32_t n1 = i.ReadU8();
+            uint32_t n2 = i.ReadU8();
+            m_nacks.push_back(((n0 & 0x03U) << 16) | (n1 << 8) | n2);
+        }
+    }
+    return GetSerializedSize();
+}
+
+// =========================================================================
+
+TypeId
+NrNtnRlcAm::GetTypeId()
+{
+    static TypeId tid =
+        TypeId("ns3::NrNtnRlcAm")
+            .SetParent<NrRlc>()
+            .SetGroupName("Nr")
+            .AddConstructor<NrNtnRlcAm>()
+            .AddAttribute("SnFieldLength",
+                          "NR TS 38.322 RLC AM sequence number bit length (12 or 18).",
+                          UintegerValue(18),
+                          MakeUintegerAccessor(&NrNtnRlcAm::m_snFieldLength),
+                          MakeUintegerChecker<uint8_t>(12, 18))
+            .AddAttribute("MaxTxBufferSize",
+                          "Maximum TX buffer size in bytes (default 4 MB for high-BDP NTN).",
+                          UintegerValue(4 * 1024 * 1024),
+                          MakeUintegerAccessor(&NrNtnRlcAm::m_maxTxBufferSize),
+                          MakeUintegerChecker<uint32_t>())
+            .AddAttribute("PollRetransmitTimer",
+                          "t-PollRetransmit timer (must exceed NTN RTT; default 600 ms).",
+                          TimeValue(MilliSeconds(600)),
+                          MakeTimeAccessor(&NrNtnRlcAm::m_pollRetransmitTimerVal),
+                          MakeTimeChecker())
+            .AddAttribute("ReassemblyTimer",
+                          "t-Reassembly timer (default 200 ms).",
+                          TimeValue(MilliSeconds(200)),
+                          MakeTimeAccessor(&NrNtnRlcAm::m_reassemblyTimerVal),
+                          MakeTimeChecker())
+            .AddAttribute("StatusProhibitTimer",
+                          "t-StatusProhibit timer (default 50 ms).",
+                          TimeValue(MilliSeconds(50)),
+                          MakeTimeAccessor(&NrNtnRlcAm::m_statusProhibitTimerVal),
+                          MakeTimeChecker())
+            .AddAttribute("BufferStatusReportTimer",
+                          "Periodic BSR timer while TX/RETX/STATUS pending.",
+                          TimeValue(MilliSeconds(20)),
+                          MakeTimeAccessor(&NrNtnRlcAm::m_bsrTimerVal),
+                          MakeTimeChecker())
+            .AddAttribute("PollPdu",
+                          "pollPDU threshold before setting P bit.",
+                          UintegerValue(16),
+                          MakeUintegerAccessor(&NrNtnRlcAm::m_pollPdu),
+                          MakeUintegerChecker<uint32_t>(1))
+            .AddAttribute("PollByte",
+                          "pollByte threshold before setting P bit.",
+                          UintegerValue(25000),
+                          MakeUintegerAccessor(&NrNtnRlcAm::m_pollByte),
+                          MakeUintegerChecker<uint32_t>(1))
+            .AddAttribute("MaxRetxThreshold",
+                          "maxRetxThreshold before declaring RLC max-retx failure.",
+                          UintegerValue(8),
+                          MakeUintegerAccessor(&NrNtnRlcAm::m_maxRetxThreshold),
+                          MakeUintegerChecker<uint32_t>(1));
+    return tid;
+}
+
+NrNtnRlcAm::NrNtnRlcAm()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+NrNtnRlcAm::~NrNtnRlcAm()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+NrNtnRlcAm::DoDispose()
+{
+    m_pollRetransmitTimer.Cancel();
+    m_reassemblyTimer.Cancel();
+    m_statusProhibitTimer.Cancel();
+    m_bsrTimer.Cancel();
+    m_txQueue.clear();
+    m_txedMap.clear();
+    m_retxSnQueue.clear();
+    m_rxMap.clear();
+    NrRlc::DoDispose();
+}
+
+uint32_t
+NrNtnRlcAm::GetSnModulus() const
+{
+    return (m_snFieldLength >= 18) ? 262144U : 4096U;
+}
+
+uint32_t
+NrNtnRlcAm::GetWindowSize() const
+{
+    return GetSnModulus() / 2U;
+}
+
+uint32_t
+NrNtnRlcAm::GetTxNext() const
+{
+    return m_txNext;
+}
+
+uint32_t
+NrNtnRlcAm::GetTxNextAck() const
+{
+    return m_txNextAck;
+}
+
+uint32_t
+NrNtnRlcAm::SnDist(uint32_t a, uint32_t base) const
+{
+    const uint32_t mod = GetSnModulus();
+    return (a + mod - base) % mod;
+}
+
+bool
+NrNtnRlcAm::SnLessThan(uint32_t a, uint32_t b, uint32_t base) const
+{
+    return SnDist(a, base) < SnDist(b, base);
+}
+
+void
+NrNtnRlcAm::DoTransmitPdcpPdu(Ptr<Packet> p)
+{
+    NS_LOG_FUNCTION(this << p->GetSize());
+    if (m_txQueueBytes + p->GetSize() > m_maxTxBufferSize)
+    {
+        NS_LOG_WARN("NrNtnRlcAm TX buffer full; dropping SDU of " << p->GetSize() << " B");
+        return;
+    }
+    m_txQueue.push_back(PendingSdu{p, Simulator::Now(), 0});
+    m_txQueueBytes += p->GetSize();
+    SendBufferStatusReport();
+    if (!m_bsrTimer.IsPending())
+    {
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+    }
+}
+
+void
+NrNtnRlcAm::SendBufferStatusReport()
+{
+    if (!m_macSapProvider)
+    {
+        return;
+    }
+    NrMacSapProvider::BufferStatusReportParameters r{};
+    r.rnti = m_rnti;
+    r.lcid = m_lcid;
+    r.txQueueSize = m_txQueueBytes;
+    r.txQueueHolDelay = m_txQueue.empty()
+                            ? 0
+                            : static_cast<uint16_t>(
+                                  (Simulator::Now() - m_txQueue.front().arrivalTime).GetMilliSeconds());
+    // Exclude unacked in-flight m_txedMap from retxQueueSize (no phantom BSR under long NTN RTT!)
+    r.retxQueueSize = m_retxBytes;
+    r.retxQueueHolDelay = 0;
+    r.statusPduSize = (m_statusTriggered && !m_statusProhibitTimer.IsPending()) ? 32 : 0;
+
+    m_macSapProvider->BufferStatusReport(r);
+}
+
+void
+NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes, NrMacSapUser::TxOpportunityParameters& txOpParams)
+{
+    NrNtnRlcAmHeader hdr;
+    hdr.SetControlPdu(m_snFieldLength >= 18);
+    hdr.SetAckSn(m_rxNext);
+
+    const uint32_t mod = GetSnModulus();
+    uint32_t sn = m_rxNext;
+    while (sn != m_rxNextHighest && hdr.GetSerializedSize() + 3 <= maxBytes)
+    {
+        auto it = m_rxMap.find(sn);
+        if (it == m_rxMap.end() || !it->second.complete)
+        {
+            hdr.PushNack(sn);
+        }
+        sn = (sn + 1) % mod;
+    }
+
+    if (hdr.GetSerializedSize() > maxBytes)
+    {
+        return;
+    }
+    Ptr<Packet> pkt = Create<Packet>();
+    pkt->AddHeader(hdr);
+    NrRlcTag rlcTag(Simulator::Now());
+    pkt->AddByteTag(rlcTag);
+
+    NrMacSapProvider::TransmitPduParameters macTx{};
+    macTx.pdu = pkt;
+    macTx.rnti = m_rnti;
+    macTx.lcid = m_lcid;
+    macTx.layer = txOpParams.layer;
+    macTx.harqProcessId = txOpParams.harqId;
+    macTx.componentCarrierId = txOpParams.componentCarrierId;
+    m_txPdu(m_rnti, m_lcid, pkt->GetSize());
+    m_macSapProvider->TransmitPdu(macTx);
+
+    m_statusTriggered = false;
+    m_statusProhibitTimer.Cancel();
+    m_statusProhibitTimer =
+        Simulator::Schedule(m_statusProhibitTimerVal, &NrNtnRlcAm::ExpireStatusProhibitTimer, this);
+}
+
+void
+NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
+{
+    NS_LOG_FUNCTION(this << txOpParams.bytes);
+    const bool is18 = (m_snFieldLength >= 18);
+    const uint32_t minHeader = is18 ? 6 : 5;
+    if (txOpParams.bytes < minHeader + 1)
+    {
+        return;
+    }
+
+    // 1. Highest priority: STATUS PDU
+    if (m_statusTriggered && !m_statusProhibitTimer.IsPending() && txOpParams.bytes >= 6)
+    {
+        SendStatusPdu(txOpParams.bytes, txOpParams);
+        return;
+    }
+
+    // 2. Retransmissions (with full byte-level re-segmentation if grant < remaining SDU size)
+    while (!m_retxSnQueue.empty())
+    {
+        uint32_t sn = m_retxSnQueue.front();
+        auto it = m_txedMap.find(sn);
+        if (it == m_txedMap.end())
+        {
+            m_retxSnQueue.pop_front();
+            continue;
+        }
+        SentPdu& entry = it->second;
+        const uint32_t totalLen = entry.sdu->GetSize();
+        const uint32_t remLen = (totalLen > entry.retxOffset) ? (totalLen - entry.retxOffset) : 0;
+        if (remLen == 0)
+        {
+            entry.inRetxQueue = false;
+            m_retxSnQueue.pop_front();
+            continue;
+        }
+
+        const bool isFirstSeg = (entry.retxOffset == 0);
+        const uint32_t hdrOverhead = (is18 ? 4 : 3) + (isFirstSeg ? 0 : 2);
+        if (txOpParams.bytes <= hdrOverhead)
+        {
+            return;
+        }
+        const uint32_t segLen = std::min(remLen, txOpParams.bytes - hdrOverhead);
+        const bool isLastSeg = (entry.retxOffset + segLen >= totalLen);
+
+        NrNtnRlcAmHeader hdr;
+        hdr.SetDataPdu(is18);
+        hdr.SetSequenceNumber(sn);
+        if (isFirstSeg && isLastSeg)
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
+        }
+        else if (isFirstSeg)
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_FIRST);
+        }
+        else if (isLastSeg)
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_LAST);
+            hdr.SetSegmentOffset(static_cast<uint16_t>(entry.retxOffset));
+        }
+        else
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_MIDDLE);
+            hdr.SetSegmentOffset(static_cast<uint16_t>(entry.retxOffset));
+        }
+
+        Ptr<Packet> seg = entry.sdu->CreateFragment(entry.retxOffset, segLen);
+        entry.retxOffset += segLen;
+        m_retxBytes = (m_retxBytes >= segLen) ? (m_retxBytes - segLen) : 0;
+
+        if (isLastSeg)
+        {
+            entry.retxOffset = 0;
+            entry.inRetxQueue = false;
+            entry.retxCount++;
+            m_retxSnQueue.pop_front();
+            if (entry.retxCount >= m_maxRetxThreshold)
+            {
+                NS_LOG_WARN("NrNtnRlcAm reached maxRetxThreshold on SN=" << sn);
+                if (!m_maxRetxReachedCallback.IsNull())
+                {
+                    m_maxRetxReachedCallback();
+                }
+            }
+        }
+
+        // Poll on final retx segment when queue drains
+        const bool setPoll = isLastSeg && (m_txQueue.empty() && m_retxSnQueue.empty());
+        hdr.SetPollingBit(setPoll);
+        if (setPoll)
+        {
+            m_pollSn = (m_txNext + GetSnModulus() - 1) % GetSnModulus();
+            m_pollRetransmitTimer.Cancel();
+            m_pollRetransmitTimer = Simulator::Schedule(m_pollRetransmitTimerVal,
+                                                        &NrNtnRlcAm::ExpirePollRetransmitTimer,
+                                                        this);
+        }
+
+        seg->AddHeader(hdr);
+        NrRlcTag rlcTag(Simulator::Now());
+        seg->AddByteTag(rlcTag);
+
+        NrMacSapProvider::TransmitPduParameters macTx{};
+        macTx.pdu = seg;
+        macTx.rnti = m_rnti;
+        macTx.lcid = m_lcid;
+        macTx.layer = txOpParams.layer;
+        macTx.harqProcessId = txOpParams.harqId;
+        macTx.componentCarrierId = txOpParams.componentCarrierId;
+        m_txPdu(m_rnti, m_lcid, seg->GetSize());
+        m_macSapProvider->TransmitPdu(macTx);
+        SendBufferStatusReport();
+        return;
+    }
+
+    // 3. New transmissions (respecting 12/18-bit TX window)
+    if (m_txQueue.empty())
+    {
+        return;
+    }
+    const uint32_t inFlight = SnDist(m_txNext, m_txNextAck);
+    if (inFlight >= GetWindowSize())
+    {
+        NS_LOG_DEBUG("NrNtnRlcAm TX window stalled (inFlight=" << inFlight << ")");
+        return;
+    }
+
+    PendingSdu& front = m_txQueue.front();
+    const uint32_t totalLen = front.pdu->GetSize();
+    const uint32_t remLen = totalLen - front.offset;
+    const bool isFirstSeg = (front.offset == 0);
+    const uint32_t hdrOverhead = (is18 ? 4 : 3) + (isFirstSeg ? 0 : 2);
+    if (txOpParams.bytes <= hdrOverhead)
+    {
+        return;
+    }
+    const uint32_t segLen = std::min(remLen, txOpParams.bytes - hdrOverhead);
+    const bool isLastSeg = (front.offset + segLen >= totalLen);
+
+    const uint32_t sn = m_txNext;
+    NrNtnRlcAmHeader hdr;
+    hdr.SetDataPdu(is18);
+    hdr.SetSequenceNumber(sn);
+    if (isFirstSeg && isLastSeg)
+    {
+        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
+    }
+    else if (isFirstSeg)
+    {
+        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_FIRST);
+    }
+    else if (isLastSeg)
+    {
+        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_LAST);
+        hdr.SetSegmentOffset(static_cast<uint16_t>(front.offset));
+    }
+    else
+    {
+        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_MIDDLE);
+        hdr.SetSegmentOffset(static_cast<uint16_t>(front.offset));
+    }
+
+    Ptr<Packet> seg = front.pdu->CreateFragment(front.offset, segLen);
+    front.offset += segLen;
+    m_txQueueBytes = (m_txQueueBytes >= segLen) ? (m_txQueueBytes - segLen) : 0;
+
+    if (isLastSeg)
+    {
+        SentPdu sent{};
+        sent.sdu = front.pdu->Copy();
+        sent.waitingSince = front.arrivalTime;
+        m_txedMap[sn] = sent;
+        m_txNext = (m_txNext + 1) % GetSnModulus();
+        m_txQueue.pop_front();
+    }
+
+    m_pduWithoutPoll++;
+    m_byteWithoutPoll += segLen;
+    const bool windowFull = (SnDist(m_txNext, m_txNextAck) >= GetWindowSize());
+    const bool setPoll = (m_pduWithoutPoll >= m_pollPdu) || (m_byteWithoutPoll >= m_pollByte) ||
+                         (m_txQueue.empty() && m_retxSnQueue.empty()) || windowFull;
+    hdr.SetPollingBit(setPoll);
+    if (setPoll)
+    {
+        m_pduWithoutPoll = 0;
+        m_byteWithoutPoll = 0;
+        m_pollSn = (m_txNext + GetSnModulus() - 1) % GetSnModulus();
+        m_pollRetransmitTimer.Cancel();
+        m_pollRetransmitTimer = Simulator::Schedule(m_pollRetransmitTimerVal,
+                                                    &NrNtnRlcAm::ExpirePollRetransmitTimer,
+                                                    this);
+    }
+
+    seg->AddHeader(hdr);
+    NrRlcTag rlcTag(Simulator::Now());
+    seg->AddByteTag(rlcTag);
+
+    NrMacSapProvider::TransmitPduParameters macTx{};
+    macTx.pdu = seg;
+    macTx.rnti = m_rnti;
+    macTx.lcid = m_lcid;
+    macTx.layer = txOpParams.layer;
+    macTx.harqProcessId = txOpParams.harqId;
+    macTx.componentCarrierId = txOpParams.componentCarrierId;
+    m_txPdu(m_rnti, m_lcid, seg->GetSize());
+    m_macSapProvider->TransmitPdu(macTx);
+    SendBufferStatusReport();
+}
+
+void
+NrNtnRlcAm::DoNotifyHarqDeliveryFailure()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
+{
+    const uint32_t ackSn = hdr.GetAckSn();
+    const uint32_t mod = GetSnModulus();
+
+    // Validate ackSn lies within [m_txNextAck, m_txNext]
+    if (SnDist(ackSn, m_txNextAck) > SnDist(m_txNext, m_txNextAck))
+    {
+        return;
+    }
+
+    std::map<uint32_t, bool> nacked;
+    for (uint32_t nackSn : hdr.GetNacks())
+    {
+        nacked[nackSn] = true;
+    }
+
+    // Acknowledge all SNs in [m_txNextAck, ackSn) that are not NACKed
+    uint32_t sn = m_txNextAck;
+    uint32_t newTxNextAck = ackSn;
+    bool foundUnacked = false;
+    while (sn != ackSn)
+    {
+        auto it = m_txedMap.find(sn);
+        if (nacked.count(sn) > 0)
+        {
+            if (!foundUnacked)
+            {
+                newTxNextAck = sn;
+                foundUnacked = true;
+            }
+            if (it != m_txedMap.end() && !it->second.inRetxQueue)
+            {
+                it->second.inRetxQueue = true;
+                it->second.retxOffset = 0;
+                m_retxSnQueue.push_back(sn);
+                m_retxBytes += it->second.sdu->GetSize();
+            }
+        }
+        else if (it != m_txedMap.end())
+        {
+            if (it->second.inRetxQueue)
+            {
+                uint32_t rem = it->second.sdu->GetSize() - it->second.retxOffset;
+                m_retxBytes = (m_retxBytes >= rem) ? (m_retxBytes - rem) : 0;
+            }
+            m_txedMap.erase(it);
+        }
+        sn = (sn + 1) % mod;
+    }
+    m_txNextAck = newTxNextAck;
+
+    // Cancel poll retransmit timer if POLL_SN is acknowledged
+    if (SnDist(m_txNextAck, m_pollSn) > 0 && SnDist(m_txNextAck, m_pollSn) <= GetWindowSize())
+    {
+        m_pollRetransmitTimer.Cancel();
+    }
+    if (m_txNextAck == m_txNext)
+    {
+        m_pollRetransmitTimer.Cancel();
+    }
+
+    if (!m_retxSnQueue.empty())
+    {
+        SendBufferStatusReport();
+    }
+}
+
+void
+NrNtnRlcAm::DeliverContiguousRxSdus()
+{
+    const uint32_t mod = GetSnModulus();
+    while (true)
+    {
+        auto it = m_rxMap.find(m_rxNext);
+        if (it == m_rxMap.end() || !it->second.complete)
+        {
+            break;
+        }
+        if (m_rlcSapUser && it->second.assembledSdu)
+        {
+            m_rlcSapUser->ReceivePdcpPdu(it->second.assembledSdu);
+        }
+        m_rxMap.erase(it);
+        m_rxNext = (m_rxNext + 1) % mod;
+    }
+}
+
+void
+NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
+{
+    Ptr<Packet> p = rxPduParams.p;
+    NrRlcTag rlcTag;
+    Time delay(0);
+    if (p->FindFirstMatchingByteTag(rlcTag))
+    {
+        delay = Simulator::Now() - rlcTag.GetSenderTimestamp();
+    }
+    m_rxPdu(m_rnti, m_lcid, p->GetSize(), delay.GetNanoSeconds());
+
+    NrNtnRlcAmHeader hdr;
+    p->RemoveHeader(hdr);
+
+    if (!hdr.IsDataPdu())
+    {
+        ProcessStatusPdu(hdr);
+        return;
+    }
+
+    const uint32_t sn = hdr.GetSequenceNumber();
+    const uint32_t dist = SnDist(sn, m_rxNext);
+    if (dist >= GetWindowSize())
+    {
+        // Duplicate or outside RX window: trigger status if polled
+        if (hdr.GetPollingBit())
+        {
+            m_statusTriggered = true;
+            if (!m_statusProhibitTimer.IsPending())
+            {
+                SendBufferStatusReport();
+            }
+        }
+        return;
+    }
+
+    RxAssemblyEntry& entry = m_rxMap[sn];
+    if (!entry.complete)
+    {
+        if (hdr.GetSegmentationInfo() == NrNtnRlcAmHeader::SI_COMPLETE)
+        {
+            entry.assembledSdu = p->Copy();
+            entry.complete = true;
+        }
+        else
+        {
+            const uint16_t so =
+                (hdr.GetSegmentationInfo() == NrNtnRlcAmHeader::SI_FIRST) ? 0 : hdr.GetSegmentOffset();
+            entry.segments[so] = p->Copy();
+            if (hdr.GetSegmentationInfo() == NrNtnRlcAmHeader::SI_LAST)
+            {
+                entry.hasLast = true;
+                entry.expectedTotalBytes = static_cast<uint32_t>(so) + p->GetSize();
+            }
+            if (entry.hasLast)
+            {
+                uint32_t cursor = 0;
+                Ptr<Packet> assembled = Create<Packet>();
+                bool contiguous = true;
+                for (const auto& [off, segPkt] : entry.segments)
+                {
+                    if (off != cursor)
+                    {
+                        contiguous = false;
+                        break;
+                    }
+                    assembled->AddAtEnd(segPkt->Copy());
+                    cursor += segPkt->GetSize();
+                }
+                if (contiguous && cursor == entry.expectedTotalBytes)
+                {
+                    entry.assembledSdu = assembled;
+                    entry.complete = true;
+                    entry.segments.clear();
+                }
+            }
+        }
+    }
+
+    const uint32_t mod = GetSnModulus();
+    const uint32_t nextAfterSn = (sn + 1) % mod;
+    if (SnDist(nextAfterSn, m_rxNext) > SnDist(m_rxNextHighest, m_rxNext))
+    {
+        m_rxNextHighest = nextAfterSn;
+    }
+
+    DeliverContiguousRxSdus();
+
+    // Manage t-Reassembly (TS 38.322 5.2.3.2.3)
+    if (m_reassemblyTimer.IsPending())
+    {
+        if (m_rxNextStatusTrigger == m_rxNext)
+        {
+            m_reassemblyTimer.Cancel();
+        }
+    }
+    if (!m_reassemblyTimer.IsPending() && m_rxNextHighest != m_rxNext)
+    {
+        m_rxNextStatusTrigger = m_rxNextHighest;
+        m_reassemblyTimer =
+            Simulator::Schedule(m_reassemblyTimerVal, &NrNtnRlcAm::ExpireReassemblyTimer, this);
+    }
+
+    if (hdr.GetPollingBit())
+    {
+        m_statusTriggered = true;
+        if (!m_statusProhibitTimer.IsPending())
+        {
+            SendBufferStatusReport();
+        }
+    }
+}
+
+void
+NrNtnRlcAm::ReestablishRxSide()
+{
+    m_rxMap.clear();
+    m_rxNext = 0;
+    m_rxNextHighest = 0;
+    m_reassemblyTimer.Cancel();
+    m_statusProhibitTimer.Cancel();
+}
+
+void
+NrNtnRlcAm::ExpirePollRetransmitTimer()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_txNextAck == m_txNext)
+    {
+        return;
+    }
+    // Move oldest unacknowledged PDU to retx queue (TS 38.322 5.3.3.4)
+    if (m_txQueue.empty() && m_retxSnQueue.empty())
+    {
+        auto it = m_txedMap.find(m_txNextAck);
+        if (it != m_txedMap.end() && !it->second.inRetxQueue)
+        {
+            it->second.inRetxQueue = true;
+            it->second.retxOffset = 0;
+            m_retxSnQueue.push_back(m_txNextAck);
+            m_retxBytes += it->second.sdu->GetSize();
+        }
+    }
+    SendBufferStatusReport();
+}
+
+void
+NrNtnRlcAm::ExpireReassemblyTimer()
+{
+    NS_LOG_FUNCTION(this);
+    m_statusTriggered = true;
+    if (!m_statusProhibitTimer.IsPending())
+    {
+        SendBufferStatusReport();
+    }
+    if (m_rxNextHighest != m_rxNext)
+    {
+        m_rxNextStatusTrigger = m_rxNextHighest;
+        m_reassemblyTimer =
+            Simulator::Schedule(m_reassemblyTimerVal, &NrNtnRlcAm::ExpireReassemblyTimer, this);
+    }
+}
+
+void
+NrNtnRlcAm::ExpireStatusProhibitTimer()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_statusTriggered)
+    {
+        SendBufferStatusReport();
+    }
+}
+
+void
+NrNtnRlcAm::ExpireBsrTimer()
+{
+    if (m_txQueueBytes > 0 || m_retxBytes > 0 ||
+        (m_statusTriggered && !m_statusProhibitTimer.IsPending()))
+    {
+        SendBufferStatusReport();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+    }
+}
+
+} // namespace ns3

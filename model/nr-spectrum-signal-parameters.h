@@ -44,6 +44,9 @@ struct NR_EXPORT NrSpectrumSignalParametersDataFrame : public SpectrumSignalPara
     std::list<Ptr<NrControlMessage>> ctrlMsgList; //!< List of control messages
     uint16_t cellId;                              //!< CellId
     uint16_t rnti{0};                             //!< RNTI of the transmitting or receiving UE
+    double residualCfoHz{0.0};                    //!< Residual NTN Doppler CFO [Hz] (0 = none)
+    double subcarrierSpacingHz{0.0};              //!< Subcarrier spacing [Hz] for OFDM ICI
+    double feederSnrLinear{0.0};                  //!< Transparent payload feeder SNR (linear, 0 = inf)
 };
 
 /**

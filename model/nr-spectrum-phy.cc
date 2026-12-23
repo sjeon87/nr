@@ -11,6 +11,7 @@
 #include "nr-radio-bearer-tag.h"
 #include "nr-ue-net-device.h"
 #include "nr-ue-phy.h"
+#include "ntn/nr-ntn-doppler-model.h"
 
 #include "ns3/boolean.h"
 #include "ns3/double.h"
@@ -662,6 +663,42 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
         params->spectrumChannelMatrix = CreateSpectrumChannelMatrix(params);
     }
 
+    Ptr<NrSpectrumSignalParametersDataFrame> nrDataRxParams =
+        DynamicCast<NrSpectrumSignalParametersDataFrame>(params);
+
+    if (nrDataRxParams)
+    {
+        Ptr<NrSpectrumPhy> txSpecPhy = DynamicCast<NrSpectrumPhy>(nrDataRxParams->txPhy);
+        Ptr<const MobilityModel> txMob =
+            nrDataRxParams->txPhy ? nrDataRxParams->txPhy->GetMobility() : nullptr;
+        Ptr<const MobilityModel> rxMob = GetMobility();
+
+        // Populate NTN residual Doppler CFO & subcarrier spacing if a Doppler model is attached
+        Ptr<NrNtnDopplerModel> dopplerModel =
+            m_ntnDopplerModel ? m_ntnDopplerModel
+                              : (txSpecPhy ? txSpecPhy->GetNtnDopplerModel() : nullptr);
+        if (dopplerModel && nrDataRxParams->residualCfoHz == 0.0 && txMob && rxMob)
+        {
+            nrDataRxParams->residualCfoHz = dopplerModel->ComputeResidualCfoHz(txMob, rxMob);
+        }
+        if (nrDataRxParams->subcarrierSpacingHz <= 0.0 && m_phy)
+        {
+            nrDataRxParams->subcarrierSpacingHz =
+                static_cast<double>(m_phy->GetSubcarrierSpacing());
+        }
+
+        // Populate transparent-payload feeder SNR cascade (if configured on RX or TX)
+        if (nrDataRxParams->feederSnrLinear <= 0.0)
+        {
+            double snrF = GetFeederSnrLinear(txMob, rxMob);
+            if (snrF <= 0.0 && txSpecPhy)
+            {
+                snrF = txSpecPhy->GetFeederSnrLinear(txMob, rxMob);
+            }
+            nrDataRxParams->feederSnrLinear = snrF;
+        }
+    }
+
     // pass it to interference calculations regardless of the type (nr or non-nr)
     m_interferenceData->AddSignalMimo(params, duration);
 
@@ -670,9 +707,6 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
     {
         m_interferenceSrs->AddSignalMimo(params, duration);
     }
-
-    Ptr<NrSpectrumSignalParametersDataFrame> nrDataRxParams =
-        DynamicCast<NrSpectrumSignalParametersDataFrame>(params);
 
     Ptr<NrSpectrumSignalParametersDlCtrlFrame> dlCtrlRxParams =
         DynamicCast<NrSpectrumSignalParametersDlCtrlFrame>(params);
@@ -861,6 +895,10 @@ NrSpectrumPhy::StartTxDataFrames(const Ptr<PacketBurst>& pb,
         txParams->ctrlMsgList = ctrlMsgList;
         txParams->rnti = dci->m_rnti;
         txParams->precodingMatrix = dci->m_precMats;
+        if (m_phy)
+        {
+            txParams->subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
+        }
 
         /* This section is used for trace */
         if (m_isGnb)
@@ -1637,6 +1675,41 @@ NrSpectrumPhy::SetIsGnb(bool isGnb)
 }
 
 void
+NrSpectrumPhy::SetNtnDopplerModel(Ptr<NrNtnDopplerModel> model)
+{
+    m_ntnDopplerModel = model;
+}
+
+Ptr<NrNtnDopplerModel>
+NrSpectrumPhy::GetNtnDopplerModel() const
+{
+    return m_ntnDopplerModel;
+}
+
+void
+NrSpectrumPhy::SetFeederSnrCallback(FeederSnrCallback cb)
+{
+    m_feederSnrCallback = cb;
+}
+
+void
+NrSpectrumPhy::SetFixedFeederSnrLinear(double snrLinear)
+{
+    m_fixedFeederSnrLinear = snrLinear;
+}
+
+double
+NrSpectrumPhy::GetFeederSnrLinear(Ptr<const MobilityModel> txMob,
+                                  Ptr<const MobilityModel> rxMob) const
+{
+    if (!m_feederSnrCallback.IsNull())
+    {
+        return m_feederSnrCallback(txMob, rxMob);
+    }
+    return m_fixedFeederSnrLinear;
+}
+
+void
 NrSpectrumPhy::ChangeState(State newState, Time duration)
 {
     NS_LOG_LOGIC(this << " change state: " << m_state << " -> " << newState);
@@ -1976,11 +2049,17 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
                 }
             }
 
-            // send HARQ feedback (if not already done for this TB)
+            // send HARQ feedback (if not already done for this TB and feedback is enabled)
             if (!tbInfo.m_harqFeedbackSent)
             {
                 tbInfo.m_harqFeedbackSent = true;
-                if (tbInfo.m_expected.m_isDownlink) // DL TB
+                if (tbInfo.m_expected.m_harqFeedbackDisabled)
+                {
+                    NS_LOG_DEBUG("Skipping HARQ feedback for RNTI "
+                                 << rnti << " HARQ " << +tbInfo.m_expected.m_harqProcessId
+                                 << " (3GPP Rel-17 NTN HARQ feedback disabled)");
+                }
+                else if (tbInfo.m_expected.m_isDownlink) // DL TB
                 {
                     NS_ASSERT(harqDlInfoMap.find(rnti) == harqDlInfoMap.end());
                     auto harqDlInfo = SendDlHarqFeedback(rnti, tbInfo);

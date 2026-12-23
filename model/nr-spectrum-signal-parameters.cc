@@ -27,6 +27,9 @@ NrSpectrumSignalParametersDataFrame::NrSpectrumSignalParametersDataFrame(
     NS_LOG_FUNCTION(this << &p);
     cellId = p.cellId;
     rnti = p.rnti;
+    residualCfoHz = p.residualCfoHz;
+    subcarrierSpacingHz = p.subcarrierSpacingHz;
+    feederSnrLinear = p.feederSnrLinear;
     if (p.packetBurst)
     {
         packetBurst = p.packetBurst->Copy();

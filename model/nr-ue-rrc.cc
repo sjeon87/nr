@@ -17,6 +17,7 @@
 #include "nr-pdcp.h"
 #include "nr-radio-bearer-info.h"
 #include "nr-rlc-am.h"
+#include "ntn/nr-ntn-rlc-am.h"
 #include "nr-rlc-tm.h"
 #include "nr-rlc-um.h"
 #include "nr-rlc.h"
@@ -417,6 +418,12 @@ NrUeRrc::GetTypeId()
                 UintegerValue(8),
                 MakeUintegerAccessor(&NrUeRrc::m_mibWaitReselectMaxAttempts),
                 MakeUintegerChecker<uint32_t>(1))
+            .AddAttribute("UseNtnRlcAm",
+                          "If true, instantiate 3GPP TS 38.322 12/18-bit NrNtnRlcAm instead of "
+                          "legacy 10-bit NrRlcAm for AM Data Radio Bearers.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrUeRrc::m_useNtnRlcAm),
+                          MakeBooleanChecker())
             .AddTraceSource("MibReceived",
                             "trace fired upon reception of Master Information Block",
                             MakeTraceSourceAccessor(&NrUeRrc::m_mibReceivedTrace),
@@ -2662,7 +2669,8 @@ NrUeRrc::ApplyRadioResourceConfigDedicated(NrRrcSap::RadioResourceConfigDedicate
                 switch (dtamIt->rlcConfig.choice)
                 {
                 case NrRrcSap::RlcConfig::AM:
-                    rlcTypeId = NrRlcAm::GetTypeId();
+                    rlcTypeId =
+                        m_useNtnRlcAm ? NrNtnRlcAm::GetTypeId() : NrRlcAm::GetTypeId();
                     break;
 
                 case NrRrcSap::RlcConfig::UM_BI_DIRECTIONAL:

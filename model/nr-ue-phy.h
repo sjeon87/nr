@@ -457,6 +457,18 @@ class NR_EXPORT NrUePhy : public NrPhy
     Time GetNtnRaWindowOffset() const override;
 
     /**
+     * @brief Retrieve the most recently received 3GPP Rel-17 NTN SIB19 broadcast.
+     */
+    bool HasSib19() const;
+    NrRrcSap::SystemInformationBlockType19 GetLastSib19() const;
+    uint32_t GetSib19RxCount() const;
+
+    /**
+     * @brief Transmit a 3GPP Rel-17 NTN Timing Advance Report over UL control channel.
+     */
+    void SendNtnTaReport();
+
+    /**
      * @brief Called when rsReceivedPower is fired
      * @param power the power received
      */
@@ -1079,6 +1091,12 @@ class NR_EXPORT NrUePhy : public NrPhy
 
     SfnSf m_currentSlot;
     Ptr<NrNtnTimingAdvance> m_ntnTa; //!< Optional 3GPP Rel-17 NTN TA/sync manager
+    NrRrcSap::SystemInformationBlockType19 m_lastSib19{}; //!< Latest received SIB19
+    bool m_hasSib19{false};                               //!< True after first SIB19 received
+    uint32_t m_sib19RxCount{0};                           //!< Count of SIB19 receptions
+    void ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19);
+    void ApplyRarTaToAllBwps(uint16_t taCommand12Bit);
+    void ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit);
 
     /**
      * @brief Status of the channel for the PHY

@@ -10,10 +10,15 @@
 #include "nr-pdcp-sap.h"
 #include "nr-rlc-sap.h"
 
+#include "ns3/event-id.h"
 #include "ns3/nr-export.h"
+#include "ns3/nstime.h"
 #include "ns3/object.h"
 #include "ns3/trace-source-accessor.h"
 #include "ns3/traced-value.h"
+
+#include <map>
+#include <vector>
 
 namespace ns3
 {
@@ -80,7 +85,7 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
      */
     NrRlcSapUser* GetNrRlcSapUser();
 
-    /// maximum PDCP SN
+    /// maximum legacy 12-bit PDCP SN modulus
     static const uint16_t MAX_PDCP_SN = 4096;
 
     /**
@@ -88,9 +93,19 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
      */
     struct NR_EXPORT Status
     {
-        uint16_t txSn; ///< TX sequence number
-        uint16_t rxSn; ///< RX sequence number
+        uint32_t txSn; ///< TX sequence number
+        uint32_t rxSn; ///< RX sequence number
     };
+
+    /**
+     * @brief Retrieve buffered unacknowledged TX SDUs (for lossless handover forwarding).
+     */
+    std::vector<Ptr<Packet>> GetBufferedTxSdus() const;
+
+    /**
+     * @brief Clear buffered TX SDUs after confirmed delivery or handover completion.
+     */
+    void ClearBufferedTxSdus();
 
     /**
      *
@@ -165,19 +180,38 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
     TracedCallback<uint16_t, uint8_t, uint32_t, uint64_t> m_rxPdu;
 
     /**
-     * State variables. See section 7.1 in TS 36.323
+     * State variables. See section 7.1 in TS 38.323
      */
-    uint16_t m_txSequenceNumber;
+    uint32_t m_txSequenceNumber;
     /**
-     * State variables. See section 7.1 in TS 36.323
+     * State variables. See section 7.1 in TS 38.323
      */
-    uint16_t m_rxSequenceNumber;
+    uint32_t m_rxSequenceNumber;
 
   private:
-    /**
-     * Constants. See section 7.2 in TS 36.323
-     */
-    static const uint16_t m_maxPdcpSn = 4095;
+    uint32_t GetSnModulus() const;
+    uint32_t SnDist(uint32_t a, uint32_t base) const;
+    void DeliverContiguousRxBuffer();
+    void ExpireReorderingTimer();
+    void PruneExpiredTxSdus();
+
+    uint8_t m_snFieldLength{12};               //!< 12-bit (legacy) or 18-bit (NR TS 38.323)
+    Time m_discardTimer{Seconds(0)};           //!< PDCP discardTimer (0 = disabled)
+    bool m_enableReordering{false};            //!< Enable TS 38.323 RX reordering & duplicate check
+    Time m_reorderingTimerVal{MilliSeconds(100)}; //!< t-Reordering (NTN up to 3000+ ms)
+    uint32_t m_rxDeliv{0};                     //!< RX_DELIV
+    uint32_t m_rxNext{0};                      //!< RX_NEXT
+    uint32_t m_rxReord{0};                     //!< RX_REORD
+    std::map<uint32_t, Ptr<Packet>> m_rxReorderingBuffer; //!< Out-of-order RX PDCP SDUs
+    EventId m_reorderingTimer;
+
+    struct BufferedTxSdu
+    {
+        Ptr<Packet> sdu;
+        Time arrivalTime;
+    };
+    std::map<uint32_t, BufferedTxSdu> m_txSduBuffer; //!< Retained TX SDUs for lossless HO / discard
+    uint32_t m_discardedSduCount{0};                 //!< Counter of PDCP SDUs dropped by DiscardTimer
 };
 
 } // namespace ns3

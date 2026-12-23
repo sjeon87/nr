@@ -10,8 +10,10 @@
 #include "nr-pdcp-sap.h"
 #include "nr-pdcp-tag.h"
 
+#include "ns3/boolean.h"
 #include "ns3/log.h"
 #include "ns3/simulator.h"
+#include "ns3/uinteger.h"
 
 namespace ns3
 {
@@ -77,17 +79,38 @@ NrPdcp::~NrPdcp()
 TypeId
 NrPdcp::GetTypeId()
 {
-    static TypeId tid = TypeId("ns3::NrPdcp")
-                            .SetParent<Object>()
-                            .SetGroupName("Nr")
-                            .AddTraceSource("TxPDU",
-                                            "PDU transmission notified to the RLC.",
-                                            MakeTraceSourceAccessor(&NrPdcp::m_txPdu),
-                                            "ns3::NrPdcp::PduTxTracedCallback")
-                            .AddTraceSource("RxPDU",
-                                            "PDU received.",
-                                            MakeTraceSourceAccessor(&NrPdcp::m_rxPdu),
-                                            "ns3::NrPdcp::PduRxTracedCallback");
+    static TypeId tid =
+        TypeId("ns3::NrPdcp")
+            .SetParent<Object>()
+            .SetGroupName("Nr")
+            .AddAttribute("SnFieldLength",
+                          "PDCP SN field length in bits: 12 (legacy) or 18 (NR TS 38.323 NTN).",
+                          UintegerValue(12),
+                          MakeUintegerAccessor(&NrPdcp::m_snFieldLength),
+                          MakeUintegerChecker<uint8_t>(12, 18))
+            .AddAttribute("DiscardTimer",
+                          "PDCP SDU discardTimer (0 disables; extended up to 10s for NTN).",
+                          TimeValue(Seconds(0)),
+                          MakeTimeAccessor(&NrPdcp::m_discardTimer),
+                          MakeTimeChecker(Time(0), Seconds(10)))
+            .AddAttribute("EnableReordering",
+                          "Enable 3GPP TS 38.323 PDCP RX reordering buffer and duplicate detection.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrPdcp::m_enableReordering),
+                          MakeBooleanChecker())
+            .AddAttribute("ReorderingTimer",
+                          "PDCP t-Reordering timer when EnableReordering is true (up to 10s NTN).",
+                          TimeValue(MilliSeconds(100)),
+                          MakeTimeAccessor(&NrPdcp::m_reorderingTimerVal),
+                          MakeTimeChecker(Time(0), Seconds(10)))
+            .AddTraceSource("TxPDU",
+                            "PDU transmission notified to the RLC.",
+                            MakeTraceSourceAccessor(&NrPdcp::m_txPdu),
+                            "ns3::NrPdcp::PduTxTracedCallback")
+            .AddTraceSource("RxPDU",
+                            "PDU received.",
+                            MakeTraceSourceAccessor(&NrPdcp::m_rxPdu),
+                            "ns3::NrPdcp::PduRxTracedCallback");
     return tid;
 }
 
@@ -95,8 +118,120 @@ void
 NrPdcp::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    m_reorderingTimer.Cancel();
+    m_rxReorderingBuffer.clear();
+    m_txSduBuffer.clear();
     delete (m_pdcpSapProvider);
     delete (m_rlcSapUser);
+}
+
+uint32_t
+NrPdcp::GetSnModulus() const
+{
+    return (m_snFieldLength >= 18) ? 262144U : 4096U;
+}
+
+uint32_t
+NrPdcp::SnDist(uint32_t a, uint32_t base) const
+{
+    const uint32_t mod = GetSnModulus();
+    return (a + mod - base) % mod;
+}
+
+std::vector<Ptr<Packet>>
+NrPdcp::GetBufferedTxSdus() const
+{
+    std::vector<Ptr<Packet>> res;
+    res.reserve(m_txSduBuffer.size());
+    const Time now = Simulator::Now();
+    for (const auto& [sn, entry] : m_txSduBuffer)
+    {
+        if (!m_discardTimer.IsZero() && (now - entry.arrivalTime >= m_discardTimer))
+        {
+            continue;
+        }
+        res.push_back(entry.sdu->Copy());
+    }
+    return res;
+}
+
+void
+NrPdcp::ClearBufferedTxSdus()
+{
+    m_txSduBuffer.clear();
+}
+
+void
+NrPdcp::PruneExpiredTxSdus()
+{
+    if (m_discardTimer.IsZero())
+    {
+        return;
+    }
+    const Time now = Simulator::Now();
+    for (auto it = m_txSduBuffer.begin(); it != m_txSduBuffer.end();)
+    {
+        if (now - it->second.arrivalTime >= m_discardTimer)
+        {
+            m_discardedSduCount++;
+            it = m_txSduBuffer.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void
+NrPdcp::DeliverContiguousRxBuffer()
+{
+    const uint32_t mod = GetSnModulus();
+    while (true)
+    {
+        auto it = m_rxReorderingBuffer.find(m_rxDeliv);
+        if (it == m_rxReorderingBuffer.end())
+        {
+            break;
+        }
+        NrPdcpSapUser::ReceivePdcpSduParameters params;
+        params.pdcpSdu = it->second;
+        params.rnti = m_rnti;
+        params.lcid = m_lcid;
+        m_pdcpSapUser->ReceivePdcpSdu(params);
+        m_rxReorderingBuffer.erase(it);
+        m_rxDeliv = (m_rxDeliv + 1) % mod;
+    }
+    m_rxSequenceNumber = m_rxDeliv;
+}
+
+void
+NrPdcp::ExpireReorderingTimer()
+{
+    NS_LOG_FUNCTION(this);
+    const uint32_t mod = GetSnModulus();
+    // Deliver all buffered SDUs with SN < RX_REORD, then advance RX_DELIV past any contiguous run
+    while (m_rxDeliv != m_rxReord)
+    {
+        auto it = m_rxReorderingBuffer.find(m_rxDeliv);
+        if (it != m_rxReorderingBuffer.end())
+        {
+            NrPdcpSapUser::ReceivePdcpSduParameters params;
+            params.pdcpSdu = it->second;
+            params.rnti = m_rnti;
+            params.lcid = m_lcid;
+            m_pdcpSapUser->ReceivePdcpSdu(params);
+            m_rxReorderingBuffer.erase(it);
+        }
+        m_rxDeliv = (m_rxDeliv + 1) % mod;
+    }
+    DeliverContiguousRxBuffer();
+    if (m_rxDeliv != m_rxNext && !m_reorderingTimerVal.IsZero())
+    {
+        m_rxReord = m_rxNext;
+        m_reorderingTimer =
+            Simulator::Schedule(m_reorderingTimerVal, &NrPdcp::ExpireReorderingTimer, this);
+    }
 }
 
 void
@@ -163,18 +298,23 @@ void
 NrPdcp::DoTransmitPdcpSdu(NrPdcpSapProvider::TransmitPdcpSduParameters params)
 {
     NS_LOG_FUNCTION(this << m_rnti << static_cast<uint16_t>(m_lcid) << params.pdcpSdu->GetSize());
+    PruneExpiredTxSdus();
     Ptr<Packet> p = params.pdcpSdu;
 
     // Sender timestamp
     NrPdcpTag pdcpTag(Simulator::Now());
 
     NrPdcpHeader pdcpHeader;
+    pdcpHeader.SetSnFieldLength(m_snFieldLength);
     pdcpHeader.SetSequenceNumber(m_txSequenceNumber);
 
-    m_txSequenceNumber++;
-    if (m_txSequenceNumber > m_maxPdcpSn)
+    const uint32_t assignedSn = m_txSequenceNumber;
+    m_txSequenceNumber = (m_txSequenceNumber + 1) % GetSnModulus();
+
+    if (!m_discardTimer.IsZero())
     {
-        m_txSequenceNumber = 0;
+        m_txSduBuffer[assignedSn] = BufferedTxSdu{p->Copy(), Simulator::Now()};
+        Simulator::Schedule(m_discardTimer, &NrPdcp::PruneExpiredTxSdus, this);
     }
 
     pdcpHeader.SetDcBit(NrPdcpHeader::DATA_PDU);
@@ -205,20 +345,56 @@ NrPdcp::DoReceivePdu(Ptr<Packet> p)
     m_rxPdu(m_rnti, m_lcid, p->GetSize(), delay.GetNanoSeconds());
 
     NrPdcpHeader pdcpHeader;
+    pdcpHeader.SetSnFieldLength(m_snFieldLength);
     p->RemoveHeader(pdcpHeader);
     NS_LOG_LOGIC("PDCP header: " << pdcpHeader);
 
-    m_rxSequenceNumber = pdcpHeader.GetSequenceNumber() + 1;
-    if (m_rxSequenceNumber > m_maxPdcpSn)
+    const uint32_t sn = pdcpHeader.GetSequenceNumber();
+    const uint32_t mod = GetSnModulus();
+
+    if (!m_enableReordering)
     {
-        m_rxSequenceNumber = 0;
+        m_rxSequenceNumber = (sn + 1) % mod;
+        NrPdcpSapUser::ReceivePdcpSduParameters params;
+        params.pdcpSdu = p;
+        params.rnti = m_rnti;
+        params.lcid = m_lcid;
+        m_pdcpSapUser->ReceivePdcpSdu(params);
+        return;
     }
 
-    NrPdcpSapUser::ReceivePdcpSduParameters params;
-    params.pdcpSdu = p;
-    params.rnti = m_rnti;
-    params.lcid = m_lcid;
-    m_pdcpSapUser->ReceivePdcpSdu(params);
+    // 3GPP TS 38.323 Sec. 5.2.2.1 PDCP RX reordering & duplicate detection
+    const uint32_t windowSize = mod / 2U;
+    const uint32_t dist = SnDist(sn, m_rxDeliv);
+    if (dist >= windowSize || m_rxReorderingBuffer.count(sn) > 0)
+    {
+        NS_LOG_DEBUG("Dropping duplicate/stale PDCP PDU SN=" << sn);
+        return;
+    }
+
+    m_rxReorderingBuffer[sn] = p;
+    const uint32_t nextAfterSn = (sn + 1) % mod;
+    if (SnDist(nextAfterSn, m_rxDeliv) > SnDist(m_rxNext, m_rxDeliv))
+    {
+        m_rxNext = nextAfterSn;
+    }
+
+    if (sn == m_rxDeliv)
+    {
+        DeliverContiguousRxBuffer();
+    }
+
+    if (m_reorderingTimer.IsPending() && SnDist(m_rxDeliv, m_rxReord) < windowSize)
+    {
+        // RX_DELIV >= RX_REORD: stop t-Reordering
+        m_reorderingTimer.Cancel();
+    }
+    if (!m_reorderingTimer.IsPending() && m_rxDeliv != m_rxNext && !m_reorderingTimerVal.IsZero())
+    {
+        m_rxReord = m_rxNext;
+        m_reorderingTimer =
+            Simulator::Schedule(m_reorderingTimerVal, &NrPdcp::ExpireReorderingTimer, this);
+    }
 }
 
 } // namespace ns3

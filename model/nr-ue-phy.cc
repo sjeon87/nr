@@ -746,6 +746,24 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
             DoGetArfcn(),
             msg2->GetSib1());
     }
+    else if (msg->GetMessageType() == NrControlMessage::SIB19)
+    {
+        Ptr<NrSib19Message> sib19Msg = DynamicCast<NrSib19Message>(msg);
+        m_lastSib19 = sib19Msg->GetSib19();
+        m_hasSib19 = true;
+        ++m_sib19RxCount;
+        m_phyRxedCtrlMsgsTrace(m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
+        ApplySib19ToAllBwps(m_lastSib19);
+    }
+    else if (msg->GetMessageType() == NrControlMessage::TA_CMD)
+    {
+        Ptr<NrTaCommandMessage> taMsg = DynamicCast<NrTaCommandMessage>(msg);
+        if (taMsg->GetRnti() == m_rnti)
+        {
+            m_phyRxedCtrlMsgsTrace(m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
+            ApplyMacCeTaToAllBwps(taMsg->GetTaCommand());
+        }
+    }
     else if (msg->GetMessageType() == NrControlMessage::RAR)
     {
         Ptr<NrRarMessage> rarMsg = DynamicCast<NrRarMessage>(msg);
@@ -781,6 +799,10 @@ NrUePhy::ProcessRar(const Ptr<NrRarMessage>& rarMsg)
                 ulSfnSf.Add(k2Delay);
                 NS_LOG_DEBUG("Insert RAR UL DCI allocation for " << ulSfnSf);
                 ProcessDataDci(ulSfnSf, (*it).rarPayload.ulMsg3Dci);
+                if (it->rarPayload.hasTimingAdvanceCommand)
+                {
+                    ApplyRarTaToAllBwps(it->rarPayload.timingAdvanceCommand);
+                }
                 myRar = true;
                 // notify MAC and above about transmission opportunity
                 m_phySapUser->ReceiveControlMessage(rarMsg);
@@ -1256,7 +1278,8 @@ NrUePhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
                                   true,
                                   dci->m_symStart,
                                   dci->m_numSym,
-                                  m_currentSlot});
+                                  m_currentSlot,
+                                  dci->m_harqFeedbackDisabled});
     m_reportDlTbSize(m_netDevice->GetObject<NrUeNetDevice>()->GetImsi(), dci->m_tbSize);
     NS_LOG_INFO("UE" << m_rnti << " RXing DL DATA frame for symbols " << +dci->m_symStart << "-"
                      << +(dci->m_symStart + dci->m_numSym - 1) << " num of rbg assigned: "
@@ -2509,6 +2532,152 @@ NrUePhy::DoAssignStreams(int64_t stream)
 {
     NS_LOG_FUNCTION(this << stream);
     return 0;
+}
+
+bool
+NrUePhy::HasSib19() const
+{
+    return m_hasSib19;
+}
+
+NrRrcSap::SystemInformationBlockType19
+NrUePhy::GetLastSib19() const
+{
+    return m_lastSib19;
+}
+
+uint32_t
+NrUePhy::GetSib19RxCount() const
+{
+    return m_sib19RxCount;
+}
+
+void
+NrUePhy::ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19)
+{
+    ntn::NtnEphemerisState eph;
+    eph.positionEcef = sib19.satPositionEcef;
+    eph.velocityEcef = sib19.satVelocityEcef;
+    eph.epochTime = sib19.epochTime;
+    eph.validityDuration = sib19.ntnUlSyncValidityDuration;
+
+    ntn::NtnTaCommonInfo taInfo;
+    taInfo.taCommonSec = sib19.taCommonSec;
+    taInfo.taCommonDriftSecPerSec = sib19.taCommonDriftSecPerSec;
+    taInfo.taCommonDriftVariant = sib19.taCommonDriftVariantSecPerSec2;
+    taInfo.epochTime = sib19.epochTime;
+
+    std::set<NrNtnTimingAdvance*> updated;
+    if (m_ntnTa)
+    {
+        m_ntnTa->SetEphemeris(eph);
+        m_ntnTa->SetTaCommonInfo(taInfo);
+        updated.insert(PeekPointer(m_ntnTa));
+    }
+    if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
+    {
+        for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrUePhy> peerPhy = ueDev->GetPhy(i);
+            if (!peerPhy)
+            {
+                continue;
+            }
+            Ptr<NrNtnTimingAdvance> peerTa = peerPhy->GetNtnTimingAdvance();
+            if (peerTa && updated.insert(PeekPointer(peerTa)).second)
+            {
+                peerTa->SetEphemeris(eph);
+                peerTa->SetTaCommonInfo(taInfo);
+            }
+        }
+    }
+}
+
+void
+NrUePhy::ApplyRarTaToAllBwps(uint16_t taCommand12Bit)
+{
+    std::set<NrNtnTimingAdvance*> updated;
+    if (m_ntnTa)
+    {
+        m_ntnTa->ApplyRarTaCommand(taCommand12Bit, GetNumerology());
+        updated.insert(PeekPointer(m_ntnTa));
+    }
+    if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
+    {
+        for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrUePhy> peerPhy = ueDev->GetPhy(i);
+            if (!peerPhy)
+            {
+                continue;
+            }
+            Ptr<NrNtnTimingAdvance> peerTa = peerPhy->GetNtnTimingAdvance();
+            if (peerTa && updated.insert(PeekPointer(peerTa)).second)
+            {
+                peerTa->ApplyRarTaCommand(taCommand12Bit, peerPhy->GetNumerology());
+            }
+        }
+    }
+}
+
+void
+NrUePhy::ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit)
+{
+    std::set<NrNtnTimingAdvance*> updated;
+    if (m_ntnTa)
+    {
+        m_ntnTa->ApplyMacCeTaCommand(taCommand6Bit, GetNumerology());
+        updated.insert(PeekPointer(m_ntnTa));
+    }
+    if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
+    {
+        for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrUePhy> peerPhy = ueDev->GetPhy(i);
+            if (!peerPhy)
+            {
+                continue;
+            }
+            Ptr<NrNtnTimingAdvance> peerTa = peerPhy->GetNtnTimingAdvance();
+            if (peerTa && updated.insert(PeekPointer(peerTa)).second)
+            {
+                peerTa->ApplyMacCeTaCommand(taCommand6Bit, peerPhy->GetNumerology());
+            }
+        }
+    }
+}
+
+void
+NrUePhy::SendNtnTaReport()
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_ntnTa || m_rnti == 0)
+    {
+        return;
+    }
+    Ptr<NrNtnTaReportMessage> msg = Create<NrNtnTaReportMessage>();
+    msg->SetRnti(m_rnti);
+    msg->SetReportedTa(m_ntnTa->GetTotalTa(Simulator::Now()));
+    msg->SetSourceBwpArfcn(DoGetArfcn());
+
+    if (HasUlSlot())
+    {
+        msg->SetSourceBwpArfcn(DoGetArfcn());
+        EncodeCtrlMsg(msg);
+    }
+    else if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
+    {
+        for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrUePhy> ulPhy = ueDev->GetPhy(i);
+            if (ulPhy && ulPhy->HasUlSlot())
+            {
+                msg->SetSourceBwpArfcn(ulPhy->DoGetArfcn());
+                ulPhy->EncodeCtrlMsg(msg);
+                break;
+            }
+        }
+    }
 }
 
 } // namespace ns3

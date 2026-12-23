@@ -14,6 +14,44 @@
 #include <cmath>
 #include <complex>
 
+namespace
+{
+inline double
+ApplyNtnSinrPenalties(double linearSinr,
+                      double residualCfoHz,
+                      double subcarrierSpacingHz,
+                      double feederSnrLinear)
+{
+    double eff = linearSinr;
+    if (eff <= 0.0)
+    {
+        return eff;
+    }
+    // 1. Residual Doppler OFDM ICI degradation:
+    //    alpha = sinc^2(pi * |df| / scs), SINR_eff = alpha * s / (1 + (1 - alpha) * s)
+    if (residualCfoHz != 0.0 && subcarrierSpacingHz > 0.0)
+    {
+        const double eps = std::abs(residualCfoHz) / subcarrierSpacingHz;
+        double alpha = 1.0;
+        if (eps > 1e-12)
+        {
+            const double x = M_PI * eps;
+            const double sinc = std::sin(x) / x;
+            alpha = sinc * sinc;
+        }
+        const double ici = 1.0 - alpha;
+        eff = (alpha * eff) / (1.0 + ici * eff);
+    }
+    // 2. Transparent (bent-pipe) satellite feeder-link SNR cascade:
+    //    1/SINR_tot = 1/SINR_service + 1/SNR_feeder
+    if (feederSnrLinear > 0.0)
+    {
+        eff = (eff * feederSnrLinear) / (eff + feederSnrLinear);
+    }
+    return eff;
+}
+} // namespace
+
 NS_LOG_COMPONENT_DEFINE("NrInterference");
 
 namespace ns3
@@ -139,6 +177,26 @@ NrInterference::ConditionallyEvaluateChunk()
                           << " noise = " << *m_noise);
         SpectrumValue interf = (*m_allSignals) - (*m_rxSignal) + (*m_noise);
         SpectrumValue sinr = (*m_rxSignal) / interf;
+
+        // Apply NTN residual Doppler ICI & transparent feeder-link SNR cascade on SISO SINR
+        if (!m_rxSignalsMimo.empty())
+        {
+            auto firstData =
+                DynamicCast<const NrSpectrumSignalParametersDataFrame>(m_rxSignalsMimo.front());
+            if (firstData && ((firstData->residualCfoHz != 0.0 &&
+                               firstData->subcarrierSpacingHz > 0.0) ||
+                              firstData->feederSnrLinear > 0.0))
+            {
+                for (auto valIt = sinr.ValuesBegin(); valIt != sinr.ValuesEnd(); ++valIt)
+                {
+                    *valIt = ApplyNtnSinrPenalties(*valIt,
+                                                   firstData->residualCfoHz,
+                                                   firstData->subcarrierSpacingHz,
+                                                   firstData->feederSnrLinear);
+                }
+            }
+        }
+
         double rbWidth = (*m_rxSignal).GetSpectrumModel()->Begin()->fh -
                          (*m_rxSignal).GetSpectrumModel()->Begin()->fl;
         double rssidBm = 10 * log10(Sum((*m_noise + *m_allSignals) * rbWidth) * 1000);
@@ -174,6 +232,22 @@ NrInterference::ConditionallyEvaluateChunk()
 
                 // MimoSinrChunk is used to store SINR and compute TBLER of the data transmission
                 auto sinrMatrix = ComputeSinr(outOfCellInterfCov, rxSignal);
+                if (nrRxSignal &&
+                    ((nrRxSignal->residualCfoHz != 0.0 && nrRxSignal->subcarrierSpacingHz > 0.0) ||
+                     nrRxSignal->feederSnrLinear > 0.0))
+                {
+                    for (size_t r = 0; r < sinrMatrix.GetNumRows(); ++r)
+                    {
+                        for (size_t c = 0; c < sinrMatrix.GetNumCols(); ++c)
+                        {
+                            sinrMatrix(r, c) =
+                                ApplyNtnSinrPenalties(sinrMatrix(r, c),
+                                                      nrRxSignal->residualCfoHz,
+                                                      nrRxSignal->subcarrierSpacingHz,
+                                                      nrRxSignal->feederSnrLinear);
+                        }
+                    }
+                }
                 MimoSinrChunk mimoSinr{sinrMatrix, rnti, cellId, duration};
                 cp->EvaluateChunk(mimoSinr);
 

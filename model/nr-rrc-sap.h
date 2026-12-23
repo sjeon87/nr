@@ -13,9 +13,11 @@
 #include "ns3/nr-export.h"
 #include "ns3/ptr.h"
 #include "ns3/simulator.h"
+#include "ns3/vector.h"
 
 #include <list>
 #include <stdint.h>
+#include <vector>
 
 namespace ns3
 {
@@ -705,6 +707,38 @@ class NR_EXPORT NrRrcSap
     {
         RadioResourceConfigCommonSib radioResourceConfigCommon; ///< radio resource config common
         FreqInfo freqInfo;                                      ///< frequency info
+    };
+
+    /// 3GPP TS 38.331 Rel-17 NTN neighbor cell config carried inside SIB19
+    struct NR_EXPORT NtnNeighCellConfig
+    {
+        uint16_t physCellId{0};           ///< Neighbor cell PCI
+        uint32_t carrierFreq{0};          ///< Neighbor carrier ARFCN
+        Vector satPositionEcef{0, 0, 0};  ///< Satellite ECEF position [m] at epochTime
+        Vector satVelocityEcef{0, 0, 0};  ///< Satellite ECEF velocity [m/s] at epochTime
+        double taCommonSec{0.0};          ///< Common TA [s]
+        double taCommonDriftSecPerSec{0.0}; ///< Common TA drift [s/s]
+        double taCommonDriftVariantSecPerSec2{0.0}; ///< Common TA drift rate [s/s^2]
+        Time epochTime{Seconds(0)};       ///< Ephemeris & TA epoch time
+        Time tService{Seconds(0)};        ///< Service stop time (0 = continuous)
+    };
+
+    /// 3GPP TS 38.331 Rel-17/18 SystemInformationBlockType19 (NTN assistance information)
+    struct NR_EXPORT SystemInformationBlockType19
+    {
+        Vector satPositionEcef{0, 0, 0};           ///< Serving satellite ECEF position [m]
+        Vector satVelocityEcef{0, 0, 0};           ///< Serving satellite ECEF velocity [m/s]
+        Time epochTime{Seconds(0)};                ///< Reference epoch time for ephemeris & taInfo
+        Time ntnUlSyncValidityDuration{Seconds(240)}; ///< Validity timer [5..240 s]
+        double taCommonSec{0.0};                   ///< Common TA (feeder/RP delay) [s]
+        double taCommonDriftSecPerSec{0.0};        ///< Common TA drift [s/s]
+        double taCommonDriftVariantSecPerSec2{0.0}; ///< Common TA drift rate [s/s^2]
+        uint32_t cellSpecificKoffsetSlots{0};      ///< Cell-specific K_offset [slots]
+        uint32_t kMacSlots{0};                     ///< K_mac [slots]
+        Time tService{Seconds(0)};                 ///< Earth-fixed cell stop time (0 = none)
+        Vector referenceLocationEcef{0, 0, 0};     ///< Cell reference location (CondEventD1/D2)
+        double distanceThresholdM{0.0};            ///< Distance threshold [m]
+        std::vector<NtnNeighCellConfig> neighCells; ///< Neighbor NTN satellites/cells
     };
 
     /// SystemInformation structure

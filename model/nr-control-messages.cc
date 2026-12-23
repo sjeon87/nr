@@ -334,6 +334,81 @@ NrSrsMessage::NrSrsMessage()
     SetMessageType(NrControlMessage::SRS);
 }
 
+NrSib19Message::NrSib19Message()
+{
+    SetMessageType(NrControlMessage::SIB19);
+}
+
+void
+NrSib19Message::SetSib19(const NrRrcSap::SystemInformationBlockType19& sib19)
+{
+    m_sib19 = sib19;
+}
+
+NrRrcSap::SystemInformationBlockType19
+NrSib19Message::GetSib19() const
+{
+    return m_sib19;
+}
+
+NrTaCommandMessage::NrTaCommandMessage()
+{
+    SetMessageType(NrControlMessage::TA_CMD);
+}
+
+void
+NrTaCommandMessage::SetRnti(uint16_t rnti)
+{
+    m_rnti = rnti;
+}
+
+uint16_t
+NrTaCommandMessage::GetRnti() const
+{
+    return m_rnti;
+}
+
+void
+NrTaCommandMessage::SetTaCommand(uint8_t taCommand6Bit)
+{
+    m_taCommand = taCommand6Bit & 0x3Fu;
+}
+
+uint8_t
+NrTaCommandMessage::GetTaCommand() const
+{
+    return m_taCommand;
+}
+
+NrNtnTaReportMessage::NrNtnTaReportMessage()
+{
+    SetMessageType(NrControlMessage::NTN_TA_REPORT);
+}
+
+void
+NrNtnTaReportMessage::SetRnti(uint16_t rnti)
+{
+    m_rnti = rnti;
+}
+
+uint16_t
+NrNtnTaReportMessage::GetRnti() const
+{
+    return m_rnti;
+}
+
+void
+NrNtnTaReportMessage::SetReportedTa(Time ta)
+{
+    m_reportedTa = ta;
+}
+
+Time
+NrNtnTaReportMessage::GetReportedTa() const
+{
+    return m_reportedTa;
+}
+
 std::ostream&
 operator<<(std::ostream& os, const LteNrTddSlotType& item)
 {
@@ -395,6 +470,15 @@ operator<<(std::ostream& os, const NrControlMessage::messageType& item)
         break;
     case NrControlMessage::SL_HARQ:
         os << "SL_HARQ";
+        break;
+    case NrControlMessage::SIB19:
+        os << "SIB19";
+        break;
+    case NrControlMessage::TA_CMD:
+        os << "TA_CMD";
+        break;
+    case NrControlMessage::NTN_TA_REPORT:
+        os << "NTN_TA_REPORT";
         break;
     default:
         os << "UNKNOWN";

@@ -56,6 +56,9 @@ class NR_EXPORT NrControlMessage : public SimpleRefCount<NrControlMessage>
         SR,            //!< Scheduling Request: asking for space
         SRS,           //!< SRS
         SL_HARQ,       //!< SL HARQ feedback
+        SIB19,         //!< 3GPP Rel-17 NTN System Information Block Type 19
+        TA_CMD,        //!< 3GPP MAC CE LCID 61 6-bit Timing Advance Command
+        NTN_TA_REPORT, //!< 3GPP Rel-17 NTN UE Timing Advance Report
     };
 
     /**
@@ -532,6 +535,65 @@ class NR_EXPORT NrSrsMessage : public NrControlMessage
      * @brief ~NrDlHarqFeedbackMessage
      */
     ~NrSrsMessage() override = default;
+};
+
+/**
+ * @ingroup utils
+ * @brief 3GPP Rel-17 NTN SIB19 broadcast control message.
+ */
+class NR_EXPORT NrSib19Message : public NrControlMessage
+{
+  public:
+    NrSib19Message();
+    ~NrSib19Message() override = default;
+
+    void SetSib19(const NrRrcSap::SystemInformationBlockType19& sib19);
+    NrRrcSap::SystemInformationBlockType19 GetSib19() const;
+
+  private:
+    NrRrcSap::SystemInformationBlockType19 m_sib19;
+};
+
+/**
+ * @ingroup utils
+ * @brief 3GPP MAC CE (LCID 61) 6-bit Timing Advance Command message (gNB -> UE).
+ */
+class NR_EXPORT NrTaCommandMessage : public NrControlMessage
+{
+  public:
+    NrTaCommandMessage();
+    ~NrTaCommandMessage() override = default;
+
+    void SetRnti(uint16_t rnti);
+    uint16_t GetRnti() const;
+
+    void SetTaCommand(uint8_t taCommand6Bit);
+    uint8_t GetTaCommand() const;
+
+  private:
+    uint16_t m_rnti{0};
+    uint8_t m_taCommand{31}; //!< 6-bit signed command around neutral 31 (TS 38.213 Sec. 4.2)
+};
+
+/**
+ * @ingroup utils
+ * @brief 3GPP Rel-17 NTN Timing Advance Report message (UE -> gNB).
+ */
+class NR_EXPORT NrNtnTaReportMessage : public NrControlMessage
+{
+  public:
+    NrNtnTaReportMessage();
+    ~NrNtnTaReportMessage() override = default;
+
+    void SetRnti(uint16_t rnti);
+    uint16_t GetRnti() const;
+
+    void SetReportedTa(Time ta);
+    Time GetReportedTa() const;
+
+  private:
+    uint16_t m_rnti{0};
+    Time m_reportedTa{Seconds(0)};
 };
 
 NR_EXPORT std::ostream& operator<<(std::ostream& os, const LteNrTddSlotType& item);
