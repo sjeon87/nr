@@ -70,16 +70,24 @@ set(ntn_tests)
 set(ntn_libraries)
 if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
   set(ntn_sources
+      helper/ntn/nr-ntn-helper.cc
+      helper/ntn/nr-ntn-kpi-collector.cc
+      helper/ntn/nr-ntn-terminal-presets.cc
       model/ntn/nr-ntn-cho-algorithm.cc
       model/ntn/nr-ntn-doppler-model.cc
+      model/ntn/nr-ntn-f1-split.cc
       model/ntn/nr-ntn-rlc-am.cc
       model/ntn/nr-ntn-s1ap-socket-proxy.cc
       model/ntn/nr-ntn-timing-advance.cc
       model/ntn/nr-ntn-transparent-relay.cc
   )
   set(ntn_headers
+      helper/ntn/nr-ntn-helper.h
+      helper/ntn/nr-ntn-kpi-collector.h
+      helper/ntn/nr-ntn-terminal-presets.h
       model/ntn/nr-ntn-cho-algorithm.h
       model/ntn/nr-ntn-doppler-model.h
+      model/ntn/nr-ntn-f1-split.h
       model/ntn/nr-ntn-rlc-am.h
       model/ntn/nr-ntn-s1ap-socket-proxy.h
       model/ntn/nr-ntn-timing-advance.h
@@ -87,6 +95,7 @@ if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
   )
   set(ntn_tests
       test/ntn/nr-ntn-cho-group-ho-test.cc
+      test/ntn/nr-ntn-f1-split-test.cc
       test/ntn/nr-ntn-payload-architecture-test.cc
       test/ntn/nr-ntn-phase2-test.cc
       test/ntn/nr-ntn-timing-sync-test.cc

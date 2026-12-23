@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#ifndef NR_NTN_F1_SPLIT_H
+#define NR_NTN_F1_SPLIT_H
+
+#include "ns3/callback.h"
+#include "ns3/event-id.h"
+#include "ns3/nr-export.h"
+#include "ns3/nr-gnb-net-device.h"
+#include "ns3/nr-pdcp.h"
+#include "ns3/nr-rlc-sap.h"
+#include "ns3/nr-rlc.h"
+#include "ns3/nr-rrc-sap.h"
+#include "ns3/nstime.h"
+#include "ns3/object.h"
+#include "ns3/packet.h"
+#include "ns3/ptr.h"
+
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <vector>
+
+namespace ns3
+{
+
+/**
+ * @ingroup nr
+ * @brief 3GPP TS 38.425 / Option 2 Regenerative Split F1-U Proxy (gNB-CU on ground <-> gNB-DU on
+ *        satellite).
+ *
+ * Inserted transparently between an active bearer's NrPdcp (at ground gNB-CU) and NrRlc (at
+ * satellite gNB-DU) via NrRlcSapProvider / NrRlcSapUser:
+ *  - Applies live one-way feeder-link propagation delay (queryable via DelayProviderCallback) on
+ *    both DL (CU -> DU) and UL (DU -> CU) PDCP PDUs.
+ *  - Models TS 38.425 Downlink Data Delivery Status (DDDS) credit-based flow control so the
+ *    ground CU paces DL PDCP PDUs according to the satellite DU's desired buffer size.
+ *  - Supports Intra-CU Inter-DU Handover (`SwitchDuBearer`), migrating the bearer to a new
+ *    satellite DU's RLC while keeping the exact same ground CU NrPdcp entity (monotonic PDCP SNs,
+ *    no Core Network S1/NG Path Switch).
+ */
+class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public NrRlcSapUser
+{
+  public:
+    using DelayProviderCallback = Callback<Time>;
+
+    struct Stats
+    {
+        uint64_t dlPackets{0};
+        uint64_t ulPackets{0};
+        uint64_t dlBytes{0};
+        uint64_t ulBytes{0};
+        uint64_t dddsReportsSent{0};
+        uint64_t dddsStallEvents{0};
+        uint32_t duSwitchCount{0};
+        uint64_t forwardedTxSduCount{0};
+        Time lastOneWayDelay{Seconds(0)};
+    };
+
+    static TypeId GetTypeId();
+
+    NrNtnF1UProxy();
+    ~NrNtnF1UProxy() override;
+    void DoDispose() override;
+
+    /**
+     * @brief Attach this F1-U proxy between a CU NrPdcp and a DU NrRlc.
+     */
+    void AttachToBearer(Ptr<NrPdcp> cuPdcp,
+                        Ptr<NrRlc> duRlc,
+                        DelayProviderCallback delayCb = DelayProviderCallback());
+
+    /**
+     * @brief Set fallback fixed one-way F1-U feeder delay when no callback is provided.
+     */
+    void SetFixedOneWayDelay(Time delay);
+
+    /**
+     * @brief Update dynamic delay provider callback (e.g., feeder/ISL controller).
+     */
+    void SetDelayProvider(DelayProviderCallback delayCb);
+
+    /**
+     * @brief Perform Intra-CU Inter-DU Handover to a new satellite DU's RLC entity while
+     *        preserving the existing ground CU NrPdcp entity and SN state.
+     * @param newDuRlc RLC entity on target satellite gNB-DU
+     * @param newDelayCb Optional updated feeder delay callback for the new satellite DU
+     * @param rnti Target RNTI on the new DU
+     * @param lcid Logical channel ID on the new DU
+     */
+    void SwitchDuBearer(Ptr<NrRlc> newDuRlc,
+                        DelayProviderCallback newDelayCb,
+                        uint16_t rnti,
+                        uint8_t lcid);
+
+    /**
+     * @brief Query current live F1-U one-way delay.
+     */
+    Time GetCurrentOneWayDelay() const;
+
+    /**
+     * @brief Return accumulated F1-U / DDDS / DU-switch statistics.
+     */
+    Stats GetStats() const;
+
+    /**
+     * @brief Return bytes currently queued in CU pacing buffer waiting for DDDS credit.
+     */
+    uint32_t GetCuPacingQueueBytes() const;
+
+    /**
+     * @brief Return bytes currently tracked as in-flight / buffered at satellite DU.
+     */
+    uint32_t GetDuInFlightBytes() const;
+
+    // NrRlcSapProvider (CU PDCP -> DU RLC)
+    void TransmitPdcpPdu(TransmitPdcpPduParameters params) override;
+
+    // NrRlcSapUser (DU RLC -> CU PDCP)
+    void ReceivePdcpPdu(Ptr<Packet> p) override;
+
+  private:
+    void DeliverToDuRlc(TransmitPdcpPduParameters params, Ptr<NrRlc> targetRlc);
+    void DeliverToCuPdcp(Ptr<Packet> p);
+    void FlushCuPacingQueue();
+    void SendDddsFeedback();
+    void ScheduleNextDdds();
+
+    Ptr<NrPdcp> m_cuPdcp;
+    Ptr<NrRlc> m_duRlc;
+    NrRlcSapProvider* m_realDuRlcProvider{nullptr};
+    NrRlcSapUser* m_realCuPdcpUser{nullptr};
+
+    DelayProviderCallback m_delayCb;
+    Time m_fixedDelay{MilliSeconds(4)};
+
+    // TS 38.425 DDDS Flow Control
+    bool m_enableDddsFlowControl{true};
+    uint32_t m_duDesiredBufferBytes{262144}; //!< Desired DU buffer budget [bytes] (default 256 kB)
+    uint32_t m_duDrainBytesPerReport{65536}; //!< DU drain credit granted per DDDS report [bytes]
+    Time m_dddsReportInterval{MilliSeconds(10)};
+    uint32_t m_inFlightDlBytes{0};
+    uint32_t m_cuQueuedBytes{0};
+    std::deque<TransmitPdcpPduParameters> m_cuPacingQueue;
+    EventId m_dddsEvent;
+
+    Stats m_stats{};
+};
+
+/**
+ * @ingroup nr
+ * @brief 3GPP TS 38.473 F1-C Control Plane Delay Proxy (gNB-CU <-> gNB-DU RRC message transfer).
+ *
+ * Wraps the NrGnbRrcSapProvider (UL RRC MESSAGE TRANSFER: DU -> CU) and NrGnbRrcSapUser
+ * (DL RRC MESSAGE TRANSFER: CU -> DU) between NrGnbRrc (ground CU) and NrGnbRrcProtocolReal/Ideal
+ * (satellite DU air-interface transport), injecting live feeder propagation delay into F1-C
+ * signaling without altering NR air-interface protocol semantics.
+ */
+class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, public NrGnbRrcSapUser
+{
+  public:
+    using DelayProviderCallback = Callback<Time>;
+
+    static TypeId GetTypeId();
+
+    NrNtnF1CProxy();
+    ~NrNtnF1CProxy() override;
+    void DoDispose() override;
+
+    /**
+     * @brief Install F1-C proxy on a gNB device (between its NrGnbRrc and RRC protocol entity).
+     */
+    bool Install(Ptr<NrGnbNetDevice> gnbDev,
+                 DelayProviderCallback delayCb = DelayProviderCallback());
+
+    void SetFixedOneWayDelay(Time delay);
+    void SetDelayProvider(DelayProviderCallback delayCb);
+
+    Time GetCurrentOneWayDelay() const;
+    uint64_t GetUlF1cMessageCount() const;
+    uint64_t GetDlF1cMessageCount() const;
+    Time GetLastObservedDelay() const;
+
+    // NrGnbRrcSapProvider (DU -> CU: UL RRC MESSAGE TRANSFER)
+    void CompleteSetupUe(uint16_t rnti, CompleteSetupUeParameters params) override;
+    void RecvRrcConnectionRequest(uint16_t rnti, RrcConnectionRequest msg) override;
+    void RecvRrcConnectionSetupCompleted(uint16_t rnti, RrcConnectionSetupCompleted msg) override;
+    void RecvRrcConnectionReconfigurationCompleted(
+        uint16_t rnti,
+        RrcConnectionReconfigurationCompleted msg) override;
+    void RecvRrcConnectionReestablishmentRequest(uint16_t rnti,
+                                                 RrcConnectionReestablishmentRequest msg) override;
+    void RecvRrcConnectionReestablishmentComplete(
+        uint16_t rnti,
+        RrcConnectionReestablishmentComplete msg) override;
+    void RecvMeasurementReport(uint16_t rnti, MeasurementReport msg) override;
+    void RecvIdealUeContextRemoveRequest(uint16_t rnti) override;
+    void RecvIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId) override;
+
+    // NrGnbRrcSapUser (CU -> DU: DL RRC MESSAGE TRANSFER)
+    void SetupUe(uint16_t rnti, SetupUeParameters params) override;
+    void RemoveUe(uint16_t rnti) override;
+    void SendSystemInformation(uint16_t cellId, SystemInformation msg) override;
+    void SendRrcConnectionSetup(uint16_t rnti, RrcConnectionSetup msg) override;
+    void SendRrcConnectionReconfiguration(uint16_t rnti, RrcConnectionReconfiguration msg) override;
+    void SendRrcConnectionReestablishment(uint16_t rnti, RrcConnectionReestablishment msg) override;
+    void SendRrcConnectionReestablishmentReject(uint16_t rnti,
+                                                RrcConnectionReestablishmentReject msg) override;
+    void SendRrcConnectionRelease(uint16_t rnti, RrcConnectionRelease msg) override;
+    void SendRrcConnectionReject(uint16_t rnti, RrcConnectionReject msg) override;
+    Ptr<Packet> EncodeHandoverPreparationInformation(HandoverPreparationInfo msg) override;
+    HandoverPreparationInfo DecodeHandoverPreparationInformation(Ptr<Packet> p) override;
+    Ptr<Packet> EncodeHandoverCommand(RrcConnectionReconfiguration msg) override;
+    RrcConnectionReconfiguration DecodeHandoverCommand(Ptr<Packet> p) override;
+
+  private:
+    Time QueryDelay();
+
+    NrGnbRrcSapProvider* m_realProvider{nullptr};
+    NrGnbRrcSapUser* m_realUser{nullptr};
+    DelayProviderCallback m_delayCb;
+    Time m_fixedDelay{MilliSeconds(4)};
+
+    uint64_t m_ulCount{0};
+    uint64_t m_dlCount{0};
+    Time m_lastDelay{Seconds(0)};
+};
+
+/**
+ * @ingroup nr
+ * @brief Coordinates Regenerative Split CU/DU (Option 2) on a satellite NrGnbNetDevice:
+ *        installs F1-C delay proxy and automatically attaches F1-U DDDS proxies to every
+ *        established Data Radio Bearer.
+ */
+class NR_EXPORT NrNtnF1SplitManager : public Object
+{
+  public:
+    using DelayProviderCallback = Callback<Time>;
+
+    static TypeId GetTypeId();
+
+    NrNtnF1SplitManager();
+    ~NrNtnF1SplitManager() override;
+    void DoDispose() override;
+
+    /**
+     * @brief Configure and activate F1-C + automatic F1-U interception on @p gnbDev.
+     */
+    bool Install(Ptr<NrGnbNetDevice> gnbDev,
+                 DelayProviderCallback delayCb = DelayProviderCallback());
+
+    void SetFixedOneWayDelay(Time delay);
+    void SetDelayProvider(DelayProviderCallback delayCb);
+
+    /**
+     * @brief Scan all active UEs/DRBs on the managed gNB and attach F1-U proxies to any new DRBs.
+     */
+    void AttachNewBearers();
+
+    Ptr<NrNtnF1CProxy> GetF1CProxy() const;
+    std::vector<Ptr<NrNtnF1UProxy>> GetF1UProxies() const;
+
+  private:
+    void OnConnectionEstablished(uint64_t imsi, uint16_t cellId, uint16_t rnti);
+
+    Ptr<NrGnbNetDevice> m_gnbDev;
+    Ptr<NrNtnF1CProxy> m_f1cProxy;
+    DelayProviderCallback m_delayCb;
+    Time m_fixedDelay{MilliSeconds(4)};
+    uint32_t m_duDesiredBufferBytes{262144};
+    Time m_dddsInterval{MilliSeconds(10)};
+
+    // Keyed by (rnti << 8) | drbId
+    std::map<uint32_t, Ptr<NrNtnF1UProxy>> m_f1uProxies;
+};
+
+} // namespace ns3
+
+#endif // NR_NTN_F1_SPLIT_H

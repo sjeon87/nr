@@ -260,3 +260,26 @@ if(${NR_SIDELINK})
     )
   endforeach()
 endif()
+
+if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
+  set(ntn_examples
+      nr-ntn-leo-handheld-example
+      nr-ntn-meo-geo-vsat-example
+      nr-ntn-constellation-backhaul-example
+  )
+  foreach(
+    example
+    ${ntn_examples}
+  )
+    build_lib_example(
+      NAME ${example}
+      SOURCE_FILES ntn/${example}.cc
+      LIBRARIES_TO_LINK
+        ${libnr}
+        ${libntn}
+        ${libflow-monitor}
+        ${libapplications}
+        ${libinternet}
+    )
+  endforeach()
+endif()

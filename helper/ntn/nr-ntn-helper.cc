@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "nr-ntn-helper.h"
+
+#include "ns3/boolean.h"
+#include "ns3/config.h"
+#include "ns3/double.h"
+#include "ns3/enum.h"
+#include "ns3/geocentric-ecef-mobility-model.h"
+#include "ns3/internet-stack-helper.h"
+#include "ns3/log.h"
+#include "ns3/multi-model-spectrum-channel.h"
+#include "ns3/node-list.h"
+#include "ns3/nr-epc-gnb-application.h"
+#include "ns3/nr-epc-mme-application.h"
+#include "ns3/nr-gnb-net-device.h"
+#include "ns3/nr-gnb-phy.h"
+#include "ns3/nr-gnb-rrc.h"
+#include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-spectrum-phy.h"
+#include "ns3/nr-ue-net-device.h"
+#include "ns3/nr-ue-phy.h"
+#include "ns3/nr-ue-rrc.h"
+#include "ns3/ntn-satellite-attitude.h"
+#include "ns3/ntn-sgp4-mobility-model.h"
+#include "ns3/pointer.h"
+#include "ns3/propagation-delay-model.h"
+#include "ns3/simulator.h"
+#include "ns3/string.h"
+#include "ns3/uinteger.h"
+#include "ns3/uniform-planar-array.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("NrNtnHelper");
+NS_OBJECT_ENSURE_REGISTERED(NrNtnHelper);
+
+TypeId
+NrNtnHelper::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::NrNtnHelper")
+                            .SetParent<Object>()
+                            .SetGroupName("Nr")
+                            .AddConstructor<NrNtnHelper>();
+    return tid;
+}
+
+NrNtnHelper::NrNtnHelper()
+    : m_orbitPreset(NrNtnTerminalPresets::GetOrbitPreset(NrNtnOrbitPresetId::LEO_600)),
+      m_terminalPreset(NrNtnTerminalPresets::GetTerminalPreset(
+          NrNtnTerminalPresetId::HANDHELD_SBAND_FDD))
+{
+}
+
+void
+NrNtnHelper::SetOrbitPreset(NrNtnOrbitPresetId orbitId)
+{
+    m_orbitPreset = NrNtnTerminalPresets::GetOrbitPreset(orbitId);
+}
+
+void
+NrNtnHelper::SetOrbitPreset(const NrNtnOrbitPreset& customOrbit)
+{
+    m_orbitPreset = customOrbit;
+}
+
+void
+NrNtnHelper::SetTerminalPreset(NrNtnTerminalPresetId terminalId)
+{
+    m_terminalPreset = NrNtnTerminalPresets::GetTerminalPreset(terminalId);
+}
+
+void
+NrNtnHelper::SetTerminalPreset(const NrNtnTerminalPreset& customTerminal)
+{
+    m_terminalPreset = customTerminal;
+}
+
+void
+NrNtnHelper::SetPayloadType(ntn::NtnPayloadType payloadType)
+{
+    m_payloadType = payloadType;
+}
+
+void
+NrNtnHelper::SetScenario(const std::string& scenario)
+{
+    m_scenario = scenario;
+}
+
+void
+NrNtnHelper::SetCondition(const std::string& condition)
+{
+    m_condition = condition;
+}
+
+void
+NrNtnHelper::SetShadowingEnabled(bool enabled)
+{
+    m_shadowingEnabled = enabled;
+}
+
+void
+NrNtnHelper::SetMinElevationDeg(double minElevDeg)
+{
+    m_minElevOverrideDeg = minElevDeg;
+}
+
+void
+NrNtnHelper::SetRainRateMmHr(double rainRateMmHr)
+{
+    m_rainRateMmHr = rainRateMmHr;
+}
+
+void
+NrNtnHelper::SetBuildingEntryLossEnabled(bool enabled, bool thermallyEfficient)
+{
+    m_belEnabled = enabled;
+    m_belThermallyEfficient = thermallyEfficient;
+}
+
+void
+NrNtnHelper::SetUseIdealRrc(bool useIdealRrc)
+{
+    m_useIdealRrc = useIdealRrc;
+}
+
+void
+NrNtnHelper::SetDisableHarqFeedback(bool disable)
+{
+    m_disableHarqOverride = disable;
+}
+
+void
+NrNtnHelper::SetHalfDuplexFdd(bool enable)
+{
+    m_hdFddOverride = enable;
+}
+
+void
+NrNtnHelper::SetUseNtnRlcAm(bool enable)
+{
+    m_useNtnRlcAmOverride = enable;
+}
+
+void
+NrNtnHelper::SetEnableCho(bool enable, NrNtnChoAlgorithm::ChoTriggerMode mode)
+{
+    m_enableCho = enable;
+    m_choMode = mode;
+}
+
+void
+NrNtnHelper::SetEnableRachLessHandover(bool enable)
+{
+    m_enableRachLessHo = enable;
+}
+
+void
+NrNtnHelper::SetEnableIsl(bool enable, uint32_t numPlanes, uint32_t satsPerPlane)
+{
+    m_enableIsl = enable;
+    m_islPlanes = std::max(1u, numPlanes);
+    m_islSatsPerPlane = std::max(1u, satsPerPlane);
+}
+
+void
+NrNtnHelper::SetExtraLinkMarginDb(double marginDb)
+{
+    m_extraLinkMarginDb = marginDb;
+}
+
+void
+NrNtnHelper::SetSib19Periodicity(Time period)
+{
+    m_sib19Periodicity = period;
+}
+
+void
+NrNtnHelper::SetAntennaTrackingInterval(Time period)
+{
+    m_antennaTrackInterval = period;
+}
+
+void
+NrNtnHelper::PointAntennasLoop(NetDeviceContainer gnbDevs,
+                               NetDeviceContainer ueDevs,
+                               Time period)
+{
+    if (gnbDevs.GetN() == 0 || ueDevs.GetN() == 0)
+    {
+        return;
+    }
+
+    // Compute centroid of UEs as default nadir/spot-beam aim for each satellite
+    Vector ueCentroid(0.0, 0.0, 0.0);
+    for (uint32_t u = 0; u < ueDevs.GetN(); ++u)
+    {
+        Ptr<MobilityModel> mob = ueDevs.Get(u)->GetNode()->GetObject<MobilityModel>();
+        if (mob)
+        {
+            const Vector p = ntn::GetEcefPosition(mob);
+            ueCentroid.x += p.x;
+            ueCentroid.y += p.y;
+            ueCentroid.z += p.z;
+        }
+    }
+    ueCentroid.x /= static_cast<double>(ueDevs.GetN());
+    ueCentroid.y /= static_cast<double>(ueDevs.GetN());
+    ueCentroid.z /= static_cast<double>(ueDevs.GetN());
+
+    // Point each satellite UPA toward UE centroid
+    for (uint32_t g = 0; g < gnbDevs.GetN(); ++g)
+    {
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(g));
+        if (!gnb || !gnb->GetNode())
+        {
+            continue;
+        }
+        Ptr<MobilityModel> satMob = gnb->GetNode()->GetObject<MobilityModel>();
+        if (!satMob)
+        {
+            continue;
+        }
+        const Vector satPos = ntn::GetEcefPosition(satMob);
+        for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
+        {
+            if (gnb->GetPhy(cc) && gnb->GetPhy(cc)->GetSpectrumPhy())
+            {
+                Ptr<UniformPlanarArray> upa =
+                    DynamicCast<UniformPlanarArray>(gnb->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
+                NtnSatelliteAttitude::SteerArrayToward(upa, satPos, ueCentroid);
+            }
+        }
+    }
+
+    // Point each UE UPA toward its serving (or highest-elevation) satellite
+    for (uint32_t u = 0; u < ueDevs.GetN(); ++u)
+    {
+        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(ueDevs.Get(u));
+        if (!ue || !ue->GetNode())
+        {
+            continue;
+        }
+        Ptr<MobilityModel> ueMob = ue->GetNode()->GetObject<MobilityModel>();
+        if (!ueMob)
+        {
+            continue;
+        }
+        const Vector uePos = ntn::GetEcefPosition(ueMob);
+
+        Ptr<const MobilityModel> bestSat;
+        uint16_t servingCellId = ue->GetRrc() ? ue->GetRrc()->GetCellId() : 0;
+        if (servingCellId > 0)
+        {
+            for (uint32_t g = 0; g < gnbDevs.GetN(); ++g)
+            {
+                Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(g));
+                if (gnb && gnb->GetCellId() == servingCellId)
+                {
+                    bestSat = gnb->GetNode()->GetObject<MobilityModel>();
+                    break;
+                }
+            }
+        }
+        if (!bestSat)
+        {
+            double bestElev = -999.0;
+            for (uint32_t g = 0; g < gnbDevs.GetN(); ++g)
+            {
+                Ptr<MobilityModel> sm = gnbDevs.Get(g)->GetNode()->GetObject<MobilityModel>();
+                if (!sm)
+                {
+                    continue;
+                }
+                const double el =
+                    NtnSatelliteAttitude::ComputeElevationAngleDeg(uePos, ntn::GetEcefPosition(sm));
+                if (el > bestElev)
+                {
+                    bestElev = el;
+                    bestSat = sm;
+                }
+            }
+        }
+        if (bestSat)
+        {
+            const Vector satPos = ntn::GetEcefPosition(bestSat);
+            for (uint32_t cc = 0; cc < ue->GetCcMapSize(); ++cc)
+            {
+                if (ue->GetPhy(cc) && ue->GetPhy(cc)->GetSpectrumPhy())
+                {
+                    Ptr<UniformPlanarArray> upa = DynamicCast<UniformPlanarArray>(
+                        ue->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
+                    NtnSatelliteAttitude::SteerArrayToward(upa, uePos, satPos);
+                }
+            }
+        }
+    }
+
+    if (period > Time(0))
+    {
+        Simulator::Schedule(period, &NrNtnHelper::PointAntennasLoop, gnbDevs, ueDevs, period);
+    }
+}
+
+NrNtnScenarioResult
+NrNtnHelper::InstallScenario(NodeContainer satNodes,
+                             NodeContainer ueNodes,
+                             NodeContainer gwNodes,
+                             bool attachUes)
+{
+    NS_ABORT_MSG_IF(satNodes.GetN() == 0, "NrNtnHelper requires at least 1 satellite node");
+    NS_ABORT_MSG_IF(ueNodes.GetN() == 0, "NrNtnHelper requires at least 1 UE node");
+
+    NrNtnScenarioResult res;
+    res.orbitPreset = m_orbitPreset;
+    res.terminalPreset = m_terminalPreset;
+    res.payloadType = m_payloadType;
+    res.satNodes = satNodes;
+    res.ueNodes = ueNodes;
+
+    const double minElevDeg =
+        m_minElevOverrideDeg.has_value() ? *m_minElevOverrideDeg : m_orbitPreset.minElevationDeg;
+    const bool disableHarq = m_disableHarqOverride.has_value()
+                                 ? *m_disableHarqOverride
+                                 : m_terminalPreset.disableHarqFeedback;
+    const bool hdFdd =
+        m_hdFddOverride.has_value() ? *m_hdFddOverride : m_terminalPreset.halfDuplexFdd;
+    const bool useNtnRlcAm =
+        m_useNtnRlcAmOverride.has_value() ? *m_useNtnRlcAmOverride : m_terminalPreset.use18BitNtnRlcAm;
+    const bool isTransparent = (m_payloadType == ntn::NtnPayloadType::TRANSPARENT);
+
+    // 1. Ensure satellite mobility (default to SGP4 circular/Walker orbit if unset)
+    const uint32_t nSats = satNodes.GetN();
+    const uint32_t nPlanes = m_enableIsl ? std::min(m_islPlanes, nSats) : 1u;
+    const uint32_t satsPerPlane = std::max(1u, (nSats + nPlanes - 1) / nPlanes);
+    for (uint32_t i = 0; i < nSats; ++i)
+    {
+        if (!satNodes.Get(i)->GetObject<MobilityModel>())
+        {
+            Ptr<NtnSgp4MobilityModel> sgp4 = CreateObject<NtnSgp4MobilityModel>();
+            const uint32_t planeIdx = i / satsPerPlane;
+            const uint32_t satInPlane = i % satsPerPlane;
+            const double planeSpacingDeg = (nPlanes > 1) ? std::min(30.0, 180.0 / nPlanes) : 0.0;
+            const double raanDeg = planeIdx * planeSpacingDeg;
+            const double anomDeg = (satsPerPlane > 1) ? (satInPlane * 15.0) : 0.0;
+            sgp4->SetCircularOrbit(m_orbitPreset.altitudeKm,
+                                   m_orbitPreset.inclinationDeg,
+                                   raanDeg,
+                                   anomDeg);
+            satNodes.Get(i)->AggregateObject(sgp4);
+        }
+    }
+
+    // Reference sub-satellite point of sat 0 for default UE/GW placement
+    Vector sat0Geo(0.0, 0.0, m_orbitPreset.altitudeKm * 1000.0);
+    if (auto sat0GeoMob =
+            DynamicCast<GeocentricConstantPositionMobilityModel>(satNodes.Get(0)->GetObject<MobilityModel>()))
+    {
+        sat0Geo = sat0GeoMob->GetGeographicPosition();
+    }
+
+    // 2. Ensure UE mobility (default around nadir of satellite 0)
+    for (uint32_t u = 0; u < ueNodes.GetN(); ++u)
+    {
+        if (!ueNodes.Get(u)->GetObject<MobilityModel>())
+        {
+            Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+            const double dLat = 0.02 * static_cast<double>(u % 5);
+            const double dLon = 0.02 * static_cast<double>(u / 5);
+            ueMob->SetGeographicPosition(Vector(std::clamp(sat0Geo.x + dLat, -89.0, 89.0),
+                                                sat0Geo.y + dLon,
+                                                0.0));
+            ueNodes.Get(u)->AggregateObject(ueMob);
+        }
+    }
+
+    // 3. Ensure Gateway node(s)
+    if (gwNodes.GetN() == 0)
+    {
+        gwNodes.Create(1);
+    }
+    for (uint32_t g = 0; g < gwNodes.GetN(); ++g)
+    {
+        if (!gwNodes.Get(g)->GetObject<MobilityModel>())
+        {
+            Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+            gwMob->SetGeographicPosition(Vector(sat0Geo.x, sat0Geo.y + 0.05 * g, 0.0));
+            gwNodes.Get(g)->AggregateObject(gwMob);
+        }
+    }
+    res.gwNodes = gwNodes;
+
+    // 4. Propagation delay model (1-hop ConstantSpeed vs 2-hop Transparent)
+    if (isTransparent)
+    {
+        res.twoHopDelayModel = CreateObject<NtnTwoHopPropagationDelayModel>();
+        res.twoHopDelayModel->SetTransponderProcessingDelay(MicroSeconds(20));
+        for (uint32_t i = 0; i < nSats; ++i)
+        {
+            Ptr<MobilityModel> satMob = satNodes.Get(i)->GetObject<MobilityModel>();
+            Ptr<MobilityModel> gwMob =
+                gwNodes.Get(i % gwNodes.GetN())->GetObject<MobilityModel>();
+            res.twoHopDelayModel->SetGatewayForSatellite(satMob, gwMob);
+        }
+        res.delayModel = res.twoHopDelayModel;
+    }
+    else
+    {
+        res.delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+    }
+
+    // 5. Compute worst-case RTT & CellSpecificKoffset
+    Time maxObservedOneWay = Seconds(0);
+    for (uint32_t s = 0; s < nSats; ++s)
+    {
+        Ptr<MobilityModel> sm = satNodes.Get(s)->GetObject<MobilityModel>();
+        for (uint32_t u = 0; u < ueNodes.GetN(); ++u)
+        {
+            Ptr<MobilityModel> um = ueNodes.Get(u)->GetObject<MobilityModel>();
+            const double el = NtnSatelliteAttitude::ComputeElevationAngleDeg(
+                ntn::GetEcefPosition(um),
+                ntn::GetEcefPosition(sm));
+            if (el >= minElevDeg)
+            {
+                maxObservedOneWay = std::max(maxObservedOneWay, res.delayModel->GetDelay(sm, um));
+            }
+        }
+    }
+    if (maxObservedOneWay.IsZero())
+    {
+        maxObservedOneWay = NrNtnTerminalPresets::ComputeMaxOneWayDelay(m_orbitPreset.altitudeKm,
+                                                                         minElevDeg,
+                                                                         isTransparent);
+    }
+    const Time slotPeriod = MicroSeconds(1000 >> m_terminalPreset.numerology);
+    const Time designRtt = std::max(maxObservedOneWay * 2, MilliSeconds(4));
+    res.kOffsetSlots = NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(
+        designRtt + MilliSeconds(16),
+        slotPeriod,
+        8);
+
+    // 6. Spectrum Bands & NTN Channel Setup
+    CcBwpCreator ccBwpCreator;
+    res.bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+        CcBwpCreator::SimpleOperationBandConf(m_terminalPreset.dlCarrierFreqHz,
+                                              m_terminalPreset.bandwidthHz,
+                                              1));
+    res.bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+        CcBwpCreator::SimpleOperationBandConf(m_terminalPreset.ulCarrierFreqHz,
+                                              m_terminalPreset.bandwidthHz,
+                                              1));
+
+    res.channelHelper = CreateObject<NrChannelHelper>();
+    res.channelHelper->ConfigureFactories(m_scenario, m_condition, "ThreeGpp");
+    res.channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(m_shadowingEnabled));
+    res.channelHelper->SetPropagationDelayModel(res.delayModel);
+    res.channelHelper->AssignChannelsToBands({res.bandDl, res.bandUl});
+
+    // Visibility filter & optional atmospheric / BEL impairment model
+    res.visibilityFilter = CreateObject<NtnVisibilityFilter>();
+    res.visibilityFilter->SetAttribute("MinElevationDeg", DoubleValue(minElevDeg));
+    res.visibilityFilter->SetAttribute(
+        "MaxSlantRangeM",
+        DoubleValue(NrNtnTerminalPresets::ComputeMaxSlantRangeM(m_orbitPreset.altitudeKm, 0.0) *
+                    1.2));
+
+    if (m_rainRateMmHr > 0.0 || m_belEnabled)
+    {
+        res.impairmentModel = CreateObject<NtnImpairmentPropagationLossModel>();
+        res.impairmentModel->SetAttribute("Frequency", DoubleValue(m_terminalPreset.dlCarrierFreqHz));
+        res.impairmentModel->SetAttribute("RainRateMmHr", DoubleValue(m_rainRateMmHr));
+        NtnImpairmentPropagationLossModel::BuildingType bt =
+            NtnImpairmentPropagationLossModel::OUTDOOR;
+        if (m_belEnabled)
+        {
+            bt = m_belThermallyEfficient
+                     ? NtnImpairmentPropagationLossModel::THERMALLY_EFFICIENT
+                     : NtnImpairmentPropagationLossModel::TRADITIONAL;
+        }
+        res.impairmentModel->SetAttribute("BuildingType", EnumValue(bt));
+    }
+
+    auto allBwps = CcBwpCreator::GetAllBwps({res.bandDl, res.bandUl});
+    for (auto& bwpRef : allBwps)
+    {
+        Ptr<SpectrumChannel> ch = bwpRef.get()->GetChannel();
+        if (ch)
+        {
+            ch->AddSpectrumTransmitFilter(res.visibilityFilter);
+            if (res.impairmentModel)
+            {
+                ch->AddPropagationLossModel(res.impairmentModel);
+            }
+        }
+    }
+
+    // 7. Protocol Timers, RLC/PDCP, EPC & NrHelper
+    const Time rrcTimeout = std::max(Seconds(2), designRtt * 6);
+    Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration", TimeValue(rrcTimeout));
+    Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration", TimeValue(rrcTimeout));
+    Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(rrcTimeout));
+    Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                       TimeValue(std::max(Seconds(1), designRtt * 3)));
+    Config::SetDefault("ns3::NrGnbRrc::EnableRachLessHandover", BooleanValue(m_enableRachLessHo));
+    Config::SetDefault("ns3::NrUeRrc::EnableRachLessHandover", BooleanValue(m_enableRachLessHo));
+
+    if (useNtnRlcAm)
+    {
+        Config::SetDefault("ns3::NrGnbRrc::QosFlowToRlcMapping",
+                           EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+        Config::SetDefault("ns3::NrUeRrc::UseNtnRlcAm", BooleanValue(true));
+        Config::SetDefault("ns3::NrNtnRlcAm::MaxTxBufferSize",
+                           UintegerValue(m_terminalPreset.rlcMaxTxBufferBytes));
+        Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(18));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer",
+                           TimeValue(std::max(MilliSeconds(200), designRtt * 2)));
+        Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer",
+                           TimeValue(std::max(MilliSeconds(100), designRtt)));
+    }
+    if (m_terminalPreset.use18BitPdcp)
+    {
+        Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(18));
+        Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+        Config::SetDefault("ns3::NrPdcp::ReorderingTimer",
+                           TimeValue(std::max(MilliSeconds(100), designRtt)));
+    }
+
+    res.epcHelper = CreateObject<NrPointToPointEpcHelper>();
+    const Time s1uDelay = isTransparent ? Seconds(0) : MilliSeconds(2);
+    res.epcHelper->SetAttribute("S1uLinkDelay", TimeValue(s1uDelay));
+
+    res.bfHelper = CreateObject<IdealBeamformingHelper>();
+    res.bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+    res.nrHelper = CreateObject<NrHelper>();
+    res.nrHelper->SetEpcHelper(res.epcHelper);
+    res.nrHelper->SetBeamformingHelper(res.bfHelper);
+    res.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(m_useIdealRrc));
+    if (m_enableCho)
+    {
+        res.nrHelper->SetHandoverAlgorithmType("ns3::NrNtnChoAlgorithm");
+        res.nrHelper->SetHandoverAlgorithmAttribute("TriggerMode", EnumValue(m_choMode));
+    }
+
+    res.nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+    res.nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(res.kOffsetSlots + 64));
+    res.nrHelper->SetSchedulerAttribute("DisableDlHarqFeedback", BooleanValue(disableHarq));
+    res.nrHelper->SetSchedulerAttribute("DisableUlHarqFeedback", BooleanValue(disableHarq));
+    res.nrHelper->SetSchedulerAttribute("AllUesHalfDuplexFdd", BooleanValue(hdFdd));
+    res.nrHelper->SetGnbMacAttribute("NumHarqProcess",
+                                     UintegerValue(m_terminalPreset.numHarqProcesses));
+    res.nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(80));
+    res.nrHelper->SetUeMacAttribute("NumHarqProcess",
+                                    UintegerValue(m_terminalPreset.numHarqProcesses));
+
+    // Configure antennas from terminal preset (plus optional extra margin)
+    NrNtnTerminalPreset effPreset = m_terminalPreset;
+    effPreset.satAntennaGainDb += m_extraLinkMarginDb * 0.5;
+    effPreset.ueAntennaGainDb += m_extraLinkMarginDb * 0.5;
+    NrNtnTerminalPresets::ConfigureSatAntenna(res.nrHelper, effPreset);
+    NrNtnTerminalPresets::ConfigureUeAntenna(res.nrHelper, effPreset);
+
+    // 8. Install Devices & Configure FDD BWPs + Power + K_offset
+    res.gnbDevs = res.nrHelper->InstallGnbDevice(satNodes, allBwps);
+    res.ueDevs = res.nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+    for (uint32_t g = 0; g < res.gnbDevs.GetN(); ++g)
+    {
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(g));
+        gnb->GetPhy(0)->SetAttribute("Numerology", UintegerValue(m_terminalPreset.numerology));
+        gnb->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnb->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(res.kOffsetSlots));
+        gnb->GetPhy(0)->SetTxPower(m_terminalPreset.satTxPowerDbm);
+        gnb->GetPhy(0)->SetNoiseFigure(m_terminalPreset.satNoiseFigureDb);
+
+        gnb->GetPhy(1)->SetAttribute("Numerology", UintegerValue(m_terminalPreset.numerology));
+        gnb->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnb->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(res.kOffsetSlots));
+        gnb->GetPhy(1)->SetNoiseFigure(m_terminalPreset.satNoiseFigureDb);
+
+        // Allow NTN OFDM cyclic-prefix / ephemeris-drift arrival tolerance across multi-UE UL
+        for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
+        {
+            if (gnb->GetPhy(cc) && gnb->GetPhy(cc)->GetSpectrumPhy())
+            {
+                gnb->GetPhy(cc)->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                                TimeValue(MicroSeconds(50)));
+            }
+        }
+    }
+
+    for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
+    {
+        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
+        ue->GetPhy(0)->SetTxPower(m_terminalPreset.ueTxPowerDbm);
+        ue->GetPhy(0)->SetNoiseFigure(m_terminalPreset.ueNoiseFigureDb);
+        ue->GetPhy(1)->SetTxPower(m_terminalPreset.ueTxPowerDbm);
+        ue->GetPhy(1)->SetNoiseFigure(m_terminalPreset.ueNoiseFigureDb);
+    }
+
+    // 9. Point directional satellite & UE arrays along true ECEF LOS
+    PointAntennasLoop(res.gnbDevs, res.ueDevs, m_antennaTrackInterval);
+
+    // 10. Doppler model
+    res.dopplerModel = CreateObject<NrNtnDopplerModel>();
+    res.dopplerModel->SetAttribute("CarrierFrequencyHz",
+                                   DoubleValue(m_terminalPreset.dlCarrierFreqHz));
+
+    // 11. Payload Architecture Wiring (Transparent vs Regenerative Full vs Regenerative Split DU)
+    Ptr<NrEpcMmeApplication> mmeApp;
+    for (auto it = NodeList::Begin(); it != NodeList::End() && !mmeApp; ++it)
+    {
+        for (uint32_t a = 0; a < (*it)->GetNApplications(); ++a)
+        {
+            mmeApp = DynamicCast<NrEpcMmeApplication>((*it)->GetApplication(a));
+            if (mmeApp)
+            {
+                break;
+            }
+        }
+    }
+
+    for (uint32_t g = 0; g < res.gnbDevs.GetN(); ++g)
+    {
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(g));
+        Ptr<MobilityModel> satMob = satNodes.Get(g)->GetObject<MobilityModel>();
+        Ptr<MobilityModel> gwMob = gwNodes.Get(g % gwNodes.GetN())->GetObject<MobilityModel>();
+
+        Ptr<NtnFeederLinkController> feederCtrl = CreateObject<NtnFeederLinkController>();
+        feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
+        feederCtrl->Configure(satMob, gwMob);
+        if (res.impairmentModel)
+        {
+            feederCtrl->SetImpairmentModel(res.impairmentModel);
+        }
+        res.feederControllers.push_back(feederCtrl);
+
+        if (m_payloadType == ntn::NtnPayloadType::TRANSPARENT)
+        {
+            Ptr<NrNtnTransparentRelay> relay = CreateObject<NrNtnTransparentRelay>();
+            relay->Configure(gnb, satMob, gwMob, res.twoHopDelayModel, feederCtrl);
+            for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
+            {
+                relay->AttachUeDevice(DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u)));
+            }
+            relay->Start(m_sib19Periodicity);
+            res.relays.push_back(relay);
+        }
+        else
+        {
+            // Regenerative: broadcast ephemeris SIB19 (common TA = 0)
+            NrRrcSap::SystemInformationBlockType19 sib19;
+            sib19.satPositionEcef = ntn::GetEcefPosition(satMob);
+            sib19.satVelocityEcef = satMob->GetVelocity();
+            sib19.epochTime = Simulator::Now();
+            sib19.taCommonSec = 0.0;
+            sib19.ntnUlSyncValidityDuration = Seconds(60);
+            gnb->GetPhy(0)->SetSib19(sib19);
+            gnb->GetPhy(0)->SetSib19Periodicity(m_sib19Periodicity);
+
+            if (m_payloadType == ntn::NtnPayloadType::REGENERATIVE_FULL_GNB && mmeApp)
+            {
+                Ptr<NrEpcGnbApplication> gnbApp;
+                for (uint32_t a = 0; a < satNodes.Get(g)->GetNApplications(); ++a)
+                {
+                    gnbApp = DynamicCast<NrEpcGnbApplication>(satNodes.Get(g)->GetApplication(a));
+                    if (gnbApp)
+                    {
+                        break;
+                    }
+                }
+                if (gnbApp)
+                {
+                    Ptr<NrNtnS1apDelayProxy> proxy = CreateObject<NrNtnS1apDelayProxy>();
+                    proxy->Install(
+                        gnb->GetCellId(),
+                        gnbApp,
+                        mmeApp,
+                        MakeCallback(&NtnFeederLinkController::GetCurrentOneWayDelay, feederCtrl));
+                    res.s1apProxies.push_back(proxy);
+                }
+            }
+            else if (m_payloadType == ntn::NtnPayloadType::REGENERATIVE_DU)
+            {
+                Ptr<NrNtnF1SplitManager> f1Mgr = CreateObject<NrNtnF1SplitManager>();
+                f1Mgr->Install(
+                    gnb,
+                    MakeCallback(&NtnFeederLinkController::GetCurrentOneWayDelay, feederCtrl));
+                res.f1SplitManagers.push_back(f1Mgr);
+            }
+        }
+    }
+
+    // 12. Optional Walker ISL Topology
+    if (m_enableIsl && nSats > 1)
+    {
+        res.islTopology = CreateObject<NtnIslTopology>();
+        res.islTopology->SetSatellites(satNodes);
+        res.islTopology->BuildWalkerMesh(nPlanes, satsPerPlane, false);
+        res.islTopology->UpdateTopology();
+    }
+
+    // 13. Internet, RemoteHost, UE NTN Timing Advance & Attachment
+    auto [remoteHost, remoteHostAddr] =
+        res.epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+    res.remoteHost = remoteHost;
+    res.remoteHostAddr = remoteHostAddr;
+
+    if (attachUes)
+    {
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        res.ueIpIfaces = res.epcHelper->AssignUeIpv4Address(res.ueDevs);
+    }
+
+    // Register X2 interfaces between adjacent satellites if CHO enabled
+    if (m_enableCho && nSats > 1)
+    {
+        res.nrHelper->AddX2Interface(satNodes);
+    }
+
+    for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
+    {
+        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
+        Ptr<MobilityModel> ueMob = ueNodes.Get(u)->GetObject<MobilityModel>();
+        const Vector uePos = ntn::GetEcefPosition(ueMob);
+
+        // Pick highest-elevation satellite for initial attach
+        uint32_t bestSatIdx = 0;
+        double bestElev = -999.0;
+        for (uint32_t s = 0; s < nSats; ++s)
+        {
+            const Vector satPos = ntn::GetEcefPosition(satNodes.Get(s)->GetObject<MobilityModel>());
+            const double el = NtnSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPos);
+            if (el > bestElev)
+            {
+                bestElev = el;
+                bestSatIdx = s;
+            }
+        }
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satNodes.Get(bestSatIdx)->GetObject<MobilityModel>());
+        ta->SetPropagationDelayModel(res.delayModel);
+        ue->GetPhy(0)->SetNtnTimingAdvance(ta);
+        ue->GetPhy(1)->SetNtnTimingAdvance(ta);
+        res.ueTimingAdvances.push_back(ta);
+
+        if (attachUes)
+        {
+            res.nrHelper->AttachToGnb(res.ueDevs.Get(u), res.gnbDevs.Get(bestSatIdx));
+        }
+    }
+
+    // 14. KPI Collector ready to Start()
+    res.kpiCollector = CreateObject<NrNtnKpiCollector>();
+    res.kpiCollector->Configure(res.gnbDevs, res.ueDevs);
+    res.kpiCollector->SetDopplerModel(res.dopplerModel);
+    if (!res.relays.empty())
+    {
+        res.kpiCollector->SetTransparentRelays(res.relays);
+    }
+
+    return res;
+}
+
+} // namespace ns3

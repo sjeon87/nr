@@ -1318,6 +1318,9 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
                                     params);
                 return;
             }
+            NS_LOG_WARN("NrSpectrumPhy::StartRxData: dropping UL DATA overlapping CTRL/SRS "
+                        "(rem=" << rem.As(Time::US) << ")");
+            return;
         }
         NS_FATAL_ERROR("Cannot receive DATA while receiving CTRL.");
         break;
@@ -1483,6 +1486,9 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
                                     params);
                 return;
             }
+            NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL overlapping DATA "
+                        "(rem=" << rem.As(Time::US) << ")");
+            return;
         }
         NS_FATAL_ERROR("Cannot RX UL CTRL while receiving DATA.");
         break;
@@ -1499,6 +1505,9 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
                                     params);
                 return;
             }
+            NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL overlapping SRS "
+                        "(rem=" << rem.As(Time::US) << ")");
+            return;
         }
         NS_FATAL_ERROR("Cannot start RX UL CTRL while already receiving SRS.");
         break;

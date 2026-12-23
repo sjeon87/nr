@@ -510,6 +510,14 @@ class NR_EXPORT NrUeManager : public Object
      */
     void CancelHandoverPreparation();
 
+    /**
+     * @return read-only view of active Data Radio Bearers keyed by DRB ID (used e.g. by F1-U split).
+     */
+    const std::map<uint8_t, Ptr<NrDataRadioBearerInfo>>& GetDrbMap() const
+    {
+        return m_drbMap;
+    }
+
   private:
     /**
      * Add a new NrDataRadioBearerInfo structure to the NrUeManager
