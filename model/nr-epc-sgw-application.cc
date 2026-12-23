@@ -88,6 +88,34 @@ NrEpcSgwApplication::AddGnb(uint16_t cellId, Ipv4Address gnbAddr, Ipv4Address sg
 }
 
 void
+NrEpcSgwApplication::UpdateGnbS1uAddress(uint16_t cellId,
+                                         Ipv4Address newGnbAddr,
+                                         Ipv4Address newSgwAddr)
+{
+    NS_LOG_FUNCTION(this << cellId << newGnbAddr << newSgwAddr);
+    auto it = m_gnbInfoByCellId.find(cellId);
+    Ipv4Address oldGnbAddr = (it != m_gnbInfoByCellId.end()) ? it->second.gnbAddr : Ipv4Address();
+    m_gnbInfoByCellId[cellId] = GnbInfo{newGnbAddr, newSgwAddr};
+    if (oldGnbAddr != Ipv4Address())
+    {
+        for (auto& [teid, addr] : m_gnbByTeidMap)
+        {
+            if (addr == oldGnbAddr)
+            {
+                addr = newGnbAddr;
+            }
+        }
+    }
+}
+
+Ipv4Address
+NrEpcSgwApplication::GetGnbS1uAddress(uint16_t cellId) const
+{
+    auto it = m_gnbInfoByCellId.find(cellId);
+    return (it != m_gnbInfoByCellId.end()) ? it->second.gnbAddr : Ipv4Address();
+}
+
+void
 NrEpcSgwApplication::RecvFromS11Socket(Ptr<Socket> socket)
 {
     NS_LOG_FUNCTION(this << socket);

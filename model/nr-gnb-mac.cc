@@ -1691,16 +1691,10 @@ NrGnbMac::DoAllocateNcRaPreamble(uint16_t rnti)
          * preamble to another UE only if it is not being used (An UE can be using
          * the preamble even after the expiryTime duration).
          */
-        if ((it != m_allocatedNcRaPreambleMap.end()) && (it->second.expiryTime < Simulator::Now()))
-        {
-            if (!m_cmacSapUser->IsRandomAccessCompleted(it->second.rnti))
-            {
-                // random access of the UE is not completed,
-                // check other preambles
-                continue;
-            }
-        }
-        if ((it == m_allocatedNcRaPreambleMap.end()) || (it->second.expiryTime < Simulator::Now()))
+        const bool isFree =
+            (it == m_allocatedNcRaPreambleMap.end()) ||
+            m_cmacSapUser->IsRandomAccessCompleted(it->second.rnti);
+        if (isFree)
         {
             found = true;
             NcRaPreambleInfo preambleInfo;

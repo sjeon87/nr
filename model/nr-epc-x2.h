@@ -129,6 +129,13 @@ class NR_EXPORT NrEpcX2 : public Object
                         Ipv4Address gnb2X2Address);
 
     /**
+     * @brief Dynamically remove an X2 interface (e.g., when an NTN inter-plane ISL shuts down).
+     */
+    void RemoveX2Interface(uint16_t remoteCellId);
+    bool HasX2Interface(uint16_t remoteCellId) const;
+    void UpdateX2RemoteAddress(uint16_t remoteCellId, Ipv4Address newRemoteX2Address);
+
+    /**
      * Method to be assigned to the recv callback of the X2-C (X2 Control Plane) socket.
      * It is called when the gNB receives a packet from the peer gNB of the X2-C interface
      *

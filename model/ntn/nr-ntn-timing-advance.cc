@@ -137,7 +137,8 @@ NrNtnTimingAdvance::GetTrueOneWayDelay() const
         return m_delayModel->GetDelay(ConstCast<MobilityModel>(m_satMob),
                                       ConstCast<MobilityModel>(m_ueMob));
     }
-    const double dist = m_ueMob->GetDistanceFrom(m_satMob);
+    const double dist =
+        CalculateDistance(ntn::GetEcefPosition(m_ueMob), ntn::GetEcefPosition(m_satMob));
     return Seconds(dist / ntn::SPEED_OF_LIGHT_MPS);
 }
 
@@ -148,15 +149,16 @@ NrNtnTimingAdvance::GetUeSpecificTa(Time now) const
     {
         return Time(0);
     }
+    const Vector uePos = ntn::GetEcefPosition(m_ueMob);
     double distM = 0.0;
     if (m_hasEphemeris && !m_useIdealOpenLoopTa)
     {
         Vector predSatPos = m_ephemeris.PredictPosition(now);
-        distM = CalculateDistance(m_ueMob->GetPosition(), predSatPos);
+        distM = CalculateDistance(uePos, predSatPos);
     }
     else if (m_satMob)
     {
-        distM = m_ueMob->GetDistanceFrom(m_satMob);
+        distM = CalculateDistance(uePos, ntn::GetEcefPosition(m_satMob));
     }
     double taUeSec = (2.0 * distM / ntn::SPEED_OF_LIGHT_MPS) + m_cachedGnssErrSec;
     return Seconds(std::max(0.0, taUeSec));

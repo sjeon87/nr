@@ -1807,6 +1807,8 @@ class NR_EXPORT NrGnbRrc : public Object
 
     /// True if ConfigureCell() has been completed.
     bool m_configured;
+    /// If true, admit handovers without allocating NC-RACH preambles (3GPP NTN RACH-less HO)
+    bool m_enableRachLessHandover{false};
     /// Downlink transmission bandwidth configuration in number of Resource Blocks.
     uint16_t m_dlBandwidth;
     /// Uplink transmission bandwidth configuration in number of Resource Blocks.

@@ -117,9 +117,9 @@ NrNtnDopplerModel::ComputeRawDopplerHz(Ptr<const MobilityModel> txMob,
     {
         return 0.0;
     }
-    return ComputeRadialDopplerHz(txMob->GetPosition(),
+    return ComputeRadialDopplerHz(ntn::GetEcefPosition(txMob),
                                   txMob->GetVelocity(),
-                                  rxMob->GetPosition(),
+                                  ntn::GetEcefPosition(rxMob),
                                   rxMob->GetVelocity(),
                                   m_carrierFreqHz);
 }
@@ -132,7 +132,7 @@ NrNtnDopplerModel::ComputeDopplerRateHzPerSec(Ptr<const MobilityModel> txMob,
     {
         return 0.0;
     }
-    const Vector relPos = rxMob->GetPosition() - txMob->GetPosition();
+    const Vector relPos = ntn::GetEcefPosition(rxMob) - ntn::GetEcefPosition(txMob);
     const Vector relVel = rxMob->GetVelocity() - txMob->GetVelocity();
     const double dist = relPos.GetLength();
     if (dist <= 1e-6)

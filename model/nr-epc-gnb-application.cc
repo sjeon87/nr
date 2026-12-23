@@ -109,6 +109,33 @@ NrEpcGnbApplication::AddS1Interface(Ptr<Socket> s1uSocket,
     m_sgwS1uAddress = sgwAddress;
 }
 
+void
+NrEpcGnbApplication::UpdateS1uEndpoint(Ptr<Socket> newS1uSocket,
+                                       Ipv4Address newGnbAddress,
+                                       Ipv4Address newSgwAddress)
+{
+    NS_LOG_FUNCTION(this << newS1uSocket << newGnbAddress << newSgwAddress);
+    if (newS1uSocket)
+    {
+        m_s1uSocket = newS1uSocket;
+        m_s1uSocket->SetRecvCallback(MakeCallback(&NrEpcGnbApplication::RecvFromS1uSocket, this));
+    }
+    m_gnbS1uAddress = newGnbAddress;
+    m_sgwS1uAddress = newSgwAddress;
+}
+
+Ipv4Address
+NrEpcGnbApplication::GetGnbS1uAddress() const
+{
+    return m_gnbS1uAddress;
+}
+
+Ipv4Address
+NrEpcGnbApplication::GetSgwS1uAddress() const
+{
+    return m_sgwS1uAddress;
+}
+
 NrEpcGnbApplication::~NrEpcGnbApplication()
 {
     NS_LOG_FUNCTION(this);

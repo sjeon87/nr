@@ -16,8 +16,14 @@
 #include "nr-device-registry.h"
 #include "nr-pdcp.h"
 #include "nr-radio-bearer-info.h"
+#include "nr-gnb-net-device.h"
 #include "nr-rlc-am.h"
+#include "nr-ue-net-device.h"
+#include "nr-ue-phy.h"
 #include "ntn/nr-ntn-rlc-am.h"
+#include "ntn/nr-ntn-timing-advance.h"
+#include "ns3/node-list.h"
+#include "ns3/node.h"
 #include "nr-rlc-tm.h"
 #include "nr-rlc-um.h"
 #include "nr-rlc.h"
@@ -423,6 +429,12 @@ NrUeRrc::GetTypeId()
                           "legacy 10-bit NrRlcAm for AM Data Radio Bearers.",
                           BooleanValue(false),
                           MakeBooleanAccessor(&NrUeRrc::m_useNtnRlcAm),
+                          MakeBooleanChecker())
+            .AddAttribute("EnableRachLessHandover",
+                          "If true, execute handover directly onto the target cell using NTN "
+                          "open-loop TA without RACH preamble contention (enables 50+ UE group HO).",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrUeRrc::m_enableRachLessHandover),
                           MakeBooleanChecker())
             .AddTraceSource("MibReceived",
                             "trace fired upon reception of Master Information Block",
@@ -1715,11 +1727,15 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
             m_cmacSapProvider.at(GetPrimaryUlIndex())->ConfigureRach(rc);
 
             m_cmacSapProvider.at(GetPrimaryUlIndex())->RegisterToGnb(mci.targetPhysCellId);
-            m_cmacSapProvider.at(GetPrimaryUlIndex())
-                ->StartNonContentionBasedRandomAccessProcedure(
-                    m_rnti,
-                    mci.rachConfigDedicated.raPreambleIndex,
-                    mci.rachConfigDedicated.raPrachMaskIndex);
+            RetargetNtnTimingAdvanceToCell(mci.targetPhysCellId);
+            if (!m_enableRachLessHandover)
+            {
+                m_cmacSapProvider.at(GetPrimaryUlIndex())
+                    ->StartNonContentionBasedRandomAccessProcedure(
+                        m_rnti,
+                        mci.rachConfigDedicated.raPreambleIndex,
+                        mci.rachConfigDedicated.raPrachMaskIndex);
+            }
             m_cphySapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
             m_cphySapProvider.at(GetPrimaryDlIndex())->SetRnti(m_rnti);
             m_cmacSapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
@@ -1748,6 +1764,12 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
             if (msg.haveMeasConfig)
             {
                 ApplyMeasConfig(msg.measConfig);
+            }
+            if (m_enableRachLessHandover)
+            {
+                // RACH-less NTN handover: UE is already UL-synchronized to target satellite
+                // via SIB19 neighbor ephemeris open-loop TA; send RRC Reconfig Complete directly
+                Simulator::ScheduleNow(&NrUeRrc::DoNotifyRandomAccessSuccessful, this);
             }
             // RRC connection reconfiguration completed will be sent
             // after handover is complete
@@ -4852,5 +4874,58 @@ NrUeRrc::ReconfigureFromSib1(const uint8_t bwpId,
     m_cphySapProvider.at(bwpId)->SetNumerology(numerology);
     m_cphySapProvider.at(bwpId)->SetPattern(tddPattern);
     m_cphySapProvider.at(bwpId)->SetNumRbPerRbg(numRbsPerRbg);
+}
+
+void
+NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
+{
+    NS_LOG_FUNCTION(this << targetCellId);
+    Ptr<const MobilityModel> targetSatMob;
+    Ptr<NrUeNetDevice> myUeDev;
+    for (auto it = NodeList::Begin(); it != NodeList::End(); ++it)
+    {
+        Ptr<Node> node = *it;
+        for (uint32_t d = 0; d < node->GetNDevices(); ++d)
+        {
+            if (!targetSatMob)
+            {
+                if (auto gnbDev = node->GetDevice(d)->GetObject<NrGnbNetDevice>())
+                {
+                    if (gnbDev->GetCellId() == targetCellId)
+                    {
+                        targetSatMob = node->GetObject<MobilityModel>();
+                    }
+                }
+            }
+            if (!myUeDev)
+            {
+                if (auto ueDev = node->GetDevice(d)->GetObject<NrUeNetDevice>())
+                {
+                    if (ueDev->GetRrc() == this)
+                    {
+                        myUeDev = ueDev;
+                    }
+                }
+            }
+        }
+    }
+    if (!targetSatMob || !myUeDev)
+    {
+        return;
+    }
+    std::set<NrNtnTimingAdvance*> updated;
+    for (uint32_t i = 0; i < myUeDev->GetCcMapSize(); ++i)
+    {
+        Ptr<NrUePhy> phy = myUeDev->GetPhy(i);
+        if (phy && phy->GetNtnTimingAdvance())
+        {
+            Ptr<NrNtnTimingAdvance> ta = phy->GetNtnTimingAdvance();
+            if (updated.insert(PeekPointer(ta)).second)
+            {
+                ta->SetSatelliteMobility(targetSatMob);
+                ta->ResetClosedLoopTa();
+            }
+        }
+    }
 }
 } // namespace ns3

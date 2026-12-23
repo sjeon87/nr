@@ -92,6 +92,15 @@ class NR_EXPORT NrEpcGnbApplication : public Application
                         Ipv4Address sgwS1uAddress);
 
     /**
+     * @brief Dynamically update the S1-U socket and IPv4 endpoints (NTN Gateway Handover).
+     */
+    void UpdateS1uEndpoint(Ptr<Socket> newS1uSocket,
+                           Ipv4Address newGnbS1uAddress,
+                           Ipv4Address newSgwS1uAddress);
+    Ipv4Address GetGnbS1uAddress() const;
+    Ipv4Address GetSgwS1uAddress() const;
+
+    /**
      * Destructor
      *
      */

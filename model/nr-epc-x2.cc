@@ -158,6 +158,45 @@ NrEpcX2::AddX2Interface(uint16_t localCellId,
 }
 
 void
+NrEpcX2::RemoveX2Interface(uint16_t remoteCellId)
+{
+    NS_LOG_FUNCTION(this << remoteCellId);
+    auto it = m_x2InterfaceSockets.find(remoteCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        return;
+    }
+    if (it->second->m_localCtrlPlaneSocket)
+    {
+        it->second->m_localCtrlPlaneSocket->Close();
+        m_x2InterfaceCellIds.erase(it->second->m_localCtrlPlaneSocket);
+    }
+    if (it->second->m_localUserPlaneSocket)
+    {
+        it->second->m_localUserPlaneSocket->Close();
+        m_x2InterfaceCellIds.erase(it->second->m_localUserPlaneSocket);
+    }
+    m_x2InterfaceSockets.erase(it);
+}
+
+bool
+NrEpcX2::HasX2Interface(uint16_t remoteCellId) const
+{
+    return m_x2InterfaceSockets.contains(remoteCellId);
+}
+
+void
+NrEpcX2::UpdateX2RemoteAddress(uint16_t remoteCellId, Ipv4Address newRemoteX2Address)
+{
+    NS_LOG_FUNCTION(this << remoteCellId << newRemoteX2Address);
+    auto it = m_x2InterfaceSockets.find(remoteCellId);
+    if (it != m_x2InterfaceSockets.end())
+    {
+        it->second->m_remoteIpAddr = newRemoteX2Address;
+    }
+}
+
+void
 NrEpcX2::RecvFromX2cSocket(Ptr<Socket> socket)
 {
     NS_LOG_FUNCTION(this << socket);

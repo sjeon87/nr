@@ -1060,6 +1060,8 @@ class NR_EXPORT NrUeRrc : public Object
      */
     bool m_useRlcSm;
     bool m_useNtnRlcAm{false}; ///< If true, instantiate 12/18-bit NrNtnRlcAm for AM DRBs
+    bool m_enableRachLessHandover{false}; ///< 3GPP NTN RACH-less handover execution
+    void RetargetNtnTimingAdvanceToCell(uint16_t targetCellId);
 
     /**
      * True if RRC connection reestablishment is enabled, false if the UE

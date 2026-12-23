@@ -87,6 +87,13 @@ class NR_EXPORT NrEpcSgwApplication : public Application
      */
     void AddGnb(uint16_t cellId, Ipv4Address gnbAddr, Ipv4Address sgwAddr);
 
+    /**
+     * @brief Update a gNB's S1-U IPv4 address (and all active DL GTP-U TEIDs mapped to its
+     *        previous address) during NTN Regenerative Gateway Handover.
+     */
+    void UpdateGnbS1uAddress(uint16_t cellId, Ipv4Address newGnbAddr, Ipv4Address newSgwAddr);
+    Ipv4Address GetGnbS1uAddress(uint16_t cellId) const;
+
   private:
     /**
      * Method to be assigned to the recv callback of the S11 socket.

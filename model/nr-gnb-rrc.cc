@@ -2314,6 +2314,12 @@ NrGnbRrc::GetTypeId()
                           BooleanValue(true),
                           MakeBooleanAccessor(&NrGnbRrc::m_admitHandoverRequest),
                           MakeBooleanChecker())
+            .AddAttribute("EnableRachLessHandover",
+                          "If true, bypass NC-RACH preamble reservation during handover admission "
+                          "for 3GPP NTN RACH-less / 50+ UE group handover.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrGnbRrc::m_enableRachLessHandover),
+                          MakeBooleanChecker())
             .AddAttribute("AdmitRrcConnectionRequest",
                           "Whether to admit a connection request from a UE",
                           BooleanValue(true),
@@ -3416,8 +3422,17 @@ NrGnbRrc::DoRecvHandoverRequest(NrEpcX2SapUser::HandoverRequestParams req)
             break;
         }
     }
-    NrGnbCmacSapProvider::AllocateNcRaPreambleReturnValue anrcrv =
-        m_cmacSapProvider.at(ulComponentCarrierId)->AllocateNcRaPreamble(rnti);
+    NrGnbCmacSapProvider::AllocateNcRaPreambleReturnValue anrcrv{};
+    if (m_enableRachLessHandover)
+    {
+        anrcrv.valid = true;
+        anrcrv.raPreambleId = 63;
+        anrcrv.raPrachMaskIndex = 0;
+    }
+    else
+    {
+        anrcrv = m_cmacSapProvider.at(ulComponentCarrierId)->AllocateNcRaPreamble(rnti);
+    }
     if (!anrcrv.valid)
     {
         NS_LOG_INFO(
