@@ -23,7 +23,7 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/ntn-common.h"
+#include "ns3/aerospace-common.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
 #include "ns3/uniform-planar-array.h"
@@ -78,7 +78,7 @@ class NrNtnOrbitTimingSyncTestCase : public TestCase
         satMob->SetAttribute("Altitude", DoubleValue(m_altitudeKm));
         satMob->SetAttribute("Inclination", DoubleValue(m_altitudeKm > 30000.0 ? 0.0 : 53.0));
         satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
-        satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(ntn::SIDEREAL_DAY_SECONDS)));
+        satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(aerospace::SIDEREAL_DAY_SECONDS)));
         satNodes.Get(0)->AggregateObject(satMob);
         satMob->SetPosition(Vector(0.0, 0.0, 0.0));
 
@@ -102,7 +102,7 @@ class NrNtnOrbitTimingSyncTestCase : public TestCase
                 ueNodes.Get(i)->GetObject<GeocentricConstantPositionMobilityModel>());
             maxDistM = std::max(maxDistM, d);
         }
-        const Time maxOneWay = Seconds(maxDistM / ntn::SPEED_OF_LIGHT_MPS);
+        const Time maxOneWay = Seconds(maxDistM / aerospace::SPEED_OF_LIGHT_MPS);
         const Time maxRtt = maxOneWay * 2;
         const Time slotPeriod = MilliSeconds(1) / (1U << m_numerology);
         const uint32_t kOffsetSlots =

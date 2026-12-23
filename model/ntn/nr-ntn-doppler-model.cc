@@ -106,7 +106,7 @@ NrNtnDopplerModel::ComputeRadialDopplerHz(const Vector& txPos,
     const Vector relVel(rxVel.x - txVel.x, rxVel.y - txVel.y, rxVel.z - txVel.z);
     const double radialVel = (relPos.x * relVel.x + relPos.y * relVel.y + relPos.z * relVel.z) / dist;
     // Negative radial velocity (distance shrinking) yields positive Doppler shift
-    return -(carrierFreqHz / ntn::SPEED_OF_LIGHT_MPS) * radialVel;
+    return -(carrierFreqHz / aerospace::SPEED_OF_LIGHT_MPS) * radialVel;
 }
 
 double
@@ -117,9 +117,9 @@ NrNtnDopplerModel::ComputeRawDopplerHz(Ptr<const MobilityModel> txMob,
     {
         return 0.0;
     }
-    return ComputeRadialDopplerHz(ntn::GetEcefPosition(txMob),
+    return ComputeRadialDopplerHz(aerospace::GetEcefPosition(txMob),
                                   txMob->GetVelocity(),
-                                  ntn::GetEcefPosition(rxMob),
+                                  aerospace::GetEcefPosition(rxMob),
                                   rxMob->GetVelocity(),
                                   m_carrierFreqHz);
 }
@@ -132,7 +132,7 @@ NrNtnDopplerModel::ComputeDopplerRateHzPerSec(Ptr<const MobilityModel> txMob,
     {
         return 0.0;
     }
-    const Vector relPos = ntn::GetEcefPosition(rxMob) - ntn::GetEcefPosition(txMob);
+    const Vector relPos = aerospace::GetEcefPosition(rxMob) - aerospace::GetEcefPosition(txMob);
     const Vector relVel = rxMob->GetVelocity() - txMob->GetVelocity();
     const double dist = relPos.GetLength();
     if (dist <= 1e-6)
@@ -142,7 +142,7 @@ NrNtnDopplerModel::ComputeDopplerRateHzPerSec(Ptr<const MobilityModel> txMob,
     const double vDotR = relPos.x * relVel.x + relPos.y * relVel.y + relPos.z * relVel.z;
     const double vSq = relVel.x * relVel.x + relVel.y * relVel.y + relVel.z * relVel.z;
     const double radialAccel = (vSq - (vDotR * vDotR) / (dist * dist)) / dist;
-    return -(m_carrierFreqHz / ntn::SPEED_OF_LIGHT_MPS) * radialAccel;
+    return -(m_carrierFreqHz / aerospace::SPEED_OF_LIGHT_MPS) * radialAccel;
 }
 
 double
@@ -164,7 +164,7 @@ NrNtnDopplerModel::ComputeResidualCfoHz(Ptr<const MobilityModel> txMob,
         return ComputeRawDopplerHz(txMob, rxMob) + feederResidualHz;
     case PreCompensationMode::EPHEMERIS_GNSS: {
         const double loHz = m_loDriftPpm * 1e-6 * m_carrierFreqHz;
-        const double velErrHz = (m_carrierFreqHz / ntn::SPEED_OF_LIGHT_MPS) * m_gnssVelErrorMps;
+        const double velErrHz = (m_carrierFreqHz / aerospace::SPEED_OF_LIGHT_MPS) * m_gnssVelErrorMps;
         const double rateDriftHz =
             std::abs(ComputeDopplerRateHzPerSec(txMob, rxMob)) *
             std::max(0.0, ephemerisAge.GetSeconds());

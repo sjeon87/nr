@@ -11,7 +11,7 @@
 #include "ns3/nr-pdcp.h"
 #include "ns3/nr-rlc-sap.h"
 #include "ns3/nr-rlc.h"
-#include "ns3/ntn-sgp4-mobility-model.h"
+#include "ns3/aerospace-sgp4-mobility-model.h"
 #include "ns3/test.h"
 
 #include <cmath>
@@ -219,7 +219,7 @@ class NrNtnF1SplitTestCase : public TestCase
         Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
         ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
         ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
-        ntnHelper->SetPayloadType(ntn::NtnPayloadType::REGENERATIVE_DU);
+        ntnHelper->SetPayloadType(aerospace::AerospacePayloadType::REGENERATIVE_DU);
         ntnHelper->SetUseIdealRrc(false);
 
         NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
@@ -312,7 +312,7 @@ class NrNtnHelperPresetsKpiTestCase : public TestCase
         Ptr<NrNtnHelper> leoHelper = CreateObject<NrNtnHelper>();
         leoHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
         leoHelper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
-        leoHelper->SetPayloadType(ntn::NtnPayloadType::TRANSPARENT);
+        leoHelper->SetPayloadType(aerospace::AerospacePayloadType::TRANSPARENT);
         leoHelper->SetExtraLinkMarginDb(10.0);
 
         NrNtnScenarioResult leoRes = leoHelper->InstallScenario(leoSat, leoUe);
@@ -379,7 +379,7 @@ class NrNtnHelperPresetsKpiTestCase : public TestCase
         Ptr<NrNtnHelper> geoHelper = CreateObject<NrNtnHelper>();
         geoHelper->SetOrbitPreset(NrNtnOrbitPresetId::GEO_35786);
         geoHelper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_GEO);
-        geoHelper->SetPayloadType(ntn::NtnPayloadType::REGENERATIVE_FULL_GNB);
+        geoHelper->SetPayloadType(aerospace::AerospacePayloadType::REGENERATIVE_FULL_GNB);
         geoHelper->SetRainRateMmHr(10.0);
 
         NrNtnScenarioResult geoRes = geoHelper->InstallScenario(geoSat, geoUe);

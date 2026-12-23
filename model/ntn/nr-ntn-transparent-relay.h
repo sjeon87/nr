@@ -9,8 +9,8 @@
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nstime.h"
-#include "ns3/ntn-feeder-link-channel.h"
-#include "ns3/ntn-two-hop-propagation-delay-model.h"
+#include "ns3/aerospace-feeder-link-channel.h"
+#include "ns3/aerospace-two-hop-propagation-delay-model.h"
 #include "ns3/object.h"
 #include "ns3/ptr.h"
 
@@ -25,8 +25,8 @@ namespace ns3
  *
  * Couples a terrestrial gNB (whose RF aperture is mounted on an orbiting satellite node)
  * with a terrestrial Gateway (GW) via:
- *  - NtnTwoHopPropagationDelayModel (exact 2-hop delay d(GW,Sat)/c + T_transponder + d(Sat,UE)/c)
- *  - NtnFeederLinkController (Ka/Q/V feeder SNR + rain/cloud + HPA OBO nonlinearity injected
+ *  - AerospaceTwoHopPropagationDelayModel (exact 2-hop delay d(GW,Sat)/c + T_transponder + d(Sat,UE)/c)
+ *  - AerospaceFeederLinkController (Ka/Q/V feeder SNR + rain/cloud + HPA OBO nonlinearity injected
  *    into NrSpectrumPhy::SetFeederSnrCallback on DL & UL PHYs)
  *  - Periodic SIB19 ta-Common / ta-CommonDrift / ephemeris broadcast updates on NrGnbPhy
  *  - Dynamic Feeder-Link Switchover via SwitchGateway(newGwMob)
@@ -47,8 +47,8 @@ class NR_EXPORT NrNtnTransparentRelay : public Object
     void Configure(Ptr<NrGnbNetDevice> gnbDev,
                    Ptr<const MobilityModel> satMob,
                    Ptr<const MobilityModel> gwMob,
-                   Ptr<NtnTwoHopPropagationDelayModel> twoHopDelay,
-                   Ptr<NtnFeederLinkController> feederController);
+                   Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay,
+                   Ptr<AerospaceFeederLinkController> feederController);
 
     /**
      * @brief Register UE devices whose DL NrSpectrumPhy should receive the transparent
@@ -66,8 +66,8 @@ class NR_EXPORT NrNtnTransparentRelay : public Object
     void Stop();
     void RefreshSib19AndDelay();
 
-    Ptr<NtnFeederLinkController> GetFeederController() const;
-    Ptr<NtnTwoHopPropagationDelayModel> GetTwoHopDelayModel() const;
+    Ptr<AerospaceFeederLinkController> GetFeederController() const;
+    Ptr<AerospaceTwoHopPropagationDelayModel> GetTwoHopDelayModel() const;
     uint32_t GetGatewaySwitchCount() const;
     Time GetCurrentCommonTa() const;
 
@@ -78,8 +78,8 @@ class NR_EXPORT NrNtnTransparentRelay : public Object
     Ptr<NrGnbNetDevice> m_gnbDev;
     Ptr<const MobilityModel> m_satMob;
     Ptr<const MobilityModel> m_gwMob;
-    Ptr<NtnTwoHopPropagationDelayModel> m_twoHopDelay;
-    Ptr<NtnFeederLinkController> m_feederController;
+    Ptr<AerospaceTwoHopPropagationDelayModel> m_twoHopDelay;
+    Ptr<AerospaceFeederLinkController> m_feederController;
     std::vector<Ptr<NrUeNetDevice>> m_ueDevs;
 
     Time m_refreshInterval{MilliSeconds(80)};

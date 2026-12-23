@@ -6,7 +6,7 @@
 #include "ns3/mobility-model.h"
 #include "ns3/nr-export.h"
 #include "ns3/nstime.h"
-#include "ns3/ntn-common.h"
+#include "ns3/aerospace-common.h"
 #include "ns3/object.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/random-variable-stream.h"
@@ -49,13 +49,13 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     /**
      * @brief Update network-broadcast common TA parameters (SIB19 ta-Info).
      */
-    void SetTaCommonInfo(const ntn::NtnTaCommonInfo& info);
-    ntn::NtnTaCommonInfo GetTaCommonInfo() const;
+    void SetTaCommonInfo(const aerospace::AerospaceTaCommonInfo& info);
+    aerospace::AerospaceTaCommonInfo GetTaCommonInfo() const;
 
     /**
      * @brief Update satellite ephemeris and UL sync validity window (SIB19).
      */
-    void SetEphemeris(const ntn::NtnEphemerisState& ephemeris);
+    void SetEphemeris(const aerospace::AerospaceEphemerisState& ephemeris);
     bool IsUlSyncValid(Time now) const;
 
     /**
@@ -117,8 +117,8 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     Ptr<const MobilityModel> m_satMob;
     Ptr<const PropagationDelayModel> m_delayModel;
 
-    ntn::NtnTaCommonInfo m_taCommon{};
-    ntn::NtnEphemerisState m_ephemeris{};
+    aerospace::AerospaceTaCommonInfo m_taCommon{};
+    aerospace::AerospaceEphemerisState m_ephemeris{};
     bool m_hasEphemeris{false};
 
     double m_closedLoopTaSec{0.0};    //!< Closed-loop TA adjustment [s]

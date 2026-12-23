@@ -41,9 +41,9 @@ main(int argc, char* argv[])
     cmd.Parse(argc, argv);
 
     const uint32_t totalSats = numPlanes * satsPerPlane;
-    const ntn::NtnPayloadType payload = (payloadStr == "regenerative")
-                                            ? ntn::NtnPayloadType::REGENERATIVE_FULL_GNB
-                                            : ntn::NtnPayloadType::REGENERATIVE_DU;
+    const aerospace::AerospacePayloadType payload = (payloadStr == "regenerative")
+                                            ? aerospace::AerospacePayloadType::REGENERATIVE_FULL_GNB
+                                            : aerospace::AerospacePayloadType::REGENERATIVE_DU;
 
     NodeContainer satNodes;
     satNodes.Create(totalSats);
@@ -62,7 +62,7 @@ main(int argc, char* argv[])
     NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
 
     // Query multi-hop optical ISL shortest path across the constellation
-    NtnIslTopology::PathResult islPath;
+    AerospaceIslTopology::PathResult islPath;
     if (res.islTopology && totalSats > 1)
     {
         islPath = res.islTopology->ComputeShortestPath(0, totalSats - 1);
@@ -96,7 +96,7 @@ main(int argc, char* argv[])
     std::cout << "=== NR NTN Constellation Backhaul Summary ===\n"
               << "  Constellation    : " << numPlanes << " planes x " << satsPerPlane
               << " sats (" << totalSats << " total) @ " << altitudeKm << " km\n"
-              << "  Payload          : " << ntn::ToString(payload) << "\n"
+              << "  Payload          : " << aerospace::ToString(payload) << "\n"
               << "  ISL Path 0->" << (totalSats - 1) << " : "
               << (islPath.reachable ? "REACHABLE" : "UNREACHABLE") << " (" << islPath.hops.size()
               << " nodes, " << islPath.totalDelay.GetSeconds() * 1000.0 << " ms)\n"

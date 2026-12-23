@@ -261,7 +261,7 @@ if(${NR_SIDELINK})
   endforeach()
 endif()
 
-if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
+if(${NR_NTN} AND aerospace IN_LIST contrib_libs_to_build)
   set(ntn_examples
       nr-ntn-leo-handheld-example
       nr-ntn-meo-geo-vsat-example
@@ -276,7 +276,7 @@ if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
       SOURCE_FILES ntn/${example}.cc
       LIBRARIES_TO_LINK
         ${libnr}
-        ${libntn}
+        ${libaerospace}
         ${libflow-monitor}
         ${libapplications}
         ${libinternet}

@@ -20,7 +20,7 @@
 #include "ns3/node-list.h"
 #include "ns3/node.h"
 #include "ns3/nstime.h"
-#include "ns3/ntn-common.h"
+#include "ns3/aerospace-common.h"
 #include "ns3/simulator.h"
 
 namespace ns3
@@ -237,7 +237,7 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
                         Ptr<MobilityModel> ueMob = node->GetObject<MobilityModel>();
                         if (ueMob)
                         {
-                            delay = Seconds(gnbMob->GetDistanceFrom(ueMob) / ntn::SPEED_OF_LIGHT_MPS);
+                            delay = Seconds(gnbMob->GetDistanceFrom(ueMob) / aerospace::SPEED_OF_LIGHT_MPS);
                         }
                     }
                     NS_LOG_LOGIC("sending SI to IMSI " << ueDev->GetImsi()

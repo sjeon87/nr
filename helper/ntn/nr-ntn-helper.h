@@ -21,12 +21,12 @@
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-ntn-transparent-relay.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
-#include "ns3/ntn-common.h"
-#include "ns3/ntn-feeder-link-channel.h"
-#include "ns3/ntn-isl-topology.h"
-#include "ns3/ntn-propagation-loss-model.h"
-#include "ns3/ntn-two-hop-propagation-delay-model.h"
-#include "ns3/ntn-visibility-filter.h"
+#include "ns3/aerospace-common.h"
+#include "ns3/aerospace-feeder-link-channel.h"
+#include "ns3/aerospace-isl-topology.h"
+#include "ns3/aerospace-propagation-loss-model.h"
+#include "ns3/aerospace-two-hop-propagation-delay-model.h"
+#include "ns3/aerospace-visibility-filter.h"
 #include "ns3/object.h"
 #include "ns3/propagation-delay-model.h"
 
@@ -46,7 +46,7 @@ struct NR_EXPORT NrNtnScenarioResult
 {
     NrNtnOrbitPreset orbitPreset;
     NrNtnTerminalPreset terminalPreset;
-    ntn::NtnPayloadType payloadType{ntn::NtnPayloadType::TRANSPARENT};
+    aerospace::AerospacePayloadType payloadType{aerospace::AerospacePayloadType::TRANSPARENT};
 
     NodeContainer satNodes;
     NodeContainer ueNodes;
@@ -66,17 +66,17 @@ struct NR_EXPORT NrNtnScenarioResult
     Ipv4InterfaceContainer ueIpIfaces;
 
     Ptr<PropagationDelayModel> delayModel;
-    Ptr<NtnTwoHopPropagationDelayModel> twoHopDelayModel;
-    Ptr<NtnVisibilityFilter> visibilityFilter;
-    Ptr<NtnImpairmentPropagationLossModel> impairmentModel;
+    Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelayModel;
+    Ptr<AerospaceVisibilityFilter> visibilityFilter;
+    Ptr<AerospaceImpairmentPropagationLossModel> impairmentModel;
     Ptr<NrNtnDopplerModel> dopplerModel;
 
     std::vector<Ptr<NrNtnTransparentRelay>> relays;
-    std::vector<Ptr<NtnFeederLinkController>> feederControllers;
+    std::vector<Ptr<AerospaceFeederLinkController>> feederControllers;
     std::vector<Ptr<NrNtnS1apDelayProxy>> s1apProxies;
     std::vector<Ptr<NrNtnF1SplitManager>> f1SplitManagers;
     std::vector<Ptr<NrNtnTimingAdvance>> ueTimingAdvances;
-    Ptr<NtnIslTopology> islTopology;
+    Ptr<AerospaceIslTopology> islTopology;
     Ptr<NrNtnKpiCollector> kpiCollector;
 
     uint32_t kOffsetSlots{0};
@@ -105,7 +105,7 @@ class NR_EXPORT NrNtnHelper : public Object
     void SetOrbitPreset(const NrNtnOrbitPreset& customOrbit);
     void SetTerminalPreset(NrNtnTerminalPresetId terminalId);
     void SetTerminalPreset(const NrNtnTerminalPreset& customTerminal);
-    void SetPayloadType(ntn::NtnPayloadType payloadType);
+    void SetPayloadType(aerospace::AerospacePayloadType payloadType);
 
     // --- Channel & Impairments ---
     void SetScenario(const std::string& scenario);   //!< e.g. "NTN-Rural", "NTN-Urban"
@@ -152,7 +152,7 @@ class NR_EXPORT NrNtnHelper : public Object
 
     NrNtnOrbitPreset m_orbitPreset;
     NrNtnTerminalPreset m_terminalPreset;
-    ntn::NtnPayloadType m_payloadType{ntn::NtnPayloadType::TRANSPARENT};
+    aerospace::AerospacePayloadType m_payloadType{aerospace::AerospacePayloadType::TRANSPARENT};
 
     std::string m_scenario{"NTN-Rural"};
     std::string m_condition{"LOS"};

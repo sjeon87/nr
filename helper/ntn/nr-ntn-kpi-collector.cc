@@ -8,8 +8,8 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/ntn-common.h"
-#include "ns3/ntn-satellite-attitude.h"
+#include "ns3/aerospace-common.h"
+#include "ns3/aerospace-satellite-attitude.h"
 #include "ns3/simulator.h"
 
 #include <algorithm>
@@ -230,12 +230,12 @@ NrNtnKpiCollector::SampleNow()
 
         if (satMob)
         {
-            const Vector uePos = ntn::GetEcefPosition(ueMob);
-            const Vector satPos = ntn::GetEcefPosition(satMob);
+            const Vector uePos = aerospace::GetEcefPosition(ueMob);
+            const Vector satPos = aerospace::GetEcefPosition(satMob);
             const double distM = CalculateDistance(uePos, satPos);
             s.slantRangeKm = distM / 1000.0;
-            s.elevationDeg = NtnSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPos);
-            s.oneWayDelayMs = (distM / ntn::SPEED_OF_LIGHT_MPS) * 1000.0;
+            s.elevationDeg = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPos);
+            s.oneWayDelayMs = (distM / aerospace::SPEED_OF_LIGHT_MPS) * 1000.0;
             s.rttMs = 2.0 * s.oneWayDelayMs;
 
             if (m_dopplerModel)

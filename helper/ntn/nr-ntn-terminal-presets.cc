@@ -23,7 +23,7 @@ NrNtnTerminalPresets::GetOrbitPreset(NrNtnOrbitPresetId id)
     switch (id)
     {
     case NrNtnOrbitPresetId::LEO_600:
-        p.orbitType = ntn::NtnOrbitType::LEO;
+        p.orbitType = aerospace::AerospaceOrbitType::LEO;
         p.name = "LEO-600";
         p.altitudeKm = 600.0;
         p.inclinationDeg = 53.0;
@@ -33,7 +33,7 @@ NrNtnTerminalPresets::GetOrbitPreset(NrNtnOrbitPresetId id)
         p.satGOverTDbK = 1.1;
         break;
     case NrNtnOrbitPresetId::LEO_1200:
-        p.orbitType = ntn::NtnOrbitType::LEO;
+        p.orbitType = aerospace::AerospaceOrbitType::LEO;
         p.name = "LEO-1200";
         p.altitudeKm = 1200.0;
         p.inclinationDeg = 53.0;
@@ -43,7 +43,7 @@ NrNtnTerminalPresets::GetOrbitPreset(NrNtnOrbitPresetId id)
         p.satGOverTDbK = 1.1;
         break;
     case NrNtnOrbitPresetId::MEO_10000:
-        p.orbitType = ntn::NtnOrbitType::MEO;
+        p.orbitType = aerospace::AerospaceOrbitType::MEO;
         p.name = "MEO-10000";
         p.altitudeKm = 10000.0;
         p.inclinationDeg = 55.0;
@@ -53,7 +53,7 @@ NrNtnTerminalPresets::GetOrbitPreset(NrNtnOrbitPresetId id)
         p.satGOverTDbK = 10.0;
         break;
     case NrNtnOrbitPresetId::GEO_35786:
-        p.orbitType = ntn::NtnOrbitType::GEO;
+        p.orbitType = aerospace::AerospaceOrbitType::GEO;
         p.name = "GEO-35786";
         p.altitudeKm = 35786.0;
         p.inclinationDeg = 0.0;
@@ -74,7 +74,7 @@ NrNtnTerminalPresets::GetTerminalPreset(NrNtnTerminalPresetId id)
     switch (id)
     {
     case NrNtnTerminalPresetId::HANDHELD_SBAND_FDD:
-        t.terminalType = ntn::NtnTerminalType::HANDHELD;
+        t.terminalType = aerospace::AerospaceTerminalType::HANDHELD;
         t.name = "Handheld-Sband-FDD";
         t.dlCarrierFreqHz = 2.0e9;
         t.ulCarrierFreqHz = 1.9e9;
@@ -116,7 +116,7 @@ NrNtnTerminalPresets::GetTerminalPreset(NrNtnTerminalPresetId id)
         break;
 
     case NrNtnTerminalPresetId::VSAT_KABAND_LEO:
-        t.terminalType = ntn::NtnTerminalType::VSAT;
+        t.terminalType = aerospace::AerospaceTerminalType::VSAT;
         t.name = "VSAT-KaBand-LEO";
         t.dlCarrierFreqHz = 20.0e9;
         t.ulCarrierFreqHz = 30.0e9;
@@ -166,7 +166,7 @@ NrNtnTerminalPresets::GetTerminalPreset(NrNtnTerminalPresetId id)
         break;
 
     case NrNtnTerminalPresetId::BACKHAUL_KABAND_GW:
-        t.terminalType = ntn::NtnTerminalType::BACKHAUL;
+        t.terminalType = aerospace::AerospaceTerminalType::BACKHAUL;
         t.name = "Backhaul-KaBand-GW";
         t.dlCarrierFreqHz = 20.0e9;
         t.ulCarrierFreqHz = 30.0e9;
@@ -229,7 +229,7 @@ NrNtnTerminalPresets::ConfigureSatAntenna(Ptr<NrHelper> nrHelper, const NrNtnTer
     nrHelper->SetGnbAntennaAttribute("PolarizationMode", EnumValue(preset.satPolarization));
 
     if (preset.satApertureDiameterM > 0.0 &&
-        preset.terminalType != ntn::NtnTerminalType::HANDHELD)
+        preset.terminalType != aerospace::AerospaceTerminalType::HANDHELD)
     {
         Ptr<CircularApertureAntennaModel> dish = CreateObject<CircularApertureAntennaModel>();
         dish->SetAttribute("OperatingFrequency", DoubleValue(preset.dlCarrierFreqHz));
@@ -269,13 +269,13 @@ NrNtnTerminalPresets::ComputeMaxOneWayDelay(double altitudeKm,
     {
         totalDistM += ComputeMaxSlantRangeM(altitudeKm, minGatewayElevDeg);
     }
-    return Seconds(totalDistM / ntn::SPEED_OF_LIGHT_MPS);
+    return Seconds(totalDistM / aerospace::SPEED_OF_LIGHT_MPS);
 }
 
 double
 NrNtnTerminalPresets::ComputeDishGainDb(double diameterM, double frequencyHz, double efficiency)
 {
-    const double lambda = ntn::SPEED_OF_LIGHT_MPS / std::max(1.0, frequencyHz);
+    const double lambda = aerospace::SPEED_OF_LIGHT_MPS / std::max(1.0, frequencyHz);
     const double gLin = efficiency * std::pow(M_PI * diameterM / lambda, 2.0);
     return 10.0 * std::log10(std::max(1e-12, gLin));
 }

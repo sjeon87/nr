@@ -68,7 +68,7 @@ set(ntn_sources)
 set(ntn_headers)
 set(ntn_tests)
 set(ntn_libraries)
-if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
+if(${NR_NTN} AND aerospace IN_LIST contrib_libs_to_build)
   set(ntn_sources
       helper/ntn/nr-ntn-helper.cc
       helper/ntn/nr-ntn-kpi-collector.cc
@@ -101,7 +101,7 @@ if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
       test/ntn/nr-ntn-timing-sync-test.cc
   )
   set(ntn_libraries
-      ${libntn}
+      ${libaerospace}
   )
 endif()
 

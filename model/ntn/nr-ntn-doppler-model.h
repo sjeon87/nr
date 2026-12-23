@@ -6,7 +6,7 @@
 #include "ns3/mobility-model.h"
 #include "ns3/nr-export.h"
 #include "ns3/nstime.h"
-#include "ns3/ntn-common.h"
+#include "ns3/aerospace-common.h"
 #include "ns3/object.h"
 #include "ns3/random-variable-stream.h"
 

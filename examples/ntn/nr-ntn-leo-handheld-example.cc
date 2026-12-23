@@ -43,14 +43,14 @@ main(int argc, char* argv[])
     cmd.AddValue("csvFile", "Optional path to write NTN KPI CSV trace", csvFile);
     cmd.Parse(argc, argv);
 
-    ntn::NtnPayloadType payload = ntn::NtnPayloadType::TRANSPARENT;
+    aerospace::AerospacePayloadType payload = aerospace::AerospacePayloadType::TRANSPARENT;
     if (payloadStr == "regenerative")
     {
-        payload = ntn::NtnPayloadType::REGENERATIVE_FULL_GNB;
+        payload = aerospace::AerospacePayloadType::REGENERATIVE_FULL_GNB;
     }
     else if (payloadStr == "split-du")
     {
-        payload = ntn::NtnPayloadType::REGENERATIVE_DU;
+        payload = aerospace::AerospacePayloadType::REGENERATIVE_DU;
     }
 
     NodeContainer satNodes;
@@ -101,7 +101,7 @@ main(int argc, char* argv[])
 
     const NrNtnKpiSummary sum = res.kpiCollector->GetSummary();
     std::cout << "=== NR NTN LEO Handheld Summary ===\n"
-              << "  Payload          : " << ntn::ToString(payload) << "\n"
+              << "  Payload          : " << aerospace::ToString(payload) << "\n"
               << "  Duplex           : " << (hdFdd ? "HD-FDD" : "Full-Duplex FDD") << "\n"
               << "  Orbit Altitude   : " << altitudeKm << " km\n"
               << "  K_offset         : " << res.kOffsetSlots << " slots\n"

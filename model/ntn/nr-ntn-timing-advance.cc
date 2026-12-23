@@ -63,26 +63,26 @@ NrNtnTimingAdvance::SetPropagationDelayModel(Ptr<const PropagationDelayModel> de
 }
 
 void
-NrNtnTimingAdvance::SetTaCommonInfo(const ntn::NtnTaCommonInfo& info)
+NrNtnTimingAdvance::SetTaCommonInfo(const aerospace::AerospaceTaCommonInfo& info)
 {
     m_taCommon = info;
 }
 
-ntn::NtnTaCommonInfo
+aerospace::AerospaceTaCommonInfo
 NrNtnTimingAdvance::GetTaCommonInfo() const
 {
     return m_taCommon;
 }
 
 void
-NrNtnTimingAdvance::SetEphemeris(const ntn::NtnEphemerisState& ephemeris)
+NrNtnTimingAdvance::SetEphemeris(const aerospace::AerospaceEphemerisState& ephemeris)
 {
     m_ephemeris = ephemeris;
     m_hasEphemeris = true;
     if (m_gnssErrorStdM > 0.0)
     {
         const double errM = m_rng->GetValue(0.0, m_gnssErrorStdM * m_gnssErrorStdM);
-        m_cachedGnssErrSec = 2.0 * errM / ntn::SPEED_OF_LIGHT_MPS;
+        m_cachedGnssErrSec = 2.0 * errM / aerospace::SPEED_OF_LIGHT_MPS;
     }
     else
     {
@@ -138,8 +138,8 @@ NrNtnTimingAdvance::GetTrueOneWayDelay() const
                                       ConstCast<MobilityModel>(m_ueMob));
     }
     const double dist =
-        CalculateDistance(ntn::GetEcefPosition(m_ueMob), ntn::GetEcefPosition(m_satMob));
-    return Seconds(dist / ntn::SPEED_OF_LIGHT_MPS);
+        CalculateDistance(aerospace::GetEcefPosition(m_ueMob), aerospace::GetEcefPosition(m_satMob));
+    return Seconds(dist / aerospace::SPEED_OF_LIGHT_MPS);
 }
 
 Time
@@ -149,7 +149,7 @@ NrNtnTimingAdvance::GetUeSpecificTa(Time now) const
     {
         return Time(0);
     }
-    const Vector uePos = ntn::GetEcefPosition(m_ueMob);
+    const Vector uePos = aerospace::GetEcefPosition(m_ueMob);
     double distM = 0.0;
     if (m_hasEphemeris && !m_useIdealOpenLoopTa)
     {
@@ -158,9 +158,9 @@ NrNtnTimingAdvance::GetUeSpecificTa(Time now) const
     }
     else if (m_satMob)
     {
-        distM = CalculateDistance(uePos, ntn::GetEcefPosition(m_satMob));
+        distM = CalculateDistance(uePos, aerospace::GetEcefPosition(m_satMob));
     }
-    double taUeSec = (2.0 * distM / ntn::SPEED_OF_LIGHT_MPS) + m_cachedGnssErrSec;
+    double taUeSec = (2.0 * distM / aerospace::SPEED_OF_LIGHT_MPS) + m_cachedGnssErrSec;
     return Seconds(std::max(0.0, taUeSec));
 }
 

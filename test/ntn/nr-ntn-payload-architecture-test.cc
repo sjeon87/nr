@@ -24,12 +24,12 @@
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
-#include "ns3/ntn-common.h"
-#include "ns3/ntn-feeder-link-channel.h"
-#include "ns3/ntn-isl-topology.h"
-#include "ns3/ntn-propagation-loss-model.h"
-#include "ns3/ntn-sgp4-mobility-model.h"
-#include "ns3/ntn-two-hop-propagation-delay-model.h"
+#include "ns3/aerospace-common.h"
+#include "ns3/aerospace-feeder-link-channel.h"
+#include "ns3/aerospace-isl-topology.h"
+#include "ns3/aerospace-propagation-loss-model.h"
+#include "ns3/aerospace-sgp4-mobility-model.h"
+#include "ns3/aerospace-two-hop-propagation-delay-model.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/test.h"
 
@@ -61,7 +61,7 @@ class NrNtnTransparentPayloadTestCase : public TestCase
         // Orbiting LEO satellite at 600 km + UE at nadir + GW1 (near) + GW2 (far, ~1100 km)
         NodeContainer satNodes;
         satNodes.Create(1);
-        Ptr<NtnSgp4MobilityModel> satMob = CreateObject<NtnSgp4MobilityModel>();
+        Ptr<AerospaceSgp4MobilityModel> satMob = CreateObject<AerospaceSgp4MobilityModel>();
         satMob->SetCircularOrbit(600.0, 53.0, 0.0, 0.0);
         satNodes.Get(0)->AggregateObject(satMob);
 
@@ -81,8 +81,8 @@ class NrNtnTransparentPayloadTestCase : public TestCase
         gw2Mob->SetGeographicPosition(Vector(satGeo.x, satGeo.y + 8.0, 0.0));
 
         // 2-hop bent-pipe propagation delay model
-        Ptr<NtnTwoHopPropagationDelayModel> twoHopDelay =
-            CreateObject<NtnTwoHopPropagationDelayModel>();
+        Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay =
+            CreateObject<AerospaceTwoHopPropagationDelayModel>();
         twoHopDelay->SetTransponderProcessingDelay(MicroSeconds(20));
         twoHopDelay->SetGatewayForSatellite(satMob, gw1Mob);
 
@@ -157,11 +157,11 @@ class NrNtnTransparentPayloadTestCase : public TestCase
         ueDev->GetPhy(1)->SetTxPower(45.0);
 
         // Configure Feeder Link Controller (30 GHz Ka-band + light rain) & Transparent Relay
-        Ptr<NtnFeederLinkController> feederCtrl = CreateObject<NtnFeederLinkController>();
+        Ptr<AerospaceFeederLinkController> feederCtrl = CreateObject<AerospaceFeederLinkController>();
         feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
         feederCtrl->SetAttribute("GatewayEirpDbw", DoubleValue(72.0));
-        Ptr<NtnImpairmentPropagationLossModel> feederRain =
-            CreateObject<NtnImpairmentPropagationLossModel>();
+        Ptr<AerospaceImpairmentPropagationLossModel> feederRain =
+            CreateObject<AerospaceImpairmentPropagationLossModel>();
         feederRain->SetAttribute("Frequency", DoubleValue(30.0e9));
         feederRain->SetAttribute("RainRateMmHr", DoubleValue(10.0));
         feederCtrl->SetImpairmentModel(feederRain);
@@ -254,13 +254,13 @@ class NrNtnRegenerativeAndIslTestCase : public TestCase
         {
             for (uint32_t s = 0; s < 4; ++s)
             {
-                Ptr<NtnSgp4MobilityModel> mob = CreateObject<NtnSgp4MobilityModel>();
+                Ptr<AerospaceSgp4MobilityModel> mob = CreateObject<AerospaceSgp4MobilityModel>();
                 // Plane spacing 30 deg RAAN, in-plane spacing 30 deg anomaly (near equator -> active)
                 mob->SetCircularOrbit(600.0, 80.0, p * 25.0, s * 25.0);
                 satNodes.Get(p * 4 + s)->AggregateObject(mob);
             }
         }
-        Ptr<NtnIslTopology> isl = CreateObject<NtnIslTopology>();
+        Ptr<AerospaceIslTopology> isl = CreateObject<AerospaceIslTopology>();
         isl->SetAttribute("MaxInterPlaneLatitudeDeg", DoubleValue(65.0));
         isl->SetAttribute("MaxIslRangeM", DoubleValue(6000000.0));
         isl->SetSatellites(satNodes);
@@ -274,7 +274,7 @@ class NrNtnRegenerativeAndIslTestCase : public TestCase
                               "Multi-hop ISL delay must reflect physical inter-satellite range");
 
         // Force one satellite into high polar latitude (>75 deg) and verify inter-plane shutdown
-        DynamicCast<NtnSgp4MobilityModel>(satNodes.Get(0)->GetObject<MobilityModel>())
+        DynamicCast<AerospaceSgp4MobilityModel>(satNodes.Get(0)->GetObject<MobilityModel>())
             ->SetCircularOrbit(600.0, 85.0, 0.0, 88.0); // near North Pole
         isl->UpdateTopology();
         bool foundShutdownInterPlane = false;

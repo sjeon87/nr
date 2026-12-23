@@ -21,8 +21,8 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/ntn-satellite-attitude.h"
-#include "ns3/ntn-sgp4-mobility-model.h"
+#include "ns3/aerospace-satellite-attitude.h"
+#include "ns3/aerospace-sgp4-mobility-model.h"
 #include "ns3/pointer.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/simulator.h"
@@ -81,7 +81,7 @@ NrNtnHelper::SetTerminalPreset(const NrNtnTerminalPreset& customTerminal)
 }
 
 void
-NrNtnHelper::SetPayloadType(ntn::NtnPayloadType payloadType)
+NrNtnHelper::SetPayloadType(aerospace::AerospacePayloadType payloadType)
 {
     m_payloadType = payloadType;
 }
@@ -203,7 +203,7 @@ NrNtnHelper::PointAntennasLoop(NetDeviceContainer gnbDevs,
         Ptr<MobilityModel> mob = ueDevs.Get(u)->GetNode()->GetObject<MobilityModel>();
         if (mob)
         {
-            const Vector p = ntn::GetEcefPosition(mob);
+            const Vector p = aerospace::GetEcefPosition(mob);
             ueCentroid.x += p.x;
             ueCentroid.y += p.y;
             ueCentroid.z += p.z;
@@ -226,14 +226,14 @@ NrNtnHelper::PointAntennasLoop(NetDeviceContainer gnbDevs,
         {
             continue;
         }
-        const Vector satPos = ntn::GetEcefPosition(satMob);
+        const Vector satPos = aerospace::GetEcefPosition(satMob);
         for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
         {
             if (gnb->GetPhy(cc) && gnb->GetPhy(cc)->GetSpectrumPhy())
             {
                 Ptr<UniformPlanarArray> upa =
                     DynamicCast<UniformPlanarArray>(gnb->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
-                NtnSatelliteAttitude::SteerArrayToward(upa, satPos, ueCentroid);
+                AerospaceSatelliteAttitude::SteerArrayToward(upa, satPos, ueCentroid);
             }
         }
     }
@@ -251,7 +251,7 @@ NrNtnHelper::PointAntennasLoop(NetDeviceContainer gnbDevs,
         {
             continue;
         }
-        const Vector uePos = ntn::GetEcefPosition(ueMob);
+        const Vector uePos = aerospace::GetEcefPosition(ueMob);
 
         Ptr<const MobilityModel> bestSat;
         uint16_t servingCellId = ue->GetRrc() ? ue->GetRrc()->GetCellId() : 0;
@@ -278,7 +278,7 @@ NrNtnHelper::PointAntennasLoop(NetDeviceContainer gnbDevs,
                     continue;
                 }
                 const double el =
-                    NtnSatelliteAttitude::ComputeElevationAngleDeg(uePos, ntn::GetEcefPosition(sm));
+                    AerospaceSatelliteAttitude::ComputeElevationAngleDeg(uePos, aerospace::GetEcefPosition(sm));
                 if (el > bestElev)
                 {
                     bestElev = el;
@@ -288,14 +288,14 @@ NrNtnHelper::PointAntennasLoop(NetDeviceContainer gnbDevs,
         }
         if (bestSat)
         {
-            const Vector satPos = ntn::GetEcefPosition(bestSat);
+            const Vector satPos = aerospace::GetEcefPosition(bestSat);
             for (uint32_t cc = 0; cc < ue->GetCcMapSize(); ++cc)
             {
                 if (ue->GetPhy(cc) && ue->GetPhy(cc)->GetSpectrumPhy())
                 {
                     Ptr<UniformPlanarArray> upa = DynamicCast<UniformPlanarArray>(
                         ue->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
-                    NtnSatelliteAttitude::SteerArrayToward(upa, uePos, satPos);
+                    AerospaceSatelliteAttitude::SteerArrayToward(upa, uePos, satPos);
                 }
             }
         }
@@ -332,7 +332,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         m_hdFddOverride.has_value() ? *m_hdFddOverride : m_terminalPreset.halfDuplexFdd;
     const bool useNtnRlcAm =
         m_useNtnRlcAmOverride.has_value() ? *m_useNtnRlcAmOverride : m_terminalPreset.use18BitNtnRlcAm;
-    const bool isTransparent = (m_payloadType == ntn::NtnPayloadType::TRANSPARENT);
+    const bool isTransparent = (m_payloadType == aerospace::AerospacePayloadType::TRANSPARENT);
 
     // 1. Ensure satellite mobility (default to SGP4 circular/Walker orbit if unset)
     const uint32_t nSats = satNodes.GetN();
@@ -342,7 +342,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     {
         if (!satNodes.Get(i)->GetObject<MobilityModel>())
         {
-            Ptr<NtnSgp4MobilityModel> sgp4 = CreateObject<NtnSgp4MobilityModel>();
+            Ptr<AerospaceSgp4MobilityModel> sgp4 = CreateObject<AerospaceSgp4MobilityModel>();
             const uint32_t planeIdx = i / satsPerPlane;
             const uint32_t satInPlane = i % satsPerPlane;
             const double planeSpacingDeg = (nPlanes > 1) ? std::min(30.0, 180.0 / nPlanes) : 0.0;
@@ -398,7 +398,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     // 4. Propagation delay model (1-hop ConstantSpeed vs 2-hop Transparent)
     if (isTransparent)
     {
-        res.twoHopDelayModel = CreateObject<NtnTwoHopPropagationDelayModel>();
+        res.twoHopDelayModel = CreateObject<AerospaceTwoHopPropagationDelayModel>();
         res.twoHopDelayModel->SetTransponderProcessingDelay(MicroSeconds(20));
         for (uint32_t i = 0; i < nSats; ++i)
         {
@@ -422,9 +422,9 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         for (uint32_t u = 0; u < ueNodes.GetN(); ++u)
         {
             Ptr<MobilityModel> um = ueNodes.Get(u)->GetObject<MobilityModel>();
-            const double el = NtnSatelliteAttitude::ComputeElevationAngleDeg(
-                ntn::GetEcefPosition(um),
-                ntn::GetEcefPosition(sm));
+            const double el = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(
+                aerospace::GetEcefPosition(um),
+                aerospace::GetEcefPosition(sm));
             if (el >= minElevDeg)
             {
                 maxObservedOneWay = std::max(maxObservedOneWay, res.delayModel->GetDelay(sm, um));
@@ -462,7 +462,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     res.channelHelper->AssignChannelsToBands({res.bandDl, res.bandUl});
 
     // Visibility filter & optional atmospheric / BEL impairment model
-    res.visibilityFilter = CreateObject<NtnVisibilityFilter>();
+    res.visibilityFilter = CreateObject<AerospaceVisibilityFilter>();
     res.visibilityFilter->SetAttribute("MinElevationDeg", DoubleValue(minElevDeg));
     res.visibilityFilter->SetAttribute(
         "MaxSlantRangeM",
@@ -471,16 +471,16 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
 
     if (m_rainRateMmHr > 0.0 || m_belEnabled)
     {
-        res.impairmentModel = CreateObject<NtnImpairmentPropagationLossModel>();
+        res.impairmentModel = CreateObject<AerospaceImpairmentPropagationLossModel>();
         res.impairmentModel->SetAttribute("Frequency", DoubleValue(m_terminalPreset.dlCarrierFreqHz));
         res.impairmentModel->SetAttribute("RainRateMmHr", DoubleValue(m_rainRateMmHr));
-        NtnImpairmentPropagationLossModel::BuildingType bt =
-            NtnImpairmentPropagationLossModel::OUTDOOR;
+        AerospaceImpairmentPropagationLossModel::BuildingType bt =
+            AerospaceImpairmentPropagationLossModel::OUTDOOR;
         if (m_belEnabled)
         {
             bt = m_belThermallyEfficient
-                     ? NtnImpairmentPropagationLossModel::THERMALLY_EFFICIENT
-                     : NtnImpairmentPropagationLossModel::TRADITIONAL;
+                     ? AerospaceImpairmentPropagationLossModel::THERMALLY_EFFICIENT
+                     : AerospaceImpairmentPropagationLossModel::TRADITIONAL;
         }
         res.impairmentModel->SetAttribute("BuildingType", EnumValue(bt));
     }
@@ -632,7 +632,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         Ptr<MobilityModel> satMob = satNodes.Get(g)->GetObject<MobilityModel>();
         Ptr<MobilityModel> gwMob = gwNodes.Get(g % gwNodes.GetN())->GetObject<MobilityModel>();
 
-        Ptr<NtnFeederLinkController> feederCtrl = CreateObject<NtnFeederLinkController>();
+        Ptr<AerospaceFeederLinkController> feederCtrl = CreateObject<AerospaceFeederLinkController>();
         feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
         feederCtrl->Configure(satMob, gwMob);
         if (res.impairmentModel)
@@ -641,7 +641,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         }
         res.feederControllers.push_back(feederCtrl);
 
-        if (m_payloadType == ntn::NtnPayloadType::TRANSPARENT)
+        if (m_payloadType == aerospace::AerospacePayloadType::TRANSPARENT)
         {
             Ptr<NrNtnTransparentRelay> relay = CreateObject<NrNtnTransparentRelay>();
             relay->Configure(gnb, satMob, gwMob, res.twoHopDelayModel, feederCtrl);
@@ -656,7 +656,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         {
             // Regenerative: broadcast ephemeris SIB19 (common TA = 0)
             NrRrcSap::SystemInformationBlockType19 sib19;
-            sib19.satPositionEcef = ntn::GetEcefPosition(satMob);
+            sib19.satPositionEcef = aerospace::GetEcefPosition(satMob);
             sib19.satVelocityEcef = satMob->GetVelocity();
             sib19.epochTime = Simulator::Now();
             sib19.taCommonSec = 0.0;
@@ -664,7 +664,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
             gnb->GetPhy(0)->SetSib19(sib19);
             gnb->GetPhy(0)->SetSib19Periodicity(m_sib19Periodicity);
 
-            if (m_payloadType == ntn::NtnPayloadType::REGENERATIVE_FULL_GNB && mmeApp)
+            if (m_payloadType == aerospace::AerospacePayloadType::REGENERATIVE_FULL_GNB && mmeApp)
             {
                 Ptr<NrEpcGnbApplication> gnbApp;
                 for (uint32_t a = 0; a < satNodes.Get(g)->GetNApplications(); ++a)
@@ -682,16 +682,16 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
                         gnb->GetCellId(),
                         gnbApp,
                         mmeApp,
-                        MakeCallback(&NtnFeederLinkController::GetCurrentOneWayDelay, feederCtrl));
+                        MakeCallback(&AerospaceFeederLinkController::GetCurrentOneWayDelay, feederCtrl));
                     res.s1apProxies.push_back(proxy);
                 }
             }
-            else if (m_payloadType == ntn::NtnPayloadType::REGENERATIVE_DU)
+            else if (m_payloadType == aerospace::AerospacePayloadType::REGENERATIVE_DU)
             {
                 Ptr<NrNtnF1SplitManager> f1Mgr = CreateObject<NrNtnF1SplitManager>();
                 f1Mgr->Install(
                     gnb,
-                    MakeCallback(&NtnFeederLinkController::GetCurrentOneWayDelay, feederCtrl));
+                    MakeCallback(&AerospaceFeederLinkController::GetCurrentOneWayDelay, feederCtrl));
                 res.f1SplitManagers.push_back(f1Mgr);
             }
         }
@@ -700,7 +700,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     // 12. Optional Walker ISL Topology
     if (m_enableIsl && nSats > 1)
     {
-        res.islTopology = CreateObject<NtnIslTopology>();
+        res.islTopology = CreateObject<AerospaceIslTopology>();
         res.islTopology->SetSatellites(satNodes);
         res.islTopology->BuildWalkerMesh(nPlanes, satsPerPlane, false);
         res.islTopology->UpdateTopology();
@@ -729,15 +729,15 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     {
         Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
         Ptr<MobilityModel> ueMob = ueNodes.Get(u)->GetObject<MobilityModel>();
-        const Vector uePos = ntn::GetEcefPosition(ueMob);
+        const Vector uePos = aerospace::GetEcefPosition(ueMob);
 
         // Pick highest-elevation satellite for initial attach
         uint32_t bestSatIdx = 0;
         double bestElev = -999.0;
         for (uint32_t s = 0; s < nSats; ++s)
         {
-            const Vector satPos = ntn::GetEcefPosition(satNodes.Get(s)->GetObject<MobilityModel>());
-            const double el = NtnSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPos);
+            const Vector satPos = aerospace::GetEcefPosition(satNodes.Get(s)->GetObject<MobilityModel>());
+            const double el = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPos);
             if (el > bestElev)
             {
                 bestElev = el;

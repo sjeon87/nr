@@ -6,7 +6,7 @@
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-ue-phy.h"
-#include "ns3/ntn-common.h"
+#include "ns3/aerospace-common.h"
 #include "ns3/simulator.h"
 
 namespace ns3
@@ -49,8 +49,8 @@ void
 NrNtnTransparentRelay::Configure(Ptr<NrGnbNetDevice> gnbDev,
                                  Ptr<const MobilityModel> satMob,
                                  Ptr<const MobilityModel> gwMob,
-                                 Ptr<NtnTwoHopPropagationDelayModel> twoHopDelay,
-                                 Ptr<NtnFeederLinkController> feederController)
+                                 Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay,
+                                 Ptr<AerospaceFeederLinkController> feederController)
 {
     m_gnbDev = gnbDev;
     m_satMob = satMob;
@@ -167,7 +167,7 @@ NrNtnTransparentRelay::RefreshSib19AndDelay()
         return;
     }
 
-    const Vector satPos = ntn::GetEcefPosition(m_satMob);
+    const Vector satPos = aerospace::GetEcefPosition(m_satMob);
     const Vector satVel = m_satMob->GetVelocity();
     const Time taCommon = GetCurrentCommonTa();
 
@@ -175,7 +175,7 @@ NrNtnTransparentRelay::RefreshSib19AndDelay()
     double taDrift = 0.0;
     if (m_gwMob)
     {
-        const Vector gwPos = ntn::GetEcefPosition(m_gwMob);
+        const Vector gwPos = aerospace::GetEcefPosition(m_gwMob);
         const Vector gwVel = m_gwMob->GetVelocity();
         Vector diff(satPos.x - gwPos.x, satPos.y - gwPos.y, satPos.z - gwPos.z);
         const double d = diff.GetLength();
@@ -183,7 +183,7 @@ NrNtnTransparentRelay::RefreshSib19AndDelay()
         {
             const double relDot = diff.x * (satVel.x - gwVel.x) + diff.y * (satVel.y - gwVel.y) +
                                   diff.z * (satVel.z - gwVel.z);
-            taDrift = 2.0 * (relDot / d) / ntn::SPEED_OF_LIGHT_MPS;
+            taDrift = 2.0 * (relDot / d) / aerospace::SPEED_OF_LIGHT_MPS;
         }
     }
 
@@ -213,13 +213,13 @@ NrNtnTransparentRelay::QueryFeederSnrLinear(Ptr<const MobilityModel> /*a*/,
     return m_feederController->ComputeFeederSnrLinear();
 }
 
-Ptr<NtnFeederLinkController>
+Ptr<AerospaceFeederLinkController>
 NrNtnTransparentRelay::GetFeederController() const
 {
     return m_feederController;
 }
 
-Ptr<NtnTwoHopPropagationDelayModel>
+Ptr<AerospaceTwoHopPropagationDelayModel>
 NrNtnTransparentRelay::GetTwoHopDelayModel() const
 {
     return m_twoHopDelay;

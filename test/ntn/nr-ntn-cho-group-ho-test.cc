@@ -19,8 +19,8 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/ntn-common.h"
-#include "ns3/ntn-sgp4-mobility-model.h"
+#include "ns3/aerospace-common.h"
+#include "ns3/aerospace-sgp4-mobility-model.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
 
