@@ -132,6 +132,15 @@ class NR_EXPORT NrPhySapProvider
     virtual Time GetSlotPeriod() const = 0;
 
     /**
+     * @brief Retrieve NTN RACH response window start offset (e.g., total TA / RTT).
+     * Returns Time(0) for terrestrial operation.
+     */
+    virtual Time GetNtnRaWindowOffset() const
+    {
+        return Time(0);
+    }
+
+    /**
      * @brief Retrieve the number of resource blocks
      * @return Get the number of resource blocks configured
      */

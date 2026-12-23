@@ -144,9 +144,30 @@ class NR_EXPORT SfnSf : public SimpleRefCount<SfnSf>
 
     /**
      * @brief GetFrame
-     * @return the frame number
+     * @return the frame number (monotonic absolute frame index)
      */
     uint32_t GetFrame() const;
+
+    /**
+     * @brief Get 10-bit 3GPP System Frame Number (SFN = frame % 1024).
+     * @return SFN in [0, 1023]
+     */
+    uint16_t GetSfn() const;
+
+    /**
+     * @brief Get 10-bit 3GPP Hyper-SFN (H-SFN = (frame / 1024) % 1024) used in NTN SIB19 epochTime.
+     * @return H-SFN in [0, 1023]
+     */
+    uint16_t GetHyperSfn() const;
+
+    /**
+     * @brief Construct SfnSf from 3GPP (H-SFN, SFN, subframe, slot, numerology).
+     */
+    static SfnSf FromHyperSfn(uint16_t hyperSfn,
+                              uint16_t sfn,
+                              uint8_t sfNum,
+                              uint8_t slotNum,
+                              uint8_t numerology);
     /**
      * @brief GetSubframe
      * @return the subframe number

@@ -1158,6 +1158,11 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     Time m_cqiTimersThreshold;   //!< The time while a CQI is valid
     bool m_enableHarqReTx{true}; //!< Whether HARQ retransmissions are enabled
     uint8_t m_maxHarqReTx{3};    //!< Maximum number of HARQ retransmissions per TB
+    uint32_t m_harqTimeoutSlots{
+        0}; //!< HARQ feedback timeout in scheduling triggers (0 = NumHarqProcess legacy default)
+    bool m_enableNtnInflightBsrAccounting{
+        false}; //!< Subtract in-flight UL HARQ grants from stale BSR reports under long NTN RTT
+    mutable uint64_t m_nextTbGenId{0}; //!< Monotonic TB generation ID counter
 
     uint8_t m_rachUlGrantMcs{0}; //!< The MCS that will be used for UL RACH grant
     uint8_t m_ulRachBwpIndex{

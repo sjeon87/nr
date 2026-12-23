@@ -1153,36 +1153,11 @@ NrRrcAsn1Header::SerializeRachConfigCommon(NrRrcSap::RachConfigCommon rachConfig
         SerializeEnum(11, 0);
     }
 
-    // ra-ResponseWindowSize
-    switch (rachConfigCommon.raSupervisionInfo.raResponseWindowSize)
-    {
-    case 2:
-        SerializeEnum(8, 0);
-        break;
-    case 3:
-        SerializeEnum(8, 1);
-        break;
-    case 4:
-        SerializeEnum(8, 2);
-        break;
-    case 5:
-        SerializeEnum(8, 3);
-        break;
-    case 6:
-        SerializeEnum(8, 4);
-        break;
-    case 7:
-        SerializeEnum(8, 5);
-        break;
-    case 8:
-        SerializeEnum(8, 6);
-        break;
-    case 10:
-        SerializeEnum(8, 7);
-        break;
-    default:
-        SerializeEnum(8, 0);
-    }
+    // ra-ResponseWindowSize (extended to NR sl1..sl80 for NTN)
+    SerializeInteger(
+        std::clamp<int>(rachConfigCommon.raSupervisionInfo.raResponseWindowSize, 1, 80),
+        1,
+        80);
 
     SerializeEnum(8, 0);       // mac-ContentionResolutionTimer
     SerializeInteger(1, 1, 8); // maxHARQ-Msg3Tx
@@ -2113,7 +2088,12 @@ NrRrcAsn1Header::SerializeRadioResourceConfigCommonSCell(
         pdschConfigCommon_r10.set(0, true);
         SerializeSequence(pdschConfigCommon_r10, false);
 
-        SerializeInteger(rrccsc.nonUlConfiguration.pdschConfigCommon.referenceSignalPower, -60, 50);
+        SerializeInteger(
+            std::clamp<int>(rrccsc.nonUlConfiguration.pdschConfigCommon.referenceSignalPower,
+                            -60,
+                            50),
+            -60,
+            50);
         SerializeInteger(rrccsc.nonUlConfiguration.pdschConfigCommon.pb, 0, 3);
     }
     if (rrccsc.haveUlConfiguration)
@@ -3801,37 +3781,9 @@ NrRrcAsn1Header::DeserializeRachConfigCommon(NrRrcSap::RachConfigCommon* rachCon
         rachConfigCommon->raSupervisionInfo.preambleTransMax = 0;
     }
 
-    // ra-ResponseWindowSize
-    bIterator = DeserializeEnum(8, &n, bIterator);
-    switch (n)
-    {
-    case 0:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 2;
-        break;
-    case 1:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 3;
-        break;
-    case 2:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 4;
-        break;
-    case 3:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 5;
-        break;
-    case 4:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 6;
-        break;
-    case 5:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 7;
-        break;
-    case 6:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 8;
-        break;
-    case 7:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 10;
-        break;
-    default:
-        rachConfigCommon->raSupervisionInfo.raResponseWindowSize = 0;
-    }
+    // ra-ResponseWindowSize (extended to NR sl1..sl80 for NTN)
+    bIterator = DeserializeInteger(&n, 1, 80, bIterator);
+    rachConfigCommon->raSupervisionInfo.raResponseWindowSize = static_cast<uint8_t>(n);
 
     bIterator = DeserializeEnum(8, &n, bIterator);       // mac-ContentionResolutionTimer
     bIterator = DeserializeInteger(&n, 1, 8, bIterator); // maxHARQ-Msg3Tx

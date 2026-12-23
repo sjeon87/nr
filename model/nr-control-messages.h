@@ -86,6 +86,14 @@ class NR_EXPORT NrControlMessage : public SimpleRefCount<NrControlMessage>
      */
     uint32_t GetSourceBwpArfcn() const;
 
+    /**
+     * @brief Stamp the DL slot SfnSf in which this control message was received by the UE
+     * (used in NTN FDD where UE DL and UL BWP PHYs run on TA-separated timelines).
+     */
+    void SetRxSfnSf(const SfnSf& sfnSf);
+    bool HasRxSfnSf() const;
+    SfnSf GetRxSfnSf() const;
+
   protected:
     /**
      * @brief Set the MessageType
@@ -96,6 +104,8 @@ class NR_EXPORT NrControlMessage : public SimpleRefCount<NrControlMessage>
   private:
     messageType m_messageType; //!< The message type
     uint32_t m_arfcn{0};       //!< Source BWP arfcn.
+    bool m_hasRxSfnSf{false};  //!< True if m_rxSfnSf was stamped by receiving DL PHY
+    SfnSf m_rxSfnSf{};         //!< Receiving DL slot SfnSf
 };
 
 /**

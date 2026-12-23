@@ -209,6 +209,18 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     uint32_t GetN2Delay() const;
 
     /**
+     * @brief Set 3GPP Rel-17 NTN cell-specific K_offset (in slots at current numerology).
+     */
+    void SetCellSpecificKoffset(uint32_t kOffsetSlots);
+    uint32_t GetCellSpecificKoffset() const;
+
+    /**
+     * @brief Set 3GPP Rel-17 NTN K_mac (in slots at current numerology).
+     */
+    void SetKmac(uint32_t kMacSlots);
+    uint32_t GetKmac() const;
+
+    /**
      * @brief Get the BeamId for the selected user
      * @param rnti the selected UE
      * @return the beam id of the UE
@@ -990,7 +1002,9 @@ class NR_EXPORT NrGnbPhy : public NrPhy
         0}; //!< minimum processing delay (in slots) from the end of DL Data reception to the
     //!< earliest possible start of the corresponding ACK/NACK transmission (UE side)
     uint32_t m_n2Delay{0}; //!< minimum processing delay (in slots) needed to decode UL DCI and
-                           //!< prepare UL data (UE side)
+                           //!< prepare UL data
+    uint32_t m_cellSpecificKoffset{0}; //!< 3GPP Rel-17 NTN cell-specific K_offset [slots]
+    uint32_t m_kMac{0};                //!< 3GPP Rel-17 NTN K_mac [slots] (UE side)
 
     SfnSf m_currentSlot;      //!< The current slot number
     bool m_isPrimary{false};  //!< Is this PHY a primary phy?

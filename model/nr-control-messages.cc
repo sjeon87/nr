@@ -46,6 +46,25 @@ NrControlMessage::GetSourceBwpArfcn() const
     return m_arfcn;
 }
 
+void
+NrControlMessage::SetRxSfnSf(const SfnSf& sfnSf)
+{
+    m_rxSfnSf = sfnSf;
+    m_hasRxSfnSf = true;
+}
+
+bool
+NrControlMessage::HasRxSfnSf() const
+{
+    return m_hasRxSfnSf;
+}
+
+SfnSf
+NrControlMessage::GetRxSfnSf() const
+{
+    return m_rxSfnSf;
+}
+
 NrSRMessage::NrSRMessage()
 {
     NS_LOG_FUNCTION(this);

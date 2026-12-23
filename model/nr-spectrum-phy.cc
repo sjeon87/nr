@@ -169,6 +169,12 @@ NrSpectrumPhy::GetTypeId()
                 UintegerValue(1),
                 MakeUintegerAccessor(&NrSpectrumPhy::SetNumPanels, &NrSpectrumPhy::GetNumPanels),
                 MakeUintegerChecker<uint8_t>())
+            .AddAttribute("MaxTaResidualTolerance",
+                          "Maximum arrival-time difference tolerated across simultaneous multi-UE "
+                          "UL receptions (e.g., OFDM cyclic prefix duration in NTN; 0 = exact).",
+                          TimeValue(Time(0)),
+                          MakeTimeAccessor(&NrSpectrumPhy::m_maxTaResidualTolerance),
+                          MakeTimeChecker(Time(0)))
             .AddTraceSource("RxPacketTraceGnb",
                             "The no. of packets received and transmitted by the Base Station",
                             MakeTraceSourceAccessor(&NrSpectrumPhy::m_rxPacketTraceGnb),
@@ -1262,6 +1268,19 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
     case RX_UL_CTRL:
         /* no break */
     case RX_UL_SRS:
+        if (m_isGnb && m_maxTaResidualTolerance > Time(0))
+        {
+            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
+            if (rem <= m_maxTaResidualTolerance)
+            {
+                Simulator::Schedule(rem + NanoSeconds(1),
+                                    &NrSpectrumPhy::StartRxData,
+                                    this,
+                                    params);
+                return;
+            }
+        }
         NS_FATAL_ERROR("Cannot receive DATA while receiving CTRL.");
         break;
     case CCA_BUSY:
@@ -1290,15 +1309,21 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
         // reaches this point while a reception is still open. Decline to decode it rather than
         // corrupting the interference window; its power is still accounted for, because
         // AddSignalMimo() has already registered it as interference in StartRx().
-        if (!m_rxPacketBurstList.empty() &&
-            ((m_firstRxStart != Simulator::Now()) || (m_firstRxDuration != params->duration)))
+        if (!m_rxPacketBurstList.empty())
         {
-            NS_LOG_WARN("NrSpectrumPhy::StartRxData: discarding misaligned signal from cellId:"
-                        << params->cellId << " rnti:" << params->rnti << " (firstRxStart:"
-                        << m_firstRxStart.As(Time::US) << " now:" << Simulator::Now().As(Time::US)
-                        << " firstRxDuration:" << m_firstRxDuration.As(Time::US)
-                        << " duration:" << params->duration.As(Time::US) << ")");
-            return;
+            const Time startSkew = (Simulator::Now() >= m_firstRxStart)
+                                       ? (Simulator::Now() - m_firstRxStart)
+                                       : (m_firstRxStart - Simulator::Now());
+            if ((startSkew > m_maxTaResidualTolerance) || (m_firstRxDuration != params->duration))
+            {
+                NS_LOG_WARN("NrSpectrumPhy::StartRxData: discarding misaligned signal from cellId:"
+                            << params->cellId << " rnti:" << params->rnti
+                            << " (firstRxStart:" << m_firstRxStart.As(Time::US)
+                            << " now:" << Simulator::Now().As(Time::US)
+                            << " firstRxDuration:" << m_firstRxDuration.As(Time::US)
+                            << " duration:" << params->duration.As(Time::US) << ")");
+                return;
+            }
         }
 
         m_interferenceData->StartRxMimo(params);
@@ -1317,11 +1342,11 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
         else
         {
             NS_ASSERT(m_state == RX_DATA);
-            // sanity check: if there are multiple RX events, they
-            // should occur at the same time and have the same
-            // duration, otherwise the interference calculation
-            // won't be correct
-            NS_ASSERT((m_firstRxStart == Simulator::Now()) &&
+            // sanity check: simultaneous receptions must be aligned within m_maxTaResidualTolerance
+            const Time startSkew = (Simulator::Now() >= m_firstRxStart)
+                                       ? (Simulator::Now() - m_firstRxStart)
+                                       : (m_firstRxStart - Simulator::Now());
+            NS_ASSERT((startSkew <= m_maxTaResidualTolerance) &&
                       (m_firstRxDuration == params->duration));
         }
 
@@ -1408,9 +1433,35 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
         NS_FATAL_ERROR("Cannot RX UL CTRL while TX.");
         break;
     case RX_DATA:
+        if (m_isGnb && m_maxTaResidualTolerance > Time(0))
+        {
+            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
+            if (rem <= m_maxTaResidualTolerance)
+            {
+                Simulator::Schedule(rem + NanoSeconds(1),
+                                    &NrSpectrumPhy::StartRxUlCtrl,
+                                    this,
+                                    params);
+                return;
+            }
+        }
         NS_FATAL_ERROR("Cannot RX UL CTRL while receiving DATA.");
         break;
     case RX_UL_SRS:
+        if (m_isGnb && m_maxTaResidualTolerance > Time(0))
+        {
+            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
+            if (rem <= m_maxTaResidualTolerance)
+            {
+                Simulator::Schedule(rem + NanoSeconds(1),
+                                    &NrSpectrumPhy::StartRxUlCtrl,
+                                    this,
+                                    params);
+                return;
+            }
+        }
         NS_FATAL_ERROR("Cannot start RX UL CTRL while already receiving SRS.");
         break;
     case RX_DL_CTRL:
@@ -1437,11 +1488,20 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
         }
         else // already in RX_UL_CTRL state, just add new CTRL messages from other UE
         {
-            NS_ASSERT((m_firstRxStart == Simulator::Now()) &&
-                      (m_firstRxDuration == params->duration));
-            m_rxControlMessageList.insert(m_rxControlMessageList.end(),
-                                          params->ctrlMsgList.begin(),
-                                          params->ctrlMsgList.end());
+            const Time startSkew = (Simulator::Now() >= m_firstRxStart)
+                                       ? (Simulator::Now() - m_firstRxStart)
+                                       : (m_firstRxStart - Simulator::Now());
+            if (startSkew <= m_maxTaResidualTolerance && m_firstRxDuration == params->duration)
+            {
+                m_rxControlMessageList.insert(m_rxControlMessageList.end(),
+                                              params->ctrlMsgList.begin(),
+                                              params->ctrlMsgList.end());
+            }
+            else
+            {
+                NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL outside TA tolerance "
+                            "(skew=" << startSkew.As(Time::US) << ")");
+            }
         }
         break;
     }
@@ -1462,9 +1522,26 @@ NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& para
     // UL SRS signals 3) SRS should be received only one at a time, otherwise this function
     // should assert 4) CTRL message list contains only one message and that one is SRS CTRL
     // message
-    NS_ASSERT(params->cellId == GetCellId() && m_isGnb && m_state != RX_UL_SRS &&
-              params->ctrlMsgList.size() == 1 &&
+    NS_ASSERT(params->cellId == GetCellId() && m_isGnb && params->ctrlMsgList.size() == 1 &&
               (*params->ctrlMsgList.begin())->GetMessageType() == NrControlMessage::SRS);
+
+    if (m_state == RX_UL_SRS)
+    {
+        if (m_maxTaResidualTolerance > Time(0))
+        {
+            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
+            if (rem <= m_maxTaResidualTolerance)
+            {
+                Simulator::Schedule(rem + NanoSeconds(1),
+                                    &NrSpectrumPhy::StartRxSrs,
+                                    this,
+                                    params);
+                return;
+            }
+        }
+        NS_FATAL_ERROR("Cannot start RX SRS while already receiving SRS.");
+    }
 
     switch (m_state)
     {
@@ -1472,12 +1549,38 @@ NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& para
         NS_FATAL_ERROR("Cannot RX SRS while TX.");
         break;
     case RX_DATA:
+        if (m_maxTaResidualTolerance > Time(0))
+        {
+            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
+            if (rem <= m_maxTaResidualTolerance)
+            {
+                Simulator::Schedule(rem + NanoSeconds(1),
+                                    &NrSpectrumPhy::StartRxSrs,
+                                    this,
+                                    params);
+                return;
+            }
+        }
         NS_FATAL_ERROR("Cannot RX SRS while receiving DATA.");
         break;
     case RX_DL_CTRL:
         NS_FATAL_ERROR("gNB should not be in RX_DL_CTRL state.");
         break;
     case RX_UL_CTRL:
+        if (m_maxTaResidualTolerance > Time(0))
+        {
+            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
+            if (rem <= m_maxTaResidualTolerance)
+            {
+                Simulator::Schedule(rem + NanoSeconds(1),
+                                    &NrSpectrumPhy::StartRxSrs,
+                                    this,
+                                    params);
+                return;
+            }
+        }
         NS_FATAL_ERROR(
             "gNB should not receive simultaneously non SRS and SRS uplink control signals");
         break;

@@ -255,20 +255,42 @@ NrUeRrc::GetTypeId()
                 "T300",
                 "Timer for the RRC Connection Establishment procedure "
                 "(i.e., the procedure is deemed as failed if it takes longer than this). "
-                "Standard values: 100ms, 200ms, 300ms, 400ms, 600ms, 1000ms, 1500ms, 2000ms",
-                TimeValue(MilliSeconds(
-                    100)), // see 3GPP 36.331 UE-TimersAndConstants & RLF-TimersAndConstants
+                "Extended up to 10s for 3GPP Rel-17 NTN RTT offsets.",
+                TimeValue(MilliSeconds(100)),
                 MakeTimeAccessor(&NrUeRrc::m_t300),
-                MakeTimeChecker(MilliSeconds(100), MilliSeconds(2000)))
+                MakeTimeChecker(MilliSeconds(100), Seconds(10)))
             .AddAttribute(
                 "T310",
                 "Timer for detecting the Radio link failure "
                 "(i.e., the radio link is deemed as failed if this timer expires). "
-                "Standard values: 0ms 50ms, 100ms, 200ms, 500ms, 1000ms, 2000ms",
-                TimeValue(MilliSeconds(
-                    1000)), // see 3GPP 36.331 UE-TimersAndConstants & RLF-TimersAndConstants
+                "Extended up to 10s for 3GPP Rel-17 NTN RTT offsets.",
+                TimeValue(MilliSeconds(1000)),
                 MakeTimeAccessor(&NrUeRrc::m_t310),
-                MakeTimeChecker(MilliSeconds(0), MilliSeconds(2000)))
+                MakeTimeChecker(MilliSeconds(0), Seconds(10)))
+            .AddAttribute(
+                "T304",
+                "Timer for Handover execution (TS 38.331; extended up to 10s for NTN).",
+                TimeValue(MilliSeconds(1000)),
+                MakeTimeAccessor(&NrUeRrc::m_t304),
+                MakeTimeChecker(MilliSeconds(50), Seconds(10)))
+            .AddAttribute(
+                "T301",
+                "Timer for RRC Connection Re-establishment procedure (TS 38.331).",
+                TimeValue(MilliSeconds(1000)),
+                MakeTimeAccessor(&NrUeRrc::m_t301),
+                MakeTimeChecker(MilliSeconds(100), Seconds(10)))
+            .AddAttribute(
+                "T311",
+                "Timer for cell selection during RRC Re-establishment (TS 38.331).",
+                TimeValue(MilliSeconds(3000)),
+                MakeTimeAccessor(&NrUeRrc::m_t311),
+                MakeTimeChecker(MilliSeconds(1000), Seconds(30)))
+            .AddAttribute(
+                "NtnRachLockOffset",
+                "Additional duration added to RACH lock timeout for NTN RTTs (0 ms = terrestrial).",
+                TimeValue(MilliSeconds(0)),
+                MakeTimeAccessor(&NrUeRrc::m_ntnRachLockOffset),
+                MakeTimeChecker(Time(0)))
             .AddAttribute(
                 "N310",
                 "This specifies the maximum number of out-of-sync indications. "
@@ -2350,7 +2372,7 @@ NrUeRrc::EvaluateCellForSelection()
                                 m_lastSib1.servingCellConfigCommon.ulCtrlSymsNum,
                                 m_lastSib1.servingCellConfigCommon.symbolsPerSlot,
                                 m_lastSib1.servingCellConfigCommon.ulNumerology,
-                                "F",
+                                "UL",
                                 m_lastSib1.servingCellConfigCommon.rbgSize);
             m_cphySapProvider.at(ulBwpIndex)->SynchronizeWithGnb(m_cellId, sib1UlArfcn);
         }
@@ -4347,11 +4369,11 @@ NrUeRrc::StartConnection()
     // defers another BWP, a shorter one reopens the race the lock closes.
     if (m_hasReceivedSib1 && m_lastSib1.servingCellConfigCommon.numerology >= 3)
     {
-        m_rachLockDuration = MilliSeconds(20);
+        m_rachLockDuration = MilliSeconds(20) + m_ntnRachLockOffset;
     }
     else
     {
-        m_rachLockDuration = MilliSeconds(120);
+        m_rachLockDuration = MilliSeconds(120) + m_ntnRachLockOffset;
     }
 
     // Set RACH lock, blocking other BWPs from calling StartConnection()

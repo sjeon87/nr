@@ -61,6 +61,28 @@ if(opengym
   )
 endif()
 
+option(NR_NTN "Build NR NTN support" ON)
+message(STATUS "nr: NTN support ${NR_NTN}")
+
+set(ntn_sources)
+set(ntn_headers)
+set(ntn_tests)
+set(ntn_libraries)
+if(${NR_NTN} AND ntn IN_LIST contrib_libs_to_build)
+  set(ntn_sources
+      model/ntn/nr-ntn-timing-advance.cc
+  )
+  set(ntn_headers
+      model/ntn/nr-ntn-timing-advance.h
+  )
+  set(ntn_tests
+      test/ntn/nr-ntn-timing-sync-test.cc
+  )
+  set(ntn_libraries
+      ${libntn}
+  )
+endif()
+
 option(NR_SIDELINK "Build NR sidelink" OFF)
 message(STATUS "nr: sidelink support ${NR_SIDELINK}")
 
@@ -207,6 +229,7 @@ endif()
 set(source_files
     ${eigen_sources}
     ${opengym_sources}
+    ${ntn_sources}
     ${sidelink_sources}
     helper/beamforming-helper-base.cc
     helper/cc-bwp-helper.cc
@@ -403,6 +426,7 @@ set(source_files
 
 set(header_files
     ${opengym_headers}
+    ${ntn_headers}
     ${sqlite_headers}
     ${sidelink_headers}
     helper/beamforming-helper-base.h
@@ -628,6 +652,7 @@ set(header_files
 set(test_sources
     ${eigen_tests}
     ${opengym_tests}
+    ${ntn_tests}
     ${sqlite_tests}
     ${sidelink_tests}
     test/nr-amc-tb-size-test.cc
@@ -815,6 +840,7 @@ build_lib(
     ${libcsma}
     ${libconfig-store}
     ${opengym_libraries}
+    ${ntn_libraries}
   TEST_SOURCES ${test_sources}
   GENERATE_EXPORT_HEADER
 )

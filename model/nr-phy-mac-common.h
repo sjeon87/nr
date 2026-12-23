@@ -699,6 +699,7 @@ struct NR_EXPORT HarqInfo
     uint16_t m_rnti{UINT16_MAX};        //!< RNTI
     uint8_t m_harqProcessId{UINT8_MAX}; //!< ProcessId
     uint8_t m_bwpIndex{UINT8_MAX};      //!< BWP identifier, uniquely identifies BWP within the UE
+    uint64_t m_tbGenId{0};              //!< Optional TB generation tag (0 = untagged/legacy)
 
     /**
      * @return true if the HARQ should be eliminated, since the info has been

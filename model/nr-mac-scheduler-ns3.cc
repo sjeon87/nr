@@ -209,6 +209,20 @@ NrMacSchedulerNs3::GetTypeId()
                           BooleanValue(true),
                           MakeBooleanAccessor(&NrMacSchedulerNs3::m_enableHarqReTx),
                           MakeBooleanChecker())
+            .AddAttribute("HarqTimeoutSlots",
+                          "Maximum number of scheduling triggers to wait for HARQ feedback before "
+                          "expiring a process (0 = legacy behavior using NumHarqProcess; set >= "
+                          "RTT_slots + K1 + K_offset + margin for NTN).",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&NrMacSchedulerNs3::m_harqTimeoutSlots),
+                          MakeUintegerChecker<uint32_t>())
+            .AddAttribute("EnableNtnInflightBsrAccounting",
+                          "If true, subtract bytes already granted on active in-flight UL HARQ "
+                          "processes when applying incoming BSR updates (prevents double-granting "
+                          "under long NTN RTTs).",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrMacSchedulerNs3::m_enableNtnInflightBsrAccounting),
+                          MakeBooleanChecker())
             .AddAttribute(
                 "SchedLcAlgorithmType",
                 "Type of the scheduling algorithm that assigns bytes to the different LCs.",
@@ -903,6 +917,22 @@ NrMacSchedulerNs3::BSRReceivedFromUe(const MacCeElement& bsr)
                                            << " size " << bufSize);
         }
 
+        if (m_enableNtnInflightBsrAccounting && bufSize > 0)
+        {
+            uint32_t inflightBytes = 0;
+            for (auto hIt = UeInfoOf(*itUe)->m_ulHarq.Begin();
+                 hIt != UeInfoOf(*itUe)->m_ulHarq.End();
+                 ++hIt)
+            {
+                if (hIt->second.m_active && hIt->second.m_status == HarqProcess::WAITING_FEEDBACK &&
+                    hIt->second.m_dciElement)
+                {
+                    inflightBytes += hIt->second.m_dciElement->m_tbSize;
+                }
+            }
+            bufSize = (bufSize > inflightBytes) ? (bufSize - inflightBytes) : 0;
+        }
+
         itLcg->second->UpdateInfo(bufSize);
     }
 }
@@ -1227,7 +1257,9 @@ NrMacSchedulerNs3::ResetExpiredHARQ(uint16_t rnti, NrMacHarqVector* harq)
             continue;
         }
 
-        if (process.m_timer < m_macSchedSapUser->GetNumHarqProcess())
+        const uint32_t maxHarqTimer =
+            (m_harqTimeoutSlots > 0) ? m_harqTimeoutSlots : m_macSchedSapUser->GetNumHarqProcess();
+        if (process.m_timer < maxHarqTimer)
         {
             ++process.m_timer;
             NS_LOG_INFO("Updated process for UE " << rnti << " number "
@@ -1585,6 +1617,7 @@ NrMacSchedulerNs3::DoScheduleDlData(PointInFTPlane* spoint,
 
             HarqProcess harqProcess(true, HarqProcess::WAITING_FEEDBACK, 0, dci);
             harqProcess.m_txAttempts = 1;
+            harqProcess.m_tbGenId = ++m_nextTbGenId;
             uint8_t id;
 
             if (!ue.first->m_dlHarq.CanInsert())
@@ -1816,6 +1849,7 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
 
             HarqProcess harqProcess(true, HarqProcess::WAITING_FEEDBACK, 0, dci);
             harqProcess.m_txAttempts = 1;
+            harqProcess.m_tbGenId = ++m_nextTbGenId;
             uint8_t id;
             ue.first->m_ulHarq.Insert(&id, harqProcess);
 

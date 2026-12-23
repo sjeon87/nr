@@ -312,6 +312,7 @@ class NR_EXPORT NrUeMac : public Object
      * @param raResponse the response
      */
     void RecvRaResponse(NrBuildRarListElement_s raResponse);
+    void RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf);
     /**
      * @brief Set the RNTI
      */

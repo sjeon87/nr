@@ -1570,6 +1570,9 @@ class NR_EXPORT NrUeRrc : public Object
      * is not initiated after this time. See 3GPP TS 36.331 7.3.
      */
     Time m_t310;
+    Time m_t304{MilliSeconds(1000)}; //!< Handover execution timer T304 (TS 38.331)
+    Time m_t301{MilliSeconds(1000)}; //!< RRC Re-establishment timer T301 (TS 38.331)
+    Time m_t311{MilliSeconds(3000)}; //!< RRC Re-establishment cell-selection timer T311
 
     /**
      * The 'N310' attribute. This specifies the maximum
@@ -1821,6 +1824,8 @@ class NR_EXPORT NrUeRrc : public Object
      * Maximum expected duration of one full RACH procedure.
      */
     Time m_rachLockDuration{MilliSeconds(120)};
+    /** Additional NTN RTT offset added to m_rachLockDuration. */
+    Time m_ntnRachLockOffset{MilliSeconds(0)};
 
     // IDLE_WAIT_MIB reselection fallback
     /** If non-zero, a force-camped UE that receives no MIB within this time

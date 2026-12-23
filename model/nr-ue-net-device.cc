@@ -157,8 +157,20 @@ NrUeNetDevice::RouteIngoingCtrlMsgs(const std::list<Ptr<NrControlMessage>>& msgL
 {
     NS_LOG_FUNCTION(this);
 
+    // Determine the receiving DL BWP's current SfnSf so that cross-BWP messages (e.g., UL_DCI,
+    // RAR routed to a TA-advanced FDD UL BWP in NTN) preserve the exact DL reception slot index.
+    auto srcBwpIt = std::find_if(m_ccMap.begin(), m_ccMap.end(), [sourceBwpArfcn](auto& bwp) {
+        return bwp.second->GetArfcn() == sourceBwpArfcn;
+    });
+    const bool hasSrcSfn = (srcBwpIt != m_ccMap.end());
+    const SfnSf srcSfn = hasSrcSfn ? srcBwpIt->second->GetPhy()->GetCurrentSfnSf() : SfnSf();
+
     for (const auto& msg : msgList)
     {
+        if (hasSrcSfn)
+        {
+            msg->SetRxSfnSf(srcSfn);
+        }
         uint32_t bwpArfcn = DynamicCast<BwpManagerUe>(m_componentCarrierManager)
                                 ->RouteIngoingCtrlMsg(msg, sourceBwpArfcn);
         auto bwpIt = std::find_if(m_ccMap.begin(), m_ccMap.end(), [bwpArfcn](auto& bwp) {

@@ -59,6 +59,8 @@ class NrMemberPhySapProvider : public NrPhySapProvider
 
     Time GetSlotPeriod() const override;
 
+    Time GetNtnRaWindowOffset() const override;
+
     uint32_t GetRbNum() const override;
 
     void RegisterToGnb(uint16_t cellId) override;
@@ -142,6 +144,12 @@ Time
 NrMemberPhySapProvider::GetSlotPeriod() const
 {
     return m_phy->GetSlotPeriod();
+}
+
+Time
+NrMemberPhySapProvider::GetNtnRaWindowOffset() const
+{
+    return m_phy->GetNtnRaWindowOffset();
 }
 
 uint32_t

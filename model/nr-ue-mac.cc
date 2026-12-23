@@ -850,6 +850,12 @@ NrUeMac::DoReceivePhyPdu(Ptr<Packet> p)
 void
 NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse)
 {
+    RecvRaResponse(raResponse, m_currentSlot);
+}
+
+void
+NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf)
+{
     NS_LOG_FUNCTION(this);
     m_waitingForRaResponse = false;
     m_noRaResponseReceivedEvent.Cancel();
@@ -859,7 +865,7 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse)
                          << " at: " << Simulator::Now().As(Time::MS));
     // Save data for MSG3
     m_rnti = raResponse.ulMsg3Dci->m_rnti;
-    m_ulDciSfnsf = m_currentSlot;
+    m_ulDciSfnsf = rxSfnSf;
     m_ulDciSfnsf.Add(raResponse.k2Delay);
     m_ulDciTotalUsed = 0;
     m_ulDci = raResponse.ulMsg3Dci;
@@ -905,7 +911,7 @@ NrUeMac::ProcessUlDci(const Ptr<NrUlDciMessage>& dciMsg)
 {
     NS_LOG_FUNCTION(this);
 
-    SfnSf dataSfn = m_currentSlot;
+    SfnSf dataSfn = dciMsg->HasRxSfnSf() ? dciMsg->GetRxSfnSf() : m_currentSlot;
     dataSfn.Add(dciMsg->GetKDelay());
 
     // Saving the data we need in DoTransmitPdu
@@ -1302,7 +1308,9 @@ NrUeMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
             {
                 if (it->rarPayload.raPreambleId == m_raPreambleId)
                 {
-                    RecvRaResponse(it->rarPayload);
+                    const SfnSf rxSfn =
+                        rarMsg->HasRxSfnSf() ? rarMsg->GetRxSfnSf() : m_currentSlot;
+                    RecvRaResponse(it->rarPayload, rxSfn);
                 }
             }
         }
@@ -1410,12 +1418,14 @@ NrUeMac::SendRaPreamble(bool contention)
     /*raRnti should be subframeNo -1 */
     m_raRnti = 1;
 
-    // 3GPP 36.321 5.1.4
+    // 3GPP TS 38.321 5.1.4: in NTN, ra-ResponseWindow starts after RTT / T_TA offset
     m_phySapProvider->SendRachPreamble(m_raPreambleId, m_raRnti);
     NS_LOG_INFO(" Sent preamble id " << +m_raPreambleId
                                      << " at: " << Simulator::Now().As(Time::MS));
-    Time raWindowBegin = m_phySapProvider->GetSlotPeriod();
-    Time raWindowEnd = m_phySapProvider->GetSlotPeriod() * (6 + m_rachConfig.raResponseWindowSize);
+    const Time raOffset = m_phySapProvider->GetNtnRaWindowOffset();
+    Time raWindowBegin = raOffset + m_phySapProvider->GetSlotPeriod();
+    Time raWindowEnd =
+        raOffset + m_phySapProvider->GetSlotPeriod() * (6 + m_rachConfig.raResponseWindowSize);
     Simulator::Schedule(raWindowBegin, &NrUeMac::StartWaitingForRaResponse, this);
     m_noRaResponseReceivedEvent =
         Simulator::Schedule(raWindowEnd, &NrUeMac::RaResponseTimeout, this, contention);

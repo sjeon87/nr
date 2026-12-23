@@ -843,6 +843,8 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     Time m_firstRxStart{
         Seconds(0)}; //!< this is needed to save the time at which we lock down onto signal
     Time m_firstRxDuration{Seconds(0)}; //!< the duration of the current reception
+    Time m_maxTaResidualTolerance{
+        Time(0)}; //!< Max arrival-time skew tolerated across simultaneous UEs (CP in NTN)
     State m_state{IDLE};                //!< spectrum phy state
     SpectrumValue m_sinrPerceived; //!< SINR that is being update at the end of the DATA reception
                                    //!< and is used for TB decoding

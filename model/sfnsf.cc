@@ -166,6 +166,30 @@ SfnSf::GetFrame() const
     return m_frameNum;
 }
 
+uint16_t
+SfnSf::GetSfn() const
+{
+    return static_cast<uint16_t>(m_frameNum % 1024U);
+}
+
+uint16_t
+SfnSf::GetHyperSfn() const
+{
+    return static_cast<uint16_t>((m_frameNum / 1024U) % 1024U);
+}
+
+SfnSf
+SfnSf::FromHyperSfn(uint16_t hyperSfn,
+                    uint16_t sfn,
+                    uint8_t sfNum,
+                    uint8_t slotNum,
+                    uint8_t numerology)
+{
+    const uint32_t absFrame = static_cast<uint32_t>(hyperSfn % 1024U) * 1024U +
+                              static_cast<uint32_t>(sfn % 1024U);
+    return SfnSf(absFrame, sfNum, slotNum, numerology);
+}
+
 uint8_t
 SfnSf::GetSubframe() const
 {

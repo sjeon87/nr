@@ -60,7 +60,8 @@ struct NR_EXPORT HarqProcess
           m_timer(other.m_timer),
           m_dciElement(other.m_dciElement),
           m_rlcPduInfo(other.m_rlcPduInfo),
-          m_txAttempts(other.m_txAttempts)
+          m_txAttempts(other.m_txAttempts),
+          m_tbGenId(other.m_tbGenId)
     {
     }
 
@@ -73,7 +74,7 @@ struct NR_EXPORT HarqProcess
      */
     HarqProcess(bool active,
                 Status status,
-                uint8_t timer,
+                uint32_t timer,
                 const std::shared_ptr<DciInfoElementTdma>& dci)
         : m_active(active),
           m_status(status),
@@ -93,15 +94,17 @@ struct NR_EXPORT HarqProcess
         m_dciElement.reset();
         m_rlcPduInfo.clear();
         m_txAttempts = 0;
+        m_tbGenId = 0;
     }
 
     bool m_active{false};      //!< False indicate that the process is not active
     Status m_status{INACTIVE}; //!< Status of the process
-    uint8_t m_timer{0};        //!< Timer of the process (in slot)
+    uint32_t m_timer{0};       //!< Timer of the process (in slot; 32-bit for NTN RTTs)
     std::shared_ptr<DciInfoElementTdma> m_dciElement{}; //!< DCI element
     std::vector<RlcPduInfo> m_rlcPduInfo{};             //!< vector of RLC PDU
     uint8_t m_txAttempts{0}; //!< Number of transmissions of the current TB, including
                              //!< the initial one (0 when the process is inactive)
+    uint64_t m_tbGenId{0};   //!< Monotonic TB generation ID to prevent delayed-ACK PID aliasing
 };
 
 /**

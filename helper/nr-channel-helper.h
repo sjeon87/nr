@@ -146,6 +146,27 @@ class NR_EXPORT NrChannelHelper : public Object
     void SetPathlossAttribute(const std::string& n, const AttributeValue& v);
 
     /**
+     * @brief Configure the PropagationDelayModel TypeId to install on created spectrum channels
+     * (e.g., ConstantSpeedPropagationDelayModel for NTN scenarios).
+     * @param delayTypeId TypeId of a PropagationDelayModel subclass
+     */
+    void SetPropagationDelayModelTypeId(TypeId delayTypeId);
+
+    /**
+     * @brief Set an attribute on the PropagationDelayModel factory before creating channels.
+     * @param n Attribute name
+     * @param v Attribute value
+     */
+    void SetPropagationDelayAttribute(const std::string& n, const AttributeValue& v);
+
+    /**
+     * @brief Attach a pre-created shared PropagationDelayModel instance (e.g., 2-hop transparent
+     * NTN delay model) directly to all channels created by this helper.
+     * @param delayModel Shared propagation delay model instance
+     */
+    void SetPropagationDelayModel(Ptr<PropagationDelayModel> delayModel);
+
+    /**
      * @brief This helper function assists in creating multiple instances of spectrum channels with
      * the same scenario, channel condition, and channel model configuration. It is useful when you
      * want to create multiple spectrum channels and assign them to multiple BWPs of multiple bands.
@@ -298,6 +319,9 @@ class NR_EXPORT NrChannelHelper : public Object
     ObjectFactory m_pathLossModel;         //!< The path loss object factory
     ObjectFactory m_spectrumModel;         //!< The phased spectrum object factory
     ObjectFactory m_channelConditionModel; //!< The channel condition object factory
+    ObjectFactory m_propagationDelayModel; //!< Optional propagation delay model factory
+    Ptr<PropagationDelayModel>
+        m_sharedPropagationDelayModel;     //!< Optional shared propagation delay model instance
     Ptr<WraparoundModel>
         m_wraparoundModel; //!< Wraparound model to aggregate to channel and propagation models
 };

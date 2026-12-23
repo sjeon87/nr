@@ -17,6 +17,7 @@
 #include "ns3/nyu-spectrum-propagation-loss-model.h"
 #include "ns3/object-factory.h"
 #include "ns3/pointer.h"
+#include "ns3/propagation-delay-model.h"
 #include "ns3/simulator.h"
 #include "ns3/string.h"
 #include "ns3/three-gpp-channel-model.h"
@@ -176,6 +177,16 @@ NrChannelHelper::CreateChannel(uint8_t flags)
         NS_LOG_DEBUG("Path loss model: " << pathLoss->GetInstanceTypeId().GetName());
         channel->AddPropagationLossModel(pathLoss);
     }
+    if (m_sharedPropagationDelayModel)
+    {
+        channel->SetPropagationDelayModel(m_sharedPropagationDelayModel);
+    }
+    else if (m_propagationDelayModel.IsTypeIdSet())
+    {
+        auto delayModel = m_propagationDelayModel.Create<PropagationDelayModel>();
+        NS_LOG_DEBUG("Propagation delay model: " << delayModel->GetInstanceTypeId().GetName());
+        channel->SetPropagationDelayModel(delayModel);
+    }
     AddFilters(channel);
     return channel;
 }
@@ -218,6 +229,27 @@ NrChannelHelper::SetPathlossAttribute(const std::string& n, const AttributeValue
 {
     NS_ABORT_MSG_IF(!m_pathLossModel.IsTypeIdSet(), "Set the propagation loss model first");
     m_pathLossModel.Set(n, v);
+}
+
+void
+NrChannelHelper::SetPropagationDelayModelTypeId(TypeId delayTypeId)
+{
+    m_sharedPropagationDelayModel = nullptr;
+    m_propagationDelayModel.SetTypeId(delayTypeId);
+}
+
+void
+NrChannelHelper::SetPropagationDelayAttribute(const std::string& n, const AttributeValue& v)
+{
+    NS_ABORT_MSG_IF(!m_propagationDelayModel.IsTypeIdSet(),
+                    "Set the propagation delay model TypeId first");
+    m_propagationDelayModel.Set(n, v);
+}
+
+void
+NrChannelHelper::SetPropagationDelayModel(Ptr<PropagationDelayModel> delayModel)
+{
+    m_sharedPropagationDelayModel = delayModel;
 }
 
 void

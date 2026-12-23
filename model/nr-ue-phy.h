@@ -25,6 +25,7 @@ class NrChAccessManager;
 class BeamManager;
 class BeamId;
 class NrUePowerControl;
+class NrNtnTimingAdvance;
 
 /**
  * @ingroup ue-phy
@@ -445,6 +446,15 @@ class NR_EXPORT NrUePhy : public NrPhy
                                 uint16_t frame,
                                 uint8_t subframe,
                                 uint16_t slot) override;
+
+    /**
+     * @brief Attach an NTN Timing Advance & propagation-delay synchronization manager.
+     * When non-null, DL BWPs synchronize their slot timeline to t_gNB + T_p(t) and FDD UL BWPs
+     * advance their slot timeline by T_TA(t) so UL frames arrive aligned at gNB slot boundaries.
+     */
+    void SetNtnTimingAdvance(Ptr<NrNtnTimingAdvance> ntnTa);
+    Ptr<NrNtnTimingAdvance> GetNtnTimingAdvance() const;
+    Time GetNtnRaWindowOffset() const override;
 
     /**
      * @brief Called when rsReceivedPower is fired
@@ -1068,6 +1078,7 @@ class NR_EXPORT NrUePhy : public NrPhy
              //!< configured by MAC through phy SAP provider interface
 
     SfnSf m_currentSlot;
+    Ptr<NrNtnTimingAdvance> m_ntnTa; //!< Optional 3GPP Rel-17 NTN TA/sync manager
 
     /**
      * @brief Status of the channel for the PHY

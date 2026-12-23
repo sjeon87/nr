@@ -137,18 +137,30 @@ NrGnbPhy::GetTypeId()
                           "Minimum processing delay needed to decode DL DCI and decode DL data",
                           UintegerValue(0),
                           MakeUintegerAccessor(&NrGnbPhy::SetN0Delay, &NrGnbPhy::GetN0Delay),
-                          MakeUintegerChecker<uint32_t>(0, 1))
+                          MakeUintegerChecker<uint32_t>(0, 16))
             .AddAttribute("N1Delay",
                           "Minimum processing delay (UE side) from the end of DL Data reception to "
                           "the earliest possible start of the corresponding ACK/NACK transmission",
                           UintegerValue(2),
                           MakeUintegerAccessor(&NrGnbPhy::SetN1Delay, &NrGnbPhy::GetN1Delay),
-                          MakeUintegerChecker<uint32_t>(0, 4))
+                          MakeUintegerChecker<uint32_t>(0, 16384))
             .AddAttribute("N2Delay",
                           "Minimum processing delay needed to decode UL DCI and prepare UL data",
                           UintegerValue(2),
                           MakeUintegerAccessor(&NrGnbPhy::SetN2Delay, &NrGnbPhy::GetN2Delay),
-                          MakeUintegerChecker<uint32_t>(0, 4))
+                          MakeUintegerChecker<uint32_t>(0, 16384))
+            .AddAttribute("CellSpecificKoffset",
+                          "3GPP Rel-17 NTN cell-specific K_offset in slots at the BWP numerology "
+                          "(added to K2 UL grant / RAR / K1 HARQ timelines; 0 = terrestrial).",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&NrGnbPhy::SetCellSpecificKoffset,
+                                               &NrGnbPhy::GetCellSpecificKoffset),
+                          MakeUintegerChecker<uint32_t>(0, 16384))
+            .AddAttribute("Kmac",
+                          "3GPP Rel-17 NTN K_mac in slots at the BWP numerology (0 = terrestrial).",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&NrGnbPhy::SetKmac, &NrGnbPhy::GetKmac),
+                          MakeUintegerChecker<uint32_t>(0, 16384))
             .AddAttribute("TbDecodeLatency",
                           "Transport block decode latency",
                           TimeValue(MicroSeconds(100)),
@@ -414,10 +426,12 @@ NrGnbPhy::GenerateStructuresFromPattern(const std::vector<LteNrTddSlotType>& pat
         if (HasUlSlot(pattern))
         {
             generateDl->clear();
+            toSendDl->clear();
         }
         else
         {
             generateUl->clear();
+            toSendUl->clear();
         }
     }
 
@@ -501,8 +515,8 @@ NrGnbPhy::SetTddPattern(const std::vector<LteNrTddSlotType>& pattern)
                                   &m_generateUl,
                                   &m_dlHarqfbPosition,
                                   GetN0Delay(),
-                                  GetN2Delay(),
-                                  GetN1Delay(),
+                                  GetN2Delay() + m_cellSpecificKoffset,
+                                  GetN1Delay() + m_cellSpecificKoffset,
                                   GetL1L2CtrlLatency());
 }
 
@@ -609,6 +623,34 @@ NrGnbPhy::SetN2Delay(uint32_t delay)
     SetTddPattern(m_tddPattern); // Update the generate/send structures
 }
 
+void
+NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
+{
+    m_cellSpecificKoffset = kOffsetSlots;
+    if (!m_tddPattern.empty())
+    {
+        SetTddPattern(m_tddPattern);
+    }
+}
+
+uint32_t
+NrGnbPhy::GetCellSpecificKoffset() const
+{
+    return m_cellSpecificKoffset;
+}
+
+void
+NrGnbPhy::SetKmac(uint32_t kMacSlots)
+{
+    m_kMac = kMacSlots;
+}
+
+uint32_t
+NrGnbPhy::GetKmac() const
+{
+    return m_kMac;
+}
+
 bool
 NrGnbPhy::DoesFhAllocationFit(uint16_t bwpId,
                               uint32_t mcs,
@@ -709,7 +751,7 @@ NrGnbPhy::QueueMib()
     NrRrcSap::MasterInformationBlock mib;
     mib.numerology = GetNumerology();
     mib.dlBandwidth = GetChannelBandwidth() / (1000 * 100);
-    mib.systemFrameNumber = 1;
+    mib.systemFrameNumber = m_currentSlot.GetSfn();
     Ptr<NrMibMessage> mibMsg = Create<NrMibMessage>();
     mibMsg->SetSourceBwpArfcn(DoGetArfcn());
     mibMsg->SetMib(mib);
@@ -846,16 +888,24 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
     else
     {
         bool hasUlDci = false;
-        SfnSf ulSfn = m_currentSlot;
-        ulSfn.Add(GetN2Delay());
-
-        if (GetN2Delay() > 0)
+        const uint64_t currentSlotN = m_currentSlot.Normalize() % m_tddPattern.size();
+        for (const auto& k2delay : m_toSendUl[currentSlotN])
         {
+            if (k2delay == 0)
+            {
+                continue;
+            }
+            SfnSf ulSfn = m_currentSlot;
+            ulSfn.Add(k2delay);
             if (SlotAllocInfoExists(ulSfn))
             {
                 SlotAllocInfo& ulSlot = PeekSlotAllocInfo(ulSfn);
-                hasUlDci = ulSlot.ContainsDataAllocation() || ulSlot.ContainsUlCtrlAllocation() ||
-                           ulSlot.ContainsUlMsg3Allocation();
+                if (ulSlot.ContainsDataAllocation() || ulSlot.ContainsUlCtrlAllocation() ||
+                    ulSlot.ContainsUlMsg3Allocation() || !ulSlot.m_buildRarList.empty())
+                {
+                    hasUlDci = true;
+                    break;
+                }
             }
         }
         // If there is a DL CTRL, try to obtain the channel to transmit it;

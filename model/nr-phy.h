@@ -165,6 +165,14 @@ class NR_EXPORT NrPhy : public Object
     Time GetSlotPeriod() const;
 
     /**
+     * @brief Get NTN RACH response window start offset (0 for terrestrial).
+     */
+    virtual Time GetNtnRaWindowOffset() const
+    {
+        return Time(0);
+    }
+
+    /**
      * @brief Get SymbolPeriod
      * @return the symbol period; the value changes every time the user changes
      * the numerology

@@ -449,11 +449,11 @@ NrGnbMac::GetTypeId()
                           MakeUintegerChecker<uint8_t>(3, 200))
             .AddAttribute(
                 "RaResponseWindowSize",
-                "Length of the window for the reception of the random access response (RAR); "
-                "the resulting RAR timeout is this value + 5 ms",
+                "Length of the window for the reception of the random access response (RAR) in "
+                "slots (NR TS 38.331 sl1..sl80).",
                 UintegerValue(3),
                 MakeUintegerAccessor(&NrGnbMac::SetRaResponseWindowSize),
-                MakeUintegerChecker<uint8_t>(2, 10))
+                MakeUintegerChecker<uint8_t>(1, 80))
             .AddAttribute("ConnEstFailCount",
                           "How many time T300 timer can expire on the same cell",
                           UintegerValue(1),
