@@ -120,8 +120,71 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     void ReceivePdcpPdu(Ptr<Packet> p) override;
 
   private:
-    void DeliverToDuRlc(TransmitPdcpPduParameters params, Ptr<NrRlc> targetRlc);
-    void DeliverToCuPdcp(Ptr<Packet> p);
+    /**
+     * @brief Schedule delayed DL F1-U delivery to a satellite DU RLC and track its event ID.
+     *
+     * @param delay One-way F1-U propagation delay.
+     * @param params RLC SAP transmission parameters.
+     * @param targetRlc Target satellite DU RLC entity.
+     */
+    void ScheduleDeliverToDuRlc(Time delay, TransmitPdcpPduParameters params, Ptr<NrRlc> targetRlc);
+
+    /**
+     * @brief Deliver a scheduled DL PDCP PDU to the active satellite DU RLC.
+     *
+     * @param params RLC SAP transmission parameters.
+     * @param targetRlc Target satellite DU RLC entity bound when scheduled.
+     * @param deliveryId Tracking identifier for this scheduled event.
+     */
+    void DeliverToDuRlc(TransmitPdcpPduParameters params,
+                        Ptr<NrRlc> targetRlc,
+                        uint64_t deliveryId);
+
+    /**
+     * @brief Schedule delayed UL F1-U delivery to the ground CU PDCP and track its event ID.
+     *
+     * @param delay One-way F1-U propagation delay.
+     * @param p Received UL PDCP PDU.
+     */
+    void ScheduleDeliverToCuPdcp(Time delay, Ptr<Packet> p);
+
+    /**
+     * @brief Deliver a scheduled UL PDCP PDU to the ground CU PDCP.
+     *
+     * @param p Received UL PDCP PDU.
+     * @param deliveryId Tracking identifier for this scheduled event.
+     */
+    void DeliverToCuPdcp(Ptr<Packet> p, uint64_t deliveryId);
+
+    /**
+     * @brief Schedule a delayed CU pacing queue flush triggered by DDDS feedback.
+     *
+     * @param delay One-way F1-U feedback propagation delay.
+     */
+    void ScheduleDddsFlush(Time delay);
+
+    /**
+     * @brief Handle a scheduled DDDS pacing flush event.
+     *
+     * @param flushId Tracking identifier for this flush event.
+     */
+    void OnDddsFlushEvent(uint64_t flushId);
+
+    /**
+     * @brief Cancel all pending DL DeliverToDuRlc events targeting the previous DU RLC.
+     */
+    void CancelPendingDuDeliveries();
+
+    /**
+     * @brief Cancel pending DDDS periodic timer and in-flight DDDS flush events.
+     */
+    void CancelPendingDddsEvents();
+
+    /**
+     * @brief Cancel all pending UL DeliverToCuPdcp events.
+     */
+    void CancelPendingCuDeliveries();
+
     void FlushCuPacingQueue();
     void SendDddsFeedback();
     void ScheduleNextDdds();
@@ -143,6 +206,12 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     uint32_t m_cuQueuedBytes{0};
     std::deque<TransmitPdcpPduParameters> m_cuPacingQueue;
     EventId m_dddsEvent;
+    uint64_t m_nextDeliveryId{0};                      ///< Monotonic ID for DL DU delivery events
+    std::map<uint64_t, EventId> m_pendingDuDeliveries; ///< Pending DL DeliverToDuRlc events
+    uint64_t m_nextFlushId{0};                         ///< Monotonic ID for DDDS flush events
+    std::map<uint64_t, EventId> m_pendingFlushEvents;  ///< Pending DDDS FlushCuPacingQueue events
+    uint64_t m_nextCuDeliveryId{0};                    ///< Monotonic ID for UL CU delivery events
+    std::map<uint64_t, EventId> m_pendingCuDeliveries; ///< Pending UL DeliverToCuPdcp events
 
     Stats m_stats{};
 };

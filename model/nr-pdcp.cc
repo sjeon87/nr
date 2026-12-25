@@ -15,6 +15,8 @@
 #include "ns3/simulator.h"
 #include "ns3/uinteger.h"
 
+#include <algorithm>
+
 namespace ns3
 {
 
@@ -151,6 +153,67 @@ NrPdcp::GetBufferedTxSdus() const
             continue;
         }
         res.push_back(entry.sdu->Copy());
+    }
+    return res;
+}
+
+uint8_t
+NrPdcp::GetSnFieldLength() const
+{
+    return m_snFieldLength;
+}
+
+std::vector<NrPdcp::BufferedTxPdu>
+NrPdcp::GetBufferedTxPdus() const
+{
+    std::vector<BufferedTxPdu> res;
+    res.reserve(m_txSduBuffer.size());
+    const Time now = Simulator::Now();
+    const uint32_t mod = GetSnModulus();
+
+    struct OrderedEntry
+    {
+        uint32_t ageFromTxNext;
+        uint32_t sn;
+        const BufferedTxSdu* entry;
+    };
+
+    std::vector<OrderedEntry> ordered;
+    ordered.reserve(m_txSduBuffer.size());
+
+    for (const auto& [sn, entry] : m_txSduBuffer)
+    {
+        if (!entry.sdu)
+        {
+            continue;
+        }
+        if (!m_discardTimer.IsZero() && (now - entry.arrivalTime >= m_discardTimer))
+        {
+            continue;
+        }
+        // Distance behind m_txSequenceNumber in [1, mod]: larger value means older transmission.
+        const uint32_t distBehind = (m_txSequenceNumber + mod - (sn % mod)) % mod;
+        const uint32_t age = (distBehind == 0) ? mod : distBehind;
+        ordered.push_back(OrderedEntry{age, sn, &entry});
+    }
+
+    std::sort(ordered.begin(), ordered.end(), [](const OrderedEntry& a, const OrderedEntry& b) {
+        return a.ageFromTxNext > b.ageFromTxNext;
+    });
+
+    for (const auto& item : ordered)
+    {
+        Ptr<Packet> pdu = item.entry->sdu->Copy();
+        NrPdcpHeader pdcpHeader;
+        pdcpHeader.SetSnFieldLength(m_snFieldLength);
+        pdcpHeader.SetDcBit(NrPdcpHeader::DATA_PDU);
+        pdcpHeader.SetSequenceNumber(item.sn);
+        pdu->AddHeader(pdcpHeader);
+
+        NrPdcpTag pdcpTag(item.entry->arrivalTime);
+        pdu->AddByteTag(pdcpTag, 1, pdcpHeader.GetSerializedSize());
+
+        res.push_back(BufferedTxPdu{item.sn, pdu});
     }
     return res;
 }
