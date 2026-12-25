@@ -520,6 +520,18 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     const SfnSf& GetCurrentSfnSf() const override;
 
     /**
+     * @brief Enqueue an outgoing DL control message for transmission.
+     *
+     * If a message is routed to this DL-capable PHY at its current slot
+     * boundary after StartSlot() has already finished without scheduling a
+     * DL CTRL VarTTI, acquire channel access if needed and schedule DL CTRL
+     * in the current slot so the message is not delayed to the next slot.
+     *
+     * @param msg Control message to encode and transmit.
+     */
+    void EncodeCtrlMsg(const Ptr<NrControlMessage>& msg) override;
+
+    /**
      * TODO change to private and add documentation
      */
     void ChangeBeamformingVector(Ptr<NrNetDevice> dev);
@@ -899,6 +911,16 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void RetrievePrepareEncodeCtrlMsgs();
 
     /**
+     * @brief Ensure m_currSlotAllocInfo contains a DL CTRL VarTTI allocation.
+     *
+     * Prepends a DL CTRL allocation at symbol 0 when none is present, updating
+     * m_numSymAlloc and m_type (NONE -> DL, UL -> BOTH).
+     *
+     * @return The existing or newly inserted DL CTRL DCI.
+     */
+    std::shared_ptr<DciInfoElementTdma> EnsureDlCtrlAllocation();
+
+    /**
      * @brief Prepare the RBG power distribution map for the allocations.
      *
      * @param allocations scheduler allocation for this slot.
@@ -947,6 +969,11 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void QueueSib19();                                //!< Enqueue wireless SIB19 broadcast
     Time m_lastSlotStart;                         //!< Time at which the last slot started
     bool m_hasStartedSlot{false};                 ///< True once StartSlot has initialized m_currentSlot
+    bool m_startSlotFinished{false}; ///< True once StartSlot has completed for the current slot
+    bool m_dlCtrlScheduledInCurrentSlot{
+        false}; ///< True once a DL CTRL VarTTI has been scheduled in the current slot
+    bool m_statsGeneratedInCurrentSlot{
+        false}; ///< True once allocation stats have been emitted for the current slot
     uint8_t m_currSymStart{0}; //!< Symbol at which the current allocation started
     std::unordered_map<uint8_t, std::vector<bool>>
         m_rbgAllocationPerSym; //!< RBG allocation in each sym

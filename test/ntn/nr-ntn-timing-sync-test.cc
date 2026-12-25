@@ -2,6 +2,7 @@
 
 #include "ns3/applications-module.h"
 #include "ns3/boolean.h"
+#include "ns3/bwp-manager-gnb.h"
 #include "ns3/cc-bwp-helper.h"
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/constant-velocity-mobility-model.h"
@@ -41,6 +42,8 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <map>
+#include <set>
 #include <vector>
 
 namespace ns3
@@ -2044,6 +2047,1271 @@ class NrNtnApproachingLeoEndToEndTestCase : public TestCase
     uint8_t m_dlCtrlSyms; ///< Number of DL control symbols per slot
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify NrGnbPhy::DoStartSlot() dispatches RARs, UL DATA DCIs, and UL SRS DCIs
+ *        from FDD UL carriers during empty startup slots 0..K_offset+3 without silent drops
+ *        (3GPP TS 38.321 Sec. 5.1.4, TS 38.213 Sec. 8.2, TS 38.214 Sec. 6.1.2.1).
+ */
+class NrNtnGnbPhyEmptySlotUlCtrlDispatchTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnGnbPhyEmptySlotUlCtrlDispatchTestCase()
+        : TestCase("Verify NrGnbPhy::DoStartSlot() dispatches RAR, UL DATA DCI, and UL SRS DCI "
+                   "on empty FDD UL slots 0..K_offset+3 per TS 38.321 Sec. 5.1.4, TS 38.213 "
+                   "Sec. 8.2, and TS 38.214 Sec. 6.1.2.1")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured gNB DL PHY RAR transmission record.
+     */
+    struct RecordedRarTx
+    {
+        uint64_t slot{0};    ///< Monotonic DL slot index where RAR was transmitted
+        uint8_t rapId{255};  ///< RA preamble ID inside RAR payload
+        uint32_t k2Delay{0}; ///< K2 + K_offset delay stamped into RAR payload
+        uint16_t rnti{0};    ///< Temporary C-RNTI assigned in RAR Msg3 grant
+    };
+
+    /**
+     * @brief Captured UL DCI (DATA or SRS) transmission or UE reception record.
+     */
+    struct RecordedUlDci
+    {
+        uint64_t slot{0};                                             ///< Monotonic slot index
+        uint16_t rnti{0};                                             ///< Target UE RNTI
+        DciInfoElementTdma::VarTtiType type{DciInfoElementTdma::SRS}; ///< DATA or SRS
+        uint32_t kDelay{0};                                           ///< K2 + K_offset delay
+    };
+
+    /**
+     * @brief Aggregated trace audit state for empty-slot UL control dispatch tests.
+     */
+    struct EmptySlotCtrlAudit
+    {
+        std::vector<RecordedRarTx> txRars;           ///< RARs transmitted by paired DL PHY
+        std::vector<RecordedUlDci> txUlDataDcis;     ///< UL DATA DCIs transmitted by DL PHY
+        std::vector<RecordedUlDci> txUlSrsDcis;      ///< UL SRS DCIs transmitted by DL PHY
+        std::vector<RecordedUlDci> ueRxUlDataDcis;   ///< UL DATA DCIs received by UE DL PHY
+        std::vector<RecordedUlDci> ueRxUlSrsDcis;    ///< UL SRS DCIs received by UE DL PHY
+        std::map<uint64_t, uint32_t> ulSlotDataSym;  ///< UL PHY SlotDataStats usedSym per slot
+        std::map<uint64_t, uint32_t> ulSlotCtrlSym;  ///< UL PHY SlotCtrlStats usedSym per slot
+    };
+
+    /**
+     * @brief Handles built FDD cell components for a sub-test run.
+     */
+    struct FddTestCell
+    {
+        Ptr<NrChannelHelper> channelHelper;     ///< Channel helper kept alive through run
+        Ptr<NrPointToPointEpcHelper> epcHelper; ///< EPC helper kept alive through run
+        Ptr<IdealBeamformingHelper> bfHelper;   ///< Beamforming helper kept alive through run
+        Ptr<NrHelper> nrHelper;                 ///< NR helper kept alive through run
+        NodeContainer gnbNodes;                 ///< gNB node container
+        NodeContainer ueNodes;                  ///< UE node container
+        NetDeviceContainer gnbDevs;             ///< gNB NetDevice container
+        NetDeviceContainer ueDevs;              ///< UE NetDevice container
+        Ptr<NrGnbPhy> gnbDlPhy;                 ///< Paired DL PHY receiving routed UL control msgs
+        Ptr<NrGnbPhy> gnbUlPhy;                 ///< FDD UL-only PHY under test
+        Ptr<NrGnbMac> gnbUlMac;                 ///< FDD UL MAC
+        Ptr<NrUePhy> ueDlPhy;                   ///< UE DL PHY paired with gnbDlPhy
+        Ptr<NrUePhy> ueUlPhy;                   ///< UE UL PHY receiving routed UL_DCI messages
+        uint8_t ulBwpId{1};                     ///< gNB UL BWP ID
+        uint8_t dlBwpId{0};                     ///< gNB paired DL BWP ID
+        uint16_t ueRnti{0};                     ///< Pre-registered UE C-RNTI
+    };
+
+    /**
+     * Trace sink recording RAR, UL DATA DCI, and UL SRS DCI transmitted by gNB DL PHY.
+     *
+     * @param audit Destination audit struct.
+     * @param sfn Transmitting slot SfnSf.
+     * @param nodeId Transmitting cell/node ID.
+     * @param rnti Control RNTI.
+     * @param bwpId Transmitting BWP ID.
+     * @param msg Transmitted control message.
+     */
+    static void RecordGnbTxCtrl(EmptySlotCtrlAudit* audit,
+                                SfnSf sfn,
+                                uint16_t nodeId,
+                                uint16_t rnti,
+                                uint8_t bwpId,
+                                Ptr<const NrControlMessage> msg)
+    {
+        (void)nodeId;
+        (void)rnti;
+        (void)bwpId;
+        if (!msg)
+        {
+            return;
+        }
+        const uint64_t slot = sfn.Normalize();
+        if (msg->GetMessageType() == NrControlMessage::RAR)
+        {
+            auto rarMsg = DynamicCast<const NrRarMessage>(msg);
+            if (!rarMsg)
+            {
+                return;
+            }
+            for (auto it = rarMsg->RarListBegin(); it != rarMsg->RarListEnd(); ++it)
+            {
+                RecordedRarTx rec;
+                rec.slot = slot;
+                rec.rapId = it->rarPayload.raPreambleId;
+                rec.k2Delay = it->rarPayload.k2Delay;
+                rec.rnti = it->rarPayload.ulMsg3Dci ? it->rarPayload.ulMsg3Dci->m_rnti : 0;
+                audit->txRars.push_back(rec);
+            }
+        }
+        else if (msg->GetMessageType() == NrControlMessage::UL_DCI)
+        {
+            auto dciMsg = ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+            auto dci = dciMsg ? dciMsg->GetDciInfoElement() : nullptr;
+            if (!dci)
+            {
+                return;
+            }
+            RecordedUlDci rec{slot, dci->m_rnti, dci->m_type, dciMsg->GetKDelay()};
+            if (dci->m_type == DciInfoElementTdma::DATA)
+            {
+                audit->txUlDataDcis.push_back(rec);
+            }
+            else if (dci->m_type == DciInfoElementTdma::SRS)
+            {
+                audit->txUlSrsDcis.push_back(rec);
+            }
+        }
+    }
+
+    /**
+     * Trace sink recording UL DATA DCI and UL SRS DCI received by UE DL PHY.
+     *
+     * @param audit Destination audit struct.
+     * @param sfn Receiving slot SfnSf.
+     * @param nodeId UE node ID.
+     * @param rnti UE RNTI.
+     * @param bwpId Receiving BWP ID.
+     * @param msg Received control message.
+     */
+    static void RecordUeRxCtrl(EmptySlotCtrlAudit* audit,
+                               SfnSf sfn,
+                               uint16_t nodeId,
+                               uint16_t rnti,
+                               uint8_t bwpId,
+                               Ptr<const NrControlMessage> msg)
+    {
+        (void)nodeId;
+        (void)rnti;
+        (void)bwpId;
+        if (!msg || msg->GetMessageType() != NrControlMessage::UL_DCI)
+        {
+            return;
+        }
+        auto dciMsg = ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+        auto dci = dciMsg ? dciMsg->GetDciInfoElement() : nullptr;
+        if (!dci)
+        {
+            return;
+        }
+        RecordedUlDci rec{sfn.Normalize(), dci->m_rnti, dci->m_type, dciMsg->GetKDelay()};
+        if (dci->m_type == DciInfoElementTdma::DATA)
+        {
+            audit->ueRxUlDataDcis.push_back(rec);
+        }
+        else if (dci->m_type == DciInfoElementTdma::SRS)
+        {
+            audit->ueRxUlSrsDcis.push_back(rec);
+        }
+    }
+
+    /**
+     * Trace sink recording gNB UL PHY SlotDataStats usedSym per slot.
+     *
+     * @param out Map from monotonic slot index to used data symbols.
+     * @param sfnSf Slot SfnSf.
+     * @param scheduledUe Number of scheduled UEs.
+     * @param usedReg Used REGs.
+     * @param usedSym Used data symbols.
+     * @param availableRb Available RBs.
+     * @param availableSym Available data symbols.
+     * @param bwpId BWP ID.
+     * @param cellId Cell ID.
+     */
+    static void RecordUlSlotDataStats(std::map<uint64_t, uint32_t>* out,
+                                      const SfnSf& sfnSf,
+                                      uint32_t scheduledUe,
+                                      uint32_t usedReg,
+                                      uint32_t usedSym,
+                                      uint32_t availableRb,
+                                      uint32_t availableSym,
+                                      uint16_t bwpId,
+                                      uint16_t cellId)
+    {
+        (void)scheduledUe;
+        (void)usedReg;
+        (void)availableRb;
+        (void)availableSym;
+        (void)bwpId;
+        (void)cellId;
+        (*out)[sfnSf.Normalize()] = usedSym;
+    }
+
+    /**
+     * Trace sink recording gNB UL PHY SlotCtrlStats usedSym per slot.
+     *
+     * @param out Map from monotonic slot index to used control symbols.
+     * @param sfnSf Slot SfnSf.
+     * @param scheduledUe Number of scheduled UEs.
+     * @param usedReg Used REGs.
+     * @param usedSym Used control symbols.
+     * @param availableRb Available RBs.
+     * @param availableSym Available control symbols.
+     * @param bwpId BWP ID.
+     * @param cellId Cell ID.
+     */
+    static void RecordUlSlotCtrlStats(std::map<uint64_t, uint32_t>* out,
+                                      const SfnSf& sfnSf,
+                                      uint32_t scheduledUe,
+                                      uint32_t usedReg,
+                                      uint32_t usedSym,
+                                      uint32_t availableRb,
+                                      uint32_t availableSym,
+                                      uint16_t bwpId,
+                                      uint16_t cellId)
+    {
+        (void)scheduledUe;
+        (void)usedReg;
+        (void)availableRb;
+        (void)availableSym;
+        (void)bwpId;
+        (void)cellId;
+        (*out)[sfnSf.Normalize()] = usedSym;
+    }
+
+    /**
+     * Build a pre-queued future UL SlotAllocInfo for slot 0 boundary dispatch testing.
+     *
+     * @param numerology Configured NR numerology mu.
+     * @param targetSlot Monotonic target UL slot index (0 + K2).
+     * @param ulBwpId UL BWP ID.
+     * @param numRbgs Number of RBGs in the UL BWP.
+     * @param type VarTtiType (MSG3, DATA, or SRS).
+     * @param rnti Target UE RNTI.
+     * @param rapId RA preamble ID (used only when type == MSG3).
+     * @return Populated UL SlotAllocInfo ready for SetSlotAllocInfo().
+     */
+    static SlotAllocInfo CreatePreQueuedUlSlotAlloc(uint8_t numerology,
+                                                    uint64_t targetSlot,
+                                                    uint8_t ulBwpId,
+                                                    uint32_t numRbgs,
+                                                    DciInfoElementTdma::VarTtiType type,
+                                                    uint16_t rnti,
+                                                    uint8_t rapId)
+    {
+        SfnSf targetSfn(0, 0, 0, numerology);
+        targetSfn.Add(static_cast<uint32_t>(targetSlot));
+        SlotAllocInfo alloc(targetSfn);
+        alloc.m_type = SlotAllocInfo::UL;
+
+        const uint8_t symStart = (type == DciInfoElementTdma::SRS) ? 12 : 1;
+        const uint8_t numSym = (type == DciInfoElementTdma::SRS) ? 1 : 4;
+        const uint32_t tbSize = (type == DciInfoElementTdma::SRS) ? 0 : 20;
+
+        auto dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                        DciInfoElementTdma::UL,
+                                                        symStart,
+                                                        numSym,
+                                                        0,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        1,
+                                                        0,
+                                                        type,
+                                                        ulBwpId,
+                                                        0);
+        dci->m_rbgBitmask.assign(std::max<uint32_t>(1u, numRbgs), true);
+        if (type == DciInfoElementTdma::DATA)
+        {
+            dci->m_harqProcess = 31;
+            dci->m_harqFeedbackDisabled = true;
+        }
+        alloc.m_varTtiAllocInfo.emplace_back(dci);
+        alloc.m_numSymAlloc = alloc.GetAllocInfoNumSymbols();
+
+        if (type == DciInfoElementTdma::MSG3)
+        {
+            NrBuildRarListElement_s rarElem;
+            rarElem.raPreambleId = rapId;
+            rarElem.ulMsg3Dci = dci;
+            alloc.m_buildRarList.push_back(rarElem);
+        }
+        return alloc;
+    }
+
+    /**
+     * Build a deterministic standalone FDD gNB+UE cell for empty-slot UL control dispatch tests.
+     *
+     * @param numerology 3GPP NR numerology mu.
+     * @param kOffsetSlots Cell-specific K_offset in slots.
+     * @param enableSrsInUlSlots Whether scheduler allocates periodic SRS in UL slots.
+     * @param srsPeriodicity SRS StartingPeriodicity when SRS is enabled.
+     * @param useUlBeforeDlOrder If true, creates 3 BWPs (DL0, UL1, DL2) and routes UL1 -> DL2
+     *        so UL PHY runs StartSlot() before its paired DL PHY on every slot boundary.
+     * @param audit Destination audit struct whose trace sinks are connected.
+     * @return Populated FddTestCell handles.
+     */
+    static FddTestCell BuildFddCell(uint8_t numerology,
+                                    uint32_t kOffsetSlots,
+                                    bool enableSrsInUlSlots,
+                                    uint32_t srsPeriodicity,
+                                    bool useUlBeforeDlOrder,
+                                    EmptySlotCtrlAudit* audit)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(Seconds(2.0)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(Seconds(2.0)));
+        if (enableSrsInUlSlots)
+        {
+            Config::SetDefault("ns3::NrMacSchedulerSrsDefault::StartingPeriodicity",
+                               UintegerValue(srsPeriodicity));
+        }
+
+        FddTestCell cell;
+        cell.gnbNodes.Create(1);
+        cell.ueNodes.Create(1);
+
+        Ptr<ConstantPositionMobilityModel> gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+        cell.gnbNodes.Get(0)->AggregateObject(gnbMob);
+
+        Ptr<ConstantPositionMobilityModel> ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(100.0, 0.0, 1.5));
+        cell.ueNodes.Get(0)->AggregateObject(ueMob);
+
+        const double bwHz = (numerology >= 2) ? 40e6 : 10e6;
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo band0 = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, bwHz, 1));
+        OperationBandInfo band1 = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, bwHz, 1));
+        OperationBandInfo band2;
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        cell.channelHelper = CreateObject<NrChannelHelper>();
+        cell.channelHelper->ConfigureFactories("RMa", "LOS", "ThreeGpp");
+        cell.channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        cell.channelHelper->SetPropagationDelayModel(delayModel);
+
+        BandwidthPartInfoPtrVector allBwps;
+        if (useUlBeforeDlOrder)
+        {
+            band2 = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(2.265e9, bwHz, 1));
+            cell.channelHelper->AssignChannelsToBands({band0, band1, band2});
+            allBwps = CcBwpCreator::GetAllBwps({band0, band1, band2});
+        }
+        else
+        {
+            cell.channelHelper->AssignChannelsToBands({band0, band1});
+            allBwps = CcBwpCreator::GetAllBwps({band0, band1});
+        }
+
+        cell.epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        cell.bfHelper = CreateObject<IdealBeamformingHelper>();
+        cell.bfHelper->SetAttribute("BeamformingMethod",
+                                    TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        cell.nrHelper = CreateObject<NrHelper>();
+        cell.nrHelper->SetEpcHelper(cell.epcHelper);
+        cell.nrHelper->SetBeamformingHelper(cell.bfHelper);
+        cell.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        cell.nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        cell.nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots",
+                                             BooleanValue(enableSrsInUlSlots));
+        cell.nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffsetSlots + 32));
+        cell.nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        cell.nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+
+        cell.gnbDevs = cell.nrHelper->InstallGnbDevice(cell.gnbNodes, allBwps);
+        cell.ueDevs = cell.nrHelper->InstallUeDevice(cell.ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(cell.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(cell.ueDevs.Get(0));
+
+        cell.ulBwpId = 1;
+        cell.dlBwpId = useUlBeforeDlOrder ? 2 : 0;
+
+        Ptr<NrGnbPhy> phy0 = gnbDev->GetPhy(0);
+        phy0->SetAttribute("Numerology", UintegerValue(numerology));
+        phy0->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        phy0->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        phy0->SetTxPower(30.0);
+
+        Ptr<NrGnbPhy> phy1 = gnbDev->GetPhy(1);
+        phy1->SetAttribute("Numerology", UintegerValue(numerology));
+        phy1->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        phy1->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+
+        if (useUlBeforeDlOrder)
+        {
+            Ptr<NrGnbPhy> phy2 = gnbDev->GetPhy(2);
+            phy2->SetAttribute("Numerology", UintegerValue(numerology));
+            phy2->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+            phy2->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+            phy2->SetTxPower(30.0);
+            gnbDev->GetBwpManager()->SetOutputLink(1, 2);
+        }
+
+        cell.gnbDlPhy = gnbDev->GetPhy(cell.dlBwpId);
+        cell.gnbUlPhy = gnbDev->GetPhy(cell.ulBwpId);
+        cell.gnbUlMac = gnbDev->GetMac(cell.ulBwpId);
+        cell.ueDlPhy = ueDev->GetPhy(cell.dlBwpId);
+        cell.ueUlPhy = ueDev->GetPhy(cell.ulBwpId);
+
+        // Configure the cell and pre-register a connected C-RNTI (50, disjoint from RACH
+        // T-C-RNTIs starting at 1) on both gNB and UE without initiating unsolicited RACH,
+        // so UL DATA and UL SRS scheduling are active from slot 0.
+        constexpr uint16_t TEST_RNTI = 50;
+        gnbDev->ConfigureCell();
+        cell.gnbUlMac->GetGnbCmacSapProvider()->AddUe(TEST_RNTI);
+        cell.gnbUlPhy->GetGnbCphySapProvider()->AddUe(TEST_RNTI);
+
+        ueDev->GetRrc()->SetPrimaryDlIndex(cell.dlBwpId);
+        ueDev->GetRrc()->SetPrimaryUlIndex(cell.ulBwpId);
+        for (uint32_t i = 0; i < gnbDev->GetCcMapSize(); ++i)
+        {
+            const auto& gnbSched = gnbDev->GetScheduler(i);
+            const auto& gnbPhy = gnbDev->GetPhy(i);
+            const uint32_t arfcn = gnbDev->GetBwpArfcn(i);
+            const uint16_t ueBwpId = ueDev->GetArfcnBwpId(arfcn);
+            ueDev->GetPhy(ueBwpId)->RegisterToGnb(gnbDev->GetCellId());
+            ueDev->GetMac(ueBwpId)->SetNumHarqProcess(gnbDev->GetMac(i)->GetNumHarqProcess());
+            ueDev->GetRrc()->ReconfigureFromSib1(ueBwpId,
+                                                 gnbDev->GetCellId(),
+                                                 gnbSched->GetDlCtrlSyms(),
+                                                 gnbSched->GetUlCtrlSyms(),
+                                                 gnbPhy->GetSymbolsPerSlot(),
+                                                 gnbPhy->GetNumerology(),
+                                                 gnbPhy->GetPattern(),
+                                                 gnbPhy->GetNumRbPerRbg());
+            ueDev->GetPhy(ueBwpId)->GetUeCphySapProvider()->SetDlBandwidth(
+                gnbDev->GetBwpDlBandwidth(i));
+            ueDev->GetPhy(ueBwpId)->GetUeCphySapProvider()->SetRnti(TEST_RNTI);
+            ueDev->GetMac(ueBwpId)->GetUeCmacSapProvider()->SetRnti(TEST_RNTI);
+            gnbPhy->RegisterUe(ueDev->GetImsi(), ueDev);
+        }
+        cell.ueRnti = TEST_RNTI;
+
+        cell.gnbDlPhy->TraceConnectWithoutContext("GnbPhyTxedCtrlMsgsTrace",
+                                                  MakeBoundCallback(&RecordGnbTxCtrl, audit));
+        // NrUeNetDevice::RouteIngoingCtrlMsgs routes received UL_DCI messages to the UE UL BWP.
+        cell.ueUlPhy->TraceConnectWithoutContext("UePhyRxedCtrlMsgsTrace",
+                                                 MakeBoundCallback(&RecordUeRxCtrl, audit));
+        cell.gnbUlPhy->TraceConnectWithoutContext(
+            "SlotDataStats",
+            MakeBoundCallback(&RecordUlSlotDataStats, &audit->ulSlotDataSym));
+        cell.gnbUlPhy->TraceConnectWithoutContext(
+            "SlotCtrlStats",
+            MakeBoundCallback(&RecordUlSlotCtrlStats, &audit->ulSlotCtrlSym));
+
+        return cell;
+    }
+
+    /**
+     * Sub-test 1: Verify RARs on FDD UL carrier are dispatched across empty slots 0..K_offset+3
+     * (slot 0 boundary, slot 2, slot 3, last empty slot K_offset+3 = 23) as well as control
+     * slot K_offset+4 = 24, with k2Delay == N2 + K_offset (TS 38.321 Sec. 5.1.4, TS 38.213
+     * Sec. 8.2).
+     */
+    void RunRarEarlySlotsCheck()
+    {
+        constexpr uint32_t K_OFFSET = 20;
+        constexpr uint32_t N2_DELAY = 2;
+        constexpr uint32_t K2_DELAY = N2_DELAY + K_OFFSET;
+
+        EmptySlotCtrlAudit audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+        auto cell = BuildFddCell(0, K_OFFSET, false, 80, false, &audit);
+
+        const uint32_t numRbgs =
+            (cell.gnbUlPhy->GetRbNum() + cell.gnbUlPhy->GetNumRbPerRbg() - 1) /
+            cell.gnbUlPhy->GetNumRbPerRbg();
+
+        // 1. Earliest boundary slot 0: pre-queue MSG3 + RAR for target slot 0 + K2 = 22.
+        cell.gnbUlPhy->GetPhySapProvider()->SetSlotAllocInfo(
+            CreatePreQueuedUlSlotAlloc(0,
+                                       K2_DELAY,
+                                       cell.ulBwpId,
+                                       numRbgs,
+                                       DciInfoElementTdma::MSG3,
+                                       100,
+                                       7));
+
+        // 2. Earliest MAC-generated DCI slot 2: preamble buffered before slot 0 -> MAC schedules
+        //    slot K_offset + 4 = 24 -> RAR DCI slot 24 - 22 = 2.
+        cell.gnbUlMac->GetPhySapUser()->ReceiveRachPreamble(10);
+
+        // 3. Early interior empty slot 3 (preamble at 0.5 ms -> MAC slot 1 -> target 25 -> DCI 3).
+        Simulator::Schedule(MicroSeconds(500), [phy = cell.gnbUlPhy]() {
+            Ptr<NrRachPreambleMessage> msg = Create<NrRachPreambleMessage>();
+            msg->SetRapId(11);
+            msg->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(msg);
+        });
+
+        // 4. Last empty-slot boundary K_offset + 3 = 23 (preamble at 20.5 ms -> MAC slot 21 ->
+        //    target 45 -> DCI 23).
+        Simulator::Schedule(MicroSeconds(20500), [phy = cell.gnbUlPhy]() {
+            Ptr<NrRachPreambleMessage> msg = Create<NrRachPreambleMessage>();
+            msg->SetRapId(12);
+            msg->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(msg);
+        });
+
+        // 5. Control check at first non-empty UL slot K_offset + 4 = 24 (preamble at 21.5 ms ->
+        //    MAC slot 22 -> target 46 -> DCI 24).
+        Simulator::Schedule(MicroSeconds(21500), [phy = cell.gnbUlPhy]() {
+            Ptr<NrRachPreambleMessage> msg = Create<NrRachPreambleMessage>();
+            msg->SetRapId(13);
+            msg->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(msg);
+        });
+
+        Simulator::Stop(MilliSeconds(30));
+        Simulator::Run();
+
+        // Confirm UL PHY genuinely had empty m_currSlotAllocInfo on slots 0, 2, 3, and 23,
+        // and non-empty allocation starting at slot K_offset + 4 = 24.
+        for (uint64_t emptySlot : {0ULL, 2ULL, 3ULL, static_cast<uint64_t>(K_OFFSET + 3)})
+        {
+            NS_TEST_ASSERT_MSG_EQ(audit.ulSlotCtrlSym.count(emptySlot),
+                                  1u,
+                                  "UL PHY DoStartSlot must run on empty startup slot "
+                                      << emptySlot);
+            NS_TEST_ASSERT_MSG_EQ(audit.ulSlotDataSym[emptySlot] + audit.ulSlotCtrlSym[emptySlot],
+                                  0u,
+                                  "UL PHY m_currSlotAllocInfo must be empty on slot " << emptySlot);
+        }
+        NS_TEST_ASSERT_MSG_GT(audit.ulSlotCtrlSym[K_OFFSET + 4],
+                              0u,
+                              "UL PHY slot K_offset+4 must carry scheduled UL CTRL allocation");
+
+        auto findRar = [&audit](uint8_t rapId) -> const RecordedRarTx* {
+            for (const auto& r : audit.txRars)
+            {
+                if (r.rapId == rapId)
+                {
+                    return &r;
+                }
+            }
+            return nullptr;
+        };
+
+        const std::array<std::pair<uint8_t, uint64_t>, 5> expectedRars = {{
+            {7, 0},
+            {10, 2},
+            {11, 3},
+            {12, K_OFFSET + 3},
+            {13, K_OFFSET + 4},
+        }};
+        for (const auto& [rapId, expectedSlot] : expectedRars)
+        {
+            const RecordedRarTx* rec = findRar(rapId);
+            NS_TEST_EXPECT_MSG_NE(rec,
+                                  nullptr,
+                                  "RAR for rapId=" << static_cast<uint32_t>(rapId)
+                                                   << " expected at slot " << expectedSlot
+                                                   << " must not be silently dropped");
+            if (rec)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rec->slot,
+                                      expectedSlot,
+                                      "RAR for rapId=" << static_cast<uint32_t>(rapId)
+                                                       << " must be transmitted at exact DCI slot");
+                NS_TEST_EXPECT_MSG_EQ(rec->k2Delay,
+                                      K2_DELAY,
+                                      "RAR k2Delay must equal N2 + K_offset (TS 38.213 Sec. 8.2)");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2: Verify UL DATA DCIs on FDD UL carrier are dispatched across empty startup slots
+     * 0..K_offset+3 (slot 0 boundary, slot 3, last empty slot K_offset+3 = 23) and received by
+     * the UE over the air (TS 38.214 Sec. 6.1.2.1).
+     */
+    void RunUlDataDciEarlySlotsCheck()
+    {
+        constexpr uint32_t K_OFFSET = 20;
+        constexpr uint32_t N2_DELAY = 2;
+        constexpr uint32_t K2_DELAY = N2_DELAY + K_OFFSET;
+
+        EmptySlotCtrlAudit audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+        auto cell = BuildFddCell(0, K_OFFSET, false, 80, false, &audit);
+
+        const uint16_t ueRnti = cell.ueRnti;
+        NS_TEST_ASSERT_MSG_GT(ueRnti, 0u, "Pre-registered UE must have a valid C-RNTI");
+
+        const uint32_t numRbgs =
+            (cell.gnbUlPhy->GetRbNum() + cell.gnbUlPhy->GetNumRbPerRbg() - 1) /
+            cell.gnbUlPhy->GetNumRbPerRbg();
+
+        // 1. Slot 0 boundary: pre-queue UL DATA grant for target slot 0 + K2 = 22.
+        cell.gnbUlPhy->GetPhySapProvider()->SetSlotAllocInfo(
+            CreatePreQueuedUlSlotAlloc(0,
+                                       K2_DELAY,
+                                       cell.ulBwpId,
+                                       numRbgs,
+                                       DciInfoElementTdma::DATA,
+                                       ueRnti,
+                                       255));
+
+        auto scheduleSrAt = [&cell, ueRnti](Time when) {
+            Simulator::Schedule(when, [phy = cell.gnbUlPhy, ueRnti]() {
+                Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+                sr->SetRNTI(ueRnti);
+                sr->SetSourceBwpArfcn(phy->DoGetArfcn());
+                phy->PhyCtrlMessagesReceived(sr);
+            });
+        };
+
+        // 2. Early empty slot 3 (SR at 0.5 ms -> MAC slot 1 -> UL slot 25 -> DCI slot 3).
+        scheduleSrAt(MicroSeconds(500));
+        // 3. Last empty-slot boundary K_offset + 3 = 23 (SR at 20.5 ms -> MAC slot 21 -> DCI 23).
+        scheduleSrAt(MicroSeconds(20500));
+        // 4. Control check at first non-empty UL slot K_offset + 4 = 24 (SR at 21.5 ms -> DCI 24).
+        scheduleSrAt(MicroSeconds(21500));
+
+        Simulator::Stop(MilliSeconds(30));
+        Simulator::Run();
+
+        std::map<uint64_t, uint32_t> txDataSlotToK2;
+        for (const auto& d : audit.txUlDataDcis)
+        {
+            if (d.rnti == ueRnti)
+            {
+                txDataSlotToK2[d.slot] = d.kDelay;
+            }
+        }
+
+        for (uint64_t expectedSlot : {0ULL,
+                                      3ULL,
+                                      static_cast<uint64_t>(K_OFFSET + 3),
+                                      static_cast<uint64_t>(K_OFFSET + 4)})
+        {
+            const bool found = txDataSlotToK2.count(expectedSlot) > 0;
+            NS_TEST_EXPECT_MSG_EQ(found,
+                                  true,
+                                  "UL DATA DCI must be transmitted at slot "
+                                      << expectedSlot << " (K_offset=" << K_OFFSET << ")");
+            if (found)
+            {
+                NS_TEST_EXPECT_MSG_EQ(txDataSlotToK2[expectedSlot],
+                                      K2_DELAY,
+                                      "UL DATA DCI kDelay must equal N2 + K_offset at slot "
+                                          << expectedSlot);
+            }
+        }
+
+        uint32_t ueRxEarlyCount = 0;
+        uint32_t ueRxControlCount = 0;
+        for (const auto& d : audit.ueRxUlDataDcis)
+        {
+            if (d.rnti == ueRnti && d.slot <= K_OFFSET + 3)
+            {
+                ++ueRxEarlyCount;
+            }
+            else if (d.rnti == ueRnti && d.slot == K_OFFSET + 4)
+            {
+                ++ueRxControlCount;
+            }
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ueRxControlCount,
+            1u,
+            "Control check: UE UL PHY must receive slot K_offset+4 UL DATA DCI over the air");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ueRxEarlyCount,
+            3u,
+            "UE UL PHY must receive all 3 early UL DATA DCIs during slots 0..K_offset+3");
+    }
+
+    /**
+     * Sub-test 3: Verify UL SRS DCIs on FDD UL carrier are dispatched across empty startup slots
+     * 0..K_offset+3 (pre-queued slot 0 boundary and scheduler-generated periodic SRS DCIs across
+     * slots 2..K_offset+3) and received by the UE over the air (TS 38.214 Sec. 6.1.2.1).
+     */
+    void RunUlSrsDciEarlySlotsCheck()
+    {
+        constexpr uint32_t K_OFFSET = 20;
+        constexpr uint32_t N2_DELAY = 2;
+        constexpr uint32_t K2_DELAY = N2_DELAY + K_OFFSET;
+        constexpr uint32_t SRS_PERIODICITY = 4;
+
+        EmptySlotCtrlAudit audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+        auto cell = BuildFddCell(0, K_OFFSET, true, SRS_PERIODICITY, false, &audit);
+
+        const uint16_t ueRnti = cell.ueRnti;
+        NS_TEST_ASSERT_MSG_GT(ueRnti, 0u, "Pre-registered UE must have a valid C-RNTI");
+
+        const uint32_t numRbgs =
+            (cell.gnbUlPhy->GetRbNum() + cell.gnbUlPhy->GetNumRbPerRbg() - 1) /
+            cell.gnbUlPhy->GetNumRbPerRbg();
+
+        // Pre-queue UL SRS allocation for target slot 0 + K2 = 22 to test slot 0 boundary.
+        cell.gnbUlPhy->GetPhySapProvider()->SetSlotAllocInfo(
+            CreatePreQueuedUlSlotAlloc(0,
+                                       K2_DELAY,
+                                       cell.ulBwpId,
+                                       numRbgs,
+                                       DciInfoElementTdma::SRS,
+                                       ueRnti,
+                                       255));
+
+        Simulator::Stop(MilliSeconds(30));
+        Simulator::Run();
+
+        bool sawSlot0Srs = false;
+        uint32_t macScheduledEarlySrsCount = 0;
+        uint32_t controlPostStartupSrsCount = 0;
+        for (const auto& d : audit.txUlSrsDcis)
+        {
+            if (d.rnti != ueRnti)
+            {
+                continue;
+            }
+            if (d.slot == 0)
+            {
+                sawSlot0Srs = true;
+                NS_TEST_EXPECT_MSG_EQ(d.kDelay,
+                                      K2_DELAY,
+                                      "Slot 0 UL SRS DCI kDelay must equal N2 + K_offset");
+            }
+            else if (d.slot >= 2 && d.slot <= K_OFFSET + 3)
+            {
+                ++macScheduledEarlySrsCount;
+                NS_TEST_EXPECT_MSG_EQ(d.kDelay,
+                                      K2_DELAY,
+                                      "Early UL SRS DCI kDelay must equal N2 + K_offset at slot "
+                                          << d.slot);
+            }
+            else if (d.slot >= K_OFFSET + 4)
+            {
+                ++controlPostStartupSrsCount;
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            controlPostStartupSrsCount,
+            1u,
+            "Control check: gNB DL PHY must transmit periodic UL SRS DCI at slots >= K_offset+4");
+        NS_TEST_EXPECT_MSG_EQ(sawSlot0Srs,
+                              true,
+                              "UL SRS DCI must be transmitted at empty startup slot 0");
+        // 22 MAC slots (0..21) at SRS periodicity 4 yield floor(22/4) >= 5 SRS DCIs in slots 2..23.
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            macScheduledEarlySrsCount,
+            5u,
+            "All periodic UL SRS DCIs in empty startup slots 2..K_offset+3 must be transmitted");
+
+        uint32_t ueRxEarlySrsCount = 0;
+        uint32_t ueRxControlSrsCount = 0;
+        for (const auto& d : audit.ueRxUlSrsDcis)
+        {
+            if (d.rnti == ueRnti && d.slot <= K_OFFSET + 3)
+            {
+                ++ueRxEarlySrsCount;
+            }
+            else if (d.rnti == ueRnti && d.slot >= K_OFFSET + 4)
+            {
+                ++ueRxControlSrsCount;
+            }
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ueRxControlSrsCount,
+            1u,
+            "Control check: UE UL PHY must receive post-startup UL SRS DCI over the air");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ueRxEarlySrsCount,
+            6u,
+            "UE UL PHY must receive both slot 0 and periodic early UL SRS DCIs during "
+            "slots 0..K_offset+3");
+    }
+
+    /**
+     * Sub-test 4: Verify UL-before-DL BWP execution order (3-BWP FDD CA: UL BWP 1 -> DL BWP 2)
+     * at higher numerology mu = 2 (250 us slot, K_offset = 40, empty UL slots 0..43) dispatches
+     * RAR, UL DATA DCI, and UL SRS DCI cleanly without m_ctrlMsgsEncodedAt assertion failures.
+     */
+    void RunUlBeforeDlBwpOrderAndMu2Check()
+    {
+        constexpr uint8_t MU = 2;
+        constexpr uint32_t K_OFFSET = 40;
+        constexpr uint32_t N2_DELAY = 2;
+        constexpr uint32_t K2_DELAY = N2_DELAY + K_OFFSET;
+        constexpr uint32_t SRS_PERIODICITY = 8;
+        const Time slotPeriod = MicroSeconds(250);
+
+        EmptySlotCtrlAudit audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+        auto cell = BuildFddCell(MU, K_OFFSET, true, SRS_PERIODICITY, true, &audit);
+
+        const uint16_t ueRnti = cell.ueRnti;
+        NS_TEST_ASSERT_MSG_GT(ueRnti, 0u, "Pre-registered UE must have a valid C-RNTI");
+
+        // RACH preamble before slot 1 -> MAC slot 1 -> target 45 -> RAR DCI slot 3.
+        Simulator::Schedule(MicroSeconds(100), [phy = cell.gnbUlPhy]() {
+            Ptr<NrRachPreambleMessage> msg = Create<NrRachPreambleMessage>();
+            msg->SetRapId(20);
+            msg->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(msg);
+        });
+        // RACH preamble before slot 41 -> MAC slot 41 -> target 85 -> RAR DCI slot 43 (K_offset+3).
+        Simulator::Schedule(slotPeriod * 41 - MicroSeconds(100), [phy = cell.gnbUlPhy]() {
+            Ptr<NrRachPreambleMessage> msg = Create<NrRachPreambleMessage>();
+            msg->SetRapId(21);
+            msg->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(msg);
+        });
+
+        // Control check: RACH preamble before slot 42 -> MAC slot 42 -> target 86 -> DCI slot 44.
+        Simulator::Schedule(slotPeriod * 42 - MicroSeconds(100), [phy = cell.gnbUlPhy]() {
+            Ptr<NrRachPreambleMessage> msg = Create<NrRachPreambleMessage>();
+            msg->SetRapId(22);
+            msg->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(msg);
+        });
+
+        // SR before slot 2 -> MAC slot 2 -> target 46 -> UL DATA DCI slot 4.
+        Simulator::Schedule(slotPeriod * 2 - MicroSeconds(100), [phy = cell.gnbUlPhy, ueRnti]() {
+            Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+            sr->SetRNTI(ueRnti);
+            sr->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(sr);
+        });
+        // SR before slot 40 -> MAC slot 40 -> target 84 -> UL DATA DCI slot 42.
+        Simulator::Schedule(slotPeriod * 40 - MicroSeconds(100), [phy = cell.gnbUlPhy, ueRnti]() {
+            Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+            sr->SetRNTI(ueRnti);
+            sr->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(sr);
+        });
+
+        Simulator::Stop(slotPeriod * 55);
+        Simulator::Run();
+
+        bool sawRarEarly = false;
+        bool sawRarBoundary = false;
+        bool sawRarControl = false;
+        for (const auto& r : audit.txRars)
+        {
+            if (r.rapId == 20 && r.slot == 3 && r.k2Delay == K2_DELAY)
+            {
+                sawRarEarly = true;
+            }
+            if (r.rapId == 21 && r.slot == K_OFFSET + 3 && r.k2Delay == K2_DELAY)
+            {
+                sawRarBoundary = true;
+            }
+            if (r.rapId == 22 && r.slot == K_OFFSET + 4 && r.k2Delay == K2_DELAY)
+            {
+                sawRarControl = true;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            sawRarControl,
+            true,
+            "Control check: UL-before-DL mu=2 FDD must transmit RAR at slot K_offset+4=44");
+        NS_TEST_EXPECT_MSG_EQ(sawRarEarly,
+                              true,
+                              "UL-before-DL mu=2 FDD must transmit RAR at slot 3 with k2=42");
+        NS_TEST_EXPECT_MSG_EQ(
+            sawRarBoundary,
+            true,
+            "UL-before-DL mu=2 FDD must transmit RAR at last empty slot K_offset+3=43");
+
+        std::set<uint64_t> ulDataSlots;
+        for (const auto& d : audit.txUlDataDcis)
+        {
+            if (d.rnti == ueRnti && d.kDelay == K2_DELAY)
+            {
+                ulDataSlots.insert(d.slot);
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(ulDataSlots.count(4),
+                              1u,
+                              "UL-before-DL mu=2 FDD must transmit UL DATA DCI at slot 4");
+        NS_TEST_EXPECT_MSG_EQ(ulDataSlots.count(42),
+                              1u,
+                              "UL-before-DL mu=2 FDD must transmit UL DATA DCI at slot 42");
+
+        uint32_t earlySrsCount = 0;
+        for (const auto& d : audit.txUlSrsDcis)
+        {
+            if (d.rnti == ueRnti && d.slot >= 2 && d.slot <= K_OFFSET + 3 && d.kDelay == K2_DELAY)
+            {
+                ++earlySrsCount;
+            }
+        }
+        // 42 MAC slots (0..41) at periodicity 8 yield floor(42/8) >= 5 SRS DCIs in slots 2..43.
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            earlySrsCount,
+            5u,
+            "UL-before-DL mu=2 FDD must transmit all periodic UL SRS DCIs during slots 2..43");
+    }
+
+    /**
+     * Sub-test 5: Verify terrestrial FDD (CellSpecificKoffset = 0, empty UL slots 0..3) also
+     * dispatches RAR and UL DATA DCI at slots 2 and 3 without silent drop.
+     */
+    void RunTerrestrialKoffsetZeroCheck()
+    {
+        constexpr uint32_t K_OFFSET = 0;
+        constexpr uint32_t K2_DELAY = 2;
+
+        EmptySlotCtrlAudit audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+        auto cell = BuildFddCell(0, K_OFFSET, false, 80, false, &audit);
+
+        const uint16_t ueRnti = cell.ueRnti;
+        NS_TEST_ASSERT_MSG_GT(ueRnti, 0u, "Pre-registered UE must have a valid C-RNTI");
+
+        // Preamble buffered before slot 0 -> MAC slot 0 -> target slot 4 -> RAR DCI slot 2.
+        cell.gnbUlMac->GetPhySapUser()->ReceiveRachPreamble(30);
+
+        // SR at 0.5 ms -> MAC slot 1 -> target slot 5 -> UL DATA DCI slot 3 (K_offset + 3).
+        Simulator::Schedule(MicroSeconds(500), [phy = cell.gnbUlPhy, ueRnti]() {
+            Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+            sr->SetRNTI(ueRnti);
+            sr->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(sr);
+        });
+
+        // Control check: preamble at 1.5 ms -> MAC slot 2 -> target slot 6 -> RAR DCI slot 4.
+        Simulator::Schedule(MicroSeconds(1500), [phy = cell.gnbUlPhy]() {
+            Ptr<NrRachPreambleMessage> msg = Create<NrRachPreambleMessage>();
+            msg->SetRapId(31);
+            msg->SetSourceBwpArfcn(phy->DoGetArfcn());
+            phy->PhyCtrlMessagesReceived(msg);
+        });
+
+        Simulator::Stop(MilliSeconds(10));
+        Simulator::Run();
+
+        bool sawSlot2Rar = false;
+        bool sawSlot4Rar = false;
+        for (const auto& r : audit.txRars)
+        {
+            if (r.rapId == 30 && r.slot == 2 && r.k2Delay == K2_DELAY)
+            {
+                sawSlot2Rar = true;
+            }
+            if (r.rapId == 31 && r.slot == 4 && r.k2Delay == K2_DELAY)
+            {
+                sawSlot4Rar = true;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            sawSlot4Rar,
+            true,
+            "Control check: terrestrial FDD (K_offset=0) must dispatch RAR at slot 4");
+        NS_TEST_EXPECT_MSG_EQ(sawSlot2Rar,
+                              true,
+                              "Terrestrial FDD (K_offset=0) must dispatch RAR at empty slot 2");
+
+        bool sawSlot3UlData = false;
+        for (const auto& d : audit.txUlDataDcis)
+        {
+            if (d.rnti == ueRnti && d.slot == 3 && d.kDelay == K2_DELAY)
+            {
+                sawSlot3UlData = true;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            sawSlot3UlData,
+            true,
+            "Terrestrial FDD (K_offset=0) must dispatch UL DATA DCI at empty slot 3");
+    }
+
+    void DoRun() override
+    {
+        RunRarEarlySlotsCheck();
+        RunUlDataDciEarlySlotsCheck();
+        RunUlSrsDciEarlySlotsCheck();
+        RunUlBeforeDlBwpOrderAndMu2Check();
+        RunTerrestrialKoffsetZeroCheck();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief End-to-end Real-RRC FDD NTN test verifying that a UE whose initial RACH preamble
+ *        arrives during gNB UL startup slots 0..K_offset+1 receives its RAR inside slots
+ *        0..K_offset+3 and completes RRC attachment on the very first preamble without
+ *        ra-ResponseWindow expiry (3GPP TS 38.321 Sec. 5.1.4, TS 38.213 Sec. 8.2).
+ */
+class NrNtnEarlyStartupRachAttachTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnEarlyStartupRachAttachTestCase()
+        : TestCase("Verify Real-RRC FDD NTN UE attaches on first RACH preamble when RAR falls "
+                   "in empty UL slots 0..K_offset+3 per TS 38.321 Sec. 5.1.4 and TS 38.213 "
+                   "Sec. 8.2")
+    {
+    }
+
+  private:
+    /**
+     * @brief Trace state capturing end-to-end RACH preamble, RAR, and RRC attach events.
+     */
+    struct RachAuditState
+    {
+        uint32_t preambleRxCount{0};      ///< Total RACH preambles received by gNB UL PHY
+        uint64_t firstPreambleRxSlot{0};  ///< Slot of first RACH preamble reception
+        bool hasFirstPreamble{false};     ///< True once first preamble is recorded
+        uint32_t rarTxCount{0};           ///< Total RAR messages transmitted by gNB DL PHY
+        uint64_t firstRarTxSlot{0};       ///< Slot of first RAR transmission
+        uint32_t firstRarK2Delay{0};      ///< k2Delay of first RAR transmission
+        bool hasFirstRar{false};          ///< True once first RAR is recorded
+        bool rrcConnected{false};         ///< True when UE RRC ConnectionEstablished fires
+    };
+
+    void DoRun() override
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        RachAuditState audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        // 600 km LEO nadir UE (one-way Tp ~ 2.0 ms, RTT ~ 4.0 ms) inside a cell whose
+        // cell-specific K_offset = 30 slots covers cell-edge RTT (empty UL slots 0..33).
+        // Initial MIB (slot 0) + SIB1 (slot 5) reach the UE at ~7 ms, so Msg1 arrives at
+        // gNB UL PHY around slot 9..10 and its RAR DCI falls inside slots 0..K_offset+3.
+        constexpr uint8_t MU = 0;
+        constexpr uint32_t K_OFFSET_SLOTS = 30;
+        constexpr uint32_t N2_DELAY = 2;
+        const Time slotPeriod = MilliSeconds(1);
+        const Time kOffsetTime = slotPeriod * K_OFFSET_SLOTS;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(K_OFFSET_SLOTS + 32));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(20));
+        nrHelper->SetGnbMacAttribute("PreambleTransMax", UintegerValue(10));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(kOffsetTime * 2 + MilliSeconds(100)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(kOffsetTime * 3 + MilliSeconds(150)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(kOffsetTime * 4 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(kOffsetTime * 3 + MilliSeconds(100)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(MU));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(K_OFFSET_SLOTS));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(MU));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(K_OFFSET_SLOTS));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                 TimeValue(NanoSeconds(4700)));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        gnbUlPhy->TraceConnectWithoutContext(
+            "GnbPhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](RachAuditState* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::RACH_PREAMBLE)
+                    {
+                        ++st->preambleRxCount;
+                        if (!st->hasFirstPreamble)
+                        {
+                            st->hasFirstPreamble = true;
+                            st->firstPreambleRxSlot = sfn.Normalize();
+                        }
+                    }
+                },
+                &audit));
+
+        gnbDlPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](RachAuditState* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::RAR)
+                    {
+                        auto rarMsg = DynamicCast<const NrRarMessage>(msg);
+                        ++st->rarTxCount;
+                        if (!st->hasFirstRar)
+                        {
+                            st->hasFirstRar = true;
+                            st->firstRarTxSlot = sfn.Normalize();
+                            if (rarMsg && rarMsg->RarListBegin() != rarMsg->RarListEnd())
+                            {
+                                st->firstRarK2Delay =
+                                    rarMsg->RarListBegin()->rarPayload.k2Delay;
+                            }
+                        }
+                    }
+                },
+                &audit));
+
+        DynamicCast<NrUeNetDevice>(ueDevs.Get(0))
+            ->GetRrc()
+            ->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeBoundCallback(
+                    +[](RachAuditState* st, uint64_t, uint16_t, uint16_t) {
+                        st->rrcConnected = true;
+                    },
+                    &audit));
+
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(audit.hasFirstPreamble,
+                              true,
+                              "gNB UL PHY must receive initial RACH preamble");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(
+            audit.firstPreambleRxSlot,
+            K_OFFSET_SLOTS,
+            "Initial RACH preamble must arrive early enough that its RAR falls in "
+            "slots 0..K_offset+3");
+        NS_TEST_EXPECT_MSG_EQ(audit.rrcConnected,
+                              true,
+                              "UE must complete real-RRC connection establishment");
+        NS_TEST_EXPECT_MSG_EQ(audit.hasFirstRar,
+                              true,
+                              "gNB DL PHY must transmit RAR for initial RACH preamble");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            audit.firstRarTxSlot,
+            K_OFFSET_SLOTS + 3,
+            "First RAR must be transmitted inside empty UL startup slots 0..K_offset+3 "
+            "(TS 38.321 Sec. 5.1.4)");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            audit.firstRarTxSlot,
+            audit.firstPreambleRxSlot + 3,
+            "First RAR must be transmitted promptly after Msg1 without waiting for RACH retry");
+        NS_TEST_EXPECT_MSG_EQ(audit.firstRarK2Delay,
+                              N2_DELAY + K_OFFSET_SLOTS,
+                              "RAR k2Delay must equal N2 + K_offset (TS 38.213 Sec. 8.2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.preambleRxCount,
+            1u,
+            "UE must attach on first RACH preamble without RA response window expiry retry "
+            "(TS 38.321 Sec. 5.1.4)");
+        NS_TEST_EXPECT_MSG_EQ(audit.rarTxCount,
+                              1u,
+                              "Exactly one RAR transmission is expected for single-attempt RACH");
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -2054,6 +3322,8 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnRarTaCommandTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTaOffsetTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSib19EcefEphemerisTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnGnbPhyEmptySlotUlCtrlDispatchTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnEarlyStartupRachAttachTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnApproachingLeoSpectrumRxTestCase(), Duration::QUICK);
         // Approaching LEO 600 km, S-band FDD (n256), mu = 0, 1-sym DL CTRL, Real RRC
         AddTestCase(new NrNtnApproachingLeoEndToEndTestCase(

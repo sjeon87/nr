@@ -55,6 +55,10 @@ SlotAllocInfo::Merge(const SlotAllocInfo& other)
         m_varTtiAllocInfo.push_front(extAlloc);
     }
 
+    m_buildRarList.insert(m_buildRarList.end(),
+                          other.m_buildRarList.begin(),
+                          other.m_buildRarList.end());
+
     m_numSymAlloc = GetAllocInfoNumSymbols();
     NS_ASSERT_MSG(m_numSymAlloc <= 14,
                   "Invalid number of symbols: " << m_numSymAlloc << " symbols. ");

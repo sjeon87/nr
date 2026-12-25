@@ -412,9 +412,10 @@ class NR_EXPORT NrPhy : public Object
 
     /**
      * @brief Take the control messages, and put it in a list that will be sent at the first
-     * occasion \param msg Message to "encode" and transmit
+     * occasion
+     * @param msg Message to "encode" and transmit
      */
-    void EncodeCtrlMsg(const Ptr<NrControlMessage>& msg);
+    virtual void EncodeCtrlMsg(const Ptr<NrControlMessage>& msg);
 
     /**
      * @brief Go through the current pattern and see if at least one slot is DL, F or S.
