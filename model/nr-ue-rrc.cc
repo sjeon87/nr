@@ -20,6 +20,7 @@
 #include "nr-rlc-am.h"
 #include "nr-ue-net-device.h"
 #include "nr-ue-phy.h"
+#include "ntn/nr-ntn-common.h"
 #include "ntn/nr-ntn-rlc-am.h"
 #include "ntn/nr-ntn-timing-advance.h"
 #include "ns3/node-list.h"
@@ -38,6 +39,7 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 
 namespace ns3
 {
@@ -185,6 +187,15 @@ void
 NrUeRrc::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    ClearConditionalReconfigurations();
+    if (m_ueMobility && m_ueMobilityCourseChangeConnected)
+    {
+        m_ueMobility->TraceDisconnectWithoutContext(
+            "CourseChange",
+            MakeCallback(&NrUeRrc::OnUeMobilityCourseChange, this));
+        m_ueMobilityCourseChangeConnected = false;
+    }
+    m_ueMobility = nullptr;
     m_bwpInactivityEvent.Cancel();
     for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
     {
@@ -1406,6 +1417,10 @@ NrUeRrc::DoReportUeMeasurements(NrUeCphySapUser::UeMeasurementsParameters params
                 MeasurementReportTriggering(measIdIt->first);
             }
         }
+        if (m_state == CONNECTED_NORMALLY && !m_varConditionalReconfig.empty())
+        {
+            EvaluateConditionalReconfigurations();
+        }
     }
 
 } // end of NrUeRrc::DoReportUeMeasurements
@@ -1559,6 +1574,175 @@ NrUeRrc::DoRecvRrcConnectionSetup(NrRrcSap::RrcConnectionSetup msg)
 }
 
 void
+NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionReconfiguration& msg,
+                                                 bool isChoExecution)
+{
+    NS_LOG_FUNCTION(this << isChoExecution);
+    NS_ASSERT(msg.haveMobilityControlInfo);
+
+    // TR 36.839 (5.3.2) handover-failure model applies to reactive handover commands delivered
+    // over the source link while T310 is active. In 3GPP CHO, condRRCReconfig was already stored
+    // at the UE prior to source-link degradation, so autonomous CHO execution is not gated by
+    // source-link T310.
+    if (!isChoExecution)
+    {
+        const bool t310DegradedEnough =
+            m_radioLinkFailureDetected.IsPending() &&
+            (m_t310 - Simulator::GetDelayLeft(m_radioLinkFailureDetected)) >=
+                m_tr36839HoFailureMinT310Elapsed;
+        if (m_tr36839HandoverFailure && t310DegradedEnough)
+        {
+            NS_LOG_INFO("HO command arrived while T310 active (source below Qout): "
+                        "declaring TR 36.839 handover failure for IMSI "
+                        << m_imsi);
+            RadioLinkFailureDetected(RLF_HO_COMMAND_LATE);
+            return;
+        }
+    }
+
+    SwitchToState(CONNECTED_HANDOVER);
+    if (m_radioLinkFailureDetected.IsPending())
+    {
+        ResetRlfParams();
+    }
+    const NrRrcSap::MobilityControlInfo& mci = msg.mobilityControlInfo;
+    m_handoverStartTrace(m_imsi, m_cellId, m_rnti, mci.targetPhysCellId);
+    // We should reset the MACs and PHYs for all the component carriers
+    for (auto cmacSapProvider : m_cmacSapProvider)
+    {
+        cmacSapProvider->Reset();
+    }
+    for (auto cphySapProvider : m_cphySapProvider)
+    {
+        cphySapProvider->Reset();
+    }
+    m_ccmRrcSapProvider->Reset();
+    StorePreviousCellId(m_cellId);
+    m_cellId = mci.targetPhysCellId;
+    NS_ASSERT(mci.haveCarrierFreq);
+    NS_ASSERT(mci.haveCarrierBandwidth);
+    // We could reconfigure PHY and BWPs, or we can just switch the primary DL/UL
+    // indexes to match the correct frequency
+    if (m_previousCellId != mci.targetPhysCellId)
+    {
+        auto dlIt = std::find_if(m_cphySapProvider.begin(),
+                                 m_cphySapProvider.end(),
+                                 [arfcn = mci.carrierFreq.dlCarrierFreq](auto& phy) {
+                                     return phy->GetArfcn() == arfcn;
+                                 });
+        auto ulIt = std::find_if(m_cphySapProvider.begin(),
+                                 m_cphySapProvider.end(),
+                                 [arfcn = mci.carrierFreq.ulCarrierFreq](auto& phy) {
+                                     return phy->GetArfcn() == arfcn;
+                                 });
+        NS_ASSERT_MSG(
+            (dlIt != m_cphySapProvider.end()) && (ulIt != m_cphySapProvider.end()),
+            "ARFCN from gNB should have been configured as a BWP/CC on UE at setup time");
+        auto dlBwp = std::distance(m_cphySapProvider.begin(), dlIt);
+        auto ulBwp = std::distance(m_cphySapProvider.begin(), ulIt);
+        const NrRrcSap::ServingCellConfigCommon& targetScc =
+            mci.haveServingCellConfigCommon ? mci.servingCellConfigCommon
+                                            : m_lastSib1.servingCellConfigCommon;
+        ReconfigureFromSib1(dlBwp,
+                            mci.targetPhysCellId,
+                            targetScc.dlCtrlSymsNum,
+                            targetScc.ulCtrlSymsNum,
+                            targetScc.symbolsPerSlot,
+                            targetScc.numerology,
+                            targetScc.tddPattern,
+                            targetScc.rbgSize);
+        if (ulBwp != dlBwp)
+        {
+            ReconfigureFromSib1(ulBwp,
+                                mci.targetPhysCellId,
+                                targetScc.dlCtrlSymsNum,
+                                targetScc.ulCtrlSymsNum,
+                                targetScc.symbolsPerSlot,
+                                targetScc.ulNumerology,
+                                "UL",
+                                targetScc.rbgSize);
+        }
+        if (m_clearBwpOutputLinksFn)
+        {
+            m_clearBwpOutputLinksFn();
+        }
+        SetPrimaryDlIndex(std::distance(m_cphySapProvider.begin(), dlIt));
+        SetPrimaryUlIndex(std::distance(m_cphySapProvider.begin(), ulIt));
+    }
+    m_cphySapProvider.at(GetPrimaryDlIndex())
+        ->SynchronizeWithGnb(m_cellId, mci.carrierFreq.dlCarrierFreq);
+    if (GetPrimaryUlIndex() != GetPrimaryDlIndex())
+    {
+        m_cphySapProvider.at(GetPrimaryUlIndex())
+            ->SynchronizeWithGnb(m_cellId, mci.carrierFreq.ulCarrierFreq);
+    }
+    m_cphySapProvider.at(GetPrimaryDlIndex())->SetDlBandwidth(mci.carrierBandwidth.dlBandwidth);
+    if (GetPrimaryUlIndex() != GetPrimaryDlIndex())
+    {
+        m_cphySapProvider.at(GetPrimaryUlIndex())->SetDlBandwidth(mci.carrierBandwidth.ulBandwidth);
+    }
+    m_cphySapProvider.at(GetPrimaryUlIndex())
+        ->ConfigureUplink(mci.carrierFreq.ulCarrierFreq, mci.carrierBandwidth.ulBandwidth);
+    if (GetPrimaryDlIndex() != GetPrimaryUlIndex())
+    {
+        m_cphySapProvider.at(GetPrimaryDlIndex())
+            ->ConfigureUplink(mci.carrierFreq.ulCarrierFreq, mci.carrierBandwidth.ulBandwidth);
+    }
+    m_rnti = msg.mobilityControlInfo.newUeIdentity;
+    m_srb0->m_rlc->SetRnti(m_rnti);
+    NS_ASSERT_MSG(mci.haveRachConfigDedicated,
+                  "handover is only supported with non-contention-based random access procedure");
+
+    NrUeCmacSapProvider::RachConfig rc;
+    rc.numberOfRaPreambles =
+        mci.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles;
+    rc.preambleTransMax =
+        mci.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax;
+    rc.raResponseWindowSize =
+        mci.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.raResponseWindowSize;
+    rc.connEstFailCount =
+        mci.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount;
+    m_cmacSapProvider.at(GetPrimaryUlIndex())->ConfigureRach(rc);
+
+    m_cmacSapProvider.at(GetPrimaryUlIndex())->RegisterToGnb(mci.targetPhysCellId);
+    RetargetNtnTimingAdvanceToCell(mci.targetPhysCellId);
+    if (!m_enableRachLessHandover)
+    {
+        m_cmacSapProvider.at(GetPrimaryUlIndex())
+            ->StartNonContentionBasedRandomAccessProcedure(m_rnti,
+                                                           mci.rachConfigDedicated.raPreambleIndex,
+                                                           mci.rachConfigDedicated.raPrachMaskIndex);
+    }
+    m_cphySapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
+    m_cphySapProvider.at(GetPrimaryDlIndex())->SetRnti(m_rnti);
+    m_cmacSapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
+    m_cmacSapProvider.at(GetPrimaryDlIndex())->SetRnti(m_rnti);
+    m_lastRrcTransactionIdentifier = msg.rrcTransactionIdentifier;
+    NS_ASSERT(msg.haveRadioResourceConfigDedicated);
+
+    m_srb1Old = m_srb1;
+    Simulator::ScheduleNow(&NrUeRrc::DisposeOldSrb1, this);
+    m_srb1 = nullptr;
+
+    m_drbMap.clear();
+    ApplyRadioResourceConfigDedicated(msg.radioResourceConfigDedicated);
+    if (msg.haveNonCriticalExtension)
+    {
+        NS_LOG_DEBUG(this << "RNTI " << m_rnti << " Handover. Configuring secondary carriers");
+        ApplyRadioResourceConfigDedicatedSecondaryCarrier(msg.nonCriticalExtension);
+    }
+
+    if (msg.haveMeasConfig)
+    {
+        ApplyMeasConfig(msg.measConfig);
+    }
+    if (m_enableRachLessHandover)
+    {
+        Simulator::ScheduleNow(&NrUeRrc::DoNotifyRandomAccessSuccessful, this);
+    }
+}
+
+void
 NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfiguration msg)
 {
     NS_LOG_FUNCTION(this << " RNTI " << m_rnti << ", cellId " << m_cellId);
@@ -1570,209 +1754,8 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
         if (msg.haveMobilityControlInfo)
         {
             NS_LOG_INFO("haveMobilityControlInfo == true");
-            // TR 36.839 (5.3.2) handover-failure model. The handover command is
-            // delivered over the *source* cell. If the source radio link is already
-            // below Qout when the command arrives -- modelled here by the T310 timer
-            // being active (N310 out-of-sync indications already accumulated) -- the
-            // UE cannot reliably receive/act on the command, so the handover fails.
-            // Otherwise the late command silently rescues the link (ResetRlfParams
-            // below) and "too-late" handovers never fail, so the handover failure
-            // rate does not grow with UE speed. Declaring RLF here, before the
-            // HandoverStart trace, makes the event count as a too-late handover
-            // failure and routes the UE through reestablishment. Off by default
-            // (see the Tr36839HandoverFailure attribute).
-            // Graded criterion: fail only if T310 has been running long enough that
-            // the source is too degraded to receive the command. A command arriving
-            // early in T310 (elapsed < Tr36839HoFailureMinT310Elapsed) still rescues
-            // the link below. With the threshold at 0 this reduces to "fail on any
-            // pending T310" (the original binary behaviour).
-            const bool t310DegradedEnough =
-                m_radioLinkFailureDetected.IsPending() &&
-                (m_t310 - Simulator::GetDelayLeft(m_radioLinkFailureDetected)) >=
-                    m_tr36839HoFailureMinT310Elapsed;
-            if (m_tr36839HandoverFailure && t310DegradedEnough)
-            {
-                NS_LOG_INFO("HO command arrived while T310 active (source below Qout): "
-                            "declaring TR 36.839 handover failure for IMSI "
-                            << m_imsi);
-                RadioLinkFailureDetected(RLF_HO_COMMAND_LATE);
-                return;
-            }
-            SwitchToState(CONNECTED_HANDOVER);
-            if (m_radioLinkFailureDetected.IsPending())
-            {
-                ResetRlfParams();
-            }
-            const NrRrcSap::MobilityControlInfo& mci = msg.mobilityControlInfo;
-            m_handoverStartTrace(m_imsi, m_cellId, m_rnti, mci.targetPhysCellId);
-            // We should reset the MACs and PHYs for all the component carriers
-            for (auto cmacSapProvider : m_cmacSapProvider)
-            {
-                cmacSapProvider->Reset();
-            }
-            for (auto cphySapProvider : m_cphySapProvider)
-            {
-                cphySapProvider->Reset();
-            }
-            m_ccmRrcSapProvider->Reset();
-            StorePreviousCellId(m_cellId);
-            m_cellId = mci.targetPhysCellId;
-            NS_ASSERT(mci.haveCarrierFreq);
-            NS_ASSERT(mci.haveCarrierBandwidth);
-            // We could reconfigure PHY and BWPs, or we can just switch the primary DL/UL
-            // indexes to match the correct frequency
-            if (m_previousCellId != mci.targetPhysCellId)
-            {
-                auto dlIt = std::find_if(m_cphySapProvider.begin(),
-                                         m_cphySapProvider.end(),
-                                         [arfcn = mci.carrierFreq.dlCarrierFreq](auto& phy) {
-                                             return phy->GetArfcn() == arfcn;
-                                         });
-                auto ulIt = std::find_if(m_cphySapProvider.begin(),
-                                         m_cphySapProvider.end(),
-                                         [arfcn = mci.carrierFreq.ulCarrierFreq](auto& phy) {
-                                             return phy->GetArfcn() == arfcn;
-                                         });
-                NS_ASSERT_MSG(
-                    (dlIt != m_cphySapProvider.end()) && (ulIt != m_cphySapProvider.end()),
-                    "ARFCN from gNB should have been configured as a BWP/CC on UE at setup time");
-                auto dlBwp = std::distance(m_cphySapProvider.begin(), dlIt);
-                auto ulBwp = std::distance(m_cphySapProvider.begin(), ulIt);
-                // Prefer the target cell's broadcast PHY configuration carried in
-                // the handover command. The UE last decoded SIB1 on the *source*
-                // cell, so reusing m_lastSib1 here would re-tune the target BWP to
-                // the source numerology/TDD pattern and break inter-numerology
-                // handover. Fall back to m_lastSib1 only if the target config was
-                // not supplied (keeps same-numerology behaviour unchanged).
-                const NrRrcSap::ServingCellConfigCommon& targetScc =
-                    mci.haveServingCellConfigCommon ? mci.servingCellConfigCommon
-                                                    : m_lastSib1.servingCellConfigCommon;
-                ReconfigureFromSib1(dlBwp,
-                                    mci.targetPhysCellId,
-                                    targetScc.dlCtrlSymsNum,
-                                    targetScc.ulCtrlSymsNum,
-                                    targetScc.symbolsPerSlot,
-                                    targetScc.numerology,
-                                    targetScc.tddPattern,
-                                    targetScc.rbgSize);
-                if (ulBwp != dlBwp)
-                {
-                    ReconfigureFromSib1(ulBwp,
-                                        mci.targetPhysCellId,
-                                        targetScc.dlCtrlSymsNum,
-                                        targetScc.ulCtrlSymsNum,
-                                        targetScc.symbolsPerSlot,
-                                        targetScc.ulNumerology,
-                                        "UL",
-                                        targetScc.rbgSize);
-                }
-                // The output links describe the previous cell's UL/DL carrier
-                // pairing; drop them before pointing the primaries at the new
-                // cell's carriers
-                if (m_clearBwpOutputLinksFn)
-                {
-                    m_clearBwpOutputLinksFn();
-                }
-                SetPrimaryDlIndex(std::distance(m_cphySapProvider.begin(), dlIt));
-                SetPrimaryUlIndex(std::distance(m_cphySapProvider.begin(), ulIt));
-            }
-            m_cphySapProvider.at(GetPrimaryDlIndex())
-                ->SynchronizeWithGnb(m_cellId, mci.carrierFreq.dlCarrierFreq);
-            if (GetPrimaryUlIndex() != GetPrimaryDlIndex())
-            {
-                // The UL PHY must also resync to the target cell, or it keeps
-                // filtering on the source cell ID and never sees the target's
-                // RAR during the handover random access
-                m_cphySapProvider.at(GetPrimaryUlIndex())
-                    ->SynchronizeWithGnb(m_cellId, mci.carrierFreq.ulCarrierFreq);
-            }
-            m_cphySapProvider.at(GetPrimaryDlIndex())
-                ->SetDlBandwidth(mci.carrierBandwidth.dlBandwidth);
-            if (GetPrimaryUlIndex() != GetPrimaryDlIndex())
-            {
-                m_cphySapProvider.at(GetPrimaryUlIndex())
-                    ->SetDlBandwidth(mci.carrierBandwidth.ulBandwidth);
-            }
-            m_cphySapProvider.at(GetPrimaryUlIndex())
-                ->ConfigureUplink(mci.carrierFreq.ulCarrierFreq, mci.carrierBandwidth.ulBandwidth);
-            if (GetPrimaryDlIndex() != GetPrimaryUlIndex())
-            {
-                // FDD DL PHY also requires ConfigureUplink() so m_ulConfigured becomes true
-                // and DL CQI feedback continues after inter-frequency FDD handover.
-                m_cphySapProvider.at(GetPrimaryDlIndex())
-                    ->ConfigureUplink(mci.carrierFreq.ulCarrierFreq,
-                                      mci.carrierBandwidth.ulBandwidth);
-            }
-            m_rnti = msg.mobilityControlInfo.newUeIdentity;
-            m_srb0->m_rlc->SetRnti(m_rnti);
-            NS_ASSERT_MSG(
-                mci.haveRachConfigDedicated,
-                "handover is only supported with non-contention-based random access procedure");
-
-            // Apply the target cell's RACH parameters, which the handover command
-            // carries for this purpose. The UL BWP being handed over to need never
-            // have decoded the target's SIB2 (an inter-frequency handover moves the
-            // primary onto a BWP that saw no system information at all), so without
-            // this its MAC would size the RA response window, and bound the preamble
-            // retransmissions, from whatever its RACH configuration happened to hold.
-            NrUeCmacSapProvider::RachConfig rc;
-            rc.numberOfRaPreambles =
-                mci.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles;
-            rc.preambleTransMax =
-                mci.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax;
-            rc.raResponseWindowSize = mci.radioResourceConfigCommon.rachConfigCommon
-                                          .raSupervisionInfo.raResponseWindowSize;
-            rc.connEstFailCount =
-                mci.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount;
-            m_cmacSapProvider.at(GetPrimaryUlIndex())->ConfigureRach(rc);
-
-            m_cmacSapProvider.at(GetPrimaryUlIndex())->RegisterToGnb(mci.targetPhysCellId);
-            RetargetNtnTimingAdvanceToCell(mci.targetPhysCellId);
-            if (!m_enableRachLessHandover)
-            {
-                m_cmacSapProvider.at(GetPrimaryUlIndex())
-                    ->StartNonContentionBasedRandomAccessProcedure(
-                        m_rnti,
-                        mci.rachConfigDedicated.raPreambleIndex,
-                        mci.rachConfigDedicated.raPrachMaskIndex);
-            }
-            m_cphySapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
-            m_cphySapProvider.at(GetPrimaryDlIndex())->SetRnti(m_rnti);
-            m_cmacSapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);
-            m_cmacSapProvider.at(GetPrimaryDlIndex())->SetRnti(m_rnti);
-            m_lastRrcTransactionIdentifier = msg.rrcTransactionIdentifier;
-            NS_ASSERT(msg.haveRadioResourceConfigDedicated);
-
-            // we re-establish SRB1 by creating a new entity
-            // note that we can't dispose the old entity now, because
-            // it's in the current stack, so we would corrupt the stack
-            // if we did so. Hence we schedule it for later disposal
-            m_srb1Old = m_srb1;
-            Simulator::ScheduleNow(&NrUeRrc::DisposeOldSrb1, this);
-            m_srb1 =
-                nullptr; // new instance will be be created within ApplyRadioResourceConfigDedicated
-
-            m_drbMap.clear(); // dispose all DRBs
-            ApplyRadioResourceConfigDedicated(msg.radioResourceConfigDedicated);
-            if (msg.haveNonCriticalExtension)
-            {
-                NS_LOG_DEBUG(this << "RNTI " << m_rnti
-                                  << " Handover. Configuring secondary carriers");
-                ApplyRadioResourceConfigDedicatedSecondaryCarrier(msg.nonCriticalExtension);
-            }
-
-            if (msg.haveMeasConfig)
-            {
-                ApplyMeasConfig(msg.measConfig);
-            }
-            if (m_enableRachLessHandover)
-            {
-                // RACH-less NTN handover: UE is already UL-synchronized to target satellite
-                // via SIB19 neighbor ephemeris open-loop TA; send RRC Reconfig Complete directly
-                Simulator::ScheduleNow(&NrUeRrc::DoNotifyRandomAccessSuccessful, this);
-            }
-            // RRC connection reconfiguration completed will be sent
-            // after handover is complete
+            ClearConditionalReconfigurations();
+            ApplyMobilityControlInfoReconfiguration(msg, false);
         }
         else
         {
@@ -1790,6 +1773,10 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
             {
                 ApplyMeasConfig(msg.measConfig);
             }
+            if (msg.haveConditionalReconfiguration)
+            {
+                ApplyConditionalReconfiguration(msg.conditionalReconfiguration);
+            }
             NrRrcSap::RrcConnectionReconfigurationCompleted msg2{};
             msg2.rrcTransactionIdentifier = msg.rrcTransactionIdentifier;
             m_rrcSapUser->SendRrcConnectionReconfigurationCompleted(msg2);
@@ -1806,8 +1793,11 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
     case IDLE_WAIT_SIB2:
     case IDLE_RANDOM_ACCESS:
     case IDLE_CONNECTING:
+    case CONNECTED_HANDOVER:
+    case CONNECTED_PHY_PROBLEM:
         // The reconfiguration belongs to a connection the UE has already left, e.g., a
-        // handover command sent by the source cell after the UE declared a radio link failure
+        // stale source-cell reconfiguration arriving after the UE declared a radio link
+        // failure or autonomously initiated conditional handover execution.
         NS_LOG_WARN("Ignoring RrcConnectionReconfiguration of a previous connection in state "
                     << ToString(m_state));
         break;
@@ -4435,6 +4425,7 @@ NrUeRrc::LeaveConnectedMode()
 {
     NS_LOG_FUNCTION(this << "IMSI" << m_imsi << ", cellId " << m_cellId << ", primary UL "
                          << GetPrimaryUlIndex() << ", primary DL " << GetPrimaryDlIndex());
+    ClearConditionalReconfigurations();
     m_leaveConnectedMode = true;
     m_storedMeasValues.clear();
     ResetRlfParams();
@@ -4926,6 +4917,779 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
                 ta->ResetClosedLoopTa();
             }
         }
+    }
+}
+
+Ptr<const MobilityModel>
+NrUeRrc::GetOwnMobilityModel()
+{
+    if (!m_ueMobility)
+    {
+        for (auto it = NodeList::Begin(); it != NodeList::End() && !m_ueMobility; ++it)
+        {
+            Ptr<Node> node = *it;
+            for (uint32_t d = 0; d < node->GetNDevices(); ++d)
+            {
+                if (auto ueDev = node->GetDevice(d)->GetObject<NrUeNetDevice>())
+                {
+                    if (ueDev->GetRrc() == this)
+                    {
+                        m_ueMobility = node->GetObject<MobilityModel>();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (m_ueMobility && !m_ueMobilityCourseChangeConnected)
+    {
+        m_ueMobility->TraceConnectWithoutContext(
+            "CourseChange",
+            MakeCallback(&NrUeRrc::OnUeMobilityCourseChange, this));
+        m_ueMobilityCourseChangeConnected = true;
+    }
+    return m_ueMobility;
+}
+
+void
+NrUeRrc::CancelCondEntryTimers(StoredCondReconfig& entry)
+{
+    for (auto& st : entry.condStates)
+    {
+        if (st.tttTimer.IsPending())
+        {
+            Simulator::Cancel(st.tttTimer);
+        }
+        if (st.leavingTttTimer.IsPending())
+        {
+            Simulator::Cancel(st.leavingTttTimer);
+        }
+        if (st.t1StartTimer.IsPending())
+        {
+            Simulator::Cancel(st.t1StartTimer);
+        }
+        if (st.t1ExpiryTimer.IsPending())
+        {
+            Simulator::Cancel(st.t1ExpiryTimer);
+        }
+        st.tttRunning = false;
+        st.leavingTttRunning = false;
+        st.fulfilled = false;
+    }
+}
+
+void
+NrUeRrc::ClearConditionalReconfigurations()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_choPeriodicEvalEvent.IsPending())
+    {
+        Simulator::Cancel(m_choPeriodicEvalEvent);
+    }
+    if (m_choExecuteEvent.IsPending())
+    {
+        Simulator::Cancel(m_choExecuteEvent);
+    }
+    for (auto& [id, entry] : m_varConditionalReconfig)
+    {
+        CancelCondEntryTimers(entry);
+    }
+    m_varConditionalReconfig.clear();
+}
+
+void
+NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfiguration& cfg)
+{
+    NS_LOG_FUNCTION(this << cfg.condReconfigToRemoveList.size()
+                         << cfg.condReconfigToAddModList.size());
+    for (uint8_t removeId : cfg.condReconfigToRemoveList)
+    {
+        auto it = m_varConditionalReconfig.find(removeId);
+        if (it != m_varConditionalReconfig.end())
+        {
+            CancelCondEntryTimers(it->second);
+            m_varConditionalReconfig.erase(it);
+        }
+    }
+
+    for (const auto& item : cfg.condReconfigToAddModList)
+    {
+        if (item.condReconfigId < 1 || item.condReconfigId > NrRrcSap::MaxNrofCondCells ||
+            item.condExecutionCond.empty() ||
+            item.condExecutionCond.size() > NrRrcSap::MaxCondExecutionCond)
+        {
+            NS_LOG_WARN("Ignoring invalid CondReconfigToAddMod id="
+                        << static_cast<uint32_t>(item.condReconfigId)
+                        << " condCount=" << item.condExecutionCond.size());
+            continue;
+        }
+        auto it = m_varConditionalReconfig.find(item.condReconfigId);
+        if (it != m_varConditionalReconfig.end())
+        {
+            const bool sameCond = (it->second.condExecutionCond == item.condExecutionCond);
+            const bool sameTarget =
+                (!item.condRrcReconfig) ||
+                (it->second.condRrcReconfig &&
+                 item.condRrcReconfig->haveMobilityControlInfo ==
+                     it->second.condRrcReconfig->haveMobilityControlInfo &&
+                 (!item.condRrcReconfig->haveMobilityControlInfo ||
+                  (item.condRrcReconfig->mobilityControlInfo.targetPhysCellId ==
+                       it->second.condRrcReconfig->mobilityControlInfo.targetPhysCellId &&
+                   item.condRrcReconfig->mobilityControlInfo.newUeIdentity ==
+                       it->second.condRrcReconfig->mobilityControlInfo.newUeIdentity)));
+            if (!sameCond || !sameTarget)
+            {
+                CancelCondEntryTimers(it->second);
+                it->second.condExecutionCond = item.condExecutionCond;
+                if (item.condRrcReconfig)
+                {
+                    it->second.condRrcReconfig = item.condRrcReconfig;
+                }
+                it->second.condStates.assign(item.condExecutionCond.size(), CondTriggerState{});
+            }
+        }
+        else
+        {
+            StoredCondReconfig stored;
+            stored.condReconfigId = item.condReconfigId;
+            stored.condExecutionCond = item.condExecutionCond;
+            stored.condRrcReconfig = item.condRrcReconfig;
+            stored.condStates.assign(item.condExecutionCond.size(), CondTriggerState{});
+            m_varConditionalReconfig[item.condReconfigId] = std::move(stored);
+        }
+    }
+
+    if (m_varConditionalReconfig.empty())
+    {
+        ClearConditionalReconfigurations();
+        return;
+    }
+
+    bool hasD1 = false;
+    for (const auto& [id, entry] : m_varConditionalReconfig)
+    {
+        for (const auto& cond : entry.condExecutionCond)
+        {
+            if (cond.eventType == NrRrcSap::CondTriggerConfig::COND_EVENT_D1)
+            {
+                hasD1 = true;
+                break;
+            }
+        }
+        if (hasD1)
+        {
+            break;
+        }
+    }
+
+    if (hasD1)
+    {
+        GetOwnMobilityModel();
+        if (!m_choPeriodicEvalEvent.IsPending())
+        {
+            m_choPeriodicEvalEvent =
+                Simulator::Schedule(MilliSeconds(10), &NrUeRrc::PeriodicChoEvaluate, this);
+        }
+    }
+    else if (m_choPeriodicEvalEvent.IsPending())
+    {
+        Simulator::Cancel(m_choPeriodicEvalEvent);
+    }
+
+    EvaluateConditionalReconfigurations();
+}
+
+bool
+NrUeRrc::IsCondEntrySatisfiedNow(const NrRrcSap::CondTriggerConfig& cond, uint16_t targetCellId)
+{
+    switch (cond.eventType)
+    {
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_T1: {
+        if (cond.t1Duration <= Time(0))
+        {
+            return false;
+        }
+        const Time now = Simulator::Now();
+        return (now >= cond.t1Threshold) && (now <= cond.t1Threshold + cond.t1Duration);
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_D1: {
+        Ptr<const MobilityModel> mob = GetOwnMobilityModel();
+        if (!mob)
+        {
+            return false;
+        }
+        const Vector uePos = nr_ntn::GetEcefPosition(mob);
+        const double ml1 = CalculateDistance(uePos, cond.referenceLocation1Ecef);
+        const double ml2 = CalculateDistance(uePos, cond.referenceLocation2Ecef);
+        // TS 38.331 Sec. 5.5.4.18 Inequalities D1-1 and D1-2:
+        // D1-1: Ml1 - Hys > Thresh1; D1-2: Ml2 + Hys < Thresh2
+        const bool d11 = (ml1 - cond.hysteresisLocationM) > cond.distanceThresh1M;
+        const bool d12 = (ml2 + cond.hysteresisLocationM) < cond.distanceThresh2M;
+        return d11 && d12;
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_A3: {
+        auto servIt = m_storedMeasValues.find(m_cellId);
+        auto neighIt = m_storedMeasValues.find(targetCellId);
+        if (servIt == m_storedMeasValues.end() || neighIt == m_storedMeasValues.end())
+        {
+            return false;
+        }
+        const double mp = servIt->second.rsrp;
+        const double mn = neighIt->second.rsrp;
+        const double ocp = GetCellIndividualOffset(m_cellId);
+        const double ocn = GetCellIndividualOffset(targetCellId);
+        // TS 38.331 Sec. 5.5.4.4 Inequality A3-1: Mn + Ocn - Hys > Mp + Ocp + Off
+        return (mn + ocn - cond.a3HysteresisDb) > (mp + ocp + cond.a3OffsetDb);
+    }
+    }
+    return false;
+}
+
+bool
+NrUeRrc::IsCondLeavingSatisfiedNow(const NrRrcSap::CondTriggerConfig& cond, uint16_t targetCellId)
+{
+    switch (cond.eventType)
+    {
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_T1: {
+        if (cond.t1Duration <= Time(0))
+        {
+            return true;
+        }
+        return Simulator::Now() > (cond.t1Threshold + cond.t1Duration);
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_D1: {
+        Ptr<const MobilityModel> mob = GetOwnMobilityModel();
+        if (!mob)
+        {
+            return true;
+        }
+        const Vector uePos = nr_ntn::GetEcefPosition(mob);
+        const double ml1 = CalculateDistance(uePos, cond.referenceLocation1Ecef);
+        const double ml2 = CalculateDistance(uePos, cond.referenceLocation2Ecef);
+        // TS 38.331 Sec. 5.5.4.18 Inequalities D1-3 and D1-4:
+        // D1-3: Ml1 + Hys < Thresh1; D1-4: Ml2 - Hys > Thresh2
+        const bool d13 = (ml1 + cond.hysteresisLocationM) < cond.distanceThresh1M;
+        const bool d14 = (ml2 - cond.hysteresisLocationM) > cond.distanceThresh2M;
+        return d13 || d14;
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_A3: {
+        auto servIt = m_storedMeasValues.find(m_cellId);
+        auto neighIt = m_storedMeasValues.find(targetCellId);
+        if (servIt == m_storedMeasValues.end() || neighIt == m_storedMeasValues.end())
+        {
+            return false;
+        }
+        const double mp = servIt->second.rsrp;
+        const double mn = neighIt->second.rsrp;
+        const double ocp = GetCellIndividualOffset(m_cellId);
+        const double ocn = GetCellIndividualOffset(targetCellId);
+        // TS 38.331 Sec. 5.5.4.4 Inequality A3-2: Mn + Ocn + Hys < Mp + Ocp + Off
+        return (mn + ocn + cond.a3HysteresisDb) < (mp + ocp + cond.a3OffsetDb);
+    }
+    }
+    return false;
+}
+
+bool
+NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
+                                   std::size_t condIdx,
+                                   const NrRrcSap::CondTriggerConfig& cond,
+                                   uint16_t targetCellId,
+                                   CondTriggerState& state)
+{
+    switch (cond.eventType)
+    {
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_T1: {
+        if (cond.t1Duration <= Time(0))
+        {
+            state.fulfilled = false;
+            return false;
+        }
+        const Time now = Simulator::Now();
+        const Time t1End = cond.t1Threshold + cond.t1Duration;
+        if (now < cond.t1Threshold)
+        {
+            state.fulfilled = false;
+            if (!state.t1StartTimer.IsPending())
+            {
+                state.t1StartTimer = Simulator::Schedule(cond.t1Threshold - now,
+                                                         &NrUeRrc::OnChoT1Start,
+                                                         this,
+                                                         condReconfigId,
+                                                         condIdx);
+            }
+            if (!state.t1ExpiryTimer.IsPending())
+            {
+                state.t1ExpiryTimer = Simulator::Schedule((t1End - now) + NanoSeconds(1),
+                                                          &NrUeRrc::OnChoT1Expiry,
+                                                          this,
+                                                          condReconfigId,
+                                                          condIdx);
+            }
+        }
+        else if (now <= t1End)
+        {
+            state.fulfilled = true;
+            if (!state.t1ExpiryTimer.IsPending())
+            {
+                state.t1ExpiryTimer = Simulator::Schedule((t1End - now) + NanoSeconds(1),
+                                                          &NrUeRrc::OnChoT1Expiry,
+                                                          this,
+                                                          condReconfigId,
+                                                          condIdx);
+            }
+        }
+        else
+        {
+            // TS 38.331 Sec. 5.5.4.19 leaving condition T1-2: Mt > Thresh1 + Duration
+            state.fulfilled = false;
+            if (state.t1StartTimer.IsPending())
+            {
+                Simulator::Cancel(state.t1StartTimer);
+            }
+            if (state.t1ExpiryTimer.IsPending())
+            {
+                Simulator::Cancel(state.t1ExpiryTimer);
+            }
+        }
+        return state.fulfilled;
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_D1: {
+        Ptr<const MobilityModel> mob = GetOwnMobilityModel();
+        if (!mob)
+        {
+            state.fulfilled = false;
+            return false;
+        }
+        const Vector uePos = nr_ntn::GetEcefPosition(mob);
+        const double ml1 = CalculateDistance(uePos, cond.referenceLocation1Ecef);
+        const double ml2 = CalculateDistance(uePos, cond.referenceLocation2Ecef);
+
+        // TS 38.331 Sec. 5.5.4.1 & Sec. 5.5.4.18:
+        // Entering: D1-1 (Ml1 - Hys > Thresh1) AND D1-2 (Ml2 + Hys < Thresh2) for TTT
+        // Leaving:  D1-3 (Ml1 + Hys < Thresh1) OR  D1-4 (Ml2 - Hys > Thresh2) for TTT
+        const bool entryCond = ((ml1 - cond.hysteresisLocationM) > cond.distanceThresh1M) &&
+                               ((ml2 + cond.hysteresisLocationM) < cond.distanceThresh2M);
+        const bool leavingCond = ((ml1 + cond.hysteresisLocationM) < cond.distanceThresh1M) ||
+                                 ((ml2 - cond.hysteresisLocationM) > cond.distanceThresh2M);
+
+        if (!state.fulfilled)
+        {
+            if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
+            if (entryCond)
+            {
+                if (cond.timeToTrigger <= Time(0))
+                {
+                    state.fulfilled = true;
+                }
+                else if (!state.tttRunning)
+                {
+                    state.tttRunning = true;
+                    state.tttTimer = Simulator::Schedule(cond.timeToTrigger,
+                                                         &NrUeRrc::OnChoConditionTttExpiry,
+                                                         this,
+                                                         condReconfigId,
+                                                         condIdx);
+                }
+            }
+            else if (state.tttRunning)
+            {
+                if (state.tttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.tttTimer);
+                }
+                state.tttRunning = false;
+            }
+        }
+        else
+        {
+            if (state.tttRunning)
+            {
+                if (state.tttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.tttTimer);
+                }
+                state.tttRunning = false;
+            }
+            if (leavingCond)
+            {
+                if (cond.timeToTrigger <= Time(0))
+                {
+                    state.fulfilled = false;
+                }
+                else if (!state.leavingTttRunning)
+                {
+                    state.leavingTttRunning = true;
+                    state.leavingTttTimer =
+                        Simulator::Schedule(cond.timeToTrigger,
+                                            &NrUeRrc::OnChoConditionLeavingTttExpiry,
+                                            this,
+                                            condReconfigId,
+                                            condIdx);
+                }
+            }
+            else if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
+        }
+        return state.fulfilled;
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_A3: {
+        auto servIt = m_storedMeasValues.find(m_cellId);
+        auto neighIt = m_storedMeasValues.find(targetCellId);
+        if (servIt == m_storedMeasValues.end() || neighIt == m_storedMeasValues.end())
+        {
+            if (state.tttRunning)
+            {
+                if (state.tttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.tttTimer);
+                }
+                state.tttRunning = false;
+            }
+            if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
+            return state.fulfilled;
+        }
+        const double mp = servIt->second.rsrp;
+        const double mn = neighIt->second.rsrp;
+        const double ocp = GetCellIndividualOffset(m_cellId);
+        const double ocn = GetCellIndividualOffset(targetCellId);
+
+        // TS 38.331 Sec. 5.5.4.1 & Sec. 5.5.4.4:
+        // Entering A3-1: Mn + Ocn - Hys > Mp + Ocp + Off for TTT
+        // Leaving  A3-2: Mn + Ocn + Hys < Mp + Ocp + Off for TTT
+        const bool entryCond = (mn + ocn - cond.a3HysteresisDb) > (mp + ocp + cond.a3OffsetDb);
+        const bool leavingCond = (mn + ocn + cond.a3HysteresisDb) < (mp + ocp + cond.a3OffsetDb);
+
+        if (!state.fulfilled)
+        {
+            if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
+            if (entryCond)
+            {
+                if (cond.timeToTrigger <= Time(0))
+                {
+                    state.fulfilled = true;
+                }
+                else if (!state.tttRunning)
+                {
+                    state.tttRunning = true;
+                    state.tttTimer = Simulator::Schedule(cond.timeToTrigger,
+                                                         &NrUeRrc::OnChoConditionTttExpiry,
+                                                         this,
+                                                         condReconfigId,
+                                                         condIdx);
+                }
+            }
+            else if (state.tttRunning)
+            {
+                if (state.tttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.tttTimer);
+                }
+                state.tttRunning = false;
+            }
+        }
+        else
+        {
+            if (state.tttRunning)
+            {
+                if (state.tttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.tttTimer);
+                }
+                state.tttRunning = false;
+            }
+            if (leavingCond)
+            {
+                if (cond.timeToTrigger <= Time(0))
+                {
+                    state.fulfilled = false;
+                }
+                else if (!state.leavingTttRunning)
+                {
+                    state.leavingTttRunning = true;
+                    state.leavingTttTimer =
+                        Simulator::Schedule(cond.timeToTrigger,
+                                            &NrUeRrc::OnChoConditionLeavingTttExpiry,
+                                            this,
+                                            condReconfigId,
+                                            condIdx);
+                }
+            }
+            else if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
+        }
+        return state.fulfilled;
+    }
+    }
+    return false;
+}
+
+bool
+NrUeRrc::CheckAndScheduleChoExecution()
+{
+    if (m_state != CONNECTED_NORMALLY || m_choExecuteEvent.IsPending())
+    {
+        return false;
+    }
+
+    uint8_t bestId = 0;
+    double bestRsrp = -std::numeric_limits<double>::infinity();
+    bool found = false;
+
+    for (const auto& [id, entry] : m_varConditionalReconfig)
+    {
+        if (!entry.condRrcReconfig || !entry.condRrcReconfig->haveMobilityControlInfo ||
+            entry.condExecutionCond.empty() ||
+            entry.condStates.size() != entry.condExecutionCond.size())
+        {
+            continue;
+        }
+
+        // TS 38.331 Sec. 5.3.5.13.4: ALL conditions in condExecutionCond must be fulfilled (AND).
+        bool allFulfilled = true;
+        for (const auto& st : entry.condStates)
+        {
+            if (!st.fulfilled)
+            {
+                allFulfilled = false;
+                break;
+            }
+        }
+        if (!allFulfilled)
+        {
+            continue;
+        }
+
+        const uint16_t targetCellId =
+            entry.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+        double candRsrp = -std::numeric_limits<double>::infinity();
+        auto measIt = m_storedMeasValues.find(targetCellId);
+        if (measIt != m_storedMeasValues.end())
+        {
+            candRsrp = measIt->second.rsrp;
+        }
+        if (!found || candRsrp > bestRsrp)
+        {
+            found = true;
+            bestRsrp = candRsrp;
+            bestId = id;
+        }
+    }
+
+    if (found)
+    {
+        m_choExecuteEvent =
+            Simulator::ScheduleNow(&NrUeRrc::ExecutePendingConditionalHandover, this, bestId);
+        return true;
+    }
+    return false;
+}
+
+void
+NrUeRrc::EvaluateConditionalReconfigurations()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_state != CONNECTED_NORMALLY || m_varConditionalReconfig.empty() ||
+        m_choExecuteEvent.IsPending())
+    {
+        return;
+    }
+
+    for (auto& [id, entry] : m_varConditionalReconfig)
+    {
+        if (!entry.condRrcReconfig || !entry.condRrcReconfig->haveMobilityControlInfo ||
+            entry.condExecutionCond.empty())
+        {
+            continue;
+        }
+        const uint16_t targetCellId =
+            entry.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+        for (std::size_t idx = 0; idx < entry.condExecutionCond.size(); ++idx)
+        {
+            EvaluateSingleCondTrigger(id,
+                                      idx,
+                                      entry.condExecutionCond[idx],
+                                      targetCellId,
+                                      entry.condStates[idx]);
+        }
+    }
+
+    CheckAndScheduleChoExecution();
+}
+
+void
+NrUeRrc::ExecutePendingConditionalHandover(uint8_t condReconfigId)
+{
+    NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId));
+    if (m_state != CONNECTED_NORMALLY)
+    {
+        return;
+    }
+    auto it = m_varConditionalReconfig.find(condReconfigId);
+    if (it == m_varConditionalReconfig.end() || !it->second.condRrcReconfig ||
+        !it->second.condRrcReconfig->haveMobilityControlInfo)
+    {
+        return;
+    }
+
+    NrRrcSap::RrcConnectionReconfiguration targetReconfig = *(it->second.condRrcReconfig);
+    NS_LOG_INFO("UE IMSI " << m_imsi << " autonomously executing CHO condReconfigId="
+                           << static_cast<uint16_t>(condReconfigId) << " from cell " << m_cellId
+                           << " to target cell "
+                           << targetReconfig.mobilityControlInfo.targetPhysCellId << " at "
+                           << Simulator::Now());
+
+    // TS 38.331 Sec. 5.3.5.13.5: remove all entries within VarConditionalReconfig upon execution.
+    ClearConditionalReconfigurations();
+    ApplyMobilityControlInfoReconfiguration(targetReconfig, true);
+}
+
+void
+NrUeRrc::OnChoT1Start(uint8_t condReconfigId, std::size_t condIdx)
+{
+    NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId) << condIdx);
+    if (m_state != CONNECTED_NORMALLY || !m_varConditionalReconfig.contains(condReconfigId))
+    {
+        return;
+    }
+    EvaluateConditionalReconfigurations();
+}
+
+void
+NrUeRrc::OnChoT1Expiry(uint8_t condReconfigId, std::size_t condIdx)
+{
+    NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId) << condIdx);
+    if (m_state != CONNECTED_NORMALLY || !m_varConditionalReconfig.contains(condReconfigId))
+    {
+        return;
+    }
+    EvaluateConditionalReconfigurations();
+}
+
+void
+NrUeRrc::OnChoConditionTttExpiry(uint8_t condReconfigId, std::size_t condIdx)
+{
+    NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId) << condIdx);
+    if (m_state != CONNECTED_NORMALLY || m_choExecuteEvent.IsPending())
+    {
+        return;
+    }
+    auto it = m_varConditionalReconfig.find(condReconfigId);
+    if (it == m_varConditionalReconfig.end() || condIdx >= it->second.condExecutionCond.size() ||
+        !it->second.condRrcReconfig || !it->second.condRrcReconfig->haveMobilityControlInfo)
+    {
+        return;
+    }
+
+    CondTriggerState& state = it->second.condStates[condIdx];
+    if (!state.tttRunning)
+    {
+        return;
+    }
+    state.tttRunning = false;
+
+    const uint16_t targetCellId =
+        it->second.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+    if (IsCondEntrySatisfiedNow(it->second.condExecutionCond[condIdx], targetCellId))
+    {
+        state.fulfilled = true;
+        CheckAndScheduleChoExecution();
+    }
+}
+
+void
+NrUeRrc::OnChoConditionLeavingTttExpiry(uint8_t condReconfigId, std::size_t condIdx)
+{
+    NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId) << condIdx);
+    if (m_state != CONNECTED_NORMALLY)
+    {
+        return;
+    }
+    auto it = m_varConditionalReconfig.find(condReconfigId);
+    if (it == m_varConditionalReconfig.end() || condIdx >= it->second.condExecutionCond.size() ||
+        !it->second.condRrcReconfig || !it->second.condRrcReconfig->haveMobilityControlInfo)
+    {
+        return;
+    }
+
+    CondTriggerState& state = it->second.condStates[condIdx];
+    if (!state.leavingTttRunning)
+    {
+        return;
+    }
+    state.leavingTttRunning = false;
+
+    const uint16_t targetCellId =
+        it->second.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+    if (state.fulfilled &&
+        IsCondLeavingSatisfiedNow(it->second.condExecutionCond[condIdx], targetCellId))
+    {
+        state.fulfilled = false;
+    }
+}
+
+void
+NrUeRrc::OnUeMobilityCourseChange(Ptr<const MobilityModel> mob)
+{
+    NS_LOG_FUNCTION(this << mob);
+    if (m_state == CONNECTED_NORMALLY && !m_varConditionalReconfig.empty())
+    {
+        EvaluateConditionalReconfigurations();
+    }
+}
+
+void
+NrUeRrc::PeriodicChoEvaluate()
+{
+    if (m_state != CONNECTED_NORMALLY || m_varConditionalReconfig.empty())
+    {
+        return;
+    }
+    EvaluateConditionalReconfigurations();
+    if (m_state == CONNECTED_NORMALLY && !m_varConditionalReconfig.empty() &&
+        !m_choExecuteEvent.IsPending())
+    {
+        m_choPeriodicEvalEvent =
+            Simulator::Schedule(MilliSeconds(10), &NrUeRrc::PeriodicChoEvaluate, this);
     }
 }
 } // namespace ns3

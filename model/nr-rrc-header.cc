@@ -11,6 +11,7 @@
 
 #include "ns3/log.h"
 
+#include <cstring>
 #include <sstream>
 #include <stdio.h>
 
@@ -5677,6 +5678,79 @@ NrRrcConnectionReconfigurationHeader::PreSerialize() const
             m_nonCriticalExtension); // Serializing RRCConnectionReconfiguration-r8-IEs
     }
 
+    // Trailing boolean flag for optional Rel-16/17 conditionalReconfiguration-r16.
+    SerializeBoolean(m_haveConditionalReconfiguration);
+    if (m_haveConditionalReconfiguration)
+    {
+        auto writeU64 = [this](uint64_t v) {
+            for (int shift = 56; shift >= 0; shift -= 8)
+            {
+                SerializeBitstring(std::bitset<8>((v >> shift) & 0xFFu));
+            }
+        };
+        auto writeDouble = [&writeU64](double d) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &d, sizeof(bits));
+            writeU64(bits);
+        };
+        auto writeTime = [&writeU64](Time t) {
+            uint64_t bits = static_cast<uint64_t>(t.GetNanoSeconds());
+            writeU64(bits);
+        };
+
+        const auto& cfg = m_conditionalReconfiguration;
+        SerializeInteger(static_cast<int>(cfg.condReconfigToRemoveList.size()), 0, 255);
+        for (uint8_t removeId : cfg.condReconfigToRemoveList)
+        {
+            SerializeInteger(removeId, 0, 255);
+        }
+
+        SerializeInteger(static_cast<int>(cfg.condReconfigToAddModList.size()), 0, 255);
+        for (const auto& item : cfg.condReconfigToAddModList)
+        {
+            SerializeInteger(item.condReconfigId, 0, 255);
+            SerializeInteger(static_cast<int>(item.condExecutionCond.size()), 0, 255);
+            for (const auto& cond : item.condExecutionCond)
+            {
+                SerializeInteger(static_cast<int>(cond.eventType), 0, 7);
+                writeDouble(cond.a3OffsetDb);
+                writeDouble(cond.a3HysteresisDb);
+                writeTime(cond.timeToTrigger);
+                writeTime(cond.t1Threshold);
+                writeTime(cond.t1Duration);
+                writeDouble(cond.referenceLocation1Ecef.x);
+                writeDouble(cond.referenceLocation1Ecef.y);
+                writeDouble(cond.referenceLocation1Ecef.z);
+                writeDouble(cond.referenceLocation2Ecef.x);
+                writeDouble(cond.referenceLocation2Ecef.y);
+                writeDouble(cond.referenceLocation2Ecef.z);
+                writeDouble(cond.distanceThresh1M);
+                writeDouble(cond.distanceThresh2M);
+                writeDouble(cond.hysteresisLocationM);
+            }
+
+            const bool hasNested = static_cast<bool>(item.condRrcReconfig);
+            SerializeBoolean(hasNested);
+            if (hasNested)
+            {
+                NrRrcConnectionReconfigurationHeader nestedHdr;
+                NrRrcSap::RrcConnectionReconfiguration nestedCopy = *item.condRrcReconfig;
+                nestedCopy.haveConditionalReconfiguration = false;
+                nestedHdr.SetMessage(nestedCopy);
+                const uint32_t nestedSize = nestedHdr.GetSerializedSize();
+                Buffer nestedBuf;
+                nestedBuf.AddAtStart(nestedSize);
+                nestedHdr.Serialize(nestedBuf.Begin());
+                SerializeInteger(static_cast<int>(nestedSize), 0, 65535);
+                Buffer::Iterator ni = nestedBuf.Begin();
+                for (uint32_t b = 0; b < nestedSize; ++b)
+                {
+                    SerializeBitstring(std::bitset<8>(ni.ReadU8()));
+                }
+            }
+        }
+    }
+
     // Finish serialization
     FinalizeSerialization();
 }
@@ -5840,6 +5914,104 @@ NrRrcConnectionReconfigurationHeader::Deserialize(Buffer::Iterator bIterator)
                 bIterator =
                     DeserializeNonCriticalExtensionConfig(&m_nonCriticalExtension, bIterator);
                 // ...
+            }
+
+            bool haveCondReconfig = false;
+            bIterator = DeserializeBoolean(&haveCondReconfig, bIterator);
+            m_haveConditionalReconfiguration = haveCondReconfig;
+            m_conditionalReconfiguration = NrRrcSap::ConditionalReconfiguration{};
+            if (haveCondReconfig)
+            {
+                auto readU64 = [this, &bIterator]() -> uint64_t {
+                    uint64_t v = 0;
+                    for (int idx = 0; idx < 8; ++idx)
+                    {
+                        std::bitset<8> byteBits;
+                        bIterator = DeserializeBitstring(&byteBits, bIterator);
+                        v = (v << 8) | static_cast<uint64_t>(byteBits.to_ulong());
+                    }
+                    return v;
+                };
+                auto readDouble = [&readU64]() -> double {
+                    uint64_t bits = readU64();
+                    double d = 0.0;
+                    std::memcpy(&d, &bits, sizeof(d));
+                    return d;
+                };
+                auto readTime = [&readU64]() -> Time {
+                    return NanoSeconds(static_cast<int64_t>(readU64()));
+                };
+
+                int numRemove = 0;
+                bIterator = DeserializeInteger(&numRemove, 0, 255, bIterator);
+                for (int r = 0; r < numRemove; ++r)
+                {
+                    int removeId = 0;
+                    bIterator = DeserializeInteger(&removeId, 0, 255, bIterator);
+                    m_conditionalReconfiguration.condReconfigToRemoveList.push_back(
+                        static_cast<uint8_t>(removeId));
+                }
+
+                int numAddMod = 0;
+                bIterator = DeserializeInteger(&numAddMod, 0, 255, bIterator);
+                for (int a = 0; a < numAddMod; ++a)
+                {
+                    NrRrcSap::CondReconfigToAddMod item{};
+                    int id = 0;
+                    bIterator = DeserializeInteger(&id, 0, 255, bIterator);
+                    item.condReconfigId = static_cast<uint8_t>(id);
+
+                    int numConds = 0;
+                    bIterator = DeserializeInteger(&numConds, 0, 255, bIterator);
+                    item.condExecutionCond.reserve(static_cast<std::size_t>(numConds));
+                    for (int c = 0; c < numConds; ++c)
+                    {
+                        NrRrcSap::CondTriggerConfig cond{};
+                        int evType = 0;
+                        bIterator = DeserializeInteger(&evType, 0, 7, bIterator);
+                        cond.eventType =
+                            static_cast<NrRrcSap::CondTriggerConfig::CondEventType>(evType);
+                        cond.a3OffsetDb = readDouble();
+                        cond.a3HysteresisDb = readDouble();
+                        cond.timeToTrigger = readTime();
+                        cond.t1Threshold = readTime();
+                        cond.t1Duration = readTime();
+                        cond.referenceLocation1Ecef.x = readDouble();
+                        cond.referenceLocation1Ecef.y = readDouble();
+                        cond.referenceLocation1Ecef.z = readDouble();
+                        cond.referenceLocation2Ecef.x = readDouble();
+                        cond.referenceLocation2Ecef.y = readDouble();
+                        cond.referenceLocation2Ecef.z = readDouble();
+                        cond.distanceThresh1M = readDouble();
+                        cond.distanceThresh2M = readDouble();
+                        cond.hysteresisLocationM = readDouble();
+                        item.condExecutionCond.push_back(cond);
+                    }
+
+                    bool hasNested = false;
+                    bIterator = DeserializeBoolean(&hasNested, bIterator);
+                    if (hasNested)
+                    {
+                        int nestedSize = 0;
+                        bIterator = DeserializeInteger(&nestedSize, 0, 65535, bIterator);
+                        Buffer nestedBuf;
+                        nestedBuf.AddAtStart(static_cast<uint32_t>(nestedSize));
+                        Buffer::Iterator ni = nestedBuf.Begin();
+                        for (int b = 0; b < nestedSize; ++b)
+                        {
+                            std::bitset<8> byteBits;
+                            bIterator = DeserializeBitstring(&byteBits, bIterator);
+                            ni.WriteU8(static_cast<uint8_t>(byteBits.to_ulong()));
+                        }
+                        NrRrcConnectionReconfigurationHeader nestedHdr;
+                        nestedHdr.Deserialize(nestedBuf.Begin());
+                        item.condRrcReconfig =
+                            std::make_shared<NrRrcSap::RrcConnectionReconfiguration>(
+                                nestedHdr.GetMessage());
+                    }
+                    m_conditionalReconfiguration.condReconfigToAddModList.push_back(
+                        std::move(item));
+                }
             }
         }
     }
@@ -6152,6 +6324,8 @@ NrRrcConnectionReconfigurationHeader::SetMessage(NrRrcSap::RrcConnectionReconfig
     m_radioResourceConfigDedicated = msg.radioResourceConfigDedicated;
     m_haveNonCriticalExtension = msg.haveNonCriticalExtension;
     m_nonCriticalExtension = msg.nonCriticalExtension;
+    m_haveConditionalReconfiguration = msg.haveConditionalReconfiguration;
+    m_conditionalReconfiguration = msg.conditionalReconfiguration;
 
     m_isDataSerialized = false;
 }
@@ -6170,6 +6344,8 @@ NrRrcConnectionReconfigurationHeader::GetMessage() const
     msg.radioResourceConfigDedicated = m_radioResourceConfigDedicated;
     msg.haveNonCriticalExtension = m_haveNonCriticalExtension;
     msg.nonCriticalExtension = m_nonCriticalExtension;
+    msg.haveConditionalReconfiguration = m_haveConditionalReconfiguration;
+    msg.conditionalReconfiguration = m_conditionalReconfiguration;
 
     return msg;
 }

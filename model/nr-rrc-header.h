@@ -934,6 +934,9 @@ class NR_EXPORT NrRrcConnectionReconfigurationHeader : public NrRrcDlDcchMessage
     bool m_haveNonCriticalExtension;    ///< Have non-critical extension
     NrRrcSap::NonCriticalExtensionConfiguration
         m_nonCriticalExtension; ///< the non-critical extension
+    bool m_haveConditionalReconfiguration{false}; ///< Have conditionalReconfiguration-r16?
+    NrRrcSap::ConditionalReconfiguration
+        m_conditionalReconfiguration; ///< Conditional reconfiguration IE
 };
 
 /**

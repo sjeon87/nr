@@ -220,11 +220,31 @@ class NR_EXPORT NrUeManager : public Object
     void PrepareHandover(uint16_t cellId);
 
     /**
+     * @brief Pre-prepare one or more candidate target cells for 3GPP Conditional Handover
+     *        (TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13) without moving the UE out of
+     *        CONNECTED_NORMALLY.
+     *
+     * @param candidates Candidate target cells and their conditional execution criteria.
+     */
+    void PrepareConditionalHandover(
+        const std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>& candidates);
+
+    /**
+     * @brief Cancel all prepared CHO candidates via X2 HANDOVER CANCEL, optionally excluding
+     *        the target cell that completed CHO.
+     *
+     * @param excludeTargetCellId Cell ID to exclude from cancellation (0 cancels all).
+     */
+    void CancelAllChoCandidates(uint16_t excludeTargetCellId = 0);
+
+    /**
      * take the necessary actions in response to the reception of an X2 HANDOVER REQUEST ACK message
      *
-     * @param params
+     * @param params X2 HANDOVER REQUEST ACK parameters
+     * @param isChoPrep True when the corresponding X2 HANDOVER REQUEST was a CHO preparation
      */
-    void RecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams params);
+    void RecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams params,
+                                bool isChoPrep = false);
 
     /**
      *
@@ -277,8 +297,9 @@ class NR_EXPORT NrUeManager : public Object
      * message
      *
      * @param cellId id of the target cell
+     * @param isChoPrep True when the failed X2 preparation belonged to CHO pre-preparation
      */
-    void RecvHandoverPreparationFailure(uint16_t cellId);
+    void RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep = false);
 
     /**
      * Take the necessary actions in response to the reception of an X2 SN STATUS TRANSFER message
@@ -725,6 +746,68 @@ class NR_EXPORT NrUeManager : public Object
     // as RecvRrcConnectionSetupCompleted() moves us to CONNECTED_NORMALLY.
     // 0 means no pending handover.
     uint16_t m_pendingHandoverTargetCellId{0};
+
+    /**
+     * @brief Per-candidate state tracked on the source gNB during 3GPP Conditional Handover.
+     */
+    struct ChoCandidateState
+    {
+        uint8_t condReconfigId{0};  ///< Assigned conditional reconfiguration ID (1..8)
+        uint16_t targetCellId{0};   ///< Candidate target physical cell ID
+        uint16_t targetX2apId{0};   ///< Target gNB UE X2AP ID (allocated RNTI at target)
+        bool ackReceived{false};    ///< True once X2 HANDOVER REQUEST ACK is received
+        bool deliveredToUe{false};  ///< True once delivered to the UE in conditionalReconfiguration
+        bool dirty{true};           ///< True when candidate must be sent in condReconfigToAddModList
+        std::vector<NrRrcSap::CondTriggerConfig>
+            condExecutionCond; ///< Configured CHO execution conditions
+        NrRrcSap::RrcConnectionReconfiguration
+            condRrcReconfig; ///< Pre-prepared target cell handover command
+    };
+
+    /**
+     * @brief Allocate the lowest unused condReconfigId in 1..NrRrcSap::MaxNrofCondCells (1..8).
+     *
+     * @return Allocated condReconfigId in 1..8, or 0 if all 8 slots are occupied.
+     */
+    uint8_t AllocateCondReconfigId() const;
+
+    /**
+     * @brief Dispatch deferred CHO candidate preparation after entering CONNECTED_NORMALLY.
+     */
+    void DispatchDeferredChoPreparation();
+
+    /**
+     * @brief Notify handover management SAP provider that this UE entered CONNECTED_NORMALLY.
+     */
+    void NotifyHandoverAlgUeConnected();
+
+    /**
+     * @brief Build X2 HANDOVER REQUEST parameters for legacy or conditional handover.
+     *
+     * @param cellId Target cell ID.
+     * @param cause X2 handover cause (NrEpcX2Sap::IdCause).
+     * @return Populated HandoverRequestParams ready for SendHandoverRequest().
+     */
+    NrEpcX2SapProvider::HandoverRequestParams BuildHandoverRequestParams(uint16_t cellId,
+                                                                         uint16_t cause);
+
+    /**
+     * @brief Deliver conditionalReconfiguration (haveMobilityControlInfo=false) to the UE
+     *        once all pending CHO candidates have received X2 HANDOVER REQUEST ACK.
+     */
+    void SendConditionalReconfigurationIfReady();
+
+    std::map<uint16_t, ChoCandidateState>
+        m_choCandidates;                   ///< Prepared CHO candidates keyed by target cell ID
+    std::set<uint8_t> m_pendingChoRemoveIds; ///< Removed condReconfigIds queued for UE removal
+    bool m_pendingChoReconfiguration{false}; ///< True when CHO RRCReconfig waits for CONNECTED_NORMALLY
+    bool m_choDelivered{false};              ///< True while UE may hold a delivered CHO config
+    bool m_ueConnectedNotified{false};       ///< True once HO algorithm was notified of UE attach
+    std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>
+        m_deferredChoCandidates;           ///< CHO candidates deferred until CONNECTED_NORMALLY
+    EventId m_deferredChoPrepEvent;        ///< Tracked ScheduleNow for deferred CHO preparation
+    EventId m_sendChoReconfigEvent;        ///< Tracked ScheduleNow for CHO reconfiguration send
+    EventId m_notifyUeConnectedEvent;      ///< Tracked ScheduleNow for NotifyUeConnected callback
 
 }; // end of `class NrUeManager`
 
@@ -1575,6 +1658,24 @@ class NR_EXPORT NrGnbRrc : public Object
     bool DoIsHandoverRestricted(uint16_t rnti, uint16_t targetCellId);
 
     /**
+     * @brief Return RNTIs of all connected UEs managed by this gNB RRC.
+     *
+     * @return Vector of connected UE RNTIs.
+     */
+    std::vector<uint16_t> DoGetConnectedUeRntis() const;
+
+    /**
+     * @brief Pre-prepare CHO candidate target cells over X2 and deliver conditionalReconfiguration
+     *        to the UE (3GPP TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13).
+     *
+     * @param rnti Radio Network Temporary Identity of the UE.
+     * @param candidates Candidate target cells and conditional execution criteria.
+     */
+    void DoPrepareConditionalHandover(
+        uint16_t rnti,
+        const std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>& candidates);
+
+    /**
      * Execute a handover towards the target cell, after the
      * HandoverTriggeringDelay (if any) has elapsed. The handover is canceled if
      * the UE was removed while the trigger was being delayed.
@@ -2098,6 +2199,35 @@ class NR_EXPORT NrGnbRrc : public Object
 
     std::map<uint32_t, uint32_t>
         m_ulCarrierPairing; ///< DL carrier ARFCN -> paired UL carrier ARFCN, advertised to UEs
+
+    /**
+     * @brief Send X2 HANDOVER CANCEL with ConditionalHandover cause to release a target-side
+     *        CHO preparation context.
+     *
+     * @param oldRnti Source gNB UE X2AP ID (source RNTI).
+     * @param targetX2apId Target gNB UE X2AP ID (target RNTI).
+     * @param sourceCellId Source physical cell ID.
+     * @param targetCellId Target physical cell ID.
+     */
+    void SendChoHandoverCancel(uint16_t oldRnti,
+                               uint16_t targetX2apId,
+                               uint16_t sourceCellId,
+                               uint16_t targetCellId);
+
+    /**
+     * @brief Check whether any CHO X2 HANDOVER REQUEST is still in flight for the given source RNTI.
+     *
+     * @param rnti Source RNTI to query.
+     * @return True if at least one CHO preparation request is still awaiting ACK/Failure.
+     */
+    bool HasPendingChoPrepForRnti(uint16_t rnti) const;
+
+    /**
+     * @brief Count of in-flight CHO X2 HANDOVER REQUESTs keyed by (source RNTI, target cell ID)
+     *        so late orphaned ACKs arriving after UE removal or candidate cancellation can be
+     *        cancelled cleanly without leaking target resources or affecting legacy HO timeouts.
+     */
+    std::map<std::pair<uint16_t, uint16_t>, uint32_t> m_pendingChoPreps;
 
 }; // end of `class NrGnbRrc`
 

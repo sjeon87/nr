@@ -20,6 +20,7 @@
 #include "nr-ue-cmac-sap.h"
 #include "nr-ue-cphy-sap.h"
 
+#include "ns3/mobility-model.h"
 #include "ns3/nr-export.h"
 #include "ns3/object.h"
 #include "ns3/packet.h"
@@ -1062,6 +1063,178 @@ class NR_EXPORT NrUeRrc : public Object
     bool m_useNtnRlcAm{false}; ///< If true, instantiate 12/18-bit NrNtnRlcAm for AM DRBs
     bool m_enableRachLessHandover{false}; ///< 3GPP NTN RACH-less handover execution
     void RetargetNtnTimingAdvanceToCell(uint16_t targetCellId);
+
+    /**
+     * @brief Execute target-cell handover reconfiguration (shared by reactive HO and
+     *        UE-autonomous Conditional Handover execution per TS 38.331 Sec. 5.3.5.13.5).
+     *
+     * @param msg RRCConnectionReconfiguration message with haveMobilityControlInfo == true.
+     * @param isChoExecution True when triggered autonomously from VarConditionalReconfig.
+     */
+    void ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionReconfiguration& msg,
+                                                 bool isChoExecution);
+
+    /**
+     * @brief Per-condition evaluation state for UE-autonomous CHO (TS 38.331 Sec. 5.3.5.13.4).
+     */
+    struct CondTriggerState
+    {
+        bool fulfilled{false};         ///< True while condition is satisfied (after TTT, before leaving TTT)
+        bool tttRunning{false};        ///< True while entering time-to-trigger timer is running
+        EventId tttTimer;              ///< Pending entering time-to-trigger expiry event
+        bool leavingTttRunning{false}; ///< True while leaving time-to-trigger timer is running
+        EventId leavingTttTimer;       ///< Pending leaving time-to-trigger expiry event
+        EventId t1StartTimer;          ///< CondEventT1 entering boundary timer (at t1Threshold)
+        EventId t1ExpiryTimer;         ///< CondEventT1 leaving boundary timer (at t1Threshold + duration)
+    };
+
+    /**
+     * @brief Stored conditional reconfiguration entry in VarConditionalReconfig (TS 38.331 Sec. 7.1).
+     */
+    struct StoredCondReconfig
+    {
+        uint8_t condReconfigId{0}; ///< Conditional reconfiguration ID
+        std::vector<NrRrcSap::CondTriggerConfig>
+            condExecutionCond; ///< Execution conditions (logical AND)
+        std::shared_ptr<NrRrcSap::RrcConnectionReconfiguration>
+            condRrcReconfig; ///< Pre-prepared target cell handover command
+        std::vector<CondTriggerState> condStates; ///< Runtime state per condition
+    };
+
+    /**
+     * @brief Apply received conditionalReconfiguration-r16 IE to VarConditionalReconfig
+     *        (TS 38.331 Sec. 5.3.5.13.3).
+     *
+     * @param cfg ConditionalReconfiguration IE received from serving gNB.
+     */
+    void ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfiguration& cfg);
+
+    /**
+     * @brief Cancel all CHO timers and clear VarConditionalReconfig (TS 38.331 Sec. 5.3.5.13.5).
+     */
+    void ClearConditionalReconfigurations();
+
+    /**
+     * @brief Cancel timers associated with one stored conditional reconfiguration entry.
+     *
+     * @param entry Stored CHO entry whose timers will be cancelled.
+     */
+    void CancelCondEntryTimers(StoredCondReconfig& entry);
+
+    /**
+     * @brief Evaluate all stored CHO entries and schedule execution if any candidate is fulfilled.
+     */
+    void EvaluateConditionalReconfigurations();
+
+    /**
+     * @brief Evaluate entering and leaving criteria for a single CHO trigger condition.
+     *
+     * @param condReconfigId Conditional reconfiguration ID.
+     * @param condIdx Index into condExecutionCond.
+     * @param cond Trigger configuration.
+     * @param targetCellId Candidate target physical cell ID.
+     * @param state Mutable evaluation state for this condition.
+     * @return True if the condition is currently fulfilled.
+     */
+    bool EvaluateSingleCondTrigger(uint8_t condReconfigId,
+                                   std::size_t condIdx,
+                                   const NrRrcSap::CondTriggerConfig& cond,
+                                   uint16_t targetCellId,
+                                   CondTriggerState& state);
+
+    /**
+     * @brief Check whether a single entering inequality currently holds (used at TTT expiry).
+     *
+     * @param cond Trigger configuration.
+     * @param targetCellId Candidate target physical cell ID.
+     * @return True if entering inequality currently holds.
+     */
+    bool IsCondEntrySatisfiedNow(const NrRrcSap::CondTriggerConfig& cond,
+                                 uint16_t targetCellId);
+
+    /**
+     * @brief Check whether a single leaving inequality currently holds (used at leaving TTT expiry).
+     *
+     * @param cond Trigger configuration.
+     * @param targetCellId Candidate target physical cell ID.
+     * @return True if leaving inequality currently holds.
+     */
+    bool IsCondLeavingSatisfiedNow(const NrRrcSap::CondTriggerConfig& cond,
+                                   uint16_t targetCellId);
+
+    /**
+     * @brief Check if any candidate in VarConditionalReconfig has all conditions fulfilled and
+     *        schedule autonomous execution if so.
+     *
+     * @return True if CHO execution was scheduled.
+     */
+    bool CheckAndScheduleChoExecution();
+
+    /**
+     * @brief Execute the selected conditional reconfiguration autonomously (TS 38.331 Sec. 5.3.5.13.5).
+     *
+     * @param condReconfigId Selected conditional reconfiguration ID to execute.
+     */
+    void ExecutePendingConditionalHandover(uint8_t condReconfigId);
+
+    /**
+     * @brief Timer callback when CondEventT1 reaches t1Threshold.
+     *
+     * @param condReconfigId Conditional reconfiguration ID.
+     * @param condIdx Index into condExecutionCond.
+     */
+    void OnChoT1Start(uint8_t condReconfigId, std::size_t condIdx);
+
+    /**
+     * @brief Timer callback when CondEventT1 leaves [t1Threshold, t1Threshold + duration].
+     *
+     * @param condReconfigId Conditional reconfiguration ID.
+     * @param condIdx Index into condExecutionCond.
+     */
+    void OnChoT1Expiry(uint8_t condReconfigId, std::size_t condIdx);
+
+    /**
+     * @brief Timer callback when entering timeToTrigger expires for CondEventD1 or CondEventA3.
+     *
+     * @param condReconfigId Conditional reconfiguration ID.
+     * @param condIdx Index into condExecutionCond.
+     */
+    void OnChoConditionTttExpiry(uint8_t condReconfigId, std::size_t condIdx);
+
+    /**
+     * @brief Timer callback when leaving timeToTrigger expires for CondEventD1 or CondEventA3
+     *        (TS 38.331 Sec. 5.5.4.1).
+     *
+     * @param condReconfigId Conditional reconfiguration ID.
+     * @param condIdx Index into condExecutionCond.
+     */
+    void OnChoConditionLeavingTttExpiry(uint8_t condReconfigId, std::size_t condIdx);
+
+    /**
+     * @brief Callback invoked on UE mobility CourseChange to re-evaluate CondEventD1 immediately.
+     *
+     * @param mob UE mobility model emitting the CourseChange trace.
+     */
+    void OnUeMobilityCourseChange(Ptr<const MobilityModel> mob);
+
+    /**
+     * @brief Periodic evaluation callback for continuous mobility under CondEventD1.
+     */
+    void PeriodicChoEvaluate();
+
+    /**
+     * @brief Resolve and cache the UE's own node MobilityModel (onboard GNSS position).
+     *
+     * @return Pointer to this UE's MobilityModel, or nullptr if unavailable.
+     */
+    Ptr<const MobilityModel> GetOwnMobilityModel();
+
+    std::map<uint8_t, StoredCondReconfig>
+        m_varConditionalReconfig;         ///< Stored UE CHO entries (VarConditionalReconfig)
+    EventId m_choPeriodicEvalEvent;       ///< Periodic evaluation timer for active CondEventD1
+    EventId m_choExecuteEvent;            ///< Guarded ScheduleNow event for CHO execution
+    Ptr<MobilityModel> m_ueMobility;       ///< Cached own UE MobilityModel (GNSS)
+    bool m_ueMobilityCourseChangeConnected{false}; ///< True when CourseChange trace is connected
 
     /**
      * True if RRC connection reestablishment is enabled, false if the UE

@@ -1,21 +1,127 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "nr-ntn-cho-algorithm.h"
-#include "nr-ntn-common.h"
 
 #include "ns3/double.h"
 #include "ns3/enum.h"
 #include "ns3/log.h"
 #include "ns3/simulator.h"
 
-#include <algorithm>
-#include <cmath>
-
 namespace ns3
 {
 
 NS_LOG_COMPONENT_DEFINE("NrNtnChoAlgorithm");
 NS_OBJECT_ENSURE_REGISTERED(NrNtnChoAlgorithm);
+
+namespace
+{
+
+/**
+ * @brief EnumValue subclass for ChoTriggerMode that returns false from DeserializeFromString()
+ *        on unknown strings instead of aborting via NS_ASSERT in EnumChecker::GetValue().
+ */
+class SafeChoTriggerModeValue : public EnumValue<NrNtnChoAlgorithm::ChoTriggerMode>
+{
+  public:
+    using EnumValue<NrNtnChoAlgorithm::ChoTriggerMode>::EnumValue;
+
+    bool DeserializeFromString(std::string value, Ptr<const AttributeChecker> checker) override
+    {
+        if (value == "CondEventT1")
+        {
+            Set(NrNtnChoAlgorithm::COND_EVENT_T1);
+            return true;
+        }
+        if (value == "CondEventD1")
+        {
+            Set(NrNtnChoAlgorithm::COND_EVENT_D1);
+            return true;
+        }
+        if (value == "HybridA3Ntn")
+        {
+            Set(NrNtnChoAlgorithm::HYBRID_A3_NTN);
+            return true;
+        }
+        return false;
+    }
+};
+
+/**
+ * @brief EnumChecker subclass returning SafeChoTriggerModeValue from Create() so
+ *        SetAttributeFailSafe("TriggerMode", StringValue(...)) rejects unknown modes cleanly.
+ */
+class SafeChoTriggerModeChecker : public EnumChecker<NrNtnChoAlgorithm::ChoTriggerMode>
+{
+  public:
+    Ptr<AttributeValue> Create() const override
+    {
+        return ns3::Create<SafeChoTriggerModeValue>();
+    }
+};
+
+Ptr<const AttributeChecker>
+MakeChoTriggerModeChecker()
+{
+    Ptr<SafeChoTriggerModeChecker> checker = Create<SafeChoTriggerModeChecker>();
+    checker->AddDefault(NrNtnChoAlgorithm::COND_EVENT_T1, "CondEventT1");
+    checker->Add(NrNtnChoAlgorithm::COND_EVENT_D1, "CondEventD1");
+    checker->Add(NrNtnChoAlgorithm::HYBRID_A3_NTN, "HybridA3Ntn");
+    return checker;
+}
+
+/**
+ * @brief EnumValue subclass for HybridNtnEventType that returns false from
+ *        DeserializeFromString() on unknown strings instead of aborting via NS_ASSERT.
+ */
+class SafeHybridNtnEventValue : public EnumValue<NrNtnChoAlgorithm::HybridNtnEventType>
+{
+  public:
+    using EnumValue<NrNtnChoAlgorithm::HybridNtnEventType>::EnumValue;
+
+    bool DeserializeFromString(std::string value, Ptr<const AttributeChecker> checker) override
+    {
+        if (value == "Auto")
+        {
+            Set(NrNtnChoAlgorithm::HYBRID_NTN_AUTO);
+            return true;
+        }
+        if (value == "CondEventT1")
+        {
+            Set(NrNtnChoAlgorithm::HYBRID_NTN_T1);
+            return true;
+        }
+        if (value == "CondEventD1")
+        {
+            Set(NrNtnChoAlgorithm::HYBRID_NTN_D1);
+            return true;
+        }
+        return false;
+    }
+};
+
+/**
+ * @brief EnumChecker subclass returning SafeHybridNtnEventValue from Create().
+ */
+class SafeHybridNtnEventChecker : public EnumChecker<NrNtnChoAlgorithm::HybridNtnEventType>
+{
+  public:
+    Ptr<AttributeValue> Create() const override
+    {
+        return ns3::Create<SafeHybridNtnEventValue>();
+    }
+};
+
+Ptr<const AttributeChecker>
+MakeHybridNtnEventChecker()
+{
+    Ptr<SafeHybridNtnEventChecker> checker = Create<SafeHybridNtnEventChecker>();
+    checker->AddDefault(NrNtnChoAlgorithm::HYBRID_NTN_AUTO, "Auto");
+    checker->Add(NrNtnChoAlgorithm::HYBRID_NTN_T1, "CondEventT1");
+    checker->Add(NrNtnChoAlgorithm::HYBRID_NTN_D1, "CondEventD1");
+    return checker;
+}
+
+} // namespace
 
 TypeId
 NrNtnChoAlgorithm::GetTypeId()
@@ -26,53 +132,67 @@ NrNtnChoAlgorithm::GetTypeId()
             .SetGroupName("Nr")
             .AddConstructor<NrNtnChoAlgorithm>()
             .AddAttribute("TriggerMode",
-                          "3GPP Rel-17/18 NTN CHO trigger mode (Elevation, CondEventT1, "
-                          "CondEventD1, HybridA3Ntn).",
-                          EnumValue(COND_EVENT_ELEVATION),
+                          "3GPP Rel-17/18 NTN CHO trigger mode (CondEventT1, CondEventD1, "
+                          "HybridA3Ntn).",
+                          EnumValue(COND_EVENT_T1),
                           MakeEnumAccessor<ChoTriggerMode>(&NrNtnChoAlgorithm::m_triggerMode),
-                          MakeEnumChecker(COND_EVENT_ELEVATION,
-                                          "Elevation",
-                                          COND_EVENT_T1,
-                                          "CondEventT1",
-                                          COND_EVENT_D1,
-                                          "CondEventD1",
-                                          HYBRID_A3_NTN,
-                                          "HybridA3Ntn"))
-            .AddAttribute("MinServingElevationDeg",
-                          "Elevation threshold [deg] below which serving satellite triggers CHO.",
-                          DoubleValue(20.0),
-                          MakeDoubleAccessor(&NrNtnChoAlgorithm::m_minServingElevDeg),
-                          MakeDoubleChecker<double>(-10.0, 90.0))
-            .AddAttribute("MinTargetElevationDeg",
-                          "Minimum elevation [deg] required on candidate target satellite.",
-                          DoubleValue(25.0),
-                          MakeDoubleAccessor(&NrNtnChoAlgorithm::m_minTargetElevDeg),
-                          MakeDoubleChecker<double>(0.0, 90.0))
-            .AddAttribute("ElevationHysteresisDeg",
-                          "Elevation advantage [deg] candidate must hold over serving satellite.",
-                          DoubleValue(3.0),
-                          MakeDoubleAccessor(&NrNtnChoAlgorithm::m_elevHysteresisDeg),
-                          MakeDoubleChecker<double>(0.0, 45.0))
+                          MakeChoTriggerModeChecker())
+            .AddAttribute("HybridNtnEvent",
+                          "Single NTN condition paired with CondEventA3 in HybridA3Ntn mode "
+                          "(Auto, CondEventT1, CondEventD1) per TS 38.331 Sec. 6.3.2 SIZE (1..2).",
+                          EnumValue(HYBRID_NTN_AUTO),
+                          MakeEnumAccessor<HybridNtnEventType>(&NrNtnChoAlgorithm::m_hybridNtnEvent),
+                          MakeHybridNtnEventChecker())
             .AddAttribute("T1LeadTime",
-                          "CondEventT1 execution lead time prior to serving cell tService stop.",
+                          "CondEventT1 lead time prior to serving cell tService stop "
+                          "(t1-Threshold = tServiceStop - T1LeadTime).",
                           TimeValue(MilliSeconds(200)),
                           MakeTimeAccessor(&NrNtnChoAlgorithm::m_t1LeadTime),
-                          MakeTimeChecker())
+                          MakeTimeChecker(Seconds(0)))
+            .AddAttribute("T1Duration",
+                          "CondEventT1 validity duration (3GPP TS 38.331 duration-r17).",
+                          TimeValue(MilliSeconds(200)),
+                          MakeTimeAccessor(&NrNtnChoAlgorithm::m_t1Duration),
+                          MakeTimeChecker(NanoSeconds(1)))
             .AddAttribute("D1ServingThresholdM",
-                          "CondEventD1 leave distance [m] from serving reference location.",
+                          "CondEventD1 serving distance threshold [m] "
+                          "(distanceThreshFromReference1-r17).",
                           DoubleValue(250000.0),
                           MakeDoubleAccessor(&NrNtnChoAlgorithm::m_d1ServingMaxM),
                           MakeDoubleChecker<double>(0.0))
             .AddAttribute("D1TargetThresholdM",
-                          "CondEventD1 enter distance [m] to target reference location.",
+                          "CondEventD1 target distance threshold [m] "
+                          "(distanceThreshFromReference2-r17).",
                           DoubleValue(220000.0),
                           MakeDoubleAccessor(&NrNtnChoAlgorithm::m_d1TargetMaxM),
                           MakeDoubleChecker<double>(0.0))
+            .AddAttribute("D1HysteresisLocationM",
+                          "CondEventD1 location hysteresis [m] "
+                          "(3GPP TS 38.331 hysteresisLocation-r17).",
+                          DoubleValue(10000.0),
+                          MakeDoubleAccessor(&NrNtnChoAlgorithm::m_d1HysteresisLocationM),
+                          MakeDoubleChecker<double>(0.0))
+            .AddAttribute("D1TimeToTrigger",
+                          "CondEventD1 time-to-trigger duration (3GPP TS 38.331 Sec. 5.5.4.18).",
+                          TimeValue(MilliSeconds(160)),
+                          MakeTimeAccessor(&NrNtnChoAlgorithm::m_d1TimeToTrigger),
+                          MakeTimeChecker(Seconds(0)))
             .AddAttribute("A3HysteresisDb",
-                          "RSRP hysteresis [dB] for HybridA3Ntn mode.",
+                          "CondEventA3 RSRP hysteresis [dB] for HybridA3Ntn mode "
+                          "(3GPP TS 38.331 Sec. 5.5.4.4).",
                           DoubleValue(2.0),
                           MakeDoubleAccessor(&NrNtnChoAlgorithm::m_a3HysteresisDb),
-                          MakeDoubleChecker<double>(0.0));
+                          MakeDoubleChecker<double>(0.0))
+            .AddAttribute("A3OffsetDb",
+                          "CondEventA3 RSRP offset [dB] for HybridA3Ntn mode.",
+                          DoubleValue(0.0),
+                          MakeDoubleAccessor(&NrNtnChoAlgorithm::m_a3OffsetDb),
+                          MakeDoubleChecker<double>())
+            .AddAttribute("A3TimeToTrigger",
+                          "CondEventA3 time-to-trigger duration for HybridA3Ntn mode.",
+                          TimeValue(MilliSeconds(40)),
+                          MakeTimeAccessor(&NrNtnChoAlgorithm::m_a3TimeToTrigger),
+                          MakeTimeChecker(Seconds(0)));
     return tid;
 }
 
@@ -88,18 +208,6 @@ void
 NrNtnChoAlgorithm::DoInitialize()
 {
     NS_LOG_FUNCTION(this);
-    if (m_handoverManagementSapUser && m_triggerMode == HYBRID_A3_NTN)
-    {
-        NrRrcSap::ReportConfigEutra reportConfig;
-        reportConfig.eventId = NrRrcSap::ReportConfigEutra::EVENT_A3;
-        reportConfig.a3Offset = 0;
-        reportConfig.hysteresis = static_cast<uint8_t>(std::round(m_a3HysteresisDb * 2.0));
-        reportConfig.timeToTrigger = 40;
-        reportConfig.reportOnLeave = false;
-        reportConfig.triggerQuantity = NrRrcSap::ReportConfigEutra::RSRP;
-        reportConfig.reportInterval = NrRrcSap::ReportConfigEutra::MS240;
-        m_handoverManagementSapUser->AddUeMeasReportConfigForHandover(reportConfig);
-    }
     NrHandoverAlgorithm::DoInitialize();
 }
 
@@ -110,7 +218,7 @@ NrNtnChoAlgorithm::DoDispose()
     delete m_handoverManagementSapProvider;
     m_handoverManagementSapProvider = nullptr;
     m_neighborCells.clear();
-    m_ueMobilities.clear();
+    m_triggeredTargetByRnti.clear();
     NrHandoverAlgorithm::DoDispose();
 }
 
@@ -129,19 +237,15 @@ NrNtnChoAlgorithm::GetNrHandoverManagementSapProvider()
 void
 NrNtnChoAlgorithm::RegisterServingCell(const CellNtnContext& ctx)
 {
+    NS_LOG_FUNCTION(this << ctx.cellId);
     m_servingCell = ctx;
 }
 
 void
 NrNtnChoAlgorithm::RegisterNeighborCell(const CellNtnContext& ctx)
 {
+    NS_LOG_FUNCTION(this << ctx.cellId);
     m_neighborCells[ctx.cellId] = ctx;
-}
-
-void
-NrNtnChoAlgorithm::RegisterUeMobility(uint16_t rnti, Ptr<const MobilityModel> ueMob)
-{
-    m_ueMobilities[rnti] = ueMob;
 }
 
 void
@@ -175,199 +279,206 @@ NrNtnChoAlgorithm::PeriodicEvaluate()
     }
 }
 
-bool
-NrNtnChoAlgorithm::EvaluateUeCho(uint16_t rnti, uint16_t& chosenTargetCellId) const
+std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>
+NrNtnChoAlgorithm::BuildCandidateConfigs() const
 {
-    if (m_triggeredRntis.contains(rnti) || m_neighborCells.empty())
+    std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> candidates;
+    if (m_neighborCells.empty())
     {
-        return false;
-    }
-    auto ueIt = m_ueMobilities.find(rnti);
-    if (ueIt == m_ueMobilities.end() || !ueIt->second)
-    {
-        return false;
-    }
-    const Vector uePos = nr_ntn::GetEcefPosition(ueIt->second);
-    const Time now = Simulator::Now();
-
-    switch (m_triggerMode)
-    {
-    case COND_EVENT_T1: {
-        if (m_servingCell.tServiceStop <= Time(0))
-        {
-            return false;
-        }
-        if (now + m_t1LeadTime < m_servingCell.tServiceStop)
-        {
-            return false;
-        }
-        // Select candidate neighbor with highest elevation (or longest remaining tService)
-        double bestScore = -1e9;
-        uint16_t bestCell = 0;
-        for (const auto& [cid, nCtx] : m_neighborCells)
-        {
-            double score = 0.0;
-            if (nCtx.satMob)
-            {
-                score = nr_ntn::ComputeElevationAngleDeg(
-                    uePos,
-                    nr_ntn::GetEcefPosition(nCtx.satMob));
-            }
-            if (score > bestScore)
-            {
-                bestScore = score;
-                bestCell = cid;
-            }
-        }
-        if (bestCell != 0)
-        {
-            chosenTargetCellId = bestCell;
-            return true;
-        }
-        return false;
+        return candidates;
     }
 
-    case COND_EVENT_D1: {
-        const double dServ = CalculateDistance(uePos, m_servingCell.referenceLocationEcef);
-        if (dServ <= m_d1ServingMaxM)
-        {
-            return false;
-        }
-        double bestDist = m_d1TargetMaxM;
-        uint16_t bestCell = 0;
-        for (const auto& [cid, nCtx] : m_neighborCells)
-        {
-            const double dTarget = CalculateDistance(uePos, nCtx.referenceLocationEcef);
-            if (dTarget < bestDist)
-            {
-                bestDist = dTarget;
-                bestCell = cid;
-            }
-        }
-        if (bestCell != 0)
-        {
-            chosenTargetCellId = bestCell;
-            return true;
-        }
-        return false;
-    }
+    auto makeT1Config = [this]() -> NrRrcSap::CondTriggerConfig {
+        NrRrcSap::CondTriggerConfig cfg{};
+        cfg.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+        cfg.t1Threshold = (m_servingCell.tServiceStop > m_t1LeadTime)
+                              ? (m_servingCell.tServiceStop - m_t1LeadTime)
+                              : Time(0);
+        cfg.t1Duration = m_t1Duration;
+        return cfg;
+    };
 
-    case COND_EVENT_ELEVATION:
-    case HYBRID_A3_NTN: {
-        if (!m_servingCell.satMob)
+    auto makeD1Config = [this](const CellNtnContext& nCtx) -> NrRrcSap::CondTriggerConfig {
+        NrRrcSap::CondTriggerConfig cfg{};
+        cfg.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_D1;
+        cfg.referenceLocation1Ecef = m_servingCell.referenceLocationEcef;
+        cfg.referenceLocation2Ecef = nCtx.referenceLocationEcef;
+        cfg.distanceThresh1M = m_d1ServingMaxM;
+        cfg.distanceThresh2M = m_d1TargetMaxM;
+        cfg.hysteresisLocationM = m_d1HysteresisLocationM;
+        cfg.timeToTrigger = m_d1TimeToTrigger;
+        return cfg;
+    };
+
+    for (const auto& [cid, nCtx] : m_neighborCells)
+    {
+        if (cid == 0 || cid == m_servingCell.cellId)
         {
-            return false;
+            continue;
         }
-        const double servElev = nr_ntn::ComputeElevationAngleDeg(
-            uePos,
-            nr_ntn::GetEcefPosition(m_servingCell.satMob));
-        if (servElev >= m_minServingElevDeg)
+
+        NrHandoverManagementSapUser::ChoCandidateConfig cand{};
+        cand.targetCellId = cid;
+
+        switch (m_triggerMode)
         {
-            return false;
-        }
-        double bestElev = std::max(m_minTargetElevDeg, servElev + m_elevHysteresisDeg);
-        uint16_t bestCell = 0;
-        for (const auto& [cid, nCtx] : m_neighborCells)
-        {
-            if (!nCtx.satMob)
+        case COND_EVENT_T1: {
+            if (m_servingCell.tServiceStop <= Time(0) || m_t1Duration <= Time(0))
             {
                 continue;
             }
-            const double candElev = nr_ntn::ComputeElevationAngleDeg(
-                uePos,
-                nr_ntn::GetEcefPosition(nCtx.satMob));
-            if (candElev > bestElev)
+            cand.condExecutionCond.push_back(makeT1Config());
+            break;
+        }
+
+        case COND_EVENT_D1: {
+            cand.condExecutionCond.push_back(makeD1Config(nCtx));
+            break;
+        }
+
+        case HYBRID_A3_NTN: {
+            // 3GPP TS 38.331 Sec. 5.3.5.13.4 & Sec. 6.3.2: condExecutionCond carries at most
+            // two conditions (SIZE (1..2)), pairing CondEventA3 with a single NTN condition
+            // (CondEventT1 or CondEventD1) evaluated with logical AND at the UE.
+            NrRrcSap::CondTriggerConfig a3Cfg{};
+            a3Cfg.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_A3;
+            a3Cfg.a3OffsetDb = m_a3OffsetDb;
+            a3Cfg.a3HysteresisDb = m_a3HysteresisDb;
+            a3Cfg.timeToTrigger = m_a3TimeToTrigger;
+            cand.condExecutionCond.push_back(a3Cfg);
+
+            const bool hasT1 = (m_servingCell.tServiceStop > Time(0) && m_t1Duration > Time(0));
+            const bool hasD1 = (m_servingCell.referenceLocationEcef.GetLength() > 0.0 &&
+                                nCtx.referenceLocationEcef.GetLength() > 0.0);
+
+            bool addedNtnCond = false;
+            switch (m_hybridNtnEvent)
             {
-                bestElev = candElev;
-                bestCell = cid;
+            case HYBRID_NTN_T1:
+                if (hasT1)
+                {
+                    cand.condExecutionCond.push_back(makeT1Config());
+                    addedNtnCond = true;
+                }
+                break;
+            case HYBRID_NTN_D1:
+                if (hasD1)
+                {
+                    cand.condExecutionCond.push_back(makeD1Config(nCtx));
+                    addedNtnCond = true;
+                }
+                break;
+            case HYBRID_NTN_AUTO:
+                if (hasT1)
+                {
+                    cand.condExecutionCond.push_back(makeT1Config());
+                    addedNtnCond = true;
+                }
+                else if (hasD1)
+                {
+                    cand.condExecutionCond.push_back(makeD1Config(nCtx));
+                    addedNtnCond = true;
+                }
+                break;
             }
+            if (!addedNtnCond)
+            {
+                NS_LOG_WARN("HYBRID_A3_NTN candidate cell "
+                            << cid << " skipped: requested NTN condition is not configured");
+                continue;
+            }
+            break;
         }
-        if (bestCell != 0)
+        }
+
+        if (!cand.condExecutionCond.empty())
         {
-            chosenTargetCellId = bestCell;
-            return true;
+            NS_ASSERT_MSG(cand.condExecutionCond.size() <= NrRrcSap::MaxCondExecutionCond,
+                          "TS 38.331 Sec. 6.3.2 limits condExecutionCond to SIZE (1..2)");
+            candidates.push_back(std::move(cand));
         }
-        return false;
     }
+
+    return candidates;
+}
+
+void
+NrNtnChoAlgorithm::PrepareUe(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    if (!m_handoverManagementSapUser || m_neighborCells.empty())
+    {
+        return;
     }
-    return false;
+
+    std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> allCandidates =
+        BuildCandidateConfigs();
+    if (allCandidates.empty())
+    {
+        return;
+    }
+
+    std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> allowedCandidates;
+    allowedCandidates.reserve(allCandidates.size());
+    for (auto& cand : allCandidates)
+    {
+        if (!m_handoverManagementSapUser->IsHandoverRestricted(rnti, cand.targetCellId))
+        {
+            allowedCandidates.push_back(std::move(cand));
+        }
+    }
+
+    if (!allowedCandidates.empty())
+    {
+        m_handoverManagementSapUser->PrepareConditionalHandover(rnti, allowedCandidates);
+    }
 }
 
 void
 NrNtnChoAlgorithm::EvaluateAllUes()
 {
-    if (!m_handoverManagementSapUser)
+    NS_LOG_FUNCTION(this);
+    if (!m_handoverManagementSapUser || m_neighborCells.empty())
     {
         return;
     }
-    for (const auto& [rnti, ueMob] : m_ueMobilities)
+
+    const std::vector<uint16_t> rntis = m_handoverManagementSapUser->GetConnectedUeRntis();
+    for (uint16_t rnti : rntis)
     {
-        uint16_t targetCellId = 0;
-        if (EvaluateUeCho(rnti, targetCellId))
-        {
-            m_triggeredRntis.insert(rnti);
-            m_triggeredTargetByRnti[rnti] = targetCellId;
-            ++m_hoTriggeredCount;
-            NS_LOG_INFO("NTN CHO triggered for RNTI " << rnti << " -> target cellId "
-                                                      << targetCellId << " at "
-                                                      << Simulator::Now());
-            m_handoverManagementSapUser->TriggerHandover(rnti, targetCellId);
-        }
+        PrepareUe(rnti);
     }
+}
+
+void
+NrNtnChoAlgorithm::DoNotifyUeConnected(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    PrepareUe(rnti);
+}
+
+void
+NrNtnChoAlgorithm::DoNotifyChoCompleted(uint16_t rnti, uint16_t targetCellId)
+{
+    NS_LOG_FUNCTION(this << rnti << targetCellId);
+    m_triggeredTargetByRnti[rnti] = targetCellId;
+    ++m_hoTriggeredCount;
 }
 
 void
 NrNtnChoAlgorithm::DoReportUeMeas(uint16_t rnti, NrRrcSap::MeasResults measResults)
 {
-    if (m_triggeredRntis.contains(rnti) || !m_handoverManagementSapUser)
+    NS_LOG_FUNCTION(this << rnti << static_cast<uint16_t>(measResults.measId));
+    if (!m_handoverManagementSapUser)
     {
         return;
     }
-    if (m_triggerMode == HYBRID_A3_NTN && measResults.haveMeasResultNeighCells)
-    {
-        uint16_t bestCell = 0;
-        uint8_t bestRsrp = measResults.measResultPCell.rsrpResult;
-        for (const auto& neigh : measResults.measResultListEutra)
-        {
-            if (neigh.haveRsrpResult && neigh.rsrpResult > bestRsrp)
-            {
-                bestRsrp = neigh.rsrpResult;
-                bestCell = neigh.physCellId;
-            }
-        }
-        if (bestCell != 0)
-        {
-            // Verify target satellite is geometrically visible if registered
-            bool visible = true;
-            auto nIt = m_neighborCells.find(bestCell);
-            auto uIt = m_ueMobilities.find(rnti);
-            if (nIt != m_neighborCells.end() && nIt->second.satMob &&
-                uIt != m_ueMobilities.end() && uIt->second)
-            {
-                const double el = nr_ntn::ComputeElevationAngleDeg(
-                    nr_ntn::GetEcefPosition(uIt->second),
-                    nr_ntn::GetEcefPosition(nIt->second.satMob));
-                visible = (el >= m_minTargetElevDeg);
-            }
-            if (visible)
-            {
-                m_triggeredRntis.insert(rnti);
-                m_triggeredTargetByRnti[rnti] = bestCell;
-                ++m_hoTriggeredCount;
-                m_handoverManagementSapUser->TriggerHandover(rnti, bestCell);
-                return;
-            }
-        }
-    }
 
-    uint16_t targetCellId = 0;
-    if (EvaluateUeCho(rnti, targetCellId))
-    {
-        m_triggeredRntis.insert(rnti);
-        m_triggeredTargetByRnti[rnti] = targetCellId;
-        ++m_hoTriggeredCount;
-        m_handoverManagementSapUser->TriggerHandover(rnti, targetCellId);
-    }
+    // Per 3GPP TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13, CHO execution criteria
+    // (including CondEventA3 hysteresis m_a3HysteresisDb) are evaluated autonomously at the UE.
+    // The source gNB never issues reactive TriggerHandover() on measurement reports and only
+    // ensures CHO candidate pre-preparation is up to date.
+    PrepareUe(rnti);
 }
 
 uint32_t
