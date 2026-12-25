@@ -38,6 +38,52 @@ namespace ns3
 NS_LOG_COMPONENT_DEFINE("NrMacSchedulerNs3");
 NS_OBJECT_ENSURE_REGISTERED(NrMacSchedulerNs3);
 
+namespace
+{
+
+/**
+ * Select the next inactive, feedback-disabled HARQ process ID in round-robin order.
+ *
+ * Restricts selection to process IDs in [0, nHarq) whose feedback is disabled (globally or
+ * via the per-UE bitmask) and that are not currently active in the HARQ vector, preventing
+ * collisions with in-flight feedback-enabled HARQ processes (3GPP TS 38.321).
+ *
+ * @param harqVector UE HARQ process vector (after erasing the placeholder entry).
+ * @param globalDisable True if HARQ feedback is disabled globally for this direction.
+ * @param disabledMask Per-UE bitmask where bit h == 1 disables feedback for HARQ process h.
+ * @param nHarq Number of configured HARQ processes for this MAC entity.
+ * @param nextDisabledHarqId Per-UE rotating cursor updated to (selected + 1) % nHarq.
+ * @param fallbackId Fallback inactive HARQ process ID guaranteed to be disabled.
+ * @return Selected inactive, feedback-disabled HARQ process ID in [0, nHarq).
+ */
+uint8_t
+SelectNextDisabledHarqId(const NrMacHarqVector& harqVector,
+                         bool globalDisable,
+                         uint32_t disabledMask,
+                         uint8_t nHarq,
+                         uint8_t& nextDisabledHarqId,
+                         uint8_t fallbackId)
+{
+    const uint8_t start = static_cast<uint8_t>(nextDisabledHarqId % nHarq);
+    for (uint8_t offset = 0; offset < nHarq; ++offset)
+    {
+        const uint8_t candidate =
+            static_cast<uint8_t>((static_cast<uint16_t>(start) + offset) % nHarq);
+        const bool isDisabled =
+            globalDisable || ((candidate < 32) && (((disabledMask >> candidate) & 1u) != 0u));
+        if (isDisabled && harqVector.Exist(candidate) && !harqVector.Get(candidate).m_active)
+        {
+            nextDisabledHarqId =
+                static_cast<uint8_t>((static_cast<uint16_t>(candidate) + 1) % nHarq);
+            return candidate;
+        }
+    }
+    nextDisabledHarqId = static_cast<uint8_t>((static_cast<uint16_t>(fallbackId) + 1) % nHarq);
+    return fallbackId;
+}
+
+} // namespace
+
 NrMacSchedulerNs3::NrMacSchedulerNs3()
     : NrMacScheduler()
 {
@@ -1836,9 +1882,13 @@ NrMacSchedulerNs3::DoScheduleDlData(PointInFTPlane* spoint,
                     ue.first->m_dlHarq.Erase(id);
                     const uint8_t nHarq =
                         std::max<uint8_t>(1, m_macSchedSapUser->GetNumHarqProcess());
-                    dci->m_harqProcess = ue.first->m_nextDisabledDlHarqId % nHarq;
-                    ue.first->m_nextDisabledDlHarqId =
-                        static_cast<uint8_t>((ue.first->m_nextDisabledDlHarqId + 1) % nHarq);
+                    dci->m_harqProcess =
+                        SelectNextDisabledHarqId(ue.first->m_dlHarq,
+                                                 m_disableDlHarqFeedback,
+                                                 ue.first->m_dlHarqFeedbackDisabledMask,
+                                                 nHarq,
+                                                 ue.first->m_nextDisabledDlHarqId,
+                                                 id);
                 }
             }
 
@@ -2045,9 +2095,13 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
                     ue.first->m_ulHarq.Erase(id);
                     const uint8_t nHarq =
                         std::max<uint8_t>(1, m_macSchedSapUser->GetNumHarqProcess());
-                    dci->m_harqProcess = ue.first->m_nextDisabledUlHarqId % nHarq;
-                    ue.first->m_nextDisabledUlHarqId =
-                        static_cast<uint8_t>((ue.first->m_nextDisabledUlHarqId + 1) % nHarq);
+                    dci->m_harqProcess =
+                        SelectNextDisabledHarqId(ue.first->m_ulHarq,
+                                                 m_disableUlHarqFeedback,
+                                                 ue.first->m_ulHarqFeedbackDisabledMask,
+                                                 nHarq,
+                                                 ue.first->m_nextDisabledUlHarqId,
+                                                 id);
                 }
             }
 
