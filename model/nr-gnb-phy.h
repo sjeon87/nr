@@ -220,6 +220,11 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void SetKmac(uint32_t kMacSlots);
     uint32_t GetKmac() const;
 
+    Time GetUeTimingAdvance(uint16_t rnti) const override;
+    uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
+    uint32_t GetDlK1Delay(const SfnSf& dlSfn) const override;
+    uint32_t GetUlK2Delay(const SfnSf& ulSfn) const override;
+
     /**
      * @brief Get the BeamId for the selected user
      * @param rnti the selected UE

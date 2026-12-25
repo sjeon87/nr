@@ -264,6 +264,12 @@ NrMacSchedulerNs3::GetTypeId()
                           BooleanValue(false),
                           MakeBooleanAccessor(&NrMacSchedulerNs3::m_allUesHalfDuplexFdd),
                           MakeBooleanChecker())
+            .AddAttribute("HdFddSwitchGuard",
+                          "Minimum Rx-to-Tx and Tx-to-Rx RF switching guard for Half-Duplex FDD "
+                          "UEs (3GPP TS 38.213 Sec. 11.1, TR 38.821 Sec. 7.3.1.2).",
+                          TimeValue(MicroSeconds(25)),
+                          MakeTimeAccessor(&NrMacSchedulerNs3::m_hdFddSwitchGuard),
+                          MakeTimeChecker(Time(0)))
             .AddAttribute(
                 "SchedLcAlgorithmType",
                 "Type of the scheduling algorithm that assigns bytes to the different LCs.",
@@ -331,7 +337,7 @@ NrMacSchedulerNs3::DoSchedDlRachInfoReq(
 {
     NS_LOG_FUNCTION(this);
 
-    m_rachList = params.m_rachList;
+    m_rachList.insert(m_rachList.end(), params.m_rachList.begin(), params.m_rachList.end());
 }
 
 void
@@ -741,6 +747,12 @@ NrMacSchedulerNs3::DoCschedUeReleaseReq(
     // would inherit a bogus msg3 retransmission grant.
     m_msg3Pending.erase(params.m_rnti);
     std::erase(m_msg3RetxList, params.m_rnti);
+    std::erase_if(m_rachList,
+                  [rnti = params.m_rnti](const auto& req) { return req.m_rnti == rnti; });
+    if (m_hdFddReservationMap)
+    {
+        m_hdFddReservationMap->perUe.erase(params.m_rnti);
+    }
 
     // We clean m_ulAllocationMap in two steps, first we remove vector entries from map items
     // Later we remove map items with empty vectors
@@ -1576,11 +1588,21 @@ NrMacSchedulerNs3::ComputeActiveUe(ActiveUeMap* activeUe,
 
         const auto& harqV = GetHarqVector(ue);
 
-        // Half-Duplex FDD (HD-FDD): skip UE if already scheduled in opposite direction this slot
-        if (ue->m_isHalfDuplexFdd && m_hdFddReservationMap)
+        // Half-Duplex FDD (HD-FDD): enforce TA-shifted UE-local mutual exclusion and guard
+        if (IsUeHalfDuplexFdd(ue->m_rnti))
         {
-            auto slotIt = m_hdFddReservationMap->find(m_currentSchedSlot.Normalize());
-            if (slotIt != m_hdFddReservationMap->end() && slotIt->second.contains(ue->m_rnti))
+            if (isDl)
+            {
+                const uint8_t nextHarqId = harqV.FirstAvailableId();
+                const bool harqFbDisabled =
+                    m_disableDlHarqFeedback ||
+                    (nextHarqId < 32 && ((ue->m_dlHarqFeedbackDisabledMask >> nextHarqId) & 1u));
+                if (IsHdFddDlBlocked(ue->m_rnti, m_currentSchedSlot, !harqFbDisabled))
+                {
+                    continue;
+                }
+            }
+            else if (IsHdFddUlDataBlocked(ue->m_rnti, m_currentSchedSlot))
             {
                 continue;
             }
@@ -2169,9 +2191,38 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
 
     m_currentSchedSlot = params.m_snfSf;
 
+    std::vector<DlHarqInfo> eligibleDlHarq;
+    eligibleDlHarq.reserve(dlHarqFeedback.size());
+    for (const auto& fb : dlHarqFeedback)
+    {
+        bool harqFbDisabled = m_disableDlHarqFeedback;
+        if (auto ueIt = m_ueMap.find(fb.m_rnti); ueIt != m_ueMap.end())
+        {
+            const uint8_t pid = fb.m_harqProcessId;
+            if (pid < 32 && ((ueIt->second->m_dlHarqFeedbackDisabledMask >> pid) & 1u))
+            {
+                harqFbDisabled = true;
+            }
+            else if (auto hIt = ueIt->second->m_dlHarq.Find(pid);
+                     hIt != ueIt->second->m_dlHarq.End() && hIt->second.m_dciElement &&
+                     hIt->second.m_dciElement->m_harqFeedbackDisabled)
+            {
+                harqFbDisabled = true;
+            }
+        }
+        if (IsHdFddDlBlocked(fb.m_rnti, params.m_snfSf, !harqFbDisabled))
+        {
+            m_dlHarqToRetransmit.push_back(fb);
+        }
+        else
+        {
+            eligibleDlHarq.push_back(fb);
+        }
+    }
+
     // compute active ue in the current subframe, group them by BeamId
     ActiveHarqMap activeDlHarq;
-    ComputeActiveHarq(&activeDlHarq, dlHarqFeedback);
+    ComputeActiveHarq(&activeDlHarq, eligibleDlHarq);
 
     ActiveUeMap activeDlUe;
     ComputeActiveUe(&activeDlUe,
@@ -2179,7 +2230,7 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
                     &NrMacSchedulerUeInfo::GetDlHarqVector,
                     "DL");
 
-    DoScheduleDl(dlHarqFeedback,
+    DoScheduleDl(eligibleDlHarq,
                  activeDlHarq,
                  &activeDlUe,
                  params.m_snfSf,
@@ -2426,8 +2477,22 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
         dataSymPerSlot -= m_dlCtrlSymbols;
     }
 
+    std::vector<UlHarqInfo> eligibleUlHarq;
+    eligibleUlHarq.reserve(ulHarqFeedback.size());
+    for (const auto& fb : ulHarqFeedback)
+    {
+        if (IsHdFddUlDataBlocked(fb.m_rnti, ulSfn))
+        {
+            m_ulHarqToRetransmit.push_back(fb);
+        }
+        else
+        {
+            eligibleUlHarq.push_back(fb);
+        }
+    }
+
     ActiveHarqMap activeUlHarq;
-    ComputeActiveHarq(&activeUlHarq, ulHarqFeedback);
+    ComputeActiveHarq(&activeUlHarq, eligibleUlHarq);
 
     // Start the assignation from the last available data symbol, and like a shrimp
     // go backward.
@@ -2447,7 +2512,7 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
         ulSymAvail -= srsSym;
     }
 
-    NS_LOG_DEBUG("Scheduling UL " << ulSfn << " UL HARQ to retransmit: " << ulHarqFeedback.size()
+    NS_LOG_DEBUG("Scheduling UL " << ulSfn << " UL HARQ to retransmit: " << eligibleUlHarq.size()
                                   << " Active Beams UL HARQ: " << activeUlHarq.size()
                                   << " starting from (" << +ulAssignationStartPoint.m_rbg << ", "
                                   << +ulAssignationStartPoint.m_sym << ")");
@@ -2491,7 +2556,7 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
                                           activeUlHarq,
                                           m_ueMap,
                                           &m_ulHarqToRetransmit,
-                                          ulHarqFeedback,
+                                          eligibleUlHarq,
                                           allocInfo);
         NS_ASSERT_MSG(ulSymAvail >= usedHarq,
                       "Available: " << +ulSymAvail << " used by HARQ: " << +usedHarq);
@@ -2647,6 +2712,16 @@ NrMacSchedulerNs3::DoScheduleSrs(PointInFTPlane* spoint, SlotAllocInfo* allocInf
     if (rnti == 0)
     {
         return used; // No SRS in this slot!
+    }
+
+    const uint8_t srsSymEnd = spoint->m_sym;
+    const uint8_t srsSymStart =
+        (srsSymEnd >= m_srsCtrlSymbols) ? static_cast<uint8_t>(srsSymEnd - m_srsCtrlSymbols) : 0;
+    if (IsHdFddUlSrsBlocked(rnti, allocInfo->m_sfnSf, srsSymStart, srsSymEnd))
+    {
+        NS_LOG_INFO("Suppressing UL SRS for HD-FDD UE " << rnti << " in slot "
+                                                        << allocInfo->m_sfnSf);
+        return used;
     }
 
     // Schedule 4 allocation, of 1 symbol each, in TDMA mode, for the RNTI found.
@@ -3193,8 +3268,15 @@ NrMacSchedulerNs3::DoScheduleUlMsg3(PointInFTPlane* sPoint,
     auto rbgBitmask = GetUlBitmask();
     uint16_t usableRbgs = std::count(rbgBitmask.begin(), rbgBitmask.end(), true);
 
+    std::vector<nr::RachListElement_s> deferredRach;
     for (const auto& rachReq : m_rachList)
     {
+        if (IsHdFddUlDataBlocked(rachReq.m_rnti, slotAlloc->m_sfnSf))
+        {
+            deferredRach.push_back(rachReq);
+            continue;
+        }
+
         const auto [allocSymbols, tbSizeBits] =
             FitMsg3Grant(rachReq.m_estimatedSize, symAvail, usableRbgs);
 
@@ -3259,7 +3341,7 @@ NrMacSchedulerNs3::DoScheduleUlMsg3(PointInFTPlane* sPoint,
         }
     }
 
-    m_rachList.clear();
+    m_rachList = std::move(deferredRach);
     return (symAvailBeforeRach - symAvail);
 }
 
@@ -3275,8 +3357,14 @@ NrMacSchedulerNs3::DoScheduleUlMsg3Retx(PointInFTPlane* sPoint,
     auto rbgBitmask = GetUlBitmask();
     uint16_t usableRbgs = std::count(rbgBitmask.begin(), rbgBitmask.end(), true);
 
+    std::vector<uint16_t> deferredRetx;
     for (const auto& rnti : m_msg3RetxList)
     {
+        if (IsHdFddUlDataBlocked(rnti, slotAlloc->m_sfnSf))
+        {
+            deferredRetx.push_back(rnti);
+            continue;
+        }
         auto pendingIt = m_msg3Pending.find(rnti);
         if (pendingIt == m_msg3Pending.end())
         {
@@ -3336,9 +3424,8 @@ NrMacSchedulerNs3::DoScheduleUlMsg3Retx(PointInFTPlane* sPoint,
         slotAlloc->m_varTtiAllocInfo.emplace_front(slotInfo);
     }
 
-    // Clear the queue: retransmissions not placed this slot keep their pending
-    // entry and will be re-queued by the next NACK.
-    m_msg3RetxList.clear();
+    // Preserve HD-FDD deferred retransmissions for the next clear UL slot.
+    m_msg3RetxList = std::move(deferredRetx);
     return (symAvailBeforeRetx - symAvail);
 }
 
@@ -3829,41 +3916,340 @@ NrMacSchedulerNs3::ApplyOllaToMcs(uint8_t baseMcs,
     return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(baseMcs) + delta, 0, upper));
 }
 
-void
-NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInfo& allocInfo)
+bool
+NrMacSchedulerNs3::IsUeHalfDuplexFdd(uint16_t rnti) const
 {
     if (!m_hdFddReservationMap)
     {
+        return false;
+    }
+    if (auto ueIt = m_ueMap.find(rnti); ueIt != m_ueMap.end())
+    {
+        return ueIt->second->m_isHalfDuplexFdd;
+    }
+    if (auto pendIt = m_pendingHdFddUes.find(rnti); pendIt != m_pendingHdFddUes.end())
+    {
+        return pendIt->second;
+    }
+    return m_allUesHalfDuplexFdd;
+}
+
+bool
+NrMacSchedulerNs3::HasHdFddConflict(uint16_t rnti,
+                                    const HdFddInterval& candidate,
+                                    bool isCandidateRx) const
+{
+    if (!m_hdFddReservationMap)
+    {
+        return false;
+    }
+    auto ueIt = m_hdFddReservationMap->perUe.find(rnti);
+    if (ueIt == m_hdFddReservationMap->perUe.end())
+    {
+        return false;
+    }
+    const auto& opposite =
+        isCandidateRx ? ueIt->second.txIntervals : ueIt->second.rxIntervals;
+    for (const auto& res : opposite)
+    {
+        if (candidate.start - m_hdFddSwitchGuard < res.end &&
+            res.start - m_hdFddSwitchGuard < candidate.end)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+NrMacSchedulerNs3::IsHdFddDlBlocked(uint16_t rnti,
+                                    const SfnSf& dlSfn,
+                                    bool willTriggerUlHarqAck) const
+{
+    if (!IsUeHalfDuplexFdd(rnti) || !m_macSchedSapUser)
+    {
+        return false;
+    }
+    const Time slotPeriod = m_macSchedSapUser->GetSlotPeriod();
+    const uint32_t symPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    if (slotPeriod.IsZero() || symPerSlot == 0)
+    {
+        return false;
+    }
+    const Time symPeriod = slotPeriod / symPerSlot;
+    const uint64_t dlIdx = dlSfn.Normalize();
+    const Time dlStart = slotPeriod * dlIdx;
+
+    // 1. DL slot reception window [n * T_slot, (n + 1) * T_slot] covers DL CTRL (K0 = 0)
+    //    and PDSCH symbols, and enforces fractional-TA slot exclusion on both floor and ceil.
+    if (HasHdFddConflict(rnti, {dlStart, dlStart + slotPeriod}, true))
+    {
+        return true;
+    }
+
+    // 2. When K0 > 0, DL DCI is transmitted in an earlier DL slot n - K0.
+    const uint32_t k0 = m_macSchedSapUser->GetDlK0Delay(dlSfn);
+    if (k0 > 0 && dlIdx >= k0 && m_dlCtrlSymbols > 0)
+    {
+        const Time dciStart = slotPeriod * (dlIdx - k0);
+        if (HasHdFddConflict(rnti, {dciStart, dciStart + symPeriod * m_dlCtrlSymbols}, true))
+        {
+            return true;
+        }
+    }
+
+    // 3. When DL HARQ feedback is enabled, UE transmits UL CTRL HARQ-ACK at UL slot n + K1.
+    if (willTriggerUlHarqAck && m_ulCtrlSymbols > 0)
+    {
+        const uint32_t k1 = m_macSchedSapUser->GetDlK1Delay(dlSfn);
+        if (k1 > 0)
+        {
+            const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
+            const Time ulSlotStart = slotPeriod * (dlIdx + k1) - ta;
+            const uint32_t ulCtrlStartSym =
+                (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : 0;
+            const HdFddInterval harqTx{ulSlotStart + symPeriod * ulCtrlStartSym,
+                                       ulSlotStart + symPeriod * symPerSlot};
+            if (HasHdFddConflict(rnti, harqTx, false))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool
+NrMacSchedulerNs3::IsHdFddUlDataBlocked(uint16_t rnti, const SfnSf& ulSfn) const
+{
+    if (!IsUeHalfDuplexFdd(rnti) || !m_macSchedSapUser)
+    {
+        return false;
+    }
+    const Time slotPeriod = m_macSchedSapUser->GetSlotPeriod();
+    const uint32_t symPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    if (slotPeriod.IsZero() || symPerSlot == 0)
+    {
+        return false;
+    }
+    const Time symPeriod = slotPeriod / symPerSlot;
+    const uint64_t ulIdx = ulSfn.Normalize();
+    const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
+    const Time ulSlotStart = slotPeriod * ulIdx - ta;
+    const uint32_t ulDataEndSym =
+        (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : symPerSlot;
+
+    // 1. TA-shifted UE TX window for UL PUSCH/MSG3 in UL slot m.
+    if (HasHdFddConflict(rnti, {ulSlotStart, ulSlotStart + symPeriod * ulDataEndSym}, false))
+    {
+        return true;
+    }
+
+    // 2. Associated DL CTRL reception (UL DCI or RAR) at DL slot m - K2.
+    const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(ulSfn);
+    if (k2 > 0 && ulIdx >= k2 && m_dlCtrlSymbols > 0)
+    {
+        const Time dciStart = slotPeriod * (ulIdx - k2);
+        if (HasHdFddConflict(rnti, {dciStart, dciStart + symPeriod * m_dlCtrlSymbols}, true))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool
+NrMacSchedulerNs3::IsHdFddUlSrsBlocked(uint16_t rnti,
+                                       const SfnSf& ulSfn,
+                                       uint8_t symStart,
+                                       uint8_t symEnd) const
+{
+    if (!IsUeHalfDuplexFdd(rnti) || !m_macSchedSapUser || symEnd <= symStart)
+    {
+        return false;
+    }
+    const Time slotPeriod = m_macSchedSapUser->GetSlotPeriod();
+    const uint32_t symPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    if (slotPeriod.IsZero() || symPerSlot == 0)
+    {
+        return false;
+    }
+    const Time symPeriod = slotPeriod / symPerSlot;
+    const uint64_t ulIdx = ulSfn.Normalize();
+    const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
+    const Time ulSlotStart = slotPeriod * ulIdx - ta;
+
+    // 1. TA-shifted UE TX window for UL SRS symbols.
+    const HdFddInterval srsTx{ulSlotStart + symPeriod * symStart,
+                              ulSlotStart + symPeriod * symEnd};
+    if (HasHdFddConflict(rnti, srsTx, false))
+    {
+        return true;
+    }
+
+    // 2. Associated DL CTRL reception (SRS UL DCI) at DL slot m - K2.
+    const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(ulSfn);
+    if (k2 > 0 && ulIdx >= k2 && m_dlCtrlSymbols > 0)
+    {
+        const Time dciStart = slotPeriod * (ulIdx - k2);
+        if (HasHdFddConflict(rnti, {dciStart, dciStart + symPeriod * m_dlCtrlSymbols}, true))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void
+NrMacSchedulerNs3::AddHdFddReservation(uint16_t rnti,
+                                       const HdFddInterval& interval,
+                                       bool isRx,
+                                       Time pruneRef,
+                                       Time slotPeriod)
+{
+    if (!m_hdFddReservationMap || interval.end <= interval.start)
+    {
         return;
     }
-    const uint64_t key = sfnSf.Normalize();
+    auto& ueRes = m_hdFddReservationMap->perUe[rnti];
+    auto& vec = isRx ? ueRes.rxIntervals : ueRes.txIntervals;
+    for (const auto& existing : vec)
+    {
+        if (existing.start == interval.start && existing.end == interval.end)
+        {
+            return;
+        }
+    }
+    vec.push_back(interval);
+
+    if (vec.size() > 1024)
+    {
+        const Time horizon = std::max(Seconds(4), slotPeriod * 4096);
+        const Time cutoff = pruneRef - horizon;
+        std::erase_if(vec, [cutoff](const HdFddInterval& iv) { return iv.end < cutoff; });
+    }
+}
+
+void
+NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInfo& allocInfo)
+{
+    if (!m_hdFddReservationMap || !m_macSchedSapUser)
+    {
+        return;
+    }
+    const Time slotPeriod = m_macSchedSapUser->GetSlotPeriod();
+    const uint32_t symPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    if (slotPeriod.IsZero() || symPerSlot == 0)
+    {
+        return;
+    }
+    const Time symPeriod = slotPeriod / symPerSlot;
+    const uint64_t slotIdx = sfnSf.Normalize();
+    const Time slotStart = slotPeriod * slotIdx;
+    const uint32_t ulDataEndSym =
+        (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : symPerSlot;
+    const uint32_t ulCtrlStartSym =
+        (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : 0;
+
     for (const auto& alloc : allocInfo.m_varTtiAllocInfo)
     {
-        if (!alloc.m_dci || (alloc.m_dci->m_type != DciInfoElementTdma::DATA &&
-                             alloc.m_dci->m_type != DciInfoElementTdma::MSG3))
+        const auto& dci = alloc.m_dci;
+        if (!dci || dci->m_type == DciInfoElementTdma::CTRL)
         {
             continue;
         }
-        auto ueIt = m_ueMap.find(alloc.m_dci->m_rnti);
-        const bool isHd = (ueIt != m_ueMap.end()) ? ueIt->second->m_isHalfDuplexFdd
-                                                  : m_allUesHalfDuplexFdd;
-        if (isHd)
+        if (!IsUeHalfDuplexFdd(dci->m_rnti))
         {
-            (*m_hdFddReservationMap)[key].insert(alloc.m_dci->m_rnti);
+            continue;
         }
-    }
-    // Only prune slots safely behind the current slot (never prune slots within K_offset window)
-    if (m_hdFddReservationMap->size() > 4096)
-    {
-        for (auto it = m_hdFddReservationMap->begin(); it != m_hdFddReservationMap->end();)
+        const uint16_t rnti = dci->m_rnti;
+        const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
+
+        if (dci->m_format == DciInfoElementTdma::DL && dci->m_type == DciInfoElementTdma::DATA)
         {
-            if (it->first + 2048 < key)
+            AddHdFddReservation(rnti, {slotStart, slotStart + slotPeriod}, true, slotStart,
+                                slotPeriod);
+
+            const uint32_t k0 = m_macSchedSapUser->GetDlK0Delay(sfnSf);
+            if (k0 > 0 && slotIdx >= k0 && m_dlCtrlSymbols > 0)
             {
-                it = m_hdFddReservationMap->erase(it);
+                const Time dciStart = slotPeriod * (slotIdx - k0);
+                AddHdFddReservation(rnti,
+                                    {dciStart, dciStart + symPeriod * m_dlCtrlSymbols},
+                                    true,
+                                    slotStart,
+                                    slotPeriod);
             }
-            else
+
+            bool harqFbDisabled = dci->m_harqFeedbackDisabled || m_disableDlHarqFeedback;
+            if (!harqFbDisabled)
             {
-                ++it;
+                if (auto ueIt = m_ueMap.find(rnti);
+                    ueIt != m_ueMap.end() && dci->m_harqProcess < 32 &&
+                    ((ueIt->second->m_dlHarqFeedbackDisabledMask >> dci->m_harqProcess) & 1u))
+                {
+                    harqFbDisabled = true;
+                }
+            }
+            if (!harqFbDisabled && m_ulCtrlSymbols > 0)
+            {
+                const uint32_t k1 = m_macSchedSapUser->GetDlK1Delay(sfnSf);
+                if (k1 > 0)
+                {
+                    const Time harqSlotStart = slotPeriod * (slotIdx + k1) - ta;
+                    AddHdFddReservation(rnti,
+                                        {harqSlotStart + symPeriod * ulCtrlStartSym,
+                                         harqSlotStart + symPeriod * symPerSlot},
+                                        false,
+                                        slotStart,
+                                        slotPeriod);
+                }
+            }
+        }
+        else if (dci->m_format == DciInfoElementTdma::UL &&
+                 (dci->m_type == DciInfoElementTdma::DATA ||
+                  dci->m_type == DciInfoElementTdma::MSG3))
+        {
+            const Time ulSlotStart = slotStart - ta;
+            AddHdFddReservation(rnti,
+                                {ulSlotStart, ulSlotStart + symPeriod * ulDataEndSym},
+                                false,
+                                ulSlotStart,
+                                slotPeriod);
+
+            const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(sfnSf);
+            if (k2 > 0 && slotIdx >= k2 && m_dlCtrlSymbols > 0)
+            {
+                const Time dciStart = slotPeriod * (slotIdx - k2);
+                AddHdFddReservation(rnti,
+                                    {dciStart, dciStart + symPeriod * m_dlCtrlSymbols},
+                                    true,
+                                    ulSlotStart,
+                                    slotPeriod);
+            }
+        }
+        else if (dci->m_format == DciInfoElementTdma::UL && dci->m_type == DciInfoElementTdma::SRS)
+        {
+            const Time ulSlotStart = slotStart - ta;
+            AddHdFddReservation(rnti,
+                                {ulSlotStart + symPeriod * dci->m_symStart,
+                                 ulSlotStart + symPeriod * (dci->m_symStart + dci->m_numSym)},
+                                false,
+                                ulSlotStart,
+                                slotPeriod);
+
+            const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(sfnSf);
+            if (k2 > 0 && slotIdx >= k2 && m_dlCtrlSymbols > 0)
+            {
+                const Time dciStart = slotPeriod * (slotIdx - k2);
+                AddHdFddReservation(rnti,
+                                    {dciStart, dciStart + symPeriod * m_dlCtrlSymbols},
+                                    true,
+                                    ulSlotStart,
+                                    slotPeriod);
             }
         }
     }

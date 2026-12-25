@@ -61,6 +61,14 @@ class NrMemberPhySapProvider : public NrPhySapProvider
 
     Time GetNtnRaWindowOffset() const override;
 
+    Time GetUeTimingAdvance(uint16_t rnti) const override;
+
+    uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
+
+    uint32_t GetDlK1Delay(const SfnSf& dlSfn) const override;
+
+    uint32_t GetUlK2Delay(const SfnSf& ulSfn) const override;
+
     uint32_t GetRbNum() const override;
 
     void RegisterToGnb(uint16_t cellId) override;
@@ -150,6 +158,30 @@ Time
 NrMemberPhySapProvider::GetNtnRaWindowOffset() const
 {
     return m_phy->GetNtnRaWindowOffset();
+}
+
+Time
+NrMemberPhySapProvider::GetUeTimingAdvance(uint16_t rnti) const
+{
+    return m_phy->GetUeTimingAdvance(rnti);
+}
+
+uint32_t
+NrMemberPhySapProvider::GetDlK0Delay(const SfnSf& dlSfn) const
+{
+    return m_phy->GetDlK0Delay(dlSfn);
+}
+
+uint32_t
+NrMemberPhySapProvider::GetDlK1Delay(const SfnSf& dlSfn) const
+{
+    return m_phy->GetDlK1Delay(dlSfn);
+}
+
+uint32_t
+NrMemberPhySapProvider::GetUlK2Delay(const SfnSf& ulSfn) const
+{
+    return m_phy->GetUlK2Delay(ulSfn);
 }
 
 uint32_t

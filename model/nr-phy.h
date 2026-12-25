@@ -173,6 +173,50 @@ class NR_EXPORT NrPhy : public Object
     }
 
     /**
+     * @brief Get UE total timing advance known at this PHY.
+     *
+     * @param rnti UE RNTI.
+     * @return UE total timing advance (Time(0) by default).
+     */
+    virtual Time GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const
+    {
+        return Time(0);
+    }
+
+    /**
+     * @brief Get DL DCI-to-PDSCH K0 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K0 delay in slots.
+     */
+    virtual uint32_t GetDlK0Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Get PDSCH-to-HARQ-ACK K1 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K1 delay in slots.
+     */
+    virtual uint32_t GetDlK1Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Get UL DCI-to-PUSCH/SRS/MSG3 K2 delay in slots for a target UL slot.
+     *
+     * @param ulSfn Target UL slot.
+     * @return K2 delay in slots.
+     */
+    virtual uint32_t GetUlK2Delay([[maybe_unused]] const SfnSf& ulSfn) const
+    {
+        return 0;
+    }
+
+    /**
      * @brief Get SymbolPeriod
      * @return the symbol period; the value changes every time the user changes
      * the numerology

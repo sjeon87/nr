@@ -17,6 +17,7 @@
 #include "nr-ue-net-device.h"
 #include "nr-ue-phy.h"
 #include "ntn/nr-ntn-common.h"
+#include "ntn/nr-ntn-timing-advance.h"
 
 #include "ns3/boolean.h"
 #include "ns3/double.h"
@@ -650,6 +651,118 @@ uint32_t
 NrGnbPhy::GetKmac() const
 {
     return m_kMac;
+}
+
+Time
+NrGnbPhy::GetUeTimingAdvance(uint16_t rnti) const
+{
+    auto extractTa = [this](const Ptr<NrUeNetDevice>& ueDev) -> Time {
+        if (!ueDev)
+        {
+            return Time(0);
+        }
+        Ptr<NrUePhy> uePhy = GetUePhy(ueDev);
+        if (uePhy && uePhy->GetNtnTimingAdvance())
+        {
+            return uePhy->GetNtnTimingAdvance()->GetTotalTa(Simulator::Now());
+        }
+        for (uint32_t cc = 0; cc < ueDev->GetCcMapSize(); ++cc)
+        {
+            Ptr<NrUePhy> altPhy = ueDev->GetPhy(cc);
+            if (altPhy && altPhy->GetNtnTimingAdvance())
+            {
+                return altPhy->GetNtnTimingAdvance()->GetTotalTa(Simulator::Now());
+            }
+        }
+        return Time(0);
+    };
+
+    for (const auto& ueDev : m_deviceMap)
+    {
+        Ptr<NrUePhy> uePhy = GetUePhy(ueDev);
+        if (uePhy && uePhy->GetRnti() == rnti)
+        {
+            return extractTa(ueDev);
+        }
+    }
+
+    // Fallback for initial RACH TC-RNTI before UE PHY adopts the assigned RNTI from RAR.
+    for (const auto& ueDev : m_deviceMap)
+    {
+        Ptr<NrUePhy> uePhy = GetUePhy(ueDev);
+        if (uePhy && uePhy->GetRnti() == 0)
+        {
+            const Time ta = extractTa(ueDev);
+            if (ta > Time(0))
+            {
+                return ta;
+            }
+        }
+    }
+    return Time(0);
+}
+
+uint32_t
+NrGnbPhy::GetDlK0Delay(const SfnSf& dlSfn) const
+{
+    if (m_tddPattern.empty())
+    {
+        return m_n0Delay;
+    }
+    const auto patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const auto targetPos = static_cast<uint32_t>(dlSfn.Normalize() % patternSize);
+    for (const auto& [dciPos, k0List] : m_toSendDl)
+    {
+        for (const uint32_t k0 : k0List)
+        {
+            if ((dciPos + k0) % patternSize == targetPos)
+            {
+                return k0;
+            }
+        }
+    }
+    return m_n0Delay;
+}
+
+uint32_t
+NrGnbPhy::GetDlK1Delay(const SfnSf& dlSfn) const
+{
+    if (m_tddPattern.empty() || m_dlHarqfbPosition.empty())
+    {
+        return m_n1Delay + m_cellSpecificKoffset;
+    }
+    const auto patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const uint32_t k0 = GetDlK0Delay(dlSfn);
+    const uint64_t dlIdx = dlSfn.Normalize();
+    const uint64_t dciIdx = (dlIdx >= k0) ? (dlIdx - k0) : 0;
+    const auto dciPos = static_cast<uint32_t>(dciIdx % patternSize);
+    if (auto it = m_dlHarqfbPosition.find(dciPos); it != m_dlHarqfbPosition.end())
+    {
+        return it->second;
+    }
+    return m_n1Delay + m_cellSpecificKoffset;
+}
+
+uint32_t
+NrGnbPhy::GetUlK2Delay(const SfnSf& ulSfn) const
+{
+    if (m_tddPattern.empty())
+    {
+        return m_n2Delay + m_cellSpecificKoffset;
+    }
+    const auto patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const auto targetPos = static_cast<uint32_t>(ulSfn.Normalize() % patternSize);
+    for (const auto& [dciPos, k2List] : m_toSendUl)
+    {
+        for (const uint32_t k2 : k2List)
+        {
+            if ((dciPos + k2) % patternSize == targetPos)
+            {
+                return k2;
+            }
+        }
+    }
+    return m_n2Delay + m_cellSpecificKoffset;
 }
 
 bool

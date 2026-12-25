@@ -259,6 +259,10 @@ class NrMacMemberMacSchedSapUser : public NrMacSchedSapUser
     uint32_t GetSymbolsPerSlot() const override;
     Time GetSlotPeriod() const override;
     void BuildRarList(SlotAllocInfo& slotAllocInfo) override;
+    Time GetUeTimingAdvance(uint16_t rnti) const override;
+    uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
+    uint32_t GetDlK1Delay(const SfnSf& dlSfn) const override;
+    uint32_t GetUlK2Delay(const SfnSf& ulSfn) const override;
 
   private:
     NrGnbMac* m_mac;
@@ -324,6 +328,35 @@ void
 NrMacMemberMacSchedSapUser::BuildRarList(ns3::SlotAllocInfo& slotAllocInfo)
 {
     m_mac->DoBuildRarList(slotAllocInfo);
+}
+
+Time
+NrMacMemberMacSchedSapUser::GetUeTimingAdvance(uint16_t rnti) const
+{
+    Time ta = m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetUeTimingAdvance(rnti) : Time(0);
+    if (ta.IsZero() && m_mac->HasUeReportedTa(rnti))
+    {
+        ta = m_mac->GetUeReportedTa(rnti);
+    }
+    return ta;
+}
+
+uint32_t
+NrMacMemberMacSchedSapUser::GetDlK0Delay(const SfnSf& dlSfn) const
+{
+    return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetDlK0Delay(dlSfn) : 0;
+}
+
+uint32_t
+NrMacMemberMacSchedSapUser::GetDlK1Delay(const SfnSf& dlSfn) const
+{
+    return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetDlK1Delay(dlSfn) : 0;
+}
+
+uint32_t
+NrMacMemberMacSchedSapUser::GetUlK2Delay(const SfnSf& ulSfn) const
+{
+    return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetUlK2Delay(ulSfn) : 0;
 }
 
 class NrMacMemberMacCschedSapUser : public NrMacCschedSapUser
@@ -769,7 +802,7 @@ NrGnbMac::ProcessRaPreambles(const SfnSf& sfnSf)
             rachLe.m_rnti = rnti;
             rachLe.m_estimatedSize = 144; // to be confirmed
             rachInfoReqParams.m_rachList.push_back(rachLe);
-            m_rapIdRntiMap.insert(std::pair<uint16_t, uint32_t>(rnti, it->first));
+            m_rapIdRntiMap[rnti] = it->first;
         }
     }
 
@@ -1233,12 +1266,12 @@ NrGnbMac::DoBuildRarList(SlotAllocInfo& slotAllocInfo)
             }
             // K2 will be set by phy
             slotAllocInfo.m_buildRarList.push_back(rarElement);
+            m_rapIdRntiMap.erase(itRaPreambleId);
         }
     }
 
     if (!slotAllocInfo.m_buildRarList.empty())
     {
-        m_rapIdRntiMap.clear(); // reset RA preamble to RNTI MAP
         NS_LOG_DEBUG("Sending RAR message to UE.");
     }
     else
