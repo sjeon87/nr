@@ -13,6 +13,7 @@
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
 #include "ns3/multi-model-spectrum-channel.h"
+#include "ns3/nr-ch-access-manager.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-chunk-processor.h"
 #include "ns3/nr-control-messages.h"
@@ -3312,6 +3313,1479 @@ class NrNtnEarlyStartupRachAttachTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify NrUePhy::StartSlot() numerology-change restart preserves the m_ntnTa
+ *        dual-timeline offset (+T_p for DL/TDD, T_p - T_TA for FDD UL-only) without freezing
+ *        UE DL PHY for T_p or corrupting SfnSf / UL slot phase (3GPP TS 38.211 Sec. 4.3.1,
+ *        TS 38.213 Sec. 4.2).
+ */
+class NrNtnUePhyNumerologyRestartTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnUePhyNumerologyRestartTestCase()
+        : TestCase("Verify NrUePhy::StartSlot() numerology-change restart preserves m_ntnTa "
+                   "DL, UL, and TDD timeline offsets, SfnSf, and UL phase per TS 38.211 "
+                   "Sec. 4.3.1 and TS 38.213 Sec. 4.2")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured SlotIndication sample from NrUePhy::StartSlot().
+     */
+    struct SlotRecord
+    {
+        Time time;          ///< Simulator::Now() when SlotIndication fired
+        SfnSf sfn;          ///< SfnSf passed to SlotIndication
+        Time lastSlotStart; ///< NrUePhy::GetLastSlotStart() during SlotIndication
+    };
+
+    /**
+     * @brief Thin NrUePhy subclass exposing protected GetLastSlotStart() for unit inspection.
+     */
+    class InspectableNrUePhy : public NrUePhy
+    {
+      public:
+        /**
+         * Retrieve the protected m_lastSlotStart timestamp recorded by StartSlot().
+         *
+         * @return Last slot start timestamp.
+         */
+        Time ReadLastSlotStart() const
+        {
+            return GetLastSlotStart();
+        }
+    };
+
+    /**
+     * @brief Minimal NrUePhySapUser recording every executed slot boundary.
+     */
+    class RecordingUePhySapUser : public NrUePhySapUser
+    {
+      public:
+        /**
+         * Attach the observed NrUePhy so GetLastSlotStart() is recorded at each slot.
+         *
+         * @param phy Observed InspectableNrUePhy instance.
+         */
+        void SetObservedPhy(Ptr<const InspectableNrUePhy> phy)
+        {
+            m_phy = phy;
+        }
+
+        void ReceivePhyPdu(Ptr<Packet> p) override
+        {
+            (void)p;
+        }
+
+        void ReceiveControlMessage(Ptr<NrControlMessage> msg) override
+        {
+            (void)msg;
+        }
+
+        void SlotIndication(SfnSf s) override
+        {
+            const Time now = Simulator::Now();
+            const Time lastStart = m_phy ? m_phy->ReadLastSlotStart() : Time(0);
+            m_slots.push_back({now, s, lastStart});
+        }
+
+        uint8_t GetNumHarqProcess() const override
+        {
+            return 32;
+        }
+
+        /**
+         * Retrieve all recorded SlotIndication samples.
+         *
+         * @return Vector of recorded SlotRecord samples.
+         */
+        const std::vector<SlotRecord>& GetSlots() const
+        {
+            return m_slots;
+        }
+
+      private:
+        Ptr<const InspectableNrUePhy> m_phy; ///< Observed NrUePhy instance
+        std::vector<SlotRecord> m_slots;     ///< Recorded slot boundary samples
+    };
+
+    /**
+     * @brief No-op NrUeCphySapUser preventing null dereference on periodic measurements.
+     */
+    class NullUeCphySapUser : public NrUeCphySapUser
+    {
+      public:
+        void RecvMasterInformationBlock(uint16_t cellId,
+                                        uint32_t arfcn,
+                                        NrRrcSap::MasterInformationBlock mib) override
+        {
+            (void)cellId;
+            (void)arfcn;
+            (void)mib;
+        }
+
+        void RecvSystemInformationBlockType1(uint16_t cellId,
+                                             uint32_t arfcn,
+                                             NrRrcSap::SystemInformationBlockType1 sib1) override
+        {
+            (void)cellId;
+            (void)arfcn;
+            (void)sib1;
+        }
+
+        void ReportUeMeasurements(UeMeasurementsParameters params) override
+        {
+            (void)params;
+        }
+
+        void NotifyOutOfSync() override
+        {
+        }
+
+        void NotifyInSync() override
+        {
+        }
+
+        void ResetSyncIndicationCounter() override
+        {
+        }
+    };
+
+    /**
+     * @brief RAII rig holding a standalone NrUePhy and its stack SAP mocks.
+     *
+     * The destructor destroys the simulator and disposes the PHY before member mocks
+     * go out of scope, guaranteeing clean exits even when assertions fail.
+     */
+    struct StandaloneUePhyRig
+    {
+        RecordingUePhySapUser phySapUser;          ///< Recording MAC-side SAP mock
+        NullUeCphySapUser cphySapUser;             ///< No-op RRC-side SAP mock
+        Ptr<Node> node;                            ///< Owning UE node for context scheduling
+        Ptr<InspectableNrUePhy> uePhy;             ///< NrUePhy under test
+        Ptr<NrSpectrumPhy> spectrumPhy;            ///< Attached NrSpectrumPhy
+        Ptr<ConstantPositionMobilityModel> ueMob;  ///< UE mobility model
+        Ptr<ConstantPositionMobilityModel> satMob; ///< Satellite mobility model
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel; ///< Speed-of-light delay model
+        Ptr<NrNtnTimingAdvance> ntnTa;             ///< Optional NTN TA manager
+
+        /**
+         * Construct and configure a standalone NrUePhy instance.
+         *
+         * @param pattern Slot pattern string (e.g., "DL|DL|...", "UL|UL|...", or TDD).
+         * @param initialMu Initial NR numerology mu.
+         * @param freqHz Carrier center frequency in Hz.
+         * @param attachNtnTa Whether to attach an NrNtnTimingAdvance instance.
+         * @param slantRangeM Slant range in meters when attachNtnTa is true.
+         * @param nTaOffsetTc Fixed N_TA_offset in Tc units (TS 38.213 Sec. 4.2).
+         */
+        StandaloneUePhyRig(const std::string& pattern,
+                           uint8_t initialMu,
+                           double freqHz,
+                           bool attachNtnTa,
+                           double slantRangeM,
+                           uint32_t nTaOffsetTc = 0)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            node = CreateObject<Node>();
+            uePhy = CreateObject<InspectableNrUePhy>();
+            spectrumPhy = CreateObject<NrSpectrumPhy>();
+            spectrumPhy->InstallPhy(uePhy);
+            uePhy->InstallSpectrumPhy(spectrumPhy);
+            uePhy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+            phySapUser.SetObservedPhy(uePhy);
+            uePhy->SetPhySapUser(&phySapUser);
+            uePhy->SetUeCphySapUser(&cphySapUser);
+            uePhy->InstallCentralFrequency(freqHz);
+            uePhy->SetNumerology(initialMu);
+            // 40 MHz (400 * 100 kHz) fits numerologies mu = 0, 1, and 2 cleanly.
+            uePhy->GetUeCphySapProvider()->SetDlBandwidth(400);
+            uePhy->SetPattern(pattern);
+            uePhy->SetDlCtrlSyms(1);
+            uePhy->SetUlCtrlSyms(1);
+            uePhy->SetNumRbPerRbg(1);
+            uePhy->RegisterToGnb(1);
+
+            if (attachNtnTa)
+            {
+                ueMob = CreateObject<ConstantPositionMobilityModel>();
+                ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+                satMob = CreateObject<ConstantPositionMobilityModel>();
+                satMob->SetPosition(Vector(0.0, 0.0, slantRangeM));
+                delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+                ntnTa = CreateObject<NrNtnTimingAdvance>();
+                ntnTa->SetUeMobility(ueMob);
+                ntnTa->SetSatelliteMobility(satMob);
+                ntnTa->SetPropagationDelayModel(delayModel);
+                ntnTa->SetNTaOffsetTc(nTaOffsetTc);
+                uePhy->SetNtnTimingAdvance(ntnTa);
+            }
+
+            uePhy->ScheduleStartEventLoop(node->GetId(), 0, 0, 0);
+        }
+
+        /**
+         * Tear down simulator events and dispose PHY before member mocks destruct.
+         */
+        ~StandaloneUePhyRig()
+        {
+            Simulator::Destroy();
+            phySapUser.SetObservedPhy(nullptr);
+            if (uePhy)
+            {
+                uePhy->SetPhySapUser(nullptr);
+                uePhy->SetUeCphySapUser(nullptr);
+                uePhy->Dispose();
+                uePhy = nullptr;
+            }
+            if (node)
+            {
+                node->Dispose();
+                node = nullptr;
+            }
+        }
+    };
+
+    /**
+     * Collect all SlotRecord entries on @p targetMu recorded at or after @p minTime.
+     *
+     * @param slots Full recorded slot history.
+     * @param targetMu Expected numerology mu after switch.
+     * @param minTime Earliest simulation time to include.
+     * @return Filtered vector of matching SlotRecord samples.
+     */
+    static std::vector<SlotRecord> FilterSlots(const std::vector<SlotRecord>& slots,
+                                               uint8_t targetMu,
+                                               Time minTime)
+    {
+        std::vector<SlotRecord> out;
+        for (const auto& rec : slots)
+        {
+            if (rec.time >= minTime && rec.sfn.GetNumerology() == targetMu)
+            {
+                out.push_back(rec);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Compute absolute difference between two ns-3 Time values.
+     *
+     * @param a First timestamp.
+     * @param b Second timestamp.
+     * @return Non-negative |a - b|.
+     */
+    static Time AbsDiff(Time a, Time b)
+    {
+        return (a >= b) ? (a - b) : (b - a);
+    }
+
+    /**
+     * Sub-test 1A: DL-only NTN PHY numerology increase (mu = 0 -> mu = 2) with non-integer
+     * T_p / T_slot (MEO 10,000 km, T_p ~ 33.356 ms), triggered both in the idle slot gap
+     * and inside DlCtrl (mirroring MIB arrival). Verifies no T_p freeze, exact DL SfnSf,
+     * and exact DL slot phase alignment (+T_p).
+     */
+    void RunDlNumerologyIncreaseCheck()
+    {
+        constexpr double SLANT_RANGE_M = 10000000.0;
+        const Time slotPeriodMu2 = MicroSeconds(250);
+
+        // Case 1A-i: Switch during idle gap after EndVarTti(DlCtrl) of slot 2 (t = T_p + 2.3 ms).
+        {
+            StandaloneUePhyRig rig("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|",
+                                   0,
+                                   20.0e9,
+                                   true,
+                                   SLANT_RANGE_M);
+            const Time tp = rig.ntnTa->GetTrueOneWayDelay();
+            const Time switchTime = tp + MilliSeconds(2) + MicroSeconds(300);
+            const Time expectedRestartTrigger = tp + MilliSeconds(3);
+            const Time simStop = tp + MilliSeconds(20); // Window after switch (17 ms) < T_p
+
+            Simulator::Schedule(switchTime, [phy = rig.uePhy]() { phy->SetNumerology(2); });
+            Simulator::Stop(simStop);
+            Simulator::Run();
+
+            const auto mu2Slots = FilterSlots(rig.phySapUser.GetSlots(), 2, switchTime);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                mu2Slots.size(),
+                60u,
+                "DL NTN PHY must not freeze for T_p after mu 0 -> 2 restart (idle-gap switch)");
+            if (!mu2Slots.empty())
+            {
+                const SlotRecord& first = mu2Slots.front();
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    first.time,
+                    expectedRestartTrigger,
+                    "First restarted DL slot must not precede the restart trigger");
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    first.time,
+                    expectedRestartTrigger + slotPeriodMu2,
+                    "First restarted DL slot must start within one new slot period (no T_p "
+                    "freeze)");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    first.sfn.Normalize(),
+                    12u,
+                    "Restarted DL SfnSf must match elapsed gNB slots (~12)");
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    first.sfn.Normalize(),
+                    13u,
+                    "Restarted DL SfnSf must not be inflated by +floor(T_p / T_slot)");
+
+                for (size_t i = 0; i < mu2Slots.size(); ++i)
+                {
+                    const Time expectedStart = slotPeriodMu2 * mu2Slots[i].sfn.Normalize() + tp;
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        AbsDiff(mu2Slots[i].time, expectedStart),
+                        NanoSeconds(2),
+                        "DL slot " << i
+                                   << " must align to n * T_slot + T_p (TS 38.211 Sec. 4.3.1)");
+                    NS_TEST_EXPECT_MSG_EQ(mu2Slots[i].lastSlotStart,
+                                          mu2Slots[i].time,
+                                          "GetLastSlotStart() must equal SlotIndication timestamp");
+                    if (i + 1 < mu2Slots.size())
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(mu2Slots[i + 1].sfn.Normalize(),
+                                              mu2Slots[i].sfn.Normalize() + 1,
+                                              "DL SfnSf must advance monotonically by 1 slot");
+                        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                            AbsDiff(mu2Slots[i + 1].time - mu2Slots[i].time, slotPeriodMu2),
+                            NanoSeconds(2),
+                            "Consecutive DL slots must be spaced by T_slot without freeze gap");
+                    }
+                }
+            }
+        }
+
+        // Case 1A-ii: Switch inside DlCtrl of slot 2 (t = T_p + 2 ms + 20 us, like MIB arrival),
+        // hitting StartSlot at a non-integer boundary of mu = 2.
+        {
+            StandaloneUePhyRig rig("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|",
+                                   0,
+                                   20.0e9,
+                                   true,
+                                   SLANT_RANGE_M);
+            const Time tp = rig.ntnTa->GetTrueOneWayDelay();
+            const Time switchTime = tp + MilliSeconds(2) + MicroSeconds(20);
+            const Time simStop = tp + MilliSeconds(20);
+
+            Simulator::Schedule(switchTime, [phy = rig.uePhy]() { phy->SetNumerology(2); });
+            Simulator::Stop(simStop);
+            Simulator::Run();
+
+            const auto mu2Slots = FilterSlots(rig.phySapUser.GetSlots(), 2, switchTime);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                mu2Slots.size(),
+                64u,
+                "DL NTN PHY must not freeze for T_p after mid-DlCtrl mu 0 -> 2 restart");
+            if (!mu2Slots.empty())
+            {
+                const SlotRecord& first = mu2Slots.front();
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    first.sfn.Normalize(),
+                    9u,
+                    "Mid-DlCtrl restarted DL SfnSf must start at slot >= 9");
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    first.sfn.Normalize(),
+                    13u,
+                    "Mid-DlCtrl restarted DL SfnSf must not be inflated by +floor(T_p / T_slot)");
+                for (size_t i = 0; i < mu2Slots.size(); ++i)
+                {
+                    const Time expectedStart = slotPeriodMu2 * mu2Slots[i].sfn.Normalize() + tp;
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        AbsDiff(mu2Slots[i].time, expectedStart),
+                        NanoSeconds(2),
+                        "Mid-DlCtrl DL slot " << i << " must align to n * T_slot + T_p");
+                    if (i + 1 < mu2Slots.size())
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(mu2Slots[i + 1].sfn.Normalize(),
+                                              mu2Slots[i].sfn.Normalize() + 1,
+                                              "Mid-DlCtrl DL SfnSf must advance monotonically");
+                        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                            AbsDiff(mu2Slots[i + 1].time - mu2Slots[i].time, slotPeriodMu2),
+                            NanoSeconds(2),
+                            "Mid-DlCtrl consecutive DL slots must have T_slot spacing");
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1B: FDD UL-only NTN PHY (HasUlSlot() && !HasDlSlot()) numerology increase
+     * (mu = 0 -> mu = 2) with non-integer T_p / T_slot and non-zero N_TA_offset = 25600 Tc.
+     * Verifies UL SfnSf is not under-counted by -floor(T_p / T_slot), EndVarTti does not
+     * skip slots, and UL phase aligns to n * T_slot + T_p - T_TA(t) on every subsequent slot
+     * (3GPP TS 38.213 Sec. 4.2).
+     */
+    void RunFddUlOnlyNumerologyIncreaseCheck()
+    {
+        constexpr double SLANT_RANGE_M = 10000000.0;
+        constexpr uint32_t N_TA_OFFSET_TC = 25600;
+        const Time slotPeriodMu2 = MicroSeconds(250);
+
+        StandaloneUePhyRig rig("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|",
+                               0,
+                               30.0e9,
+                               true,
+                               SLANT_RANGE_M,
+                               N_TA_OFFSET_TC);
+        const Time tp = rig.ntnTa->GetTrueOneWayDelay();
+        const Time switchTime = MilliSeconds(5);
+        const Time simStop = MilliSeconds(20);
+
+        Simulator::Schedule(switchTime, [phy = rig.uePhy]() { phy->SetNumerology(2); });
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        const auto mu2Slots = FilterSlots(rig.phySapUser.GetSlots(), 2, switchTime);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            mu2Slots.size(),
+            50u,
+            "FDD UL-only NTN PHY must execute continuous mu = 2 slots after restart");
+        if (mu2Slots.empty())
+        {
+            return;
+        }
+
+        const SlotRecord& first = mu2Slots.front();
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            first.sfn.Normalize(),
+            156u,
+            "Restarted FDD UL SfnSf must include TA advance (+(T_TA - T_p) / T_slot), "
+            "not wall-clock floor(now / T_slot) + 1");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(first.sfn.Normalize(),
+                                    157u,
+                                    "Restarted FDD UL SfnSf must match immediate next UL slot");
+
+        for (size_t i = 0; i < mu2Slots.size(); ++i)
+        {
+            const Time ulOffset = tp - rig.ntnTa->GetTotalTa(mu2Slots[i].time);
+            const Time expectedStart = slotPeriodMu2 * mu2Slots[i].sfn.Normalize() + ulOffset;
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                AbsDiff(mu2Slots[i].time, expectedStart),
+                NanoSeconds(2),
+                "FDD UL slot " << i
+                               << " must align to n * T_slot + T_p - T_TA (including N_TA_offset) "
+                                  "without permanent phase drift (TS 38.213 Sec. 4.2)");
+            if (i + 1 < mu2Slots.size())
+            {
+                NS_TEST_EXPECT_MSG_EQ(mu2Slots[i + 1].sfn.Normalize(),
+                                      mu2Slots[i].sfn.Normalize() + 1,
+                                      "FDD UL SfnSf must advance by 1 without slot-skip jump");
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    AbsDiff(mu2Slots[i + 1].time - mu2Slots[i].time, slotPeriodMu2),
+                    NanoSeconds(2),
+                    "Consecutive FDD UL slots must remain spaced by T_slot");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1C: Numerology decrease (mu = 2 -> mu = 0, e.g., FR2 Ka-band to S-band HO or
+     * RLF reselection) on both DL-only and FDD UL-only NTN PHYs. Verifies neither StartSlot()
+     * nor EndVarTti() freezes or corrupts SfnSf / UL phase.
+     */
+    void RunNumerologyDecreaseCheck()
+    {
+        constexpr double SLANT_RANGE_M = 10000000.0;
+        const Time slotPeriodMu0 = MilliSeconds(1);
+
+        // DL-only mu = 2 -> mu = 0
+        {
+            StandaloneUePhyRig rig("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|",
+                                   2,
+                                   20.0e9,
+                                   true,
+                                   SLANT_RANGE_M);
+            const Time tp = rig.ntnTa->GetTrueOneWayDelay();
+            // Switch in idle gap of mu = 2 slot 20 (t = T_p + 5.1 ms); StartSlot fires at
+            // T_p + 5.25 ms, uniquely restarting at mu = 0 slot 6 (t = T_p + 6.0 ms).
+            const Time switchTime = tp + MilliSeconds(5) + MicroSeconds(100);
+            const Time simStop = tp + MilliSeconds(20);
+
+            Simulator::Schedule(switchTime, [phy = rig.uePhy]() { phy->SetNumerology(0); });
+            Simulator::Stop(simStop);
+            Simulator::Run();
+
+            const auto mu0Slots = FilterSlots(rig.phySapUser.GetSlots(), 0, switchTime);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                mu0Slots.size(),
+                12u,
+                "DL NTN PHY must not freeze after mu 2 -> 0 numerology decrease");
+            if (!mu0Slots.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    mu0Slots.front().sfn.Normalize(),
+                    6u,
+                    "DL mu 2 -> 0 restart at T_p + 5.25 ms must resume at slot 6");
+                for (size_t i = 0; i < mu0Slots.size(); ++i)
+                {
+                    const Time expectedStart = slotPeriodMu0 * mu0Slots[i].sfn.Normalize() + tp;
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        AbsDiff(mu0Slots[i].time, expectedStart),
+                        NanoSeconds(2),
+                        "DL mu = 0 slot " << i << " must align to n * 1ms + T_p");
+                    if (i + 1 < mu0Slots.size())
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(mu0Slots[i + 1].sfn.Normalize(),
+                                              mu0Slots[i].sfn.Normalize() + 1,
+                                              "DL mu = 0 SfnSf must advance monotonically");
+                    }
+                }
+            }
+        }
+
+        // FDD UL-only mu = 2 -> mu = 0
+        {
+            StandaloneUePhyRig rig("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|",
+                                   2,
+                                   30.0e9,
+                                   true,
+                                   SLANT_RANGE_M);
+            const Time tp = rig.ntnTa->GetTrueOneWayDelay();
+            // At t = 5 ms, UL PHY is inside mu = 2 slot 153 (ends at 5.1436 ms); next aligned
+            // mu = 0 UL slot is slot 39 (39 ms - T_p ~ 5.6436 ms).
+            const Time switchTime = MilliSeconds(5);
+            const Time simStop = MilliSeconds(20);
+
+            Simulator::Schedule(switchTime, [phy = rig.uePhy]() { phy->SetNumerology(0); });
+            Simulator::Stop(simStop);
+            Simulator::Run();
+
+            const auto mu0Slots = FilterSlots(rig.phySapUser.GetSlots(), 0, switchTime);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                mu0Slots.size(),
+                12u,
+                "FDD UL-only NTN PHY must not freeze after mu 2 -> 0 numerology decrease");
+            if (!mu0Slots.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    mu0Slots.front().sfn.Normalize(),
+                    39u,
+                    "FDD UL mu 2 -> 0 restart around t = 5.14 ms must resume at UL slot 39");
+                for (size_t i = 0; i < mu0Slots.size(); ++i)
+                {
+                    const Time ulOffset = tp - rig.ntnTa->GetTotalTa(mu0Slots[i].time);
+                    const Time expectedStart =
+                        slotPeriodMu0 * mu0Slots[i].sfn.Normalize() + ulOffset;
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        AbsDiff(mu0Slots[i].time, expectedStart),
+                        NanoSeconds(2),
+                        "FDD UL mu = 0 slot " << i << " must align to n * 1ms + T_p - T_TA");
+                    if (i + 1 < mu0Slots.size())
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(mu0Slots[i + 1].sfn.Normalize(),
+                                              mu0Slots[i].sfn.Normalize() + 1,
+                                              "FDD UL mu = 0 SfnSf must advance monotonically");
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1D: TDD NTN PHY (HasDlSlot() && HasUlSlot()) numerology change (mu = 0 -> mu = 1)
+     * uses the +T_p DL timeline offset (matching StartEventLoop/EndVarTti) rather than
+     * T_p - T_TA or 0.
+     */
+    void RunTddNumerologyChangeCheck()
+    {
+        constexpr double SLANT_RANGE_M = 6050000.0; // T_p ~ 20.1806 ms (mod 0.5 ms = 180.6 us)
+        const Time slotPeriodMu1 = MicroSeconds(500);
+
+        StandaloneUePhyRig rig("DL|DL|DL|F|UL|", 0, 2.185e9, true, SLANT_RANGE_M);
+        const Time tp = rig.ntnTa->GetTrueOneWayDelay();
+        const Time switchTime = tp + MilliSeconds(2) + MicroSeconds(200);
+        const Time simStop = tp + MilliSeconds(15); // Window (12.8 ms) < T_p (20.18 ms)
+
+        Simulator::Schedule(switchTime, [phy = rig.uePhy]() { phy->SetNumerology(1); });
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        const auto mu1Slots = FilterSlots(rig.phySapUser.GetSlots(), 1, switchTime);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(mu1Slots.size(),
+                                    20u,
+                                    "TDD NTN PHY must not freeze for T_p after mu 0 -> 1 restart");
+        if (mu1Slots.empty())
+        {
+            return;
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(mu1Slots.front().sfn.Normalize(),
+                                    6u,
+                                    "TDD restarted SfnSf must start at slot 6 or 7");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(mu1Slots.front().sfn.Normalize(),
+                                    7u,
+                                    "TDD restarted SfnSf must not be inflated by +T_p / T_slot");
+        for (size_t i = 0; i < mu1Slots.size(); ++i)
+        {
+            const Time expectedStart = slotPeriodMu1 * mu1Slots[i].sfn.Normalize() + tp;
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(AbsDiff(mu1Slots[i].time, expectedStart),
+                                        NanoSeconds(2),
+                                        "TDD NTN slot " << i << " must align to n * 0.5ms + T_p");
+            if (i + 1 < mu1Slots.size())
+            {
+                NS_TEST_EXPECT_MSG_EQ(mu1Slots[i + 1].sfn.Normalize(),
+                                      mu1Slots[i].sfn.Normalize() + 1,
+                                      "TDD NTN SfnSf must advance monotonically");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1E: Edge case now < timelineOffset (handover from nearby LEO T_p ~ 2 ms to
+     * distant MEO T_p ~ 33.36 ms with numerology change mu = 0 -> mu = 2). Verifies
+     * StartSlot() clamps elapsed < 0 cleanly to slot 0 at t = T_p_new without unsigned
+     * underflow or scheduling before T_p_new.
+     */
+    void RunNowBeforeTimelineOffsetEdgeCheck()
+    {
+        constexpr double LEO_RANGE_M = 600000.0;
+        constexpr double MEO_RANGE_M = 10000000.0;
+        const Time slotPeriodMu2 = MicroSeconds(250);
+
+        StandaloneUePhyRig rig("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|", 0, 20.0e9, true, LEO_RANGE_M);
+        Ptr<ConstantPositionMobilityModel> meoSatMob =
+            CreateObject<ConstantPositionMobilityModel>();
+        meoSatMob->SetPosition(Vector(0.0, 0.0, MEO_RANGE_M));
+        const Time tpMeo = rig.delayModel->GetDelay(meoSatMob, rig.ueMob);
+
+        // At t = 4.5 ms (idle gap of LEO slot 2, well before tpMeo ~ 33.36 ms), switch target
+        // satellite to MEO and change numerology 0 -> 2. StartSlot triggers at ~5.001 ms < tpMeo.
+        const Time switchTime = MilliSeconds(4) + MicroSeconds(500);
+        const Time simStop = tpMeo + MilliSeconds(5);
+
+        Simulator::Schedule(switchTime, [phy = rig.uePhy, ta = rig.ntnTa, meoSatMob]() {
+            ta->SetSatelliteMobility(meoSatMob);
+            phy->SetNumerology(2);
+        });
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        const auto mu2Slots = FilterSlots(rig.phySapUser.GetSlots(), 2, switchTime);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            mu2Slots.size(),
+            18u,
+            "DL PHY switching to farther cell (now < T_p_new) must run slots from T_p_new onward");
+        if (mu2Slots.empty())
+        {
+            return;
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            mu2Slots.front().sfn.Normalize(),
+            0u,
+            "When now < timelineOffset, restart must begin at SfnSf slot 0 (no unsigned wrap)");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(mu2Slots.front().time, tpMeo),
+            NanoSeconds(2),
+            "When now < timelineOffset, slot 0 must start at exact t = timelineOffset (T_p_new)");
+        for (size_t i = 0; i < mu2Slots.size(); ++i)
+        {
+            const Time expectedStart = slotPeriodMu2 * mu2Slots[i].sfn.Normalize() + tpMeo;
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                AbsDiff(mu2Slots[i].time, expectedStart),
+                NanoSeconds(2),
+                "Post-HO MEO slot " << i << " must align to n * T_slot + T_p_new");
+            if (i + 1 < mu2Slots.size())
+            {
+                NS_TEST_EXPECT_MSG_EQ(mu2Slots[i + 1].sfn.Normalize(),
+                                      mu2Slots[i].sfn.Normalize() + 1,
+                                      "Post-HO MEO SfnSf must advance monotonically from 0");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1F: Terrestrial regression guard (m_ntnTa == nullptr). Verifies numerology
+     * change mu = 0 -> mu = 2 keeps zero-offset wall-clock alignment t = n * T_slot.
+     */
+    void RunTerrestrialRegressionCheck()
+    {
+        const Time slotPeriodMu2 = MicroSeconds(250);
+        StandaloneUePhyRig rig("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|", 0, 3.5e9, false, 0.0);
+
+        const Time switchTime = MilliSeconds(2) + MicroSeconds(300);
+        const Time simStop = MilliSeconds(10);
+
+        Simulator::Schedule(switchTime, [phy = rig.uePhy]() { phy->SetNumerology(2); });
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        const auto mu2Slots = FilterSlots(rig.phySapUser.GetSlots(), 2, switchTime);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(mu2Slots.size(),
+                                    25u,
+                                    "Terrestrial UE PHY must continue running after mu 0 -> 2");
+        if (mu2Slots.empty())
+        {
+            return;
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(mu2Slots.front().sfn.Normalize(),
+                                    12u,
+                                    "Terrestrial restart must resume at slot 12 or 13");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(mu2Slots.front().sfn.Normalize(),
+                                    13u,
+                                    "Terrestrial restart must resume at slot 12 or 13");
+        for (size_t i = 0; i < mu2Slots.size(); ++i)
+        {
+            const Time expectedStart = slotPeriodMu2 * mu2Slots[i].sfn.Normalize();
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                AbsDiff(mu2Slots[i].time, expectedStart),
+                NanoSeconds(2),
+                "Terrestrial slot " << i << " must stay aligned to n * T_slot");
+            if (i + 1 < mu2Slots.size())
+            {
+                NS_TEST_EXPECT_MSG_EQ(mu2Slots[i + 1].sfn.Normalize(),
+                                      mu2Slots[i].sfn.Normalize() + 1,
+                                      "Terrestrial SfnSf must advance monotonically");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunDlNumerologyIncreaseCheck();
+        RunFddUlOnlyNumerologyIncreaseCheck();
+        RunNumerologyDecreaseCheck();
+        RunTddNumerologyChangeCheck();
+        RunNowBeforeTimelineOffsetEdgeCheck();
+        RunTerrestrialRegressionCheck();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief End-to-end FDD NTN verification of NrUePhy::StartSlot() numerology-change restart:
+ *        (1) Real-RRC MEO Ka-band (mu = 2) initial attach where CampOnGnb starts UE DL PHY at
+ *        mu = 0 and MIB switches it to mu = 2: confirms no T_p freeze, exact SIB1/RAR/UL_DCI
+ *        SfnSf and RxSfnSf, and successful connection establishment;
+ *        (2) Both-BWP (DL and UL) mu = 0 -> mu = 2 switch over real speed-of-light channel:
+ *        confirms DL->UL UL_DCI RxSfnSf inside the [T_p, 2*T_p] window matches gNB TX slot and
+ *        subsequent UL PRACH transmission arrives at gNB UL PHY with zero phase error
+ *        (3GPP TS 38.211 Sec. 4.3.1, TS 38.213 Sec. 4.2).
+ */
+class NrNtnUePhyNumerologyRestartE2eTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnUePhyNumerologyRestartE2eTestCase()
+        : TestCase("Verify end-to-end FDD NTN mu = 0 to 2 restart preserves DL slot loop, "
+                   "SIB1 and UL_DCI RxSfnSf, and UL gNB arrival phase per TS 38.211 Sec. 4.3.1 "
+                   "and TS 38.213 Sec. 4.2")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sampled UE DL PHY slot state captured at a probe timestamp.
+     */
+    struct DlProbeSample
+    {
+        uint64_t expectedSlot{0}; ///< Expected gNB-aligned mu = 2 slot index
+        SfnSf observedSfn;        ///< Observed ueDlPhy->GetCurrentSfnSf()
+    };
+
+    /**
+     * @brief Captured control message reception metadata for RxSfnSf audit.
+     */
+    struct CtrlRxRecord
+    {
+        Time rxTime;            ///< Reception timestamp at UE PHY
+        SfnSf traceSfn;         ///< SfnSf reported by UePhyRxedCtrlMsgsTrace
+        bool hasRxSfnSf{false}; ///< Whether NrUeNetDevice stamped RxSfnSf
+        SfnSf rxSfnSf;          ///< Stamped RxSfnSf from NrUeNetDevice::RouteIngoingCtrlMsgs
+    };
+
+    /**
+     * @brief Audit state for Sub-test 2A (Real-RRC MEO mu = 2 initial attach).
+     */
+    struct RealRrcAttachAudit
+    {
+        std::vector<DlProbeSample> dlProbes;  ///< Periodic DL PHY slot probes during [T_p, 2*T_p]
+        bool hasGnbSib1Tx{false};             ///< True once first gNB SIB1 TX is recorded
+        uint64_t firstGnbSib1TxSlot{0};       ///< First gNB SIB1 TX normalized slot index
+        bool hasUeSib1Rx{false};              ///< True once first UE SIB1 RX is recorded
+        CtrlRxRecord firstUeSib1Rx;           ///< First UE SIB1 RX record
+        std::set<uint64_t> gnbRarTxSlots;     ///< All gNB DL TX slots carrying RAR
+        std::set<uint64_t> gnbUlDciTxSlots;   ///< All gNB DL TX slots carrying UL_DCI
+        std::vector<CtrlRxRecord> ueRarRxs;   ///< RARs received on UE UL PHY
+        std::vector<CtrlRxRecord> ueUlDciRxs; ///< UL_DCIs received on UE UL PHY
+        bool rrcConnected{false};             ///< True when UE RRC ConnectionEstablished fires
+    };
+
+    /**
+     * @brief Audit state for Sub-test 2B (both-BWP mu 0 -> 2 switch with UL_DCI and UL TX).
+     */
+    struct BothBwpSwitchAudit
+    {
+        std::set<uint64_t> gnbUlDciTxSlots; ///< gNB DL TX slots carrying UL_DCI for test RNTI
+        std::vector<CtrlRxRecord> ueUlDcis; ///< UL_DCI receptions on UE UL PHY
+        bool hasUeRachTx{false};            ///< True once UE UL PHY transmits probe RACH preamble
+        Time ueRachTxTime;                  ///< UE UL PHY TX timestamp for probe RACH preamble
+        SfnSf ueRachTxSfn;                  ///< UE UL PHY SfnSf at probe RACH TX
+        bool hasGnbRachRx{false};           ///< True once gNB UL PHY receives probe RACH preamble
+        Time gnbRachRxTime;                 ///< gNB UL PHY RX timestamp for probe RACH preamble
+        SfnSf gnbRachRxSfn;                 ///< gNB UL PHY SfnSf at probe RACH RX
+    };
+
+    /**
+     * Compute absolute difference between two ns-3 Time values.
+     *
+     * @param a First timestamp.
+     * @param b Second timestamp.
+     * @return Non-negative |a - b|.
+     */
+    static Time AbsDiff(Time a, Time b)
+    {
+        return (a >= b) ? (a - b) : (b - a);
+    }
+
+    /**
+     * Sub-test 2A: Real-RRC FDD Ka-band MEO 10,000 km (mu = 2, T_p ~ 33.36 ms).
+     * AttachToGnb initializes UE DL PHY to mu = 0 via CampOnGnb, then MIB switches it to
+     * mu = 2 at t = T_p. Verifies no T_p freeze across [T_p + 5 ms, T_p + 25 ms], exact
+     * SIB1 SfnSf/RxSfnSf at t = T_p + 5 ms, exact RAR/UL_DCI RxSfnSf, and RRC attach.
+     */
+    void RunRealRrcMeoMu2AttachNoFreezeCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        RealRrcAttachAudit audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        constexpr uint8_t MU = 2;
+        const Time slotPeriod = MicroSeconds(250);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 10000000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        const Time tp = delayModel->GetDelay(satMob, ueMob);
+        const Time maxRtt = tp * 2;
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(20.0e9, 50e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(30.0e9, 50e6, 1));
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffsetSlots + 32));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(maxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(maxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(maxRtt * 3 + MilliSeconds(200)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(MU));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(MU));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                 TimeValue(NanoSeconds(4700 / (1U << MU))));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        gnbDlPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](RealRrcAttachAudit* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg)
+                    {
+                        return;
+                    }
+                    const uint64_t slot = sfn.Normalize();
+                    if (msg->GetMessageType() == NrControlMessage::SIB1 && !st->hasGnbSib1Tx)
+                    {
+                        st->hasGnbSib1Tx = true;
+                        st->firstGnbSib1TxSlot = slot;
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::RAR)
+                    {
+                        st->gnbRarTxSlots.insert(slot);
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::UL_DCI)
+                    {
+                        st->gnbUlDciTxSlots.insert(slot);
+                    }
+                },
+                &audit));
+
+        ueDlPhy->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](RealRrcAttachAudit* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg || msg->GetMessageType() != NrControlMessage::SIB1 ||
+                        st->hasUeSib1Rx)
+                    {
+                        return;
+                    }
+                    st->hasUeSib1Rx = true;
+                    st->firstUeSib1Rx = {Simulator::Now(),
+                                         sfn,
+                                         msg->HasRxSfnSf(),
+                                         msg->HasRxSfnSf() ? msg->GetRxSfnSf() : SfnSf()};
+                },
+                &audit));
+
+        ueUlPhy->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](RealRrcAttachAudit* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg)
+                    {
+                        return;
+                    }
+                    CtrlRxRecord rec{Simulator::Now(),
+                                     sfn,
+                                     msg->HasRxSfnSf(),
+                                     msg->HasRxSfnSf() ? msg->GetRxSfnSf() : SfnSf()};
+                    if (msg->GetMessageType() == NrControlMessage::RAR)
+                    {
+                        st->ueRarRxs.push_back(rec);
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::UL_DCI)
+                    {
+                        st->ueUlDciRxs.push_back(rec);
+                    }
+                },
+                &audit));
+
+        DynamicCast<NrUeNetDevice>(ueDevs.Get(0))
+            ->GetRrc()
+            ->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeBoundCallback(
+                    +[](RealRrcAttachAudit* st, uint64_t, uint16_t, uint16_t) {
+                        st->rrcConnected = true;
+                    },
+                    &audit));
+
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        // Probe UE DL PHY inside [T_p + 5 ms, T_p + 25 ms] (which falls completely inside the
+        // T_p ~ 33.36 ms freeze window if StartSlot ignores m_ntnTa after MIB mu 0 -> 2).
+        for (uint32_t msOffset : {5u, 10u, 15u, 20u, 25u})
+        {
+            const uint64_t expectedSlot = static_cast<uint64_t>(msOffset) * 4u;
+            const Time probeTime = tp + MilliSeconds(msOffset) + MicroSeconds(100);
+            Simulator::Schedule(probeTime, [&audit, ueDlPhy, expectedSlot]() {
+                audit.dlProbes.push_back({expectedSlot, ueDlPhy->GetCurrentSfnSf()});
+            });
+        }
+
+        Simulator::Stop(maxRtt * 4 + MilliSeconds(250));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(audit.dlProbes.size(),
+                              5u,
+                              "All five DL slot probes during [T_p + 5 ms, T_p + 25 ms] must run");
+        for (const auto& probe : audit.dlProbes)
+        {
+            NS_TEST_EXPECT_MSG_EQ(probe.observedSfn.GetNumerology(),
+                                  MU,
+                                  "UE DL PHY must be on mu = 2 after MIB switch");
+            NS_TEST_EXPECT_MSG_EQ(
+                probe.observedSfn.Normalize(),
+                probe.expectedSlot,
+                "UE DL PHY must advance continuously through [T_p, 2*T_p] without T_p freeze "
+                "or inflated SfnSf");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(audit.hasGnbSib1Tx, true, "gNB must transmit initial SIB1");
+        NS_TEST_EXPECT_MSG_EQ(audit.hasUeSib1Rx, true, "UE DL PHY must receive initial SIB1");
+        if (audit.hasGnbSib1Tx && audit.hasUeSib1Rx)
+        {
+            NS_TEST_EXPECT_MSG_EQ(audit.firstUeSib1Rx.traceSfn.GetNumerology(),
+                                  MU,
+                                  "First SIB1 must be received on restarted mu = 2 slot");
+            NS_TEST_EXPECT_MSG_EQ(
+                audit.firstUeSib1Rx.traceSfn.Normalize(),
+                audit.firstGnbSib1TxSlot,
+                "First SIB1 arrival SfnSf at T_p + 5 ms must match gNB TX slot (not inflated)");
+            NS_TEST_EXPECT_MSG_EQ(audit.firstUeSib1Rx.hasRxSfnSf,
+                                  true,
+                                  "NrUeNetDevice must stamp RxSfnSf onto received SIB1");
+            if (audit.firstUeSib1Rx.hasRxSfnSf)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    audit.firstUeSib1Rx.rxSfnSf.Normalize(),
+                    audit.firstGnbSib1TxSlot,
+                    "Stamped RxSfnSf on first SIB1 must match gNB TX slot (not frozen/inflated)");
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(audit.rrcConnected,
+                              true,
+                              "MEO mu = 2 Real-RRC UE must complete RRC connection establishment");
+        NS_TEST_EXPECT_MSG_GT(audit.ueRarRxs.size(), 0u, "UE must receive at least one RAR");
+        for (const auto& rar : audit.ueRarRxs)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rar.hasRxSfnSf, true, "RAR must carry stamped RxSfnSf");
+            NS_TEST_EXPECT_MSG_EQ(rar.rxSfnSf.GetNumerology(),
+                                  MU,
+                                  "RAR RxSfnSf must use serving numerology mu = 2");
+            NS_TEST_EXPECT_MSG_EQ(audit.gnbRarTxSlots.count(rar.rxSfnSf.Normalize()),
+                                  1u,
+                                  "RAR RxSfnSf must match an actual gNB RAR TX slot");
+        }
+        NS_TEST_EXPECT_MSG_GT(audit.ueUlDciRxs.size(),
+                              0u,
+                              "UE must receive at least one UL_DCI during RRC setup");
+        for (const auto& dci : audit.ueUlDciRxs)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci.hasRxSfnSf, true, "UL_DCI must carry stamped RxSfnSf");
+            NS_TEST_EXPECT_MSG_EQ(dci.rxSfnSf.GetNumerology(),
+                                  MU,
+                                  "UL_DCI RxSfnSf must use serving numerology mu = 2");
+            NS_TEST_EXPECT_MSG_EQ(audit.gnbUlDciTxSlots.count(dci.rxSfnSf.Normalize()),
+                                  1u,
+                                  "UL_DCI RxSfnSf must match an actual gNB UL_DCI TX slot");
+        }
+    }
+
+    /**
+     * Sub-test 2B: End-to-end FDD NTN both-BWP numerology switch (UE DL and UL PHYs start
+     * at mu = 0 while MEO gNB runs at mu = 2; MIB switches UE DL PHY at t = T_p and UL PHY
+     * switches at t = T_p + 4 ms). Verifies:
+     *  1. A real gNB UL_DCI arriving inside [T_p + 5 ms, 2 * T_p] carries exact RxSfnSf
+     *     matching the gNB TX slot (no DL freeze / SfnSf corruption),
+     *  2. A real UL PRACH transmission sent after UL mu 0 -> 2 restart transmits at the exact
+     *     TA-advanced UL phase and arrives at gNB UL PHY in the matching gNB slot with
+     *     residual timing error <= 10 ns (well inside mu = 2 CP tolerance 1175 ns).
+     */
+    void RunFddBothBwpNumerologySwitchRxSfnAndUlPhaseCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        BothBwpSwitchAudit audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        constexpr uint8_t MU = 2;
+        constexpr uint16_t TEST_RNTI = 50;
+        constexpr uint8_t PROBE_RAP_ID = 42;
+        const Time slotPeriod = MicroSeconds(250);
+        const Time symPeriod = slotPeriod / 14;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 10000000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        const Time tp = delayModel->GetDelay(satMob, ueMob);
+        const Time maxRtt = tp * 2;
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(20.0e9, 40e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(30.0e9, 40e6, 1));
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffsetSlots + 32));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        Ptr<NrGnbPhy> gnbDlPhy = gnbDev->GetPhy(0);
+        Ptr<NrGnbPhy> gnbUlPhy = gnbDev->GetPhy(1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(MU));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(MU));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                 TimeValue(NanoSeconds(4700 / (1U << MU))));
+
+        Ptr<NrUePhy> ueDlPhy = ueDev->GetPhy(0);
+        Ptr<NrUePhy> ueUlPhy = ueDev->GetPhy(1);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+        ueUlPhy->SetAttribute("NtnTaReportPeriod", TimeValue(Time(0)));
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        gnbDev->ConfigureCell();
+        gnbDev->GetMac(1)->GetGnbCmacSapProvider()->AddUe(TEST_RNTI);
+        gnbUlPhy->GetGnbCphySapProvider()->AddUe(TEST_RNTI);
+
+        ueDev->GetRrc()->SetPrimaryDlIndex(0);
+        ueDev->GetRrc()->SetPrimaryUlIndex(1);
+        for (uint32_t i = 0; i < gnbDev->GetCcMapSize(); ++i)
+        {
+            const auto& gnbSched = gnbDev->GetScheduler(i);
+            const auto& gnbPhy = gnbDev->GetPhy(i);
+            const uint32_t arfcn = gnbDev->GetBwpArfcn(i);
+            const uint16_t ueBwpId = ueDev->GetArfcnBwpId(arfcn);
+            ueDev->GetPhy(ueBwpId)->RegisterToGnb(gnbDev->GetCellId());
+            ueDev->GetMac(ueBwpId)->SetNumHarqProcess(gnbDev->GetMac(i)->GetNumHarqProcess());
+            // Start both UE DL and UL PHYs at mu = 0 (mirroring DoStartCellSelection()) so
+            // both undergo a real mu = 0 -> 2 numerology restart after starting.
+            ueDev->GetRrc()->ReconfigureFromSib1(ueBwpId,
+                                                 gnbDev->GetCellId(),
+                                                 gnbSched->GetDlCtrlSyms(),
+                                                 gnbSched->GetUlCtrlSyms(),
+                                                 gnbPhy->GetSymbolsPerSlot(),
+                                                 0,
+                                                 gnbPhy->GetPattern(),
+                                                 gnbPhy->GetNumRbPerRbg());
+            ueDev->GetPhy(ueBwpId)->GetUeCphySapProvider()->SetDlBandwidth(
+                gnbDev->GetBwpDlBandwidth(i));
+            ueDev->GetPhy(ueBwpId)->GetUeCphySapProvider()->SetRnti(TEST_RNTI);
+            ueDev->GetMac(ueBwpId)->GetUeCmacSapProvider()->SetRnti(TEST_RNTI);
+            gnbPhy->RegisterUe(ueDev->GetImsi(), ueDev);
+        }
+
+        gnbDlPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](BothBwpSwitchAudit* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg || msg->GetMessageType() != NrControlMessage::UL_DCI)
+                    {
+                        return;
+                    }
+                    auto dciMsg =
+                        ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+                    if (dciMsg && dciMsg->GetDciInfoElement() &&
+                        dciMsg->GetDciInfoElement()->m_rnti == TEST_RNTI)
+                    {
+                        st->gnbUlDciTxSlots.insert(sfn.Normalize());
+                    }
+                },
+                &audit));
+
+        ueUlPhy->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](BothBwpSwitchAudit* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg || msg->GetMessageType() != NrControlMessage::UL_DCI)
+                    {
+                        return;
+                    }
+                    auto dciMsg =
+                        ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+                    if (!dciMsg || !dciMsg->GetDciInfoElement() ||
+                        dciMsg->GetDciInfoElement()->m_rnti != TEST_RNTI)
+                    {
+                        return;
+                    }
+                    st->ueUlDcis.push_back({Simulator::Now(),
+                                            sfn,
+                                            msg->HasRxSfnSf(),
+                                            msg->HasRxSfnSf() ? msg->GetRxSfnSf() : SfnSf()});
+                },
+                &audit));
+
+        ueUlPhy->TraceConnectWithoutContext(
+            "UePhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](BothBwpSwitchAudit* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg || msg->GetMessageType() != NrControlMessage::RACH_PREAMBLE ||
+                        st->hasUeRachTx)
+                    {
+                        return;
+                    }
+                    auto rachMsg = DynamicCast<const NrRachPreambleMessage>(msg);
+                    if (rachMsg && rachMsg->GetRapId() == PROBE_RAP_ID)
+                    {
+                        st->hasUeRachTx = true;
+                        st->ueRachTxTime = Simulator::Now();
+                        st->ueRachTxSfn = sfn;
+                    }
+                },
+                &audit));
+
+        gnbUlPhy->TraceConnectWithoutContext(
+            "GnbPhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](BothBwpSwitchAudit* st,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg || msg->GetMessageType() != NrControlMessage::RACH_PREAMBLE ||
+                        st->hasGnbRachRx)
+                    {
+                        return;
+                    }
+                    auto rachMsg = DynamicCast<const NrRachPreambleMessage>(msg);
+                    if (rachMsg && rachMsg->GetRapId() == PROBE_RAP_ID)
+                    {
+                        st->hasGnbRachRx = true;
+                        st->gnbRachRxTime = Simulator::Now();
+                        st->gnbRachRxSfn = sfn;
+                    }
+                },
+                &audit));
+
+        // 1. Trigger a real gNB UL_DCI around t ~ 12.5 ms (arriving at UE DL PHY around
+        //    t ~ 45.9 ms, squarely inside the T_p ~ 33.36 ms freeze window after MIB switch).
+        Simulator::Schedule(MilliSeconds(12), [gnbUlPhy]() {
+            Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+            sr->SetRNTI(TEST_RNTI);
+            sr->SetSourceBwpArfcn(gnbUlPhy->DoGetArfcn());
+            gnbUlPhy->PhyCtrlMessagesReceived(sr);
+        });
+
+        // 2. Switch UE UL PHY from mu = 0 -> mu = 2 at t = T_p + 4 ms (mirroring SIB1 UL
+        //    reconfiguration; UE DL PHY already switches 0 -> 2 on MIB arrival at t = T_p).
+        Simulator::Schedule(tp + MilliSeconds(4), [ueUlPhy]() { ueUlPhy->SetNumerology(MU); });
+
+        // 3. Transmit a probe RACH preamble well after UL mu = 0 -> 2 restart (t = T_p + 10.05 ms)
+        //    to expose any persistent UL phase corruption at gNB UL PHY.
+        Simulator::Schedule(tp + MilliSeconds(10) + MicroSeconds(50), [ueUlPhy]() {
+            ueUlPhy->GetPhySapProvider()->SendRachPreamble(PROBE_RAP_ID, 0);
+        });
+
+        Simulator::Stop(tp * 2 + MilliSeconds(25));
+        Simulator::Run();
+
+        // Check 1: UL_DCI received inside [T_p + 5 ms, 2 * T_p] carries exact RxSfnSf.
+        NS_TEST_ASSERT_MSG_GT(audit.gnbUlDciTxSlots.size(),
+                              0u,
+                              "gNB must transmit UL_DCI in response to SR");
+        NS_TEST_ASSERT_MSG_GT(audit.ueUlDcis.size(),
+                              0u,
+                              "UE UL PHY must receive routed UL_DCI inside [T_p, 2*T_p]");
+        for (const auto& dci : audit.ueUlDcis)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci.hasRxSfnSf,
+                                  true,
+                                  "Routed UL_DCI must carry stamped RxSfnSf from DL PHY");
+            NS_TEST_EXPECT_MSG_EQ(dci.rxSfnSf.GetNumerology(),
+                                  MU,
+                                  "Routed UL_DCI RxSfnSf must have numerology mu = 2");
+            NS_TEST_EXPECT_MSG_EQ(
+                audit.gnbUlDciTxSlots.count(dci.rxSfnSf.Normalize()),
+                1u,
+                "UL_DCI RxSfnSf stamped during [T_p, 2*T_p] must match exact gNB DL TX slot");
+        }
+
+        // Check 2: UL transmission phase at UE and arrival slot/phase at gNB UL PHY.
+        NS_TEST_EXPECT_MSG_EQ(audit.hasUeRachTx,
+                              true,
+                              "UE UL PHY must transmit probe RACH preamble after mu 0 -> 2");
+        NS_TEST_EXPECT_MSG_EQ(audit.hasGnbRachRx,
+                              true,
+                              "gNB UL PHY must receive probe RACH preamble after propagation");
+        if (!audit.hasUeRachTx || !audit.hasGnbRachRx)
+        {
+            return;
+        }
+        NS_TEST_EXPECT_MSG_EQ(audit.ueRachTxSfn.GetNumerology(),
+                              MU,
+                              "UE UL TX SfnSf must use restarted numerology mu = 2");
+        NS_TEST_EXPECT_MSG_EQ(audit.gnbRachRxSfn.GetNumerology(),
+                              MU,
+                              "gNB UL RX SfnSf must use numerology mu = 2");
+
+        const Time expectedUeTxTime =
+            slotPeriod * audit.ueRachTxSfn.Normalize() - tp + symPeriod * 13;
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(audit.ueRachTxTime, expectedUeTxTime),
+            NanoSeconds(10),
+            "Post-restart UE UL CTRL TX must occur at n * T_slot - T_p + 13 * T_sym "
+            "(TS 38.213 Sec. 4.2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.gnbRachRxSfn.Normalize(),
+            audit.ueRachTxSfn.Normalize(),
+            "Post-restart UL transmission must arrive inside the matching gNB UL slot");
+
+        const Time expectedGnbRxTime =
+            slotPeriod * audit.ueRachTxSfn.Normalize() + symPeriod * 14 - NanoSeconds(1);
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(audit.gnbRachRxTime, expectedGnbRxTime),
+            NanoSeconds(10),
+            "Post-restart UL transmission must arrive aligned to gNB UL slot end within "
+            "<= 10 ns (well inside mu = 2 CP tolerance 1175 ns)");
+    }
+
+    void DoRun() override
+    {
+        RunRealRrcMeoMu2AttachNoFreezeCheck();
+        RunFddBothBwpNumerologySwitchRxSfnAndUlPhaseCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -3324,6 +4798,8 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnSib19EcefEphemerisTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbPhyEmptySlotUlCtrlDispatchTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnEarlyStartupRachAttachTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUePhyNumerologyRestartTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUePhyNumerologyRestartE2eTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnApproachingLeoSpectrumRxTestCase(), Duration::QUICK);
         // Approaching LEO 600 km, S-band FDD (n256), mu = 0, 1-sym DL CTRL, Real RRC
         AddTestCase(new NrNtnApproachingLeoEndToEndTestCase(

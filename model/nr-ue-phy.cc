@@ -1085,14 +1085,34 @@ NrUePhy::StartSlot(const SfnSf& s)
                                                << ", restarting slot loop on the new numerology.");
         PurgeStaleSlotAllocInfo();
 
-        // Rebuild a slot index consistent with the new numerology from the
-        // current absolute time, and align to the next slot boundary.
-        Time slotPeriod = GetSlotPeriod();
-        uint64_t slotsElapsed = Simulator::Now().GetTimeStep() / slotPeriod.GetTimeStep();
-        Time nextSlotStart = slotPeriod * (slotsElapsed + 1) - Simulator::Now();
+        // Rebuild a slot index consistent with the new numerology and active
+        // NTN dual-timeline offset (t_slot(n) = n * T_slot + timelineOffset,
+        // per 3GPP TS 38.211 Sec. 4.3.1 and TS 38.213 Sec. 4.2), clamping to
+        // slot 0 at timelineOffset when now <= timelineOffset.
+        const Time now = Simulator::Now();
+        const Time slotPeriod = GetSlotPeriod();
+        Time timelineOffset(0);
+        if (m_ntnTa)
+        {
+            const Time tp = m_ntnTa->GetTrueOneWayDelay();
+            const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
+            timelineOffset = isUlOnlyFdd ? (tp - m_ntnTa->GetTotalTa(now)) : tp;
+        }
+
         SfnSf restartSlot(0, 0, 0, GetNumerology());
-        restartSlot.Add(static_cast<uint32_t>(slotsElapsed + 1));
-        Simulator::Schedule(nextSlotStart, &NrUePhy::StartSlot, this, restartSlot);
+        uint64_t nextSlotIndex = 0;
+        const Time elapsed = now - timelineOffset;
+        if (elapsed > Time(0))
+        {
+            const int64_t slotSteps = slotPeriod.GetTimeStep();
+            NS_ASSERT(slotSteps > 0);
+            const int64_t elapsedSteps = elapsed.GetTimeStep();
+            nextSlotIndex = static_cast<uint64_t>((elapsedSteps - 1) / slotSteps) + 1;
+            restartSlot.Add(static_cast<uint32_t>(nextSlotIndex));
+        }
+        const Time targetStart = (slotPeriod * nextSlotIndex) + timelineOffset;
+        const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);
+        Simulator::Schedule(delay, &NrUePhy::StartSlot, this, restartSlot);
         return;
     }
     m_currentSlot = s;
@@ -1564,7 +1584,14 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
         nextSlot.Add(1);
 
         Time delay;
-        if (m_ntnTa)
+        if (m_currentSlot.GetNumerology() != GetNumerology())
+        {
+            // Numerology changed mid-slot: avoid mixing GetSlotPeriod() of the new numerology
+            // with nextSlot.Normalize() of the abandoned numerology, and immediately trigger
+            // StartSlot() to restart on the new numerology timeline.
+            delay = Time(0);
+        }
+        else if (m_ntnTa)
         {
             const Time now = Simulator::Now();
             const Time tp = m_ntnTa->GetTrueOneWayDelay();
