@@ -21,12 +21,15 @@ namespace ns3
  * @ingroup nr
  * @brief 3GPP TS 38.213 Sec. 4.2 / TS 38.300 Rel-17 NTN Timing Advance (TA) manager.
  *
- * Computes the total uplink timing advance T_TA = T_TA_common + T_TA_UE + T_TA_closedLoop,
- * where:
- *  - T_TA_common compensates the feeder link / reference point delay (from SIB19 ta-Info),
- *  - T_TA_UE compensates the UE-to-satellite service link round-trip delay using GNSS and
+ * Computes the total uplink timing advance
+ * T_TA = (N_TA + N_TA_adj_common + N_TA_adj_UE + N_TA_offset) * Tc, where:
+ *  - N_TA_adj_common compensates the feeder link / reference point delay (from SIB19 ta-Info),
+ *  - N_TA_adj_UE compensates the UE-to-satellite service link round-trip delay using GNSS and
  *    ephemeris (with optional Gaussian GNSS position error),
- *  - T_TA_closedLoop accumulates gNB RAR / MAC CE closed-loop timing adjustments.
+ *  - N_TA accumulates gNB RAR (12-bit unsigned) and MAC CE (6-bit signed) closed-loop timing
+ *    adjustments,
+ *  - N_TA_offset is the cell-specific fixed timing advance offset in Tc units (TS 38.133
+ *    Table 7.1.2-2; e.g., 0, 13792, 25600, 39936).
  */
 class NR_EXPORT NrNtnTimingAdvance : public Object
 {
@@ -60,14 +63,43 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     bool IsUlSyncValid(Time now) const;
 
     /**
-     * @brief Apply 12-bit RAR timing advance command (TS 38.213 Sec. 4.2, step = 16 * 64 * Tc / 2^mu).
+     * @brief Apply 12-bit unsigned RAR timing advance command (TS 38.213 Sec. 4.2).
+     *
+     * Sets N_TA = T_A * 16 * 64 / 2^mu (in Tc units) for unsigned T_A in {0..3846}.
+     *
+     * @param taCommand12Bit Unsigned 12-bit RAR TA command T_A in {0..3846}.
+     * @param numerology NR subcarrier spacing numerology mu (SCS = 15 * 2^mu kHz).
      */
     void ApplyRarTaCommand(uint16_t taCommand12Bit, uint8_t numerology);
 
     /**
      * @brief Apply 6-bit MAC CE timing advance command (LCID 61, signed offset around 31).
+     *
+     * @param taCommand6Bit 6-bit MAC CE TA command T_A in {0..63} (delta = T_A - 31).
+     * @param numerology NR subcarrier spacing numerology mu (SCS = 15 * 2^mu kHz).
      */
     void ApplyMacCeTaCommand(uint8_t taCommand6Bit, uint8_t numerology);
+
+    /**
+     * @brief Configure fixed timing advance offset N_TA_offset in Tc units (TS 38.213 Sec. 4.2).
+     *
+     * @param nTaOffsetTc Fixed timing advance offset in Tc units (e.g., 0, 13792, 25600, 39936).
+     */
+    void SetNTaOffsetTc(uint32_t nTaOffsetTc);
+
+    /**
+     * @brief Get configured fixed timing advance offset N_TA_offset in Tc units.
+     *
+     * @return Fixed timing advance offset in Tc units.
+     */
+    uint32_t GetNTaOffsetTc() const;
+
+    /**
+     * @brief Get fixed timing advance offset N_TA_offset * Tc as a Time duration.
+     *
+     * @return Timing advance offset duration.
+     */
+    Time GetTaOffset() const;
 
     /**
      * @brief Reset closed-loop TA adjustment (e.g., upon handover).
@@ -95,7 +127,11 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     Time GetTotalTa(Time now) const;
 
     /**
-     * @brief Residual timing error delta_TA = 2 * Tp_true - T_TA_applied (zero if ideal).
+     * @brief Residual timing error delta_TA = (2 * Tp_true + N_TA_offset * Tc) - T_TA_applied
+     *        (zero if ideal).
+     *
+     * @param now Evaluation simulation time.
+     * @return Residual timing error relative to the target UL frame boundary.
      */
     Time GetResidualTaError(Time now) const;
 
@@ -111,6 +147,11 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
      */
     static constexpr double NR_TC_SECONDS = 1.0 / (480000.0 * 4096.0);
 
+    /**
+     * @brief Maximum valid 12-bit RAR TA command index T_A per 3GPP TS 38.213 Sec. 4.2.
+     */
+    static constexpr uint16_t MAX_RAR_TA_COMMAND = 3846;
+
     int64_t AssignStreams(int64_t stream);
 
   private:
@@ -123,6 +164,7 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     bool m_hasEphemeris{false};
 
     double m_closedLoopTaSec{0.0};    //!< Closed-loop TA adjustment [s]
+    uint32_t m_nTaOffsetTc{0};        ///< Fixed N_TA_offset in Tc units (TS 38.213 Sec. 4.2)
     double m_gnssErrorStdM{0.0};      //!< 1-sigma GNSS range estimation error [m] (0 = ideal)
     double m_cachedGnssErrSec{0.0};   //!< Realized round-trip GNSS timing bias [s]
     bool m_useIdealOpenLoopTa{true};  //!< Use live satellite distance if ephemeris not loaded
