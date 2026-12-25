@@ -13,9 +13,14 @@
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
 #include "ns3/mobility-module.h"
+#include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nr-amc.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-chunk-processor.h"
 #include "ns3/nr-control-messages.h"
+#include "ns3/nr-eesm-cc-t1.h"
+#include "ns3/nr-eesm-error-model.h"
+#include "ns3/nr-eesm-ir-t1.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
@@ -31,11 +36,14 @@
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-radio-bearer-tag.h"
 #include "ns3/nr-spectrum-phy.h"
+#include "ns3/nr-spectrum-signal-parameters.h"
+#include "ns3/nr-spectrum-value-helper.h"
 #include "ns3/nr-ue-mac.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/nr-ntn-common.h"
+#include "ns3/packet-burst.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
@@ -3810,6 +3818,1028 @@ class NrNtnPartialHarqDisablingPidCollisionTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 9: Blind HARQ soft combining and duplicate TB suppression (TS 38.321 / 38.214)
+// -----------------------------------------------------------------------------
+
+/**
+ * Recording wrapper around a concrete NrErrorModel (NrEesmCcT1 or NrEesmIrT1) that logs
+ * soft-combining history length, TBLER, and effective SINR on every decode call.
+ */
+class BlindHarqSpyErrorModel : public NrErrorModel
+{
+  public:
+    /**
+     * Record of a single TB decodification call.
+     */
+    struct DecodeCall
+    {
+        std::size_t historySize{0}; ///< Prior HARQ outputs passed for Chase/IR combining
+        double tbler{0.0};          ///< Resulting transport block error rate
+        double sinrEff{0.0};        ///< Resulting EESM effective SINR (linear)
+    };
+
+    /**
+     * Construct a wrapper around a concrete NrErrorModel.
+     *
+     * @param inner Underlying concrete NR error model.
+     */
+    explicit BlindHarqSpyErrorModel(Ptr<NrErrorModel> inner)
+        : m_inner(inner)
+    {
+    }
+
+    /**
+     * Get the TypeId of this test error model wrapper.
+     *
+     * @return TypeId instance.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::BlindHarqSpyErrorModel").SetParent<NrErrorModel>();
+        return tid;
+    }
+
+    Ptr<NrErrorModelOutput> GetTbDecodificationStats(
+        const SpectrumValue& sinr,
+        const std::vector<int>& map,
+        uint32_t size,
+        uint8_t mcs,
+        const NrErrorModelHistory& history) override
+    {
+        Ptr<NrErrorModelOutput> out =
+            m_inner->GetTbDecodificationStats(sinr, map, size, mcs, history);
+        auto eesmOut = DynamicCast<NrEesmErrorModelOutput>(out);
+        m_calls.push_back({history.size(), out->m_tbler, eesmOut ? eesmOut->m_sinrEff : 0.0});
+        return out;
+    }
+
+    double GetSpectralEfficiencyForCqi(uint8_t cqi) override
+    {
+        return m_inner->GetSpectralEfficiencyForCqi(cqi);
+    }
+
+    double GetSpectralEfficiencyForMcs(uint8_t mcs) const override
+    {
+        return m_inner->GetSpectralEfficiencyForMcs(mcs);
+    }
+
+    uint32_t GetPayloadSize(uint32_t usefulSc,
+                            uint8_t mcs,
+                            uint8_t rank,
+                            uint32_t rbNum,
+                            Mode mode) const override
+    {
+        return m_inner->GetPayloadSize(usefulSc, mcs, rank, rbNum, mode);
+    }
+
+    uint32_t GetMaxCbSize(uint32_t tbSize, uint8_t mcs) const override
+    {
+        return m_inner->GetMaxCbSize(tbSize, mcs);
+    }
+
+    uint8_t GetMaxMcs() const override
+    {
+        return m_inner->GetMaxMcs();
+    }
+
+    /**
+     * Get all recorded decodification invocations.
+     *
+     * @return Reference to recorded call log.
+     */
+    const std::vector<DecodeCall>& GetCalls() const
+    {
+        return m_calls;
+    }
+
+  private:
+    Ptr<NrErrorModel> m_inner;       ///< Underlying concrete NR EESM error model
+    std::vector<DecodeCall> m_calls; ///< Recorded decode invocations
+};
+
+/**
+ * RAII test rig driving a real NrSpectrumPhy through its public API (AddExpectedTb, StartRx,
+ * chunk processors, and RX/HARQ callbacks). Disposes ns-3 objects and calls Simulator::Destroy()
+ * in its destructor before callback target counters go out of scope.
+ */
+struct BlindHarqSpectrumRig
+{
+    static constexpr uint16_t CELL_ID = 1;   ///< Serving cell ID
+    static constexpr uint32_t NUM_RBS = 4;   ///< Number of RBs in test spectrum model
+    static constexpr uint32_t TB_SIZE = 512; ///< Transport block size in bytes (4096 bits)
+    static constexpr uint8_t MCS = 14;       ///< MCS index (Table 1, sharp LDPC waterfall)
+    static constexpr uint8_t LCID = 3;       ///< Logical channel ID for NrRadioBearerTag
+
+    bool isDownlink{true};                        ///< True for UE DL RX, false for gNB UL RX
+    uint32_t deliveredPackets{0};                 ///< Total packets delivered via RxDataEndOk
+    uint64_t deliveredBytes{0};                   ///< Total bytes delivered via RxDataEndOk
+    std::map<uint16_t, uint32_t> deliveredByRnti; ///< Delivered packets per RNTI
+    std::vector<DlHarqInfo> dlHarqFeedbacks;      ///< Recorded DL HARQ feedback notifications
+    std::vector<UlHarqInfo> ulHarqFeedbacks;      ///< Recorded UL HARQ feedback notifications
+
+    Ptr<const SpectrumModel> spectrumModel; ///< Test spectrum model
+    std::vector<int> rbBitmap;              ///< Active RB indices {0..NUM_RBS-1}
+    Ptr<MultiModelSpectrumChannel> channel; ///< Spectrum channel attached to NrSpectrumPhy
+    Ptr<NrGnbPhy> stubPhy;                  ///< Minimal NrPhy supplying cellId/bwpId/SCS
+    Ptr<NrSpectrumPhy> rxPhy;               ///< Under-test NrSpectrumPhy
+    Ptr<BlindHarqSpyErrorModel> spyEm;      ///< Optional spy wrapper around real error model
+    uint32_t nextSlot{1};                   ///< Monotonic slot index for SfnSf
+
+    /**
+     * Construct a clean NrSpectrumPhy receiver rig.
+     *
+     * @param dl True for downlink (UE receiver), false for uplink (gNB receiver).
+     * @param ueRnti UE RNTI bound on DL receiver (ignored when dl == false).
+     * @param errorModelType Concrete NrErrorModel TypeId (NrEesmCcT1 or NrEesmIrT1).
+     * @param useSpyWrapper If true, wrap the error model in BlindHarqSpyErrorModel.
+     */
+    BlindHarqSpectrumRig(bool dl, uint16_t ueRnti, TypeId errorModelType, bool useSpyWrapper)
+        : isDownlink(dl)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        spectrumModel = NrSpectrumValueHelper::GetSpectrumModel(NUM_RBS, 2.0e9, 15000.0);
+        rbBitmap.reserve(NUM_RBS);
+        for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+        {
+            rbBitmap.push_back(static_cast<int>(rb));
+        }
+
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        stubPhy = CreateObject<NrGnbPhy>();
+        stubPhy->DoSetCellId(CELL_ID);
+        stubPhy->SetBwpId(0);
+
+        rxPhy = CreateObject<NrSpectrumPhy>();
+        rxPhy->SetIsGnb(!dl);
+        rxPhy->InstallPhy(stubPhy);
+        rxPhy->SetChannel(channel);
+        rxPhy->SetDataErrorModelEnabled(true);
+        rxPhy->SetErrorModelType(errorModelType);
+        rxPhy->AssignStreams(1);
+
+        if (dl)
+        {
+            rxPhy->SetRnti(ueRnti);
+        }
+
+        if (useSpyWrapper)
+        {
+            ObjectFactory factory;
+            factory.SetTypeId(errorModelType);
+            Ptr<NrErrorModel> inner = DynamicCast<NrErrorModel>(factory.Create());
+            NS_ABORT_IF(inner == nullptr);
+            spyEm = CreateObject<BlindHarqSpyErrorModel>(inner);
+            rxPhy->SetErrorModel(spyEm);
+        }
+
+        auto noisePsd = Create<SpectrumValue>(spectrumModel);
+        *noisePsd = 1.0; // Unit noise PSD so rxPsd equals linear SINR directly
+        rxPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, rxPhy));
+        rxPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        rxPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](BlindHarqSpectrumRig* rig, const Ptr<Packet>& pkt) {
+                ++rig->deliveredPackets;
+                rig->deliveredBytes += pkt->GetSize();
+                NrRadioBearerTag tag;
+                if (pkt->PeekPacketTag(tag))
+                {
+                    ++rig->deliveredByRnti[tag.GetRnti()];
+                }
+            },
+            this));
+
+        rxPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](BlindHarqSpectrumRig* rig, const DlHarqInfo& info) {
+                rig->dlHarqFeedbacks.push_back(info);
+            },
+            this));
+
+        rxPhy->SetPhyUlHarqFeedbackCallback(MakeBoundCallback(
+            +[](BlindHarqSpectrumRig* rig, const UlHarqInfo& info) {
+                rig->ulHarqFeedbacks.push_back(info);
+            },
+            this));
+    }
+
+    /**
+     * RAII destructor: disposes ns-3 objects and destroys the simulator before member counters
+     * go out of scope.
+     */
+    ~BlindHarqSpectrumRig()
+    {
+        if (rxPhy)
+        {
+            rxPhy->SetErrorModel(nullptr);
+            rxPhy->Dispose();
+            rxPhy = nullptr;
+        }
+        if (stubPhy)
+        {
+            stubPhy->Dispose();
+            stubPhy = nullptr;
+        }
+        channel = nullptr;
+        spyEm = nullptr;
+        Simulator::Destroy();
+    }
+
+    BlindHarqSpectrumRig(const BlindHarqSpectrumRig&) = delete;
+    BlindHarqSpectrumRig& operator=(const BlindHarqSpectrumRig&) = delete;
+
+    /**
+     * Helper invoked at scheduled reception start time to arm ExpectedTb and invoke StartRx.
+     *
+     * @param phy Target NrSpectrumPhy.
+     * @param tb Expected transport block metadata.
+     * @param params Data frame spectrum signal parameters.
+     */
+    static void StartOneRx(Ptr<NrSpectrumPhy> phy,
+                           ExpectedTb tb,
+                           Ptr<NrSpectrumSignalParametersDataFrame> params)
+    {
+        phy->AddExpectedTb(tb);
+        phy->StartRx(params);
+    }
+
+    /**
+     * Receive one transport block through NrSpectrumPhy::StartRx and run until EndRxData finishes.
+     *
+     * @param rnti Target UE RNTI.
+     * @param harqProcessId HARQ process ID (0..31).
+     * @param ndi New Data Indicator (1 = new TB, 0 = retransmission).
+     * @param rv Redundancy Version (0..3).
+     * @param harqFeedbackDisabled True if HARQ feedback is disabled for this TB.
+     * @param sinrDb Perceived per-RB SINR in dB.
+     * @param pktSizes Sizes in bytes of packets inside the TB PacketBurst.
+     */
+    void ReceiveTb(uint16_t rnti,
+                   uint8_t harqProcessId,
+                   uint8_t ndi,
+                   uint8_t rv,
+                   bool harqFeedbackDisabled,
+                   double sinrDb,
+                   const std::vector<uint32_t>& pktSizes = {100})
+    {
+        const double sinrLin = std::pow(10.0, sinrDb / 10.0);
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        for (uint32_t sz : pktSizes)
+        {
+            Ptr<Packet> pkt = Create<Packet>(sz);
+            pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, sz));
+            pb->AddPacket(pkt);
+        }
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = MilliSeconds(1);
+        params->psd = Create<SpectrumValue>(spectrumModel);
+        *(params->psd) = sinrLin;
+        params->cellId = CELL_ID;
+        params->rnti = rnti;
+        params->packetBurst = pb;
+
+        const uint32_t slotIdx = nextSlot++;
+        ExpectedTb expectedTb(ndi,
+                              TB_SIZE,
+                              MCS,
+                              1,
+                              rnti,
+                              rbBitmap,
+                              harqProcessId,
+                              rv,
+                              isDownlink,
+                              0,
+                              1,
+                              SfnSf(slotIdx / 10, static_cast<uint8_t>(slotIdx % 10), 0, 0),
+                              harqFeedbackDisabled);
+
+        Simulator::Schedule(MilliSeconds(1),
+                            &BlindHarqSpectrumRig::StartOneRx,
+                            rxPhy,
+                            expectedTb,
+                            params);
+        Simulator::Run();
+    }
+};
+
+/**
+ * Deterministic test suite for 3GPP Rel-17 NTN blind HARQ retransmissions with HARQ feedback
+ * disabled (3GPP TS 38.321 clause 5.3.2.2 / 5.4.2.2 and TS 38.214):
+ * - Soft-combining history (Chase Combining and Incremental Redundancy) must be updated on
+ *   corrupted receptions even when HARQ feedback is disabled, and applied to blind repetitions.
+ * - Multi-packet TBs must update soft-combining history once per TB (not once per packet) and
+ *   deliver all packets of the burst on the first successful decode.
+ * - Subsequent blind repetitions (NDI == 0) of an already-decoded TB must not re-deliver the TB
+ *   to upper layers, even across intermediate deep-fade repetitions.
+ * - A new transmission (NDI == 1) on the same HARQ process must clear both the decoded-TB flag
+ *   and any stale soft-combining history.
+ * - HARQ state must remain isolated across PIDs (including 32-HARQ PID 31), RNTIs, and mixed
+ *   feedback-enabled/feedback-disabled HARQ processes, with zero feedback emitted for disabled TBs.
+ */
+class NrNtnBlindHarqCombiningAndDedupTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnBlindHarqCombiningAndDedupTestCase()
+        : TestCase("Blind HARQ soft combining and duplicate TB suppression with feedback disabled")
+    {
+    }
+
+  private:
+    /**
+     * Calibrated SINR operating points for deterministic 1/2/3-attempt LDPC decoding checks.
+     */
+    struct SinrOperatingPoints
+    {
+        double fail1Pass2Db{0.0}; ///< 1-TX TBLER == 1.0, 2-TX combined TBLER == 0.0
+        double fail2Pass3Db{0.0}; ///< 1-TX & 2-TX TBLER == 1.0, 3-TX combined TBLER == 0.0
+        double highDb{0.0};       ///< 1-TX TBLER == 0.0
+        double deepFadeDb{0.0};   ///< 1-TX..3-TX TBLER == 1.0
+        bool okFail1Pass2{false}; ///< True if fail1Pass2Db calibration succeeded
+        bool okFail2Pass3{false}; ///< True if fail2Pass3Db calibration succeeded
+    };
+
+    /**
+     * Evaluate error-model TBLER after combining numPriorFailed failed identical transmissions.
+     *
+     * @param em Concrete error model.
+     * @param sm Spectrum model.
+     * @param rbBitmap Active RB indices.
+     * @param sinrDb Per-RB SINR in dB.
+     * @param numPriorFailed Number of prior failed transmissions in soft buffer.
+     * @return Resulting TBLER in [0, 1].
+     */
+    static double EvalTbler(const Ptr<NrErrorModel>& em,
+                            const Ptr<const SpectrumModel>& sm,
+                            const std::vector<int>& rbBitmap,
+                            double sinrDb,
+                            uint32_t numPriorFailed)
+    {
+        SpectrumValue sinr(sm);
+        sinr += std::pow(10.0, sinrDb / 10.0);
+        NrErrorModel::NrErrorModelHistory hist;
+        for (uint32_t i = 0; i < numPriorFailed; ++i)
+        {
+            hist.push_back(em->GetTbDecodificationStats(sinr,
+                                                        rbBitmap,
+                                                        BlindHarqSpectrumRig::TB_SIZE,
+                                                        BlindHarqSpectrumRig::MCS,
+                                                        hist));
+        }
+        return em
+            ->GetTbDecodificationStats(sinr,
+                                       rbBitmap,
+                                       BlindHarqSpectrumRig::TB_SIZE,
+                                       BlindHarqSpectrumRig::MCS,
+                                       hist)
+            ->m_tbler;
+    }
+
+    /**
+     * Find deterministic SINR operating points on the exact Chase/IR curve of errorModelType.
+     *
+     * @param errorModelType Concrete NrErrorModel TypeId (NrEesmCcT1 or NrEesmIrT1).
+     * @return Calibrated SINR operating points.
+     */
+    static SinrOperatingPoints CalibrateSinrPoints(TypeId errorModelType)
+    {
+        ObjectFactory factory;
+        factory.SetTypeId(errorModelType);
+        Ptr<NrErrorModel> em = DynamicCast<NrErrorModel>(factory.Create());
+        NS_ABORT_IF(em == nullptr);
+
+        Ptr<const SpectrumModel> sm =
+            NrSpectrumValueHelper::GetSpectrumModel(BlindHarqSpectrumRig::NUM_RBS, 2.0e9, 15000.0);
+        std::vector<int> rbBitmap;
+        rbBitmap.reserve(BlindHarqSpectrumRig::NUM_RBS);
+        for (uint32_t rb = 0; rb < BlindHarqSpectrumRig::NUM_RBS; ++rb)
+        {
+            rbBitmap.push_back(static_cast<int>(rb));
+        }
+
+        auto findCliff = [&](uint32_t numPrior) {
+            double lo = -30.0;
+            double hi = 40.0;
+            for (int iter = 0; iter < 60; ++iter)
+            {
+                const double mid = 0.5 * (lo + hi);
+                if (EvalTbler(em, sm, rbBitmap, mid, numPrior) > 0.5)
+                {
+                    lo = mid;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+            return 0.5 * (lo + hi);
+        };
+
+        const double cliff1 = findCliff(0);
+        const double cliff2 = findCliff(1);
+        const double cliff3 = findCliff(2);
+
+        SinrOperatingPoints pts;
+        pts.highDb = cliff1 + 10.0;
+        pts.deepFadeDb = cliff3 - 15.0;
+
+        // Pick the center of the deterministic [tbler(0) == 1.0, tbler(1) == 0.0] interval.
+        double sum12 = 0.0;
+        uint32_t cnt12 = 0;
+        for (int i = 0; i <= 200; ++i)
+        {
+            const double s = cliff2 + (cliff1 - cliff2) * (static_cast<double>(i) / 200.0);
+            if (EvalTbler(em, sm, rbBitmap, s, 0) >= 1.0 &&
+                EvalTbler(em, sm, rbBitmap, s, 1) <= 0.0)
+            {
+                sum12 += s;
+                ++cnt12;
+            }
+        }
+        if (cnt12 > 0)
+        {
+            pts.fail1Pass2Db = sum12 / static_cast<double>(cnt12);
+            pts.okFail1Pass2 = true;
+        }
+
+        // Pick the center of the deterministic [tbler(1) == 1.0, tbler(2) == 0.0] interval.
+        double sum23 = 0.0;
+        uint32_t cnt23 = 0;
+        for (int i = 0; i <= 200; ++i)
+        {
+            const double s = cliff3 + (cliff2 - cliff3) * (static_cast<double>(i) / 200.0);
+            if (EvalTbler(em, sm, rbBitmap, s, 0) >= 1.0 &&
+                EvalTbler(em, sm, rbBitmap, s, 1) >= 1.0 &&
+                EvalTbler(em, sm, rbBitmap, s, 2) <= 0.0)
+            {
+                sum23 += s;
+                ++cnt23;
+            }
+        }
+        if (cnt23 > 0)
+        {
+            pts.fail2Pass3Db = sum23 / static_cast<double>(cnt23);
+            pts.okFail2Pass3 = true;
+        }
+
+        return pts;
+    }
+
+    /**
+     * Sub-test 1: Verify 2-attempt blind HARQ soft combining (multi-packet TB) and suppression
+     * of a 3rd blind repetition after decode success, for both DL/UL and CC/IR error models.
+     *
+     * @param isDl True for DL (UE RX), false for UL (gNB RX).
+     * @param errorModelType NrEesmCcT1 or NrEesmIrT1.
+     * @param label Descriptive label for diagnostics.
+     */
+    void RunTwoAttemptSoftCombiningAndDedup(bool isDl,
+                                            TypeId errorModelType,
+                                            const std::string& label)
+    {
+        const auto pts = CalibrateSinrPoints(errorModelType);
+        NS_TEST_ASSERT_MSG_EQ(pts.okFail1Pass2,
+                              true,
+                              label << ": failed to calibrate 2-attempt SINR operating point");
+
+        const uint16_t rnti = 1;
+        const uint8_t pid = 4;
+        const std::vector<uint32_t> twoPkts = {100, 140};
+
+        BlindHarqSpectrumRig rig(isDl, rnti, errorModelType, true);
+
+        // Attempt 1 (NDI=1, RV=0, feedback disabled): single-TX TBLER == 1.0 -> corrupted.
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.fail1Pass2Db, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              1u,
+                              label << ": attempt 1 must invoke error model once");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              0u,
+                              label << ": attempt 1 (NDI=1) must start with empty soft buffer");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              0u,
+                              label << ": corrupted attempt 1 must not deliver packets");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size() + rig.ulHarqFeedbacks.size(),
+                              0u,
+                              label << ": no HARQ feedback may be emitted when feedback disabled");
+
+        // Attempt 2 (NDI=0, RV=1, feedback disabled): must soft-combine with EXACTLY 1 history
+        // entry (not 0 and not 2 for a 2-packet burst), drop TBLER to 0, and deliver both packets.
+        const double firstSinrEff = rig.spyEm->GetCalls().back().sinrEff;
+        const uint32_t pktsBeforeA2 = rig.deliveredPackets;
+        const uint64_t bytesBeforeA2 = rig.deliveredBytes;
+        rig.ReceiveTb(rnti, pid, 0, 1, true, pts.fail1Pass2Db, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              2u,
+                              label << ": attempt 2 of undecoded TB must invoke error model");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              1u,
+                              label << ": blind HARQ retx 1 must combine with exactly 1 prior "
+                                       "failed TX output (not 0 and not per-packet count)");
+        NS_TEST_ASSERT_MSG_GT(rig.spyEm->GetCalls().back().sinrEff,
+                              firstSinrEff,
+                              label << ": Chase/IR soft combining must raise effective SINR");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().tbler,
+                              0.0,
+                              label << ": combined attempt 2 must achieve TBLER == 0");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - pktsBeforeA2,
+                              2u,
+                              label << ": combined attempt 2 must deliver all packets in burst");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredBytes - bytesBeforeA2,
+                              240u,
+                              label << ": combined attempt 2 must deliver exact TB payload bytes");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size() + rig.ulHarqFeedbacks.size(),
+                              0u,
+                              label << ": no HARQ feedback may be emitted after combined decode");
+
+        // Attempt 3 (NDI=0, RV=2, feedback disabled, high SNR): TB already decoded on attempt 2,
+        // so upper layers must receive zero duplicate packets.
+        const uint32_t pktsBeforeA3 = rig.deliveredPackets;
+        const uint64_t bytesBeforeA3 = rig.deliveredBytes;
+        rig.ReceiveTb(rnti, pid, 0, 2, true, pts.highDb, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - pktsBeforeA3,
+                              0u,
+                              label << ": blind repetition after decode must not re-deliver TB");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredBytes - bytesBeforeA3,
+                              0u,
+                              label << ": blind repetition after decode must not add bytes");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              label << ": total delivered packets across blind chain must be 2");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size() + rig.ulHarqFeedbacks.size(),
+                              0u,
+                              label << ": no HARQ feedback may be emitted on suppressed retx");
+    }
+
+    /**
+     * Sub-test 2: Verify 3-attempt blind HARQ soft-combining accumulation (history 0 -> 1 -> 2)
+     * followed by suppression of a 4th repetition, for both DL/UL and CC/IR error models.
+     *
+     * @param isDl True for DL (UE RX), false for UL (gNB RX).
+     * @param errorModelType NrEesmCcT1 or NrEesmIrT1.
+     * @param label Descriptive label for diagnostics.
+     */
+    void RunThreeAttemptAccumulation(bool isDl, TypeId errorModelType, const std::string& label)
+    {
+        const auto pts = CalibrateSinrPoints(errorModelType);
+        NS_TEST_ASSERT_MSG_EQ(pts.okFail2Pass3,
+                              true,
+                              label << ": failed to calibrate 3-attempt SINR operating point");
+
+        const uint16_t rnti = 2;
+        const uint8_t pid = 7;
+
+        BlindHarqSpectrumRig rig(isDl, rnti, errorModelType, true);
+
+        // Attempt 1 (NDI=1, RV=0): fails (history 0).
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.fail2Pass3Db, {120});
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              0u,
+                              label << ": attempt 1 must have history size 0");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, label << ": attempt 1 must fail");
+
+        // Attempt 2 (NDI=0, RV=1): combines with attempt 1 (history 1), still below 3-TX cliff.
+        rig.ReceiveTb(rnti, pid, 0, 1, true, pts.fail2Pass3Db, {120});
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              1u,
+                              label << ": attempt 2 must have history size 1");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, label << ": attempt 2 must still fail");
+
+        // Attempt 3 (NDI=0, RV=2): accumulates attempts 1 & 2 (history 2) -> decodes OK once.
+        const uint32_t pktsBeforeA3 = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 2, true, pts.fail2Pass3Db, {120});
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              2u,
+                              label << ": attempt 3 must accumulate 2 prior failed TX outputs");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().tbler,
+                              0.0,
+                              label << ": 3-way combined attempt 3 must achieve TBLER == 0");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - pktsBeforeA3,
+                              1u,
+                              label << ": 3-way combined attempt 3 must deliver TB once");
+
+        // Attempt 4 (NDI=0, RV=3, high SNR): must not duplicate-deliver.
+        const uint32_t pktsBeforeA4 = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 3, true, pts.highDb, {120});
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - pktsBeforeA4,
+                              0u,
+                              label << ": attempt 4 after 3-way decode must not re-deliver TB");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              label << ": total delivered packets across 4-tx chain must be 1");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size() + rig.ulHarqFeedbacks.size(),
+                              0u,
+                              label << ": zero HARQ feedback across 4-attempt blind chain");
+    }
+
+    /**
+     * Sub-test 3 & 4: Verify duplicate suppression when attempt 1 succeeds (including multi-packet
+     * burst, intermediate deep-fade repetition, and subsequent new TBs with NDI=1 clearing both
+     * decoded state and stale soft-combining history).
+     *
+     * @param isDl True for DL (UE RX), false for UL (gNB RX).
+     */
+    void RunFirstSuccessDedupFadeAndNdiReset(bool isDl)
+    {
+        const std::string dir = isDl ? "DL" : "UL";
+        const auto pts = CalibrateSinrPoints(NrEesmIrT1::GetTypeId());
+        NS_TEST_ASSERT_MSG_EQ(pts.okFail1Pass2, true, dir << ": IR calibration failed");
+
+        const uint16_t rnti = 3;
+        const uint8_t pid = 9;
+        const std::vector<uint32_t> twoPkts = {80, 120};
+
+        BlindHarqSpectrumRig rig(isDl, rnti, NrEesmIrT1::GetTypeId(), true);
+
+        // TB #1 Attempt 1 (NDI=1, high SNR): succeeds and delivers BOTH packets of the burst.
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.highDb, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              dir << ": TB #1 attempt 1 must deliver all packets in burst");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredBytes,
+                              200u,
+                              dir << ": TB #1 attempt 1 must deliver exact bytes");
+
+        // TB #1 Attempt 2 (NDI=0, RV=1, high SNR): duplicate suppressed.
+        uint32_t before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 1, true, pts.highDb, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": TB #1 blind retx 1 must not re-deliver TB");
+
+        // TB #1 Attempt 3 (NDI=0, RV=2, deep fade): fails/skipped; must NOT clear decoded state.
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 2, true, pts.deepFadeDb, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": TB #1 deep-fade retx 2 must not deliver");
+
+        // TB #1 Attempt 4 (NDI=0, RV=3, high SNR): must STILL remain suppressed after fade!
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 3, true, pts.highDb, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": TB #1 retx 3 after deep-fade retx must stay suppressed");
+
+        // TB #2 Attempt 1 (NDI=1, high SNR) on SAME PID: NDI=1 must clear decoded state and
+        // start with empty soft buffer (no pollution from TB #1's deep-fade retx).
+        const std::size_t callsBeforeTb2 = rig.spyEm->GetCalls().size();
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.highDb, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              callsBeforeTb2 + 1,
+                              dir << ": new TB #2 (NDI=1) must invoke error model");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              0u,
+                              dir << ": new TB #2 (NDI=1) must start with empty soft buffer");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              2u,
+                              dir << ": new TB #2 (NDI=1) on reused PID must be delivered");
+
+        // TB #2 Attempt 2 (NDI=0, RV=1, high SNR): duplicate suppressed again.
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 1, true, pts.highDb, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": TB #2 blind retx 1 must be suppressed");
+
+        // TB #3 Attempt 1 (NDI=1, fail1Pass2) fails -> Attempt 2 (NDI=0, fail1Pass2) combines
+        // with history == 1 and delivers once.
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.fail1Pass2Db, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              0u,
+                              dir << ": TB #3 attempt 1 must flush history");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": TB #3 attempt 1 must fail");
+
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 1, true, pts.fail1Pass2Db, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              1u,
+                              dir << ": TB #3 attempt 2 must soft-combine with TB #3 attempt 1");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              2u,
+                              dir << ": TB #3 attempt 2 must deliver both packets");
+
+        // TB #4 Attempt 1 (NDI=1, fail1Pass2) fails and is abandoned without retx ->
+        // TB #5 Attempt 1 (NDI=1, fail1Pass2) on SAME PID must flush TB #4's failed buffer and
+        // fail (proving no stale soft-combining leakage across new TBs).
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.fail1Pass2Db, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": TB #4 attempt 1 must fail");
+
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.fail1Pass2Db, twoPkts);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              0u,
+                              dir << ": TB #5 (NDI=1) must flush TB #4 failed soft buffer");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": TB #5 (NDI=1) must fail without combining TB #4 history");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              6u,
+                              dir << ": cumulative deliveries across TB #1..#5 must be 6 packets");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredBytes,
+                              600u,
+                              dir << ": cumulative bytes across TB #1..#5 must be 600 bytes");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size() + rig.ulHarqFeedbacks.size(),
+                              0u,
+                              dir << ": zero HARQ feedback throughout disabled sequence");
+    }
+
+    /**
+     * Sub-test 5: Verify HARQ state isolation across PIDs (including Rel-17 32-HARQ PID 31) and
+     * across multiple UEs (RNTIs) on the same gNB UL receiver.
+     */
+    void RunPidAndRntiIsolation()
+    {
+        const auto pts = CalibrateSinrPoints(NrEesmCcT1::GetTypeId());
+        NS_TEST_ASSERT_MSG_EQ(pts.okFail1Pass2, true, "CC calibration failed");
+
+        // 5a. DL & UL per-PID isolation (PID 0 interleaved with Rel-17 32-HARQ PID 31).
+        for (bool isDl : {true, false})
+        {
+            const std::string dir = isDl ? "DL" : "UL";
+            const uint16_t rnti = 5;
+            BlindHarqSpectrumRig rig(isDl, rnti, NrEesmCcT1::GetTypeId(), true);
+
+            // PID 0 succeeds on attempt 1.
+            rig.ReceiveTb(rnti, 0, 1, 0, true, pts.highDb, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, dir << ": PID 0 attempt 1 delivered");
+
+            // PID 31 fails on attempt 1 (stores soft-combining state for PID 31).
+            uint32_t before = rig.deliveredPackets;
+            rig.ReceiveTb(rnti, 31, 1, 0, true, pts.fail1Pass2Db, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                                  0u,
+                                  dir << ": PID 31 attempt 1 fails");
+
+            // PID 0 blind retx 1 is suppressed and must not disturb PID 31 soft buffer.
+            before = rig.deliveredPackets;
+            rig.ReceiveTb(rnti, 0, 0, 1, true, pts.highDb, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                                  0u,
+                                  dir << ": PID 0 blind retx must be suppressed");
+
+            // PID 31 blind retx 1 must still see its own history == 1 and deliver once.
+            before = rig.deliveredPackets;
+            rig.ReceiveTb(rnti, 31, 0, 1, true, pts.fail1Pass2Db, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  1u,
+                                  dir << ": PID 31 must keep its soft buffer across PID 0 retx");
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                                  1u,
+                                  dir << ": PID 31 blind retx 1 must decode and deliver once");
+
+            // PID 31 blind retx 2 must be suppressed.
+            before = rig.deliveredPackets;
+            rig.ReceiveTb(rnti, 31, 0, 2, true, pts.highDb, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                                  0u,
+                                  dir << ": PID 31 blind retx 2 must be suppressed");
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                                  2u,
+                                  dir << ": PID 0 + PID 31 total delivered packets must be 2");
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size() + rig.ulHarqFeedbacks.size(),
+                                  0u,
+                                  dir << ": no HARQ feedback emitted during PID isolation test");
+        }
+
+        // 5b. UL multi-UE per-RNTI isolation on the same gNB NrSpectrumPhy and same PID 31.
+        {
+            const uint8_t sharedPid = 31;
+            BlindHarqSpectrumRig rig(false, 0, NrEesmCcT1::GetTypeId(), true);
+
+            // UE 5 PID 31 succeeds on attempt 1.
+            rig.ReceiveTb(5, sharedPid, 1, 0, true, pts.highDb, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[5], 1u, "UL UE 5 PID 31 attempt 1 delivered");
+
+            // UE 6 PID 31 fails on attempt 1 (must not inherit UE 5's decoded state).
+            rig.ReceiveTb(6, sharedPid, 1, 0, true, pts.fail1Pass2Db, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[6], 0u, "UL UE 6 PID 31 attempt 1 fails");
+
+            // UE 6 PID 31 blind retx 1 must combine (history == 1) and deliver (not suppressed
+            // by UE 5's decoded PID 31).
+            uint32_t beforeUe6 = rig.deliveredByRnti[6];
+            rig.ReceiveTb(6, sharedPid, 0, 1, true, pts.fail1Pass2Db, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  1u,
+                                  "UL UE 6 PID 31 must soft-combine independently of UE 5");
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[6] - beforeUe6,
+                                  1u,
+                                  "UL UE 6 PID 31 retx 1 must not be suppressed by UE 5");
+
+            // UE 5 PID 31 blind retx 1 must still be suppressed.
+            uint32_t beforeUe5 = rig.deliveredByRnti[5];
+            rig.ReceiveTb(5, sharedPid, 0, 1, true, pts.highDb, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[5] - beforeUe5,
+                                  0u,
+                                  "UL UE 5 PID 31 blind retx must remain suppressed");
+
+            // UE 6 PID 31 blind retx 2 must now be suppressed.
+            beforeUe6 = rig.deliveredByRnti[6];
+            rig.ReceiveTb(6, sharedPid, 0, 2, true, pts.highDb, {100});
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[6] - beforeUe6,
+                                  0u,
+                                  "UL UE 6 PID 31 blind retx 2 must be suppressed");
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[5],
+                                  1u,
+                                  "UL UE 5 total delivered packets must be 1");
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[6],
+                                  1u,
+                                  "UL UE 6 total delivered packets must be 1");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulHarqFeedbacks.size(),
+                                  0u,
+                                  "No UL HARQ feedback emitted when disabled");
+        }
+    }
+
+    /**
+     * Sub-test 6: Verify partial HARQ disabling non-regression when feedback-enabled and
+     * feedback-disabled HARQ PIDs are interleaved on the same NrSpectrumPhy (DL and UL).
+     *
+     * @param isDl True for DL (UE RX), false for UL (gNB RX).
+     */
+    void RunMixedEnabledAndDisabledNonRegression(bool isDl)
+    {
+        const std::string dir = isDl ? "DL" : "UL";
+        const auto pts = CalibrateSinrPoints(NrEesmIrT1::GetTypeId());
+        NS_TEST_ASSERT_MSG_EQ(pts.okFail1Pass2, true, dir << ": IR calibration failed");
+
+        const uint16_t rnti = 8;
+        const uint8_t enabledPid = 1;
+        const uint8_t disabledPid = 2;
+
+        BlindHarqSpectrumRig rig(isDl, rnti, NrEesmIrT1::GetTypeId(), true);
+
+        auto fbCount = [&rig, isDl]() -> std::size_t {
+            return isDl ? rig.dlHarqFeedbacks.size() : rig.ulHarqFeedbacks.size();
+        };
+
+        // 1. Feedback-enabled PID 1 attempt 1 fails -> emits NACK/NotOk, stores soft buffer.
+        rig.ReceiveTb(rnti, enabledPid, 1, 0, false, pts.fail1Pass2Db, {100});
+        NS_TEST_ASSERT_MSG_EQ(fbCount(), 1u, dir << ": enabled PID fail must emit feedback");
+        if (isDl)
+        {
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::NACK,
+                                  "DL enabled PID fail must emit NACK");
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqProcessId,
+                                  enabledPid,
+                                  "DL feedback PID mismatch");
+        }
+        else
+        {
+            NS_TEST_ASSERT_MSG_EQ(rig.ulHarqFeedbacks.back().m_receptionStatus,
+                                  UlHarqInfo::NotOk,
+                                  "UL enabled PID fail must emit NotOk");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulHarqFeedbacks.back().m_harqProcessId,
+                                  enabledPid,
+                                  "UL feedback PID mismatch");
+        }
+
+        // 2. Feedback-disabled PID 2 attempt 1 fails -> zero feedback, stores soft buffer.
+        rig.ReceiveTb(rnti, disabledPid, 1, 0, true, pts.fail1Pass2Db, {100});
+        NS_TEST_ASSERT_MSG_EQ(fbCount(), 1u, dir << ": disabled PID fail must not emit feedback");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, dir << ": no TB decoded yet");
+
+        // 3. Feedback-enabled PID 1 retx 1 combines and succeeds -> emits ACK/Ok, delivers once.
+        uint32_t before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, enabledPid, 0, 1, false, pts.fail1Pass2Db, {100});
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              1u,
+                              dir << ": enabled PID retx must soft-combine");
+        NS_TEST_ASSERT_MSG_EQ(fbCount(), 2u, dir << ": enabled PID retx success must emit ACK");
+        if (isDl)
+        {
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::ACK,
+                                  "DL enabled PID retx success must emit ACK");
+        }
+        else
+        {
+            NS_TEST_ASSERT_MSG_EQ(rig.ulHarqFeedbacks.back().m_receptionStatus,
+                                  UlHarqInfo::Ok,
+                                  "UL enabled PID retx success must emit Ok");
+        }
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              1u,
+                              dir << ": enabled PID delivered once");
+
+        // 4. Feedback-disabled PID 2 blind retx 1 combines and succeeds -> zero feedback,
+        //    delivers once.
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, disabledPid, 0, 1, true, pts.fail1Pass2Db, {100});
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              1u,
+                              dir << ": disabled PID blind retx must soft-combine");
+        NS_TEST_ASSERT_MSG_EQ(fbCount(),
+                              2u,
+                              dir << ": disabled PID decode must not emit HARQ feedback");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              1u,
+                              dir << ": disabled PID delivered once");
+
+        // 5. Feedback-disabled PID 2 blind retx 2 -> duplicate suppressed, zero feedback.
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, disabledPid, 0, 2, true, pts.highDb, {100});
+        NS_TEST_ASSERT_MSG_EQ(fbCount(), 2u, dir << ": suppressed blind retx must emit no fb");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << ": disabled PID retx 2 suppressed");
+
+        // 6. Feedback-enabled PID 1 new TB (NDI=1) -> emits ACK/Ok and delivers once.
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, enabledPid, 1, 0, false, pts.highDb, {100});
+        NS_TEST_ASSERT_MSG_EQ(fbCount(), 3u, dir << ": enabled PID new TB must emit ACK");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              1u,
+                              dir << ": enabled PID new TB delivered");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              3u,
+                              dir << ": total delivered packets across mixed sequence must be 3");
+    }
+
+    /**
+     * Sub-test 7: Verify native ErrorModelType lazy instantiation path (without SetErrorModel)
+     * for both DL and UL blind HARQ combining and deduplication.
+     *
+     * @param isDl True for DL (UE RX), false for UL (gNB RX).
+     */
+    void RunNativeErrorModelPath(bool isDl)
+    {
+        const std::string dir = isDl ? "DL" : "UL";
+        const auto pts = CalibrateSinrPoints(NrEesmIrT1::GetTypeId());
+        NS_TEST_ASSERT_MSG_EQ(pts.okFail1Pass2, true, dir << ": IR calibration failed");
+
+        const uint16_t rnti = 12;
+        const uint8_t pid = 3;
+        BlindHarqSpectrumRig rig(isDl, rnti, NrEesmIrT1::GetTypeId(), false);
+
+        rig.ReceiveTb(rnti, pid, 1, 0, true, pts.fail1Pass2Db, {150});
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, dir << " native EM: attempt 1 must fail");
+
+        uint32_t before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 1, true, pts.fail1Pass2Db, {150});
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              1u,
+                              dir << " native EM: attempt 2 must soft-combine and deliver once");
+
+        before = rig.deliveredPackets;
+        rig.ReceiveTb(rnti, pid, 0, 2, true, pts.highDb, {150});
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets - before,
+                              0u,
+                              dir << " native EM: attempt 3 must not re-deliver TB");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              dir << " native EM: total delivered packets must be 1");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size() + rig.ulHarqFeedbacks.size(),
+                              0u,
+                              dir << " native EM: zero HARQ feedback emitted");
+    }
+
+    void DoRun() override
+    {
+        for (bool isDl : {true, false})
+        {
+            const std::string dir = isDl ? "DL" : "UL";
+
+            // 1. 2-attempt blind HARQ soft combining + duplicate suppression (CC and IR).
+            RunTwoAttemptSoftCombiningAndDedup(isDl, NrEesmCcT1::GetTypeId(), dir + " CC");
+            RunTwoAttemptSoftCombiningAndDedup(isDl, NrEesmIrT1::GetTypeId(), dir + " IR");
+
+            // 2. 3-attempt blind HARQ soft-combining accumulation + duplicate suppression.
+            RunThreeAttemptAccumulation(isDl, NrEesmCcT1::GetTypeId(), dir + " CC 3-tx");
+            RunThreeAttemptAccumulation(isDl, NrEesmIrT1::GetTypeId(), dir + " IR 3-tx");
+
+            // 3 & 4. Attempt-1 success multi-packet dedup, deep-fade invariance, and NDI=1 reset.
+            RunFirstSuccessDedupFadeAndNdiReset(isDl);
+
+            // 6. Partial HARQ disabling mixed enabled/disabled PIDs non-regression.
+            RunMixedEnabledAndDisabledNonRegression(isDl);
+
+            // 7. Native ErrorModelType instantiation path (no spy wrapper).
+            RunNativeErrorModelPath(isDl);
+        }
+
+        // 5. Per-PID (including 32-HARQ PID 31) and per-RNTI isolation.
+        RunPidAndRntiIsolation();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -3824,6 +4854,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnHdFddTaShiftGuardAndChannelsTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHalfDuplexFddTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnPartialHarqDisablingPidCollisionTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnBlindHarqCombiningAndDedupTestCase(), Duration::QUICK);
     }
 };
 
