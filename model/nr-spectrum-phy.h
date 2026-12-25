@@ -680,9 +680,20 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
 
     /**
      * @brief Function is called when what is being received is holding data
-     * @para params spectrum parameters that are holding information regarding data frame
+     * @param params spectrum parameters that are holding information regarding data frame
      */
     void StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& params);
+
+    /**
+     * @brief Internal implementation of StartRxData tracking the original physical signal end time.
+     *
+     * @param params Data frame signal parameters.
+     * @param signalEnd Absolute simulation time when DoSubtractSignalMimo ends this signal.
+     * @param isDeferred True when invoked from a TA-tolerance deferral callback.
+     */
+    void StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame>& params,
+                             Time signalEnd,
+                             bool isDeferred);
     /**
      * @brief Function that is called when is being received DL CTRL
      * @param params holds DL CTRL frame signal parameters structure
@@ -700,10 +711,28 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     void StartRxCsiRs(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsParams);
     /**
      * @brief Function that is called when is being received SRS
-     * @param param should hold UL CTRL frame signal parameters containing only
+     * @param params should hold UL CTRL frame signal parameters containing only
      * one CTRL message which should be of type SRS
      */
     void StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params);
+
+    /**
+     * @brief Internal implementation of StartRxSrs tracking the original physical signal end time.
+     *
+     * @param params UL SRS signal parameters.
+     * @param signalEnd Absolute simulation time when DoSubtractSignalMimo ends this signal.
+     * @param isDeferred True when invoked from a TA-tolerance deferral callback.
+     */
+    void StartRxSrsInternal(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params,
+                            Time signalEnd,
+                            bool isDeferred);
+
+    /**
+     * @brief Record a TA-tolerance deferred RX event so DoDispose can cancel it cleanly.
+     *
+     * @param event Scheduled deferral event ID.
+     */
+    void TrackDeferredRxEvent(EventId event);
     /**
      * @brief Checks if CSI-IM measurement is needed, if not, then it checks if needed to
      * call directly the generation of CSI feedback
@@ -915,11 +944,13 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
 
     Time m_firstRxStart{
         Seconds(0)}; //!< this is needed to save the time at which we lock down onto signal
-    Time m_firstRxDuration{Seconds(0)}; //!< the duration of the current reception
-    uint16_t m_firstRxCellId{0};        ///< Cell ID of the currently active reception
-    EventId m_endRxDataEvent;           ///< Pending scheduled EndRxData event
-    EventId m_endRxCtrlEvent;           ///< Pending scheduled EndRxCtrl event
-    EventId m_endRxSrsEvent;            ///< Pending scheduled EndRxSrs event
+    Time m_firstRxDuration{Seconds(0)};        //!< the duration of the current reception
+    Time m_firstRxNominalDuration{Seconds(0)}; ///< Nominal duration of the current reception
+    uint16_t m_firstRxCellId{0};               ///< Cell ID of the currently active reception
+    EventId m_endRxDataEvent;                  ///< Pending scheduled EndRxData event
+    EventId m_endRxCtrlEvent;                  ///< Pending scheduled EndRxCtrl event
+    EventId m_endRxSrsEvent;                   ///< Pending scheduled EndRxSrs event
+    std::vector<EventId> m_deferredRxEvents;   ///< Pending TA-tolerance deferred RX events
     std::vector<Ptr<const SpectrumSignalParameters>>
         m_activeRxDataSignals; ///< Signals currently received in RX_DATA
     std::vector<Ptr<const SpectrumSignalParameters>>
