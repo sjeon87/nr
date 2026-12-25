@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "ns3/applications-module.h"
+#include "ns3/bandwidth-part-ue.h"
 #include "ns3/bwp-manager-gnb.h"
 #include "ns3/bwp-manager-ue.h"
 #include "ns3/cc-bwp-helper.h"
@@ -15,12 +16,14 @@
 #include "ns3/mobility-module.h"
 #include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nr-amc.h"
+#include "ns3/nr-ch-access-manager.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-chunk-processor.h"
 #include "ns3/nr-control-messages.h"
 #include "ns3/nr-eesm-cc-t1.h"
 #include "ns3/nr-eesm-error-model.h"
 #include "ns3/nr-eesm-ir-t1.h"
+#include "ns3/nr-epc-ue-nas.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
@@ -4860,6 +4863,1103 @@ class NrNtnBlindHarqCombiningAndDedupTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 10: UE-side HD-FDD RF mutual exclusion under TA divergence
+//          (3GPP TS 38.213 Sec. 11.1, TS 38.101-5, TR 38.821 Sec. 7.3.1.2)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Minimal UE PHY SAP user mock for deterministic paired FDD UE PHY HD-FDD unit tests.
+ */
+class UeHdFddTestPhySapUser : public NrUePhySapUser
+{
+  public:
+    /**
+     * Optional callback invoked on every SlotIndication.
+     */
+    std::function<void(SfnSf)> onSlotIndication;
+
+    void ReceivePhyPdu(Ptr<Packet> p) override
+    {
+        (void)p;
+    }
+
+    void ReceiveControlMessage(Ptr<NrControlMessage> msg) override
+    {
+        (void)msg;
+    }
+
+    void SlotIndication(SfnSf s) override
+    {
+        if (onSlotIndication)
+        {
+            onSlotIndication(s);
+        }
+    }
+
+    uint8_t GetNumHarqProcess() const override
+    {
+        return 16;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief No-op UE CPHY SAP user stub preventing null dereference on periodic measurement reports.
+ */
+class UeHdFddTestCphySapUser : public NrUeCphySapUser
+{
+  public:
+    void RecvMasterInformationBlock(uint16_t cellId,
+                                    uint32_t arfcn,
+                                    NrRrcSap::MasterInformationBlock mib) override
+    {
+        (void)cellId;
+        (void)arfcn;
+        (void)mib;
+    }
+
+    void RecvSystemInformationBlockType1(uint16_t cellId,
+                                         uint32_t arfcn,
+                                         NrRrcSap::SystemInformationBlockType1 sib1) override
+    {
+        (void)cellId;
+        (void)arfcn;
+        (void)sib1;
+    }
+
+    void ReportUeMeasurements(UeMeasurementsParameters params) override
+    {
+        (void)params;
+    }
+
+    void NotifyOutOfSync() override
+    {
+    }
+
+    void NotifyInSync() override
+    {
+    }
+
+    void ResetSyncIndicationCounter() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring a real paired DL/UL FDD NrUeNetDevice, NrUePhy pair, and
+ *        NrSpectrumPhy pair sharing one HdFddUeRfState for deterministic UE-side HD-FDD testing.
+ */
+struct UeHdFddPairedPhyRig
+{
+    static constexpr uint16_t CELL_ID = 1;   ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 1;   ///< Connected UE RNTI
+    static constexpr uint64_t UE_IMSI = 1;   ///< UE IMSI
+    static constexpr uint32_t TB_SIZE = 512; ///< DL/UL transport block size in bytes
+    static constexpr uint8_t MCS = 10;       ///< Fixed MCS index
+    static constexpr uint8_t LCID = 3;       ///< Logical channel ID for NrRadioBearerTag
+
+    UeHdFddTestPhySapUser dlPhySapUser;   ///< DL PHY SAP user stub
+    UeHdFddTestPhySapUser ulPhySapUser;   ///< UL PHY SAP user stub
+    UeHdFddTestCphySapUser dlCphySapUser; ///< DL CPHY SAP user stub
+    UeHdFddTestCphySapUser ulCphySapUser; ///< UL CPHY SAP user stub
+
+    uint32_t ulTxDataCount{0};          ///< Count of UL DATA/MSG3 bursts emitted on TxDataTrace
+    uint32_t ulTxCtrlCount{0};          ///< Count of UL CTRL/SRS bursts emitted on TxCtrlTrace
+    uint32_t ulSrsTraceCount{0};        ///< Count of SRS messages emitted on UePhyTxedCtrlMsgsTrace
+    uint32_t dlRxDataTraceCount{0};     ///< Count of DL DATA receptions firing RxDataTrace
+    uint32_t dlDeliveredPackets{0};     ///< Count of DL packets delivered via RxDataEndOkCallback
+    std::vector<DlHarqInfo> dlHarqFbs;  ///< Recorded DL HARQ feedback indications
+
+    Ptr<Node> node;                          ///< Host UE node
+    Ptr<NrUeNetDevice> ueDev;                ///< Paired DL/UL UE net device
+    Ptr<BandwidthPartUe> bwpDl;              ///< BWP 0 (DL)
+    Ptr<BandwidthPartUe> bwpUl;              ///< BWP 1 (UL)
+    Ptr<MultiModelSpectrumChannel> dlChan;   ///< DL spectrum channel
+    Ptr<MultiModelSpectrumChannel> ulChan;   ///< UL spectrum channel
+    Ptr<NrUePhy> dlPhy;                      ///< DL BWP UE PHY
+    Ptr<NrUePhy> ulPhy;                      ///< UL BWP UE PHY
+    Ptr<NrSpectrumPhy> dlSpecPhy;            ///< DL BWP UE SpectrumPhy
+    Ptr<NrSpectrumPhy> ulSpecPhy;            ///< UL BWP UE SpectrumPhy
+    std::vector<int> dlRbBitmap;             ///< All active RB indices on DL BWP
+
+    /**
+     * Construct a paired DL/UL FDD UE PHY/SpectrumPhy rig.
+     *
+     * @param hdFddEnable True to enable UE-side Half-Duplex FDD enforcement.
+     * @param switchGuard Configured UE-side HD-FDD Rx<->Tx switching guard.
+     */
+    UeHdFddPairedPhyRig(bool hdFddEnable, Time switchGuard)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        node = CreateObject<Node>();
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(node);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+        ueDev->SetAttribute("NrUeComponentCarrierManager",
+                            PointerValue(CreateObject<BwpManagerUe>()));
+
+        dlChan = CreateObject<MultiModelSpectrumChannel>();
+        ulChan = CreateObject<MultiModelSpectrumChannel>();
+
+        dlSpecPhy = CreateObject<NrSpectrumPhy>();
+        ulSpecPhy = CreateObject<NrSpectrumPhy>();
+        dlPhy = CreateObject<NrUePhy>();
+        ulPhy = CreateObject<NrUePhy>();
+
+        auto configurePhy = [&](Ptr<NrUePhy> phy,
+                                Ptr<NrSpectrumPhy> specPhy,
+                                Ptr<MultiModelSpectrumChannel> chan,
+                                UeHdFddTestPhySapUser* phyUser,
+                                UeHdFddTestCphySapUser* cphyUser,
+                                uint8_t bwpId,
+                                double freqHz,
+                                const std::string& pattern) {
+            specPhy->SetIsGnb(false);
+            specPhy->InstallPhy(phy);
+            specPhy->SetDevice(ueDev);
+            specPhy->SetChannel(chan);
+            specPhy->SetDataErrorModelEnabled(true);
+            specPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+            specPhy->AssignStreams(1);
+
+            phy->InstallSpectrumPhy(specPhy);
+            phy->SetDevice(ueDev);
+            phy->SetBwpId(bwpId);
+            phy->InstallCentralFrequency(freqHz);
+            phy->SetNumerology(0);
+            phy->GetUeCphySapProvider()->SetDlBandwidth(50); // 5 MHz -> 25 RBs at 15 kHz SCS
+            phy->SetNumRbPerRbg(1);
+            phy->SetTxPower(23.0);
+            phy->SetPattern(pattern);
+            phy->SetDlCtrlSyms(1);
+            phy->SetUlCtrlSyms(1);
+            phy->SetDlAmc(CreateObject<NrAmc>());
+            phy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+            phy->SetPhySapUser(phyUser);
+            phy->SetUeCphySapUser(cphyUser);
+            phy->RegisterToGnb(CELL_ID);
+            phy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+            phy->SetHalfDuplexFdd(hdFddEnable);
+            phy->SetHdFddSwitchGuard(switchGuard);
+        };
+
+        configurePhy(dlPhy,
+                     dlSpecPhy,
+                     dlChan,
+                     &dlPhySapUser,
+                     &dlCphySapUser,
+                     0,
+                     2.0e9,
+                     "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        configurePhy(ulPhy,
+                     ulSpecPhy,
+                     ulChan,
+                     &ulPhySapUser,
+                     &ulCphySapUser,
+                     1,
+                     1.9e9,
+                     "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|");
+
+        bwpDl = CreateObject<BandwidthPartUe>();
+        bwpDl->SetPhy(dlPhy);
+        bwpDl->SetMac(CreateObject<NrUeMac>());
+        bwpUl = CreateObject<BandwidthPartUe>();
+        bwpUl->SetPhy(ulPhy);
+        bwpUl->SetMac(CreateObject<NrUeMac>());
+        // SetCcMap attaches a single shared HdFddUeRfState across paired DL and UL BWPs.
+        ueDev->SetCcMap({{0, bwpDl}, {1, bwpUl}});
+
+        // Configure unit noise PSD + SINR chunk processor on DL SpectrumPhy for deterministic
+        // high-SNR TB decoding in StartRxData / EndRxData tests.
+        Ptr<const SpectrumModel> dlSm = dlPhy->GetSpectrumModel();
+        auto noisePsd = Create<SpectrumValue>(dlSm);
+        *noisePsd = 1.0;
+        dlSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, dlSpecPhy));
+        dlSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        dlRbBitmap.reserve(dlPhy->GetRbNum());
+        for (uint32_t rb = 0; rb < dlPhy->GetRbNum(); ++rb)
+        {
+            dlRbBitmap.push_back(static_cast<int>(rb));
+        }
+
+        // Connect observable traces and callbacks.
+        ulSpecPhy->TraceConnectWithoutContext(
+            "TxDataTrace",
+            MakeBoundCallback(+[](UeHdFddPairedPhyRig* rig, Time) { ++rig->ulTxDataCount; }, this));
+        ulSpecPhy->TraceConnectWithoutContext(
+            "TxCtrlTrace",
+            MakeBoundCallback(+[](UeHdFddPairedPhyRig* rig, Time) { ++rig->ulTxCtrlCount; }, this));
+        ulPhy->TraceConnectWithoutContext(
+            "UePhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](UeHdFddPairedPhyRig* rig,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::SRS)
+                    {
+                        ++rig->ulSrsTraceCount;
+                    }
+                },
+                this));
+        dlSpecPhy->TraceConnectWithoutContext(
+            "RxDataTrace",
+            MakeBoundCallback(
+                +[](UeHdFddPairedPhyRig* rig,
+                    const SfnSf&,
+                    Ptr<const SpectrumValue>,
+                    const Time&,
+                    uint16_t,
+                    uint16_t) { ++rig->dlRxDataTraceCount; },
+                this));
+        dlSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](UeHdFddPairedPhyRig* rig, const Ptr<Packet>&) { ++rig->dlDeliveredPackets; },
+            this));
+        dlSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](UeHdFddPairedPhyRig* rig, const DlHarqInfo& info) {
+                rig->dlHarqFbs.push_back(info);
+            },
+            this));
+    }
+
+    /**
+     * RAII destructor: detaches SAP/callback pointers, disposes PHYs and SpectrumPhys, breaks
+     * net-device reference cycles, and destroys the Simulator before stack mocks unwind.
+     */
+    ~UeHdFddPairedPhyRig()
+    {
+        dlPhySapUser.onSlotIndication = nullptr;
+        ulPhySapUser.onSlotIndication = nullptr;
+        if (dlSpecPhy)
+        {
+            dlSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            dlSpecPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            dlSpecPhy->SetDevice(nullptr);
+            dlSpecPhy->Dispose();
+            dlSpecPhy = nullptr;
+        }
+        if (ulSpecPhy)
+        {
+            ulSpecPhy->SetDevice(nullptr);
+            ulSpecPhy->Dispose();
+            ulSpecPhy = nullptr;
+        }
+        if (dlPhy)
+        {
+            dlPhy->SetPhySapUser(nullptr);
+            dlPhy->SetUeCphySapUser(nullptr);
+            dlPhy->SetDevice(nullptr);
+            dlPhy->Dispose();
+            dlPhy = nullptr;
+        }
+        if (ulPhy)
+        {
+            ulPhy->SetPhySapUser(nullptr);
+            ulPhy->SetUeCphySapUser(nullptr);
+            ulPhy->SetDevice(nullptr);
+            ulPhy->Dispose();
+            ulPhy = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        bwpDl = nullptr;
+        bwpUl = nullptr;
+        dlChan = nullptr;
+        ulChan = nullptr;
+        node = nullptr;
+        Simulator::Destroy();
+    }
+
+    UeHdFddPairedPhyRig(const UeHdFddPairedPhyRig&) = delete;
+    UeHdFddPairedPhyRig& operator=(const UeHdFddPairedPhyRig&) = delete;
+
+    /**
+     * Count DL HARQ ACK indications collected so far.
+     *
+     * @return Number of DlHarqInfo::ACK feedbacks.
+     */
+    uint32_t CountDlHarqAcks() const
+    {
+        uint32_t count = 0;
+        for (const auto& fb : dlHarqFbs)
+        {
+            if (fb.m_harqStatus == DlHarqInfo::ACK)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Queue a UL DATA or MSG3 slot allocation and matching MAC PDU on the UL UE PHY.
+     *
+     * @param sfn Target UL slot SfnSf.
+     * @param ulType DciInfoElementTdma::DATA or DciInfoElementTdma::MSG3.
+     * @param symStart Starting OFDM symbol index.
+     * @param numSym Number of OFDM symbols.
+     */
+    void QueueUlDataOrMsg3(const SfnSf& sfn,
+                           DciInfoElementTdma::VarTtiType ulType,
+                           uint8_t symStart,
+                           uint8_t numSym)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(UE_RNTI,
+                                                        DciInfoElementTdma::UL,
+                                                        symStart,
+                                                        numSym,
+                                                        MCS,
+                                                        1,
+                                                        nullptr,
+                                                        TB_SIZE,
+                                                        1,
+                                                        0,
+                                                        ulType,
+                                                        1,
+                                                        0);
+        dci->m_rbgBitmask.assign(ulPhy->GetRbNum(), true);
+
+        SlotAllocInfo alloc(sfn);
+        alloc.m_varTtiAllocInfo.emplace_back(dci);
+        ulPhy->GetPhySapProvider()->SetSlotAllocInfo(alloc);
+
+        Ptr<Packet> pkt = Create<Packet>(100);
+        pkt->AddPacketTag(NrRadioBearerTag(UE_RNTI, LCID, 100));
+        ulPhy->GetPhySapProvider()->SendMacPdu(pkt, sfn, symStart, UE_RNTI);
+    }
+
+    /**
+     * Queue a UL SRS allocation on the UL UE PHY.
+     *
+     * @param sfn Target UL slot SfnSf.
+     * @param symStart Starting OFDM symbol index (e.g., 13).
+     * @param numSym Number of OFDM symbols (e.g., 1).
+     */
+    void QueueUlSrs(const SfnSf& sfn, uint8_t symStart, uint8_t numSym)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(UE_RNTI,
+                                                        DciInfoElementTdma::UL,
+                                                        symStart,
+                                                        numSym,
+                                                        MCS,
+                                                        1,
+                                                        nullptr,
+                                                        0,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::SRS,
+                                                        1,
+                                                        0);
+        dci->m_rbgBitmask.assign(ulPhy->GetRbNum(), true);
+
+        SlotAllocInfo alloc(sfn);
+        alloc.m_varTtiAllocInfo.emplace_back(dci);
+        ulPhy->GetPhySapProvider()->SetSlotAllocInfo(alloc);
+    }
+
+    /**
+     * Build a high-SNR (30 dB) DL DATA spectrum signal parameter burst for UE_RNTI.
+     *
+     * @param duration Signal duration.
+     * @return Constructed NrSpectrumSignalParametersDataFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDataFrame> MakeDlDataParams(Time duration) const
+    {
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(100);
+        pkt->AddPacketTag(NrRadioBearerTag(UE_RNTI, LCID, 100));
+        pb->AddPacket(pkt);
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = duration;
+        params->psd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+        *(params->psd) = 1000.0; // 30 dB SINR vs unit noise PSD -> deterministic TBLER == 0
+        params->cellId = CELL_ID;
+        params->rnti = UE_RNTI;
+        params->packetBurst = pb;
+        return params;
+    }
+
+    /**
+     * Schedule an optional AddExpectedTb followed by StartRx on the DL SpectrumPhy.
+     *
+     * @param at Wall-clock simulation time of arrival.
+     * @param duration DL DATA signal duration.
+     * @param armExpectedTb If true, call AddExpectedTb immediately prior to StartRx.
+     * @param harqPid HARQ process ID for ExpectedTb.
+     * @param sfn Slot identifier for ExpectedTb.
+     */
+    void ScheduleDlDataRx(Time at,
+                          Time duration,
+                          bool armExpectedTb,
+                          uint8_t harqPid,
+                          const SfnSf& sfn)
+    {
+        auto params = MakeDlDataParams(duration);
+        ExpectedTb tb(1,
+                      TB_SIZE,
+                      MCS,
+                      1,
+                      UE_RNTI,
+                      dlRbBitmap,
+                      harqPid,
+                      0,
+                      true,
+                      1,
+                      13,
+                      sfn,
+                      false);
+        Simulator::Schedule(at, [this, params, armExpectedTb, tb]() {
+            if (armExpectedTb)
+            {
+                dlSpecPhy->AddExpectedTb(tb);
+            }
+            dlSpecPhy->StartRx(params);
+        });
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify UE-side HD-FDD RF mutual exclusion across UlData, MSG3, UlSrs, StartRxData,
+ *        and EndRxData when UE TA diverges from the gNB scheduler's TA estimate
+ *        (3GPP TS 38.213 Sec. 11.1, TS 38.101-5, TR 38.821 Sec. 7.3.1.2).
+ */
+class NrNtnUeSideHdFddTaDivergenceTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnUeSideHdFddTaDivergenceTestCase()
+        : TestCase("UE-side HD-FDD enforces UlData, MSG3, UlSrs, StartRxData, and EndRxData "
+                   "mutual exclusion under TA divergence "
+                   "(TS 38.213 Sec. 11.1, TS 38.101-5, TR 38.821 Sec. 7.3.1.2)")
+    {
+    }
+
+  private:
+    /**
+     * Sub-test 1 & 2: Verify NrUePhy::UlData suppresses both PUSCH (DATA) and RACH MSG3 when
+     * conflicting with active/recent DL RX, Rx-to-Tx switching guard, or broadcast SIB1, while
+     * permitting conflict-free and full-duplex transmissions.
+     *
+     * @param ulType DciInfoElementTdma::DATA or DciInfoElementTdma::MSG3.
+     */
+    void RunUlDataOrMsg3Suppression(DciInfoElementTdma::VarTtiType ulType)
+    {
+        const std::string label = (ulType == DciInfoElementTdma::MSG3) ? "UL MSG3" : "UL DATA";
+        const Time guard = MicroSeconds(25);
+
+        // (a) Direct overlap with active/recent DL RX must suppress UL DATA / MSG3.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.dlPhy->RecordHdFddDlRx(MilliSeconds(2), MicroSeconds(2900));
+            rig.QueueUlDataOrMsg3(SfnSf(0, 2, 0, 0), ulType, 0, 13);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(3500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxDataCount,
+                                  0u,
+                                  label << " overlapping active DL RX must be suppressed on "
+                                           "HD-FDD UE (TS 38.213 Sec. 11.1)");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MilliSeconds(2), MicroSeconds(2900)),
+                false,
+                "Suppressed " << label << " must not record phantom UL TX in HdFddUeRfState");
+        }
+
+        // (b) Rx-to-Tx switching guard violation (10 us < 25 us) must suppress UL DATA / MSG3.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.dlPhy->RecordHdFddDlRx(MicroSeconds(2100), MicroSeconds(2990));
+            rig.QueueUlDataOrMsg3(SfnSf(0, 3, 0, 0), ulType, 0, 13);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(4500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxDataCount,
+                                  0u,
+                                  label << " violating 25 us Rx-to-Tx switching guard (gap=10 us) "
+                                           "must be suppressed on HD-FDD UE");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MilliSeconds(3), MicroSeconds(3900)),
+                false,
+                "Guard-suppressed " << label << " must not record phantom UL TX");
+        }
+
+        // (c) Overlap with broadcast DL CTRL (SIB1 at subframe 5 slot 0) on paired DL PHY must
+        //     suppress UL DATA / MSG3.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.QueueUlDataOrMsg3(SfnSf(0, 5, 0, 0), ulType, 0, 13);
+            rig.dlPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(6500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxDataCount,
+                                  0u,
+                                  label << " overlapping paired DL SIB1 broadcast must be "
+                                           "suppressed on HD-FDD UE");
+        }
+
+        // (d) Live in-progress DL DATA reception started before UL slot: UL DATA / MSG3 must be
+        //     suppressed and DL DATA must still complete cleanly without double-drop.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.dlPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+            // Shift UL slot timeline by +500 us (fractional TA offset).
+            Simulator::Schedule(MicroSeconds(500),
+                                &NrUePhy::ScheduleStartEventLoop,
+                                rig.ulPhy,
+                                0,
+                                0,
+                                0,
+                                0);
+            // DL PDSCH arrives at 2.071 ms .. 2.971 ms (no UL allocation exists yet).
+            rig.ScheduleDlDataRx(MicroSeconds(2071),
+                                 MicroSeconds(900),
+                                 true,
+                                 0,
+                                 SfnSf(0, 2, 0, 0));
+            // Queue UL DATA/MSG3 for UL slot 2 (starts at 2.500 ms, mid-PDSCH) only after DL RX
+            // has already begun at 2.071 ms.
+            Simulator::Schedule(MicroSeconds(2200), [&rig, ulType]() {
+                rig.QueueUlDataOrMsg3(SfnSf(0, 2, 0, 0), ulType, 0, 13);
+            });
+
+            Simulator::Stop(MicroSeconds(4000));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxDataCount,
+                                  0u,
+                                  label << " starting mid-PDSCH must be suppressed on HD-FDD UE");
+            NS_TEST_ASSERT_MSG_EQ(rig.dlDeliveredPackets,
+                                  1u,
+                                  "Active DL PDSCH must complete without false double-drop when "
+                                  "conflicting "
+                                      << label << " is suppressed");
+        }
+
+        // (e) Conflict-free UL DATA / MSG3 (50 us > 25 us guard) must transmit and record UL TX.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.dlPhy->RecordHdFddDlRx(MicroSeconds(1100), MicroSeconds(1950));
+            rig.QueueUlDataOrMsg3(SfnSf(0, 2, 0, 0), ulType, 0, 13);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(3500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxDataCount,
+                                  1u,
+                                  "Conflict-free " << label
+                                                   << " (gap=50 us > 25 us) must transmit");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MicroSeconds(2200), MicroSeconds(2500)),
+                true,
+                "Transmitted " << label << " must be recorded in shared HdFddUeRfState");
+        }
+
+        // (f) Full-duplex control (HalfDuplexFdd=false): overlapping UL DATA / MSG3 must transmit.
+        {
+            UeHdFddPairedPhyRig rig(false, guard);
+            rig.dlPhy->RecordHdFddDlRx(MilliSeconds(2), MicroSeconds(2900));
+            rig.QueueUlDataOrMsg3(SfnSf(0, 2, 0, 0), ulType, 0, 13);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(3500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxDataCount,
+                                  1u,
+                                  "Full-duplex UE must not suppress overlapping " << label);
+        }
+    }
+
+    /**
+     * Sub-test 3: Verify NrUePhy::UlSrs suppresses UL SRS on active/recent DL RX overlap,
+     * Rx-to-Tx switching guard violation, and paired DL broadcast SIB1 conflict, while permitting
+     * conflict-free and full-duplex SRS transmissions.
+     */
+    void RunUlSrsSuppression()
+    {
+        const Time guard = MicroSeconds(25);
+
+        // (a) Direct overlap with active/recent DL RX must suppress UL SRS.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.dlPhy->RecordHdFddDlRx(MicroSeconds(2500), MilliSeconds(3));
+            rig.QueueUlSrs(SfnSf(0, 2, 0, 0), 13, 1);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(3500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulSrsTraceCount,
+                                  0u,
+                                  "UL SRS overlapping DL RX must not fire UePhyTxedCtrlMsgsTrace");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxCtrlCount,
+                                  0u,
+                                  "UL SRS overlapping DL RX must not transmit on UL SpectrumPhy");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MicroSeconds(2920), MilliSeconds(3)),
+                false,
+                "Suppressed UL SRS must not record phantom UL TX in HdFddUeRfState");
+        }
+
+        // (b) Rx-to-Tx switching guard violation (DL RX ends 10.5 us before sym 13 SRS at
+        //     ~2.9285 ms) must suppress UL SRS.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.dlPhy->RecordHdFddDlRx(MicroSeconds(2100), MicroSeconds(2918));
+            rig.QueueUlSrs(SfnSf(0, 2, 0, 0), 13, 1);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(3500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulSrsTraceCount,
+                                  0u,
+                                  "UL SRS violating 25 us Rx-to-Tx guard must be suppressed");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxCtrlCount,
+                                  0u,
+                                  "Guard-suppressed UL SRS must not transmit on UL SpectrumPhy");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MicroSeconds(2920), MilliSeconds(3)),
+                false,
+                "Guard-suppressed UL SRS must not record phantom UL TX");
+        }
+
+        // (c) UL SRS at slot 4 sym 13 [4.9285 ms, 5.000 ms] immediately adjacent to SIB1 at
+        //     subframe 5 slot 0 [5.000 ms, 5.0714 ms] (0 us < 25 us guard) must be suppressed.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.QueueUlSrs(SfnSf(0, 4, 0, 0), 13, 1);
+            rig.dlPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(5500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulSrsTraceCount,
+                                  0u,
+                                  "UL SRS violating switching guard before paired DL SIB1 must "
+                                  "be suppressed");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxCtrlCount,
+                                  0u,
+                                  "SIB1-conflicting UL SRS must not transmit on UL SpectrumPhy");
+        }
+
+        // (d) Conflict-free UL SRS (DL RX ends at 2.850 ms, gap ~78 us > 25 us) must transmit.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+            rig.dlPhy->RecordHdFddDlRx(MilliSeconds(2), MicroSeconds(2850));
+            rig.QueueUlSrs(SfnSf(0, 2, 0, 0), 13, 1);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(3500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulSrsTraceCount,
+                                  1u,
+                                  "Conflict-free UL SRS (gap ~78 us > 25 us) must transmit");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxCtrlCount,
+                                  1u,
+                                  "Conflict-free UL SRS must transmit on UL SpectrumPhy");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MicroSeconds(2930), MicroSeconds(2990)),
+                true,
+                "Transmitted UL SRS must be recorded in shared HdFddUeRfState");
+        }
+
+        // (e) Full-duplex control (HalfDuplexFdd=false): overlapping UL SRS must transmit.
+        {
+            UeHdFddPairedPhyRig rig(false, guard);
+            rig.dlPhy->RecordHdFddDlRx(MicroSeconds(2500), MilliSeconds(3));
+            rig.QueueUlSrs(SfnSf(0, 2, 0, 0), 13, 1);
+            rig.ulPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+
+            Simulator::Stop(MicroSeconds(3500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ulSrsTraceCount,
+                                  1u,
+                                  "Full-duplex UE must not suppress overlapping UL SRS");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulTxCtrlCount,
+                                  1u,
+                                  "Full-duplex UE must transmit overlapping UL SRS");
+        }
+    }
+
+    /**
+     * Sub-test 4: Verify NrSpectrumPhy::StartRxData rejects DL DATA conflicting with UL TX or
+     * Tx-to-Rx switching guard, flushes any stale armed ExpectedTb so a subsequent unscheduled
+     * DL burst is never falsely decoded, and cleanly recovers once UL TX + guard clears.
+     */
+    void RunStartRxDataConflictAndStaleTbCleanup()
+    {
+        const Time guard = MicroSeconds(25);
+        UeHdFddPairedPhyRig rig(true, guard);
+
+        // Record UL TX window [2.000 ms, 2.900 ms] on the shared UE RF state.
+        rig.ulPhy->RecordHdFddUlTx(MilliSeconds(2), MicroSeconds(2900));
+
+        // (a) Direct UL TX overlap at StartRxData [2.200 ms, 2.700 ms]: must drop DL DATA.
+        rig.ScheduleDlDataRx(MicroSeconds(2200), MicroSeconds(500), true, 0, SfnSf(0, 2, 0, 0));
+
+        // (b) Tx-to-Rx switching guard violation at StartRxData [2.910 ms, 3.410 ms]
+        //     (gap = 10 us < 25 us): must drop DL DATA and clear armed ExpectedTb.
+        rig.ScheduleDlDataRx(MicroSeconds(2910), MicroSeconds(500), true, 1, SfnSf(0, 3, 0, 0));
+
+        // (c) After UL TX + guard clears (4.000 ms), an unscheduled DL DATA burst (no DCI /
+        //     no AddExpectedTb) must NOT decode against stale m_transportBlocks left from (b).
+        rig.ScheduleDlDataRx(MilliSeconds(4), MicroSeconds(500), false, 1, SfnSf(0, 4, 0, 0));
+
+        Simulator::Stop(MicroSeconds(4700));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.dlRxDataTraceCount,
+                              0u,
+                              "HD-FDD StartRxData must drop UL-conflicting and stale-TB "
+                              "unscheduled DL DATA before RxDataTrace");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlDeliveredPackets,
+                              0u,
+                              "HD-FDD StartRxData must deliver zero packets on UL TX conflict, "
+                              "guard violation, or stale ExpectedTb");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFbs.size(),
+                              0u,
+                              "HD-FDD StartRxData must emit zero DL HARQ feedback for dropped "
+                              "or unscheduled DL DATA");
+        NS_TEST_ASSERT_MSG_EQ(
+            rig.ulPhy->HasHdFddDlRxConflict(MicroSeconds(2200), MicroSeconds(2700)),
+            false,
+            "Dropped StartRxData must not pollute shared HdFddUeRfState with phantom DL RX");
+
+        // (d) Fresh properly scheduled DL DATA after UL TX + guard clears (5.000 ms) must
+        //     decode and deliver cleanly.
+        const uint32_t rxTraceBefore = rig.dlRxDataTraceCount;
+        const uint32_t deliveredBefore = rig.dlDeliveredPackets;
+        const uint32_t acksBefore = rig.CountDlHarqAcks();
+        rig.ScheduleDlDataRx(MilliSeconds(5), MicroSeconds(500), true, 2, SfnSf(0, 5, 0, 0));
+        Simulator::Stop(MicroSeconds(5700));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.dlRxDataTraceCount - rxTraceBefore,
+                              1u,
+                              "Conflict-free scheduled DL DATA must fire RxDataTrace");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlDeliveredPackets - deliveredBefore,
+                              1u,
+                              "Conflict-free scheduled DL DATA must decode and deliver cleanly");
+        NS_TEST_ASSERT_MSG_EQ(rig.CountDlHarqAcks() - acksBefore,
+                              1u,
+                              "Conflict-free scheduled DL DATA must emit DL HARQ ACK");
+
+        // (e) Pre-queued future UL DATA in UL slot 2 [2.500 ms, 3.429 ms] overlapping live DL
+        //     PDSCH [2.071 ms, 2.971 ms]: HD-FDD must execute at most one direction (never both)
+        //     and avoid double-dropping both directions.
+        {
+            UeHdFddPairedPhyRig pairRig(true, guard);
+            pairRig.dlPhy->ScheduleStartEventLoop(0, 0, 0, 0);
+            Simulator::Schedule(MicroSeconds(500),
+                                &NrUePhy::ScheduleStartEventLoop,
+                                pairRig.ulPhy,
+                                0,
+                                0,
+                                0,
+                                0);
+            pairRig.QueueUlDataOrMsg3(SfnSf(0, 2, 0, 0), DciInfoElementTdma::DATA, 0, 13);
+            pairRig.ScheduleDlDataRx(MicroSeconds(2071),
+                                     MicroSeconds(900),
+                                     true,
+                                     0,
+                                     SfnSf(0, 2, 0, 0));
+
+            Simulator::Stop(MicroSeconds(4000));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(
+                pairRig.dlDeliveredPackets > 0 && pairRig.ulTxDataCount > 0,
+                false,
+                "Pre-queued future UL DATA and overlapping DL PDSCH must never execute "
+                "simultaneously on HD-FDD UE");
+            NS_TEST_ASSERT_MSG_EQ(
+                pairRig.dlDeliveredPackets + pairRig.ulTxDataCount,
+                1u,
+                "Exactly one of overlapping DL PDSCH or future UL DATA must succeed without "
+                "double-drop on HD-FDD UE");
+        }
+    }
+
+    /**
+     * Sub-test 5: Verify NrSpectrumPhy::EndRxData aborts an in-progress DL DATA reception if an
+     * UL TX occurs during [m_firstRxStart, rxEnd] or violates the switching guard, delivering
+     * zero packets and zero HARQ ACKs while resetting SpectrumPhy state cleanly for subsequent
+     * non-conflicting DL receptions.
+     */
+    void RunEndRxDataMidReceptionAbort()
+    {
+        const Time guard = MicroSeconds(25);
+
+        // (a) Mid-reception UL TX overlap, (b) tail overlap, (c) Rx-to-Tx guard violation,
+        //     (d) stale TB cleanup and clean IDLE recovery.
+        {
+            UeHdFddPairedPhyRig rig(true, guard);
+
+            // (a) DL DATA [2.000 ms, 2.900 ms] starts cleanly; UL TX [2.400 ms, 2.800 ms]
+            //     occurs mid-reception.
+            rig.ScheduleDlDataRx(MilliSeconds(2), MicroSeconds(900), true, 0, SfnSf(0, 2, 0, 0));
+            Simulator::Schedule(MicroSeconds(2400), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(2400), MicroSeconds(2800));
+            });
+
+            // (b) DL DATA [4.000 ms, 4.900 ms] starts cleanly; UL TX [4.850 ms, 5.200 ms]
+            //     overlaps the tail before EndRxData at 4.900 ms.
+            rig.ScheduleDlDataRx(MilliSeconds(4), MicroSeconds(900), true, 1, SfnSf(0, 4, 0, 0));
+            Simulator::Schedule(MicroSeconds(4850), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(4850), MicroSeconds(5200));
+            });
+
+            // (c) DL DATA [6.000 ms, 6.900 ms] starts cleanly; UL TX [6.910 ms, 7.200 ms] is
+            //     committed before EndRxData (gap = 10 us < 25 us switching guard).
+            rig.ScheduleDlDataRx(MilliSeconds(6), MicroSeconds(900), true, 2, SfnSf(0, 6, 0, 0));
+            Simulator::Schedule(MicroSeconds(6800), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(6910), MicroSeconds(7200));
+            });
+
+            // (d1) Unscheduled DL DATA at 8.000 ms after abort must not decode stale TB.
+            rig.ScheduleDlDataRx(MilliSeconds(8), MicroSeconds(500), false, 2, SfnSf(0, 8, 0, 0));
+
+            Simulator::Stop(MicroSeconds(8700));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.dlDeliveredPackets,
+                                  0u,
+                                  "HD-FDD EndRxData must not deliver DL DATA when UL TX "
+                                  "overlaps or violates switching guard during reception");
+            NS_TEST_ASSERT_MSG_EQ(rig.CountDlHarqAcks(),
+                                  0u,
+                                  "HD-FDD EndRxData must not emit DL HARQ ACK for a reception "
+                                  "aborted by UL TX conflict");
+
+            // (d2) Fresh conflict-free DL DATA at 9.000 ms must decode cleanly, verifying
+            //      EndRxData returned NrSpectrumPhy to IDLE and flushed internal state.
+            const uint32_t deliveredBefore = rig.dlDeliveredPackets;
+            const uint32_t acksBefore = rig.CountDlHarqAcks();
+            rig.ScheduleDlDataRx(MilliSeconds(9), MicroSeconds(500), true, 3, SfnSf(0, 9, 0, 0));
+            Simulator::Stop(MicroSeconds(9700));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.dlDeliveredPackets - deliveredBefore,
+                                  1u,
+                                  "NrSpectrumPhy must recover cleanly to IDLE after HD-FDD "
+                                  "EndRxData abort and decode subsequent conflict-free DL DATA");
+            NS_TEST_ASSERT_MSG_EQ(rig.CountDlHarqAcks() - acksBefore,
+                                  1u,
+                                  "Subsequent conflict-free DL DATA after EndRxData abort must "
+                                  "emit DL HARQ ACK");
+        }
+
+        // (e) Full-duplex control (HalfDuplexFdd=false): mid-reception UL TX must not abort DL.
+        {
+            UeHdFddPairedPhyRig rig(false, guard);
+            rig.ScheduleDlDataRx(MilliSeconds(2), MicroSeconds(900), true, 0, SfnSf(0, 2, 0, 0));
+            Simulator::Schedule(MicroSeconds(2400), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(2400), MicroSeconds(2800));
+            });
+
+            Simulator::Stop(MicroSeconds(3200));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.dlDeliveredPackets,
+                                  1u,
+                                  "Full-duplex UE EndRxData must decode DL DATA concurrently "
+                                  "with UL TX");
+            NS_TEST_ASSERT_MSG_EQ(rig.CountDlHarqAcks(),
+                                  1u,
+                                  "Full-duplex UE EndRxData must emit DL HARQ ACK");
+        }
+    }
+
+    /**
+     * Sub-test 6: Live end-to-end LEO 682 km paired FDD NTN HD-FDD link where the gNB's cached
+     * TA estimate diverges by 2.0 ms from the UE's actual TA (true TA ~4.5 ms vs stale gNB TA
+     * ~2.5 ms). Even though the diverged gNB scheduler actively co-schedules TA-shifted
+     * conflicting DL and UL slots (including UL DATA, UL SRS, and UL CTRL), UE-side HD-FDD must
+     * enforce zero UE wall-clock RX/TX overlap and >= 10 us switching guard while keeping both
+     * DL and UL UDP flows alive.
+     */
+    void RunE2eLiveNtnTaDivergence()
+    {
+        HdFddTraceCollector collector;
+        collector.auditStart = Seconds(0.24);
+        std::vector<HdFddUeInterval> allUlCtrlTxIntervals;
+        bool taDivergenceApplied = false;
+        HdFddSimDestroyGuard simGuard;
+
+        // 682 km LEO (~4.50 ms RTT, fractional TA) with HD-FDD enabled and UL SRS active.
+        auto s = BuildFddNtnLink(682000.0, false, false, false, true);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+
+        DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+
+        // Prevent automatic post-attach NTN TA reports from immediately correcting the injected
+        // stale gNB TA estimate during the audited divergence window.
+        ueDev->GetPhy(1)->SetAttribute("NtnTaReportPeriod", TimeValue(Seconds(0)));
+        ueDev->GetPhy(1)->SetAttribute("NtnTaReportThreshold", TimeValue(Seconds(10)));
+
+        collector.Connect(gnbDev, ueDev, s.ueTa);
+
+        // Also capture every physical UL CTRL/SRS transmission via UL SpectrumPhy TxCtrlTrace.
+        ueDev->GetPhy(1)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "TxCtrlTrace",
+            MakeBoundCallback(
+                +[](std::vector<HdFddUeInterval>* out, Time startT, Time duration) {
+                    const Time now = Simulator::Now();
+                    if (now < startT)
+                    {
+                        return;
+                    }
+                    out->push_back({now, now + duration, "UL_CTRL_ALL"});
+                },
+                &allUlCtrlTxIntervals,
+                collector.auditStart));
+
+        // After RRC attach and initial NTN_TA_REPORT, perturb gNB's cached UE TA estimate by
+        // -2.0 ms so gNB schedules UL slots n+4 and n+5 alongside DL slot n, forcing both
+        // temporal overlap orderings at the UE antenna while UE stays UL-synced at true TA.
+        Simulator::Schedule(Seconds(0.22), [gnbDev, ueDev, &taDivergenceApplied]() {
+            const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+            auto taMap = gnbDev->GetMac(0)->GetSharedUeTaMap();
+            if (rnti > 0 && taMap)
+            {
+                auto it = taMap->find(rnti);
+                if (it != taMap->end() && it->second.hasReport &&
+                    it->second.reportedTa > MilliSeconds(2))
+                {
+                    it->second.reportedTa -= MilliSeconds(2);
+                    taDivergenceApplied = true;
+                }
+            }
+        });
+
+        const uint16_t dlPort = 8400;
+        const uint16_t ulPort = 8401;
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSink.Install(s.ueNodes.Get(0));
+        auto ulSinkApps = ulSink.Install(s.remoteHost);
+        dlSinkApps.Start(Seconds(0.1));
+        dlSinkApps.Stop(Seconds(0.85));
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(0.85));
+
+        UdpClientHelper dlClient(s.ueIpIface.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(300));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(3)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(500));
+        auto dlClientApps = dlClient.Install(s.remoteHost);
+        dlClientApps.Start(Seconds(0.24));
+        dlClientApps.Stop(Seconds(0.74));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(300));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(3)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(500));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.24));
+        ulClientApps.Stop(Seconds(0.74));
+
+        Simulator::Stop(Seconds(0.85));
+        Simulator::Run();
+
+        const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+        NS_TEST_ASSERT_MSG_GT(rnti, 0u, "UE must attach in E2E TA-divergence HD-FDD test");
+        NS_TEST_ASSERT_MSG_EQ(taDivergenceApplied,
+                              true,
+                              "gNB cached UE TA estimate must be perturbed post-attach");
+
+        uint32_t gnbFloorConflicts = 0;
+        uint32_t gnbCeilConflicts = 0;
+        CountTaShiftedGnbSlotConflicts(collector.dlGnbSlots,
+                                       collector.ulGnbSlots,
+                                       gnbDev->GetPhy(0)->GetSlotPeriod(),
+                                       gnbFloorConflicts,
+                                       gnbCeilConflicts);
+        NS_TEST_ASSERT_MSG_GT(gnbFloorConflicts + gnbCeilConflicts,
+                              0u,
+                              "Diverged gNB TA estimate must force conflicting DL/UL gNB slot "
+                              "co-scheduling so UE-side HD-FDD enforcement is actively exercised");
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_ASSERT_MSG_GT(dlRx,
+                              0u,
+                              "HD-FDD UE under TA divergence must continue receiving DL traffic");
+        NS_TEST_ASSERT_MSG_GT(ulRx,
+                              0u,
+                              "HD-FDD UE under TA divergence must continue delivering UL traffic");
+        NS_TEST_ASSERT_MSG_GT(collector.dlDataIntervals.size(),
+                              0u,
+                              "HD-FDD UE under TA divergence must record DL DATA receptions");
+        NS_TEST_ASSERT_MSG_GT(collector.ulDataIntervals.size(),
+                              0u,
+                              "HD-FDD UE under TA divergence must record UL DATA transmissions");
+
+        std::vector<HdFddUeInterval> allTx = collector.GetAllTxIntervals();
+        allTx.insert(allTx.end(), allUlCtrlTxIntervals.begin(), allUlCtrlTxIntervals.end());
+
+        const auto audit =
+            AuditHdFddUeIntervals(collector.GetAllRxIntervals(), allTx, MicroSeconds(10));
+        NS_TEST_ASSERT_MSG_EQ(audit.overlapCount,
+                              0u,
+                              "UE-side HD-FDD must prevent ALL simultaneous UL TX "
+                              "(DATA/SRS/CTRL) and DL RX (DATA/CTRL) when UE TA diverges from "
+                              "gNB estimate");
+        NS_TEST_ASSERT_MSG_EQ(audit.guardViolationCount,
+                              0u,
+                              "UE-side HD-FDD must maintain >= 10 us Rx<->Tx switching guard "
+                              "under TA divergence (min gap="
+                                  << audit.minGap.As(Time::US) << ")");
+    }
+
+    void DoRun() override
+    {
+        RunUlDataOrMsg3Suppression(DciInfoElementTdma::DATA);
+        RunUlDataOrMsg3Suppression(DciInfoElementTdma::MSG3);
+        RunUlSrsSuppression();
+        RunStartRxDataConflictAndStaleTbCleanup();
+        RunEndRxDataMidReceptionAbort();
+        RunE2eLiveNtnTaDivergence();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -4875,6 +5975,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnHalfDuplexFddTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnPartialHarqDisablingPidCollisionTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnBlindHarqCombiningAndDedupTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUeSideHdFddTaDivergenceTestCase(), Duration::QUICK);
     }
 };
 
