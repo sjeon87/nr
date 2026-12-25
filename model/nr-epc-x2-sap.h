@@ -209,7 +209,8 @@ class NR_EXPORT NrEpcX2Sap
     enum IdCause
     {
         HandoverDesirableForRadioReason,
-        TimeCriticalHandover
+        TimeCriticalHandover,
+        ConditionalHandover
     };
 
     /**

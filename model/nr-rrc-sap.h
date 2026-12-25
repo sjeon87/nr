@@ -16,6 +16,7 @@
 #include "ns3/vector.h"
 
 #include <list>
+#include <memory>
 #include <stdint.h>
 #include <vector>
 
@@ -980,6 +981,99 @@ class NR_EXPORT NrRrcSap
         std::list<uint8_t> sCellToReleaseList;      ///< SCell to release list
     };
 
+    struct NR_EXPORT RrcConnectionReconfiguration;
+
+    /**
+     * @brief 3GPP TS 38.331 Sec. 6.3.2 CondTriggerConfig-r16 / CondEventId.
+     *
+     * Encodes standardized Rel-16/17 conditional handover execution conditions:
+     *  - COND_EVENT_A3 (Sec. 5.5.4.4): Mn + Ofn + Ocn - Hys > Mp + Ofp + Ocp + Off
+     *  - COND_EVENT_T1 (Sec. 5.5.4.19): Mt >= t1Threshold and Mt <= t1Threshold + t1Duration
+     *  - COND_EVENT_D1 (Sec. 5.5.4.18): Ml1 - Hys > Thresh1 and Ml2 + Hys < Thresh2 for TTT
+     */
+    struct NR_EXPORT CondTriggerConfig
+    {
+        /**
+         * @brief 3GPP standardized CHO event types (TS 38.331 Sec. 5.5.4).
+         */
+        enum CondEventType : uint8_t
+        {
+            COND_EVENT_A3 = 0, ///< Neighbor RSRP becomes offset better than serving PCell
+            COND_EVENT_T1 = 1, ///< Time-based execution window [t1Threshold, t1Threshold + duration]
+            COND_EVENT_D1 = 2  ///< Distance/location-based execution relative to reference points
+        };
+
+        CondEventType eventType{COND_EVENT_T1}; ///< Conditional event type
+
+        double a3OffsetDb{0.0};         ///< CondEventA3 offset [dB]
+        double a3HysteresisDb{0.0};     ///< CondEventA3 hysteresis [dB]
+        Time timeToTrigger{Seconds(0)}; ///< TimeToTrigger (CondEventA3 and CondEventD1)
+
+        Time t1Threshold{Seconds(0)}; ///< CondEventT1 t1-Threshold-r17 (absolute simulation time)
+        Time t1Duration{Seconds(0)};  ///< CondEventT1 duration-r17 (active window length)
+
+        Vector referenceLocation1Ecef{0.0, 0.0, 0.0}; ///< Serving referenceLocation1-r17 ECEF [m]
+        Vector referenceLocation2Ecef{0.0, 0.0, 0.0}; ///< Target referenceLocation2-r17 ECEF [m]
+        double distanceThresh1M{0.0};    ///< distanceThreshFromReference1-r17 [m]
+        double distanceThresh2M{0.0};    ///< distanceThreshFromReference2-r17 [m]
+        double hysteresisLocationM{0.0}; ///< hysteresisLocation-r17 [m]
+
+        /**
+         * @brief Equality comparison for idempotent CHO configuration updates.
+         *
+         * @param other Other CondTriggerConfig to compare against.
+         * @return true if all fields match identically.
+         */
+        bool operator==(const CondTriggerConfig& other) const
+        {
+            return eventType == other.eventType && a3OffsetDb == other.a3OffsetDb &&
+                   a3HysteresisDb == other.a3HysteresisDb && timeToTrigger == other.timeToTrigger &&
+                   t1Threshold == other.t1Threshold && t1Duration == other.t1Duration &&
+                   referenceLocation1Ecef.x == other.referenceLocation1Ecef.x &&
+                   referenceLocation1Ecef.y == other.referenceLocation1Ecef.y &&
+                   referenceLocation1Ecef.z == other.referenceLocation1Ecef.z &&
+                   referenceLocation2Ecef.x == other.referenceLocation2Ecef.x &&
+                   referenceLocation2Ecef.y == other.referenceLocation2Ecef.y &&
+                   referenceLocation2Ecef.z == other.referenceLocation2Ecef.z &&
+                   distanceThresh1M == other.distanceThresh1M &&
+                   distanceThresh2M == other.distanceThresh2M &&
+                   hysteresisLocationM == other.hysteresisLocationM;
+        }
+
+        /**
+         * @brief Inequality comparison.
+         *
+         * @param other Other CondTriggerConfig to compare against.
+         * @return true if any field differs.
+         */
+        bool operator!=(const CondTriggerConfig& other) const
+        {
+            return !(*this == other);
+        }
+    };
+
+    /**
+     * @brief 3GPP TS 38.331 Sec. 6.3.2 CondReconfigToAddMod-r16.
+     */
+    struct NR_EXPORT CondReconfigToAddMod
+    {
+        uint8_t condReconfigId{0}; ///< Conditional reconfiguration ID (1..8)
+        std::vector<CondTriggerConfig>
+            condExecutionCond; ///< Triggering conditions evaluated with logical AND
+        std::shared_ptr<RrcConnectionReconfiguration>
+            condRrcReconfig; ///< Pre-prepared target cell RRCReconfiguration (with sync)
+    };
+
+    /**
+     * @brief 3GPP TS 38.331 Sec. 6.3.2 ConditionalReconfiguration-r16.
+     */
+    struct NR_EXPORT ConditionalReconfiguration
+    {
+        std::list<uint8_t> condReconfigToRemoveList; ///< Conditional reconfig IDs to remove
+        std::list<CondReconfigToAddMod>
+            condReconfigToAddModList; ///< Conditional reconfigs to add or modify
+    };
+
     /// RrcConnectionReconfiguration structure
     struct NR_EXPORT RrcConnectionReconfiguration
     {
@@ -995,6 +1089,9 @@ class NR_EXPORT NrRrcSap
         /// 3GPP TS 36.331 v.11.10 R11 Sec. 6.2.2 pag. 147 (also known as ETSI TS 136 331 v.11.10
         /// Feb-2015)
         NonCriticalExtensionConfiguration nonCriticalExtension;
+        bool haveConditionalReconfiguration{false}; ///< have conditionalReconfiguration-r16?
+        ConditionalReconfiguration
+            conditionalReconfiguration; ///< 3GPP TS 38.331 Sec. 5.3.5.13 CHO config
     };
 
     /// RrcConnectionReconfigurationCompleted structure

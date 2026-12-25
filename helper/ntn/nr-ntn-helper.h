@@ -121,8 +121,7 @@ class NR_EXPORT NrNtnHelper : public Object
     void SetHalfDuplexFdd(bool enable);
     void SetUseNtnRlcAm(bool enable);
     void SetEnableCho(bool enable,
-                      NrNtnChoAlgorithm::ChoTriggerMode mode =
-                          NrNtnChoAlgorithm::COND_EVENT_ELEVATION);
+                      NrNtnChoAlgorithm::ChoTriggerMode mode = NrNtnChoAlgorithm::COND_EVENT_T1);
     void SetEnableRachLessHandover(bool enable);
     void SetEnableIsl(bool enable, uint32_t numPlanes = 1, uint32_t satsPerPlane = 1);
     void SetExtraLinkMarginDb(double marginDb);
@@ -167,7 +166,7 @@ class NR_EXPORT NrNtnHelper : public Object
     std::optional<bool> m_hdFddOverride;
     std::optional<bool> m_useNtnRlcAmOverride;
     bool m_enableCho{false};
-    NrNtnChoAlgorithm::ChoTriggerMode m_choMode{NrNtnChoAlgorithm::COND_EVENT_ELEVATION};
+    NrNtnChoAlgorithm::ChoTriggerMode m_choMode{NrNtnChoAlgorithm::COND_EVENT_T1};
     bool m_enableRachLessHo{false};
     bool m_enableIsl{false};
     uint32_t m_islPlanes{1};

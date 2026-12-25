@@ -358,9 +358,13 @@ NrEpcX2::RecvFromX2cSocket(Ptr<Socket> socket)
             NrEpcX2SapUser::UeContextReleaseParams params;
             params.oldGnbUeX2apId = x2UeCtxReleaseHeader.GetOldGnbUeX2apId();
             params.newGnbUeX2apId = x2UeCtxReleaseHeader.GetNewGnbUeX2apId();
+            params.sourceCellId = cellsInfo->m_localCellId;
+            params.targetCellId = cellsInfo->m_remoteCellId;
 
             NS_LOG_LOGIC("oldGnbUeX2apId = " << params.oldGnbUeX2apId);
             NS_LOG_LOGIC("newGnbUeX2apId = " << params.newGnbUeX2apId);
+            NS_LOG_LOGIC("sourceCellId = " << params.sourceCellId);
+            NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
 
             m_x2SapUser->RecvUeContextRelease(params);
         }

@@ -40,6 +40,27 @@ class NR_EXPORT NrHandoverManagementSapProvider
      */
     virtual void ReportUeMeas(uint16_t rnti, NrRrcSap::MeasResults measResults) = 0;
 
+    /**
+     * @brief Notify the handover algorithm that a UE entered CONNECTED_NORMALLY
+     *        so proactive procedures such as Conditional Handover preparation can begin.
+     *
+     * @param rnti Radio Network Temporary Identity of the connected UE.
+     */
+    virtual void NotifyUeConnected(uint16_t rnti)
+    {
+    }
+
+    /**
+     * @brief Notify the handover algorithm that a UE completed a Conditional Handover
+     *        to a target cell.
+     *
+     * @param rnti Radio Network Temporary Identity of the UE on the source cell.
+     * @param targetCellId Cell ID of the target cell that completed CHO.
+     */
+    virtual void NotifyChoCompleted(uint16_t rnti, uint16_t targetCellId)
+    {
+    }
+
 }; // end of class NrHandoverManagementSapProvider
 
 /**
@@ -102,6 +123,39 @@ class NR_EXPORT NrHandoverManagementSapUser
      */
     virtual bool IsHandoverRestricted(uint16_t rnti, uint16_t targetCellId) = 0;
 
+    /**
+     * @brief Candidate target cell and triggering conditions for Conditional Handover
+     *        preparation (3GPP TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13).
+     */
+    struct NR_EXPORT ChoCandidateConfig
+    {
+        uint16_t targetCellId{0}; ///< Candidate target physical cell ID
+        std::vector<NrRrcSap::CondTriggerConfig>
+            condExecutionCond; ///< Triggering conditions evaluated with logical AND at UE
+    };
+
+    /**
+     * @brief Query RNTIs of all UEs currently managed by the gNB RRC in connected states.
+     *
+     * @return Vector of connected UE RNTIs.
+     */
+    virtual std::vector<uint16_t> GetConnectedUeRntis() const
+    {
+        return {};
+    }
+
+    /**
+     * @brief Request the gNB RRC to pre-prepare one or more candidate target cells over X2
+     *        and deliver conditionalReconfiguration to the UE for UE-autonomous CHO.
+     *
+     * @param rnti Radio Network Temporary Identity of the UE.
+     * @param candidates Candidate target cells and their conditional execution criteria.
+     */
+    virtual void PrepareConditionalHandover(uint16_t rnti,
+                                            const std::vector<ChoCandidateConfig>& candidates)
+    {
+    }
+
 }; // end of class NrHandoverManagementSapUser
 
 /**
@@ -125,6 +179,8 @@ class MemberNrHandoverManagementSapProvider : public NrHandoverManagementSapProv
 
     // inherited from NrHandoverManagementSapProvider
     void ReportUeMeas(uint16_t rnti, NrRrcSap::MeasResults measResults) override;
+    void NotifyUeConnected(uint16_t rnti) override;
+    void NotifyChoCompleted(uint16_t rnti, uint16_t targetCellId) override;
 
   private:
     C* m_owner; ///< the owner class
@@ -143,6 +199,20 @@ MemberNrHandoverManagementSapProvider<C>::ReportUeMeas(uint16_t rnti,
                                                        NrRrcSap::MeasResults measResults)
 {
     m_owner->DoReportUeMeas(rnti, measResults);
+}
+
+template <class C>
+void
+MemberNrHandoverManagementSapProvider<C>::NotifyUeConnected(uint16_t rnti)
+{
+    m_owner->DoNotifyUeConnected(rnti);
+}
+
+template <class C>
+void
+MemberNrHandoverManagementSapProvider<C>::NotifyChoCompleted(uint16_t rnti, uint16_t targetCellId)
+{
+    m_owner->DoNotifyChoCompleted(rnti, targetCellId);
 }
 
 /**
@@ -169,6 +239,9 @@ class MemberNrHandoverManagementSapUser : public NrHandoverManagementSapUser
         NrRrcSap::ReportConfigEutra reportConfig) override;
     void TriggerHandover(uint16_t rnti, uint16_t targetCellId) override;
     bool IsHandoverRestricted(uint16_t rnti, uint16_t targetCellId) override;
+    std::vector<uint16_t> GetConnectedUeRntis() const override;
+    void PrepareConditionalHandover(uint16_t rnti,
+                                    const std::vector<ChoCandidateConfig>& candidates) override;
 
   private:
     C* m_owner; ///< the owner class
@@ -201,6 +274,22 @@ bool
 MemberNrHandoverManagementSapUser<C>::IsHandoverRestricted(uint16_t rnti, uint16_t targetCellId)
 {
     return m_owner->DoIsHandoverRestricted(rnti, targetCellId);
+}
+
+template <class C>
+std::vector<uint16_t>
+MemberNrHandoverManagementSapUser<C>::GetConnectedUeRntis() const
+{
+    return m_owner->DoGetConnectedUeRntis();
+}
+
+template <class C>
+void
+MemberNrHandoverManagementSapUser<C>::PrepareConditionalHandover(
+    uint16_t rnti,
+    const std::vector<ChoCandidateConfig>& candidates)
+{
+    m_owner->DoPrepareConditionalHandover(rnti, candidates);
 }
 
 } // end of namespace ns3

@@ -220,6 +220,24 @@ class NR_EXPORT NrUeManager : public Object
     void PrepareHandover(uint16_t cellId);
 
     /**
+     * @brief Pre-prepare one or more candidate target cells for 3GPP Conditional Handover
+     *        (TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13) without moving the UE out of
+     *        CONNECTED_NORMALLY.
+     *
+     * @param candidates Candidate target cells and their conditional execution criteria.
+     */
+    void PrepareConditionalHandover(
+        const std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>& candidates);
+
+    /**
+     * @brief Cancel all prepared CHO candidates via X2 HANDOVER CANCEL, optionally excluding
+     *        the target cell that completed CHO.
+     *
+     * @param excludeTargetCellId Cell ID to exclude from cancellation (0 cancels all).
+     */
+    void CancelAllChoCandidates(uint16_t excludeTargetCellId = 0);
+
+    /**
      * take the necessary actions in response to the reception of an X2 HANDOVER REQUEST ACK message
      *
      * @param params
@@ -725,6 +743,44 @@ class NR_EXPORT NrUeManager : public Object
     // as RecvRrcConnectionSetupCompleted() moves us to CONNECTED_NORMALLY.
     // 0 means no pending handover.
     uint16_t m_pendingHandoverTargetCellId{0};
+
+    /**
+     * @brief Per-candidate state tracked on the source gNB during 3GPP Conditional Handover.
+     */
+    struct ChoCandidateState
+    {
+        uint8_t condReconfigId{0};  ///< Assigned conditional reconfiguration ID (1..8)
+        uint16_t targetCellId{0};   ///< Candidate target physical cell ID
+        uint16_t targetX2apId{0};   ///< Target gNB UE X2AP ID (allocated RNTI at target)
+        bool ackReceived{false};    ///< True once X2 HANDOVER REQUEST ACK is received
+        std::vector<NrRrcSap::CondTriggerConfig>
+            condExecutionCond; ///< Configured CHO execution conditions
+        NrRrcSap::RrcConnectionReconfiguration
+            condRrcReconfig; ///< Pre-prepared target cell handover command
+    };
+
+    /**
+     * @brief Build X2 HANDOVER REQUEST parameters for legacy or conditional handover.
+     *
+     * @param cellId Target cell ID.
+     * @param cause X2 handover cause (NrEpcX2Sap::IdCause).
+     * @return Populated HandoverRequestParams ready for SendHandoverRequest().
+     */
+    NrEpcX2SapProvider::HandoverRequestParams BuildHandoverRequestParams(uint16_t cellId,
+                                                                         uint16_t cause);
+
+    /**
+     * @brief Deliver conditionalReconfiguration (haveMobilityControlInfo=false) to the UE
+     *        once all pending CHO candidates have received X2 HANDOVER REQUEST ACK.
+     */
+    void SendConditionalReconfigurationIfReady();
+
+    std::map<uint16_t, ChoCandidateState>
+        m_choCandidates;              ///< Prepared CHO candidates keyed by target cell ID
+    uint8_t m_nextCondReconfigId{1};  ///< Next conditional reconfiguration ID to assign
+    bool m_pendingChoReconfiguration{false}; ///< True when CHO RRCReconfig waits for CONNECTED_NORMALLY
+    std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>
+        m_deferredChoCandidates; ///< CHO candidates deferred until CONNECTED_NORMALLY
 
 }; // end of `class NrUeManager`
 
@@ -1573,6 +1629,24 @@ class NR_EXPORT NrGnbRrc : public Object
      * @return true if the target cell is on the restriction list of the gNB
      */
     bool DoIsHandoverRestricted(uint16_t rnti, uint16_t targetCellId);
+
+    /**
+     * @brief Return RNTIs of all connected UEs managed by this gNB RRC.
+     *
+     * @return Vector of connected UE RNTIs.
+     */
+    std::vector<uint16_t> DoGetConnectedUeRntis() const;
+
+    /**
+     * @brief Pre-prepare CHO candidate target cells over X2 and deliver conditionalReconfiguration
+     *        to the UE (3GPP TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13).
+     *
+     * @param rnti Radio Network Temporary Identity of the UE.
+     * @param candidates Candidate target cells and conditional execution criteria.
+     */
+    void DoPrepareConditionalHandover(
+        uint16_t rnti,
+        const std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>& candidates);
 
     /**
      * Execute a handover towards the target cell, after the

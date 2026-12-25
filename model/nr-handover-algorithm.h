@@ -90,6 +90,25 @@ class NR_EXPORT NrHandoverAlgorithm : public Object
      */
     virtual void DoReportUeMeas(uint16_t rnti, NrRrcSap::MeasResults measResults) = 0;
 
+    /**
+     * @brief Implementation of NrHandoverManagementSapProvider::NotifyUeConnected.
+     *
+     * @param rnti Radio Network Temporary Identity of the connected UE.
+     */
+    virtual void DoNotifyUeConnected(uint16_t rnti)
+    {
+    }
+
+    /**
+     * @brief Implementation of NrHandoverManagementSapProvider::NotifyChoCompleted.
+     *
+     * @param rnti Radio Network Temporary Identity of the UE on the source cell.
+     * @param targetCellId Target cell ID that completed CHO.
+     */
+    virtual void DoNotifyChoCompleted(uint16_t rnti, uint16_t targetCellId)
+    {
+    }
+
 }; // end of class NrHandoverAlgorithm
 
 } // end of namespace ns3
