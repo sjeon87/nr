@@ -340,8 +340,8 @@ class NrNtnSib19AndClosedLoopTaTestCase : public TestCase
         gnbDev->GetPhy(0)->SetSib19(sib19);
         gnbDev->GetPhy(0)->SetSib19Periodicity(MilliSeconds(40));
 
-        // Inject a 12-bit RAR TA command (2048 + 10 -> +10 * 16 * 64 * Tc = +5.2083 us at mu=0)
-        gnbDev->GetMac(1)->SetFixedRarTaCommand(2058, true);
+        // Inject a 12-bit unsigned RAR TA command (T_A = 10 -> +10 * 16 * 64 * Tc = +5.2083 us)
+        gnbDev->GetMac(1)->SetFixedRarTaCommand(10, true);
 
         // Schedule a MAC CE LCID 61 TA command (ta6Bit = 41 -> +10 * 16 * 64 * Tc) after RRC attach
         Simulator::Schedule(MilliSeconds(250), [gnbDev, ueDev]() {
