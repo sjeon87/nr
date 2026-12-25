@@ -11,8 +11,11 @@
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
+#include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-chunk-processor.h"
 #include "ns3/nr-control-messages.h"
+#include "ns3/nr-eesm-ir-t1.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
@@ -22,17 +25,22 @@
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
+#include "ns3/nr-radio-bearer-tag.h"
 #include "ns3/nr-spectrum-phy.h"
+#include "ns3/nr-spectrum-signal-parameters.h"
+#include "ns3/nr-spectrum-value-helper.h"
 #include "ns3/nr-ue-mac.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
+#include "ns3/packet-burst.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
 #include "ns3/uniform-planar-array.h"
 
 #include <array>
 #include <cmath>
+#include <functional>
 #include <vector>
 
 namespace ns3
@@ -1105,6 +1113,937 @@ class NrNtnSib19EcefEphemerisTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Local two-hop transparent NTN propagation delay model (feeder + service link)
+ *        with no dependency on contrib/aerospace, modeling 3GPP TR 38.821 Sec. 5.1
+ *        bent-pipe delay contraction when an approaching LEO satellite closes on both
+ *        the gateway and the UE simultaneously.
+ */
+class TwoHopContractingDelayModel : public PropagationDelayModel
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param gatewayMob Mobility model of the ground gateway.
+     * @param processingDelay Fixed satellite transponder processing delay.
+     */
+    explicit TwoHopContractingDelayModel(Ptr<MobilityModel> gatewayMob,
+                                         Time processingDelay = MicroSeconds(20))
+        : m_gatewayMob(gatewayMob),
+          m_processingDelay(processingDelay)
+    {
+    }
+
+    /**
+     * Compute two-hop propagation delay (gateway <-> satellite <-> UE).
+     *
+     * @param a First endpoint mobility model (satellite TX).
+     * @param b Second endpoint mobility model (UE RX).
+     * @return Total two-hop propagation delay.
+     */
+    Time GetDelay(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const override
+    {
+        const double dService = a->GetDistanceFrom(b);
+        const double dFeeder = m_gatewayMob ? a->GetDistanceFrom(m_gatewayMob) : 0.0;
+        return Seconds((dFeeder + dService) / nr_ntn::SPEED_OF_LIGHT_MPS) + m_processingDelay;
+    }
+
+  private:
+    int64_t DoAssignStreams(int64_t) override
+    {
+        return 0;
+    }
+
+    Ptr<MobilityModel> m_gatewayMob; ///< Ground gateway mobility model
+    Time m_processingDelay;          ///< Transponder processing delay
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig driving real NrSpectrumPhy TX -> MultiModelSpectrumChannel ->
+ *        NrSpectrumPhy RX under approaching, receding, or stationary satellite motion.
+ */
+struct ApproachingLeoSpectrumRig
+{
+    static constexpr uint16_t CELL_ID = 1;      ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 1;      ///< Target UE RNTI
+    static constexpr uint8_t LCID = 3;          ///< Radio bearer LCID
+    static constexpr uint32_t NUM_RBS = 10;     ///< Number of resource blocks
+    static constexpr uint32_t TB_SIZE = 100;    ///< Transport block size in bytes
+    static constexpr uint8_t MCS = 10;          ///< Modulation and coding scheme index
+    static constexpr double SNR_LINEAR = 100.0; ///< +20 dB linear SNR for clean decoding
+
+    Ptr<const SpectrumModel> spectrumModel;     ///< DL spectrum model (mu = 0, 15 kHz SCS)
+    std::vector<int> rbBitmap;                  ///< Active RB indices {0..NUM_RBS-1}
+    Ptr<ConstantVelocityMobilityModel> txMob;   ///< Moving satellite TX mobility
+    Ptr<ConstantPositionMobilityModel> rxMob;   ///< Stationary ground UE RX mobility
+    Ptr<PropagationDelayModel> delayModel;      ///< Propagation delay model on the channel
+    Ptr<MultiModelSpectrumChannel> channel;     ///< Spectrum channel connecting TX and RX
+    Ptr<NrGnbPhy> txStubPhy;                    ///< Minimal TX NrPhy (cellId, bwpId, mu = 0)
+    Ptr<NrGnbPhy> rxStubPhy;                    ///< Minimal RX NrPhy (cellId, bwpId, mu = 0)
+    Ptr<NrSpectrumPhy> txPhy;                   ///< Satellite downlink transmitter NrSpectrumPhy
+    Ptr<NrSpectrumPhy> rxPhy;                   ///< Ground UE downlink receiver NrSpectrumPhy
+
+    uint32_t deliveredPackets{0};               ///< Count of decoded DL data packets
+    uint32_t deliveredBytes{0};                 ///< Total decoded DL data bytes
+    uint32_t ctrlMsgCount{0};                   ///< Count of received DL control messages
+    uint32_t dlHarqAckCount{0};                 ///< Count of DL HARQ ACKs emitted
+    uint32_t dlHarqNackCount{0};                ///< Count of DL HARQ NACKs emitted
+    std::function<void()> onCtrlRx;             ///< Optional hook invoked on EndRxCtrl
+    std::function<void()> onDataHarqDone;       ///< Optional hook invoked on DL HARQ feedback
+
+    /**
+     * Construct an approaching/receding/stationary DL NrSpectrumPhy test rig.
+     *
+     * @param radialVelMps Z-axis velocity of the satellite at (0, 0, 1000 km) in m/s
+     *        (negative = approaching UE at origin, positive = receding, 0 = stationary).
+     * @param customDelay Optional propagation delay model (defaults to
+     *        ConstantSpeedPropagationDelayModel).
+     */
+    explicit ApproachingLeoSpectrumRig(double radialVelMps,
+                                       Ptr<PropagationDelayModel> customDelay = nullptr)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        spectrumModel = NrSpectrumValueHelper::GetSpectrumModel(NUM_RBS, 2.185e9, 15000.0);
+        rbBitmap.reserve(NUM_RBS);
+        for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+        {
+            rbBitmap.push_back(static_cast<int>(rb));
+        }
+
+        txMob = CreateObject<ConstantVelocityMobilityModel>();
+        txMob->SetPosition(Vector(0.0, 0.0, 1000000.0));
+        txMob->SetVelocity(Vector(0.0, 0.0, radialVelMps));
+
+        rxMob = CreateObject<ConstantPositionMobilityModel>();
+        rxMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        delayModel = customDelay
+                         ? customDelay
+                         : Ptr<PropagationDelayModel>(
+                               CreateObject<ConstantSpeedPropagationDelayModel>());
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        channel->SetPropagationDelayModel(delayModel);
+
+        txStubPhy = CreateObject<NrGnbPhy>();
+        txStubPhy->DoSetCellId(CELL_ID);
+        txStubPhy->SetBwpId(0);
+        txStubPhy->SetAttribute("Numerology", UintegerValue(0));
+
+        rxStubPhy = CreateObject<NrGnbPhy>();
+        rxStubPhy->DoSetCellId(CELL_ID);
+        rxStubPhy->SetBwpId(0);
+        rxStubPhy->SetAttribute("Numerology", UintegerValue(0));
+
+        txPhy = CreateObject<NrSpectrumPhy>();
+        txPhy->SetIsGnb(true);
+        txPhy->InstallPhy(txStubPhy);
+        txPhy->SetMobility(txMob);
+        txPhy->SetChannel(channel);
+        txPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+        Ptr<SpectrumValue> txPsd = Create<SpectrumValue>(spectrumModel);
+        *txPsd = SNR_LINEAR;
+        txPhy->SetTxPowerSpectralDensity(txPsd);
+
+        // UE receiver uses default MaxTaResidualTolerance (0 ns): no manual tolerance override.
+        rxPhy = CreateObject<NrSpectrumPhy>();
+        rxPhy->SetIsGnb(false);
+        rxPhy->InstallPhy(rxStubPhy);
+        rxPhy->SetMobility(rxMob);
+        rxPhy->SetChannel(channel);
+        rxPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        rxPhy->SetRnti(UE_RNTI);
+        rxPhy->SetDataErrorModelEnabled(true);
+        rxPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        rxPhy->AssignStreams(1);
+
+        Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(spectrumModel);
+        *noisePsd = 1.0;
+        rxPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, rxPhy));
+        rxPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        channel->AddRx(rxPhy);
+
+        rxPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](ApproachingLeoSpectrumRig* rig, const Ptr<Packet>& pkt) {
+                ++rig->deliveredPackets;
+                rig->deliveredBytes += pkt->GetSize();
+            },
+            this));
+
+        rxPhy->SetPhyRxCtrlEndOkCallback(
+            [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                ctrlMsgCount += static_cast<uint32_t>(msgs.size());
+                if (onCtrlRx)
+                {
+                    onCtrlRx();
+                }
+            });
+
+        rxPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](ApproachingLeoSpectrumRig* rig, const DlHarqInfo& info) {
+                if (info.m_harqStatus == DlHarqInfo::ACK)
+                {
+                    ++rig->dlHarqAckCount;
+                }
+                else
+                {
+                    ++rig->dlHarqNackCount;
+                }
+                if (rig->onDataHarqDone)
+                {
+                    rig->onDataHarqDone();
+                }
+            },
+            this));
+    }
+
+    /**
+     * RAII destructor: disposes ns-3 objects and destroys the simulator before stack
+     * members go out of scope.
+     */
+    ~ApproachingLeoSpectrumRig()
+    {
+        onCtrlRx = nullptr;
+        onDataHarqDone = nullptr;
+        if (rxPhy)
+        {
+            rxPhy->Dispose();
+            rxPhy = nullptr;
+        }
+        if (txPhy)
+        {
+            txPhy->Dispose();
+            txPhy = nullptr;
+        }
+        if (rxStubPhy)
+        {
+            rxStubPhy->Dispose();
+            rxStubPhy = nullptr;
+        }
+        if (txStubPhy)
+        {
+            txStubPhy->Dispose();
+            txStubPhy = nullptr;
+        }
+        channel = nullptr;
+        delayModel = nullptr;
+        txMob = nullptr;
+        rxMob = nullptr;
+        Simulator::Destroy();
+    }
+
+    ApproachingLeoSpectrumRig(const ApproachingLeoSpectrumRig&) = delete;
+    ApproachingLeoSpectrumRig& operator=(const ApproachingLeoSpectrumRig&) = delete;
+
+    /**
+     * Arm an expected DL transport block on the UE NrSpectrumPhy.
+     *
+     * @param harqId HARQ process ID.
+     * @param symStart Starting OFDM symbol index.
+     * @param numSym Number of OFDM symbols.
+     * @param slotIdx Monotonic slot index for SfnSf tagging.
+     */
+    void ArmExpectedTb(uint8_t harqId, uint8_t symStart, uint8_t numSym, uint32_t slotIdx)
+    {
+        ExpectedTb tb(1,
+                      TB_SIZE,
+                      MCS,
+                      1,
+                      UE_RNTI,
+                      rbBitmap,
+                      harqId,
+                      0,
+                      true,
+                      symStart,
+                      numSym,
+                      SfnSf(slotIdx / 10, static_cast<uint8_t>(slotIdx % 10), 0, 0),
+                      false);
+        rxPhy->AddExpectedTb(tb);
+    }
+
+    /**
+     * Schedule a DL control burst transmission on txPhy.
+     *
+     * @param txTime Simulation time to start transmission.
+     * @param duration Transmission duration.
+     */
+    void ScheduleTxDlCtrl(Time txTime, Time duration)
+    {
+        Ptr<NrMibMessage> mib = Create<NrMibMessage>();
+        std::list<Ptr<NrControlMessage>> ctrlMsgs{mib};
+        Simulator::Schedule(txTime,
+                            &NrSpectrumPhy::StartTxDlControlFrames,
+                            txPhy,
+                            ctrlMsgs,
+                            duration);
+    }
+
+    /**
+     * Schedule a DL data burst transmission on txPhy.
+     *
+     * @param txTime Simulation time to start transmission.
+     * @param duration Transmission duration.
+     * @param symStart Starting OFDM symbol index.
+     * @param numSym Number of OFDM symbols.
+     */
+    void ScheduleTxDlData(Time txTime, Time duration, uint8_t symStart, uint8_t numSym)
+    {
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(TB_SIZE);
+        pkt->AddPacketTag(NrRadioBearerTag(UE_RNTI, LCID, TB_SIZE));
+        pb->AddPacket(pkt);
+
+        auto dci = std::make_shared<DciInfoElementTdma>(UE_RNTI,
+                                                        DciInfoElementTdma::DL,
+                                                        symStart,
+                                                        numSym,
+                                                        MCS,
+                                                        1,
+                                                        nullptr,
+                                                        TB_SIZE,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        0);
+        dci->m_rbgBitmask.assign(NUM_RBS, true);
+        std::list<Ptr<NrControlMessage>> emptyCtrl;
+        Simulator::Schedule(txTime,
+                            &NrSpectrumPhy::StartTxDataFrames,
+                            txPhy,
+                            pb,
+                            emptyCtrl,
+                            dci,
+                            duration);
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrSpectrumPhy handles approaching-LEO Doppler propagation-delay contraction
+ *        across all consecutive DL reception state transitions without NS_FATAL_ERROR crashes,
+ *        dropped control/data frames, or interference corruption
+ *        (3GPP TR 38.811 Sec. 6.2.1, TR 38.821 Sec. 5.1, TS 38.211 Sec. 4.3.2).
+ */
+class NrNtnApproachingLeoSpectrumRxTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnApproachingLeoSpectrumRxTestCase()
+        : TestCase("Verify NrSpectrumPhy approaching-LEO Doppler delay contraction across "
+                   "DL CTRL and DATA transitions per TR 38.811 Sec. 6.2.1 and TR 38.821 Sec. 5.1")
+    {
+    }
+
+  private:
+    static constexpr int64_t SYM_NS_MU0 = 71428; ///< OFDM symbol period at mu = 0 (1 ms / 14)
+
+    /**
+     * Sub-test 1: DL DATA -> DL CTRL across a 1 ns TX slot boundary under single-hop
+     * approaching LEO (-7500 m/s -> ~23 ns delay contraction).
+     * Reproduces NS_FATAL_ERROR("Cannot RX CTRL while receiving DATA.") in StartRxDlCtrl.
+     */
+    void RunDataToCtrlApproachingCheck()
+    {
+        ApproachingLeoSpectrumRig rig(-7500.0);
+
+        TimeValue ueTol;
+        rig.rxPhy->GetAttribute("MaxTaResidualTolerance", ueTol);
+        NS_TEST_ASSERT_MSG_EQ(ueTol.Get(),
+                              Time(0),
+                              "UE NrSpectrumPhy default MaxTaResidualTolerance must be 0");
+
+        const Time tData = MilliSeconds(1);
+        const Time dataDur = NanoSeconds(13 * SYM_NS_MU0 - 2);
+        const Time tCtrl = tData + dataDur + NanoSeconds(1);
+        const Time ctrlDur = NanoSeconds(SYM_NS_MU0 - 1);
+
+        rig.ArmExpectedTb(0, 1, 13, 1);
+        rig.ScheduleTxDlData(tData, dataDur, 1, 13);
+        rig.ScheduleTxDlCtrl(tCtrl, ctrlDur);
+
+        Time delayAtData;
+        Time delayAtCtrl;
+        Simulator::Schedule(tData, [&rig, &delayAtData]() {
+            delayAtData = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+        Simulator::Schedule(tCtrl, [&rig, &delayAtCtrl]() {
+            delayAtCtrl = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+
+        Simulator::Stop(MilliSeconds(10));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_LT(delayAtCtrl,
+                              delayAtData,
+                              "Approaching satellite delay must strictly contract");
+        NS_TEST_ASSERT_MSG_LT(tCtrl + delayAtCtrl,
+                              tData + delayAtData + dataDur,
+                              "Nominal uncompressed RX end of DL DATA must overlap DL CTRL arrival");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              "DL DATA packet must decode cleanly before overlapping DL CTRL");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqAckCount,
+                              1u,
+                              "DL DATA TB must produce HARQ ACK without SINR corruption");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqNackCount, 0u, "DL DATA TB must not NACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.ctrlMsgCount,
+                              1u,
+                              "DL CTRL message arriving early via Doppler contraction must not "
+                              "crash or be dropped");
+    }
+
+    /**
+     * Sub-test 2a: DL CTRL (2-symbol CORESET) -> DL DATA across a 2 ns TX gap under single-hop
+     * approaching LEO (-7500 m/s -> ~3.6 ns delay contraction).
+     * Reproduces NS_FATAL_ERROR("Cannot receive DATA while receiving CTRL.") in StartRxData,
+     * and verifies EndRxCtrl delivers DCI (arming ExpectedTb) before EndRxData decodes DATA.
+     */
+    void RunCtrlToDataSingleHopCheck()
+    {
+        ApproachingLeoSpectrumRig rig(-7500.0);
+
+        const Time tCtrl = MilliSeconds(1);
+        const Time ctrlDur = NanoSeconds(2 * SYM_NS_MU0 - 1);
+        const Time tData = tCtrl + ctrlDur + NanoSeconds(2);
+        const Time dataDur = NanoSeconds(12 * SYM_NS_MU0 - 2);
+
+        // Simulate real NrUePhy: EndRxCtrl delivers DL DCI which arms ExpectedTb for PDSCH.
+        rig.onCtrlRx = [&rig]() { rig.ArmExpectedTb(0, 2, 12, 1); };
+        rig.ScheduleTxDlCtrl(tCtrl, ctrlDur);
+        rig.ScheduleTxDlData(tData, dataDur, 2, 12);
+
+        Time delayAtCtrl;
+        Time delayAtData;
+        Simulator::Schedule(tCtrl, [&rig, &delayAtCtrl]() {
+            delayAtCtrl = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+        Simulator::Schedule(tData, [&rig, &delayAtData]() {
+            delayAtData = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+
+        Simulator::Stop(MilliSeconds(10));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_LT(tData + delayAtData,
+                              tCtrl + delayAtCtrl + ctrlDur,
+                              "Nominal uncompressed RX end of 2-sym DL CTRL must overlap DL DATA");
+        NS_TEST_EXPECT_MSG_EQ(rig.ctrlMsgCount,
+                              1u,
+                              "2-sym DL CTRL must complete cleanly before DL DATA");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              "DL DATA following contracted 2-sym DL CTRL must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqAckCount, 1u, "DL DATA TB must ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqNackCount, 0u, "DL DATA TB must not NACK");
+    }
+
+    /**
+     * Sub-test 2b: Transparent two-hop approaching LEO (feeder + service link both contracting
+     * at -6500 m/s -> ~43.4 ns/ms total contraction per 3GPP TR 38.821 Sec. 5.1) with 1-symbol
+     * DL CTRL -> 13-symbol DL DATA -> next-slot 1-symbol DL CTRL.
+     * Exercises both StartRxData-during-RX_DL_CTRL (~3.1 ns contraction > 2 ns gap) and
+     * StartRxDlCtrl-during-RX_DATA (~40.3 ns contraction > 9 ns slot gap).
+     */
+    void RunTransparentTwoHopApproachingCheck()
+    {
+        Ptr<ConstantPositionMobilityModel> gwMob = CreateObject<ConstantPositionMobilityModel>();
+        gwMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        Ptr<TwoHopContractingDelayModel> twoHopDelay =
+            CreateObject<TwoHopContractingDelayModel>(gwMob, MicroSeconds(20));
+
+        ApproachingLeoSpectrumRig rig(-6500.0, twoHopDelay);
+
+        const Time tCtrl0 = MilliSeconds(1);
+        const Time ctrlDur = NanoSeconds(SYM_NS_MU0 - 1);
+        const Time tData0 = tCtrl0 + NanoSeconds(SYM_NS_MU0 + 1);
+        const Time dataDur = NanoSeconds(13 * SYM_NS_MU0 - 2);
+        const Time tCtrl1 = tCtrl0 + MilliSeconds(1);
+
+        uint32_t ctrlCallbacks = 0;
+        rig.onCtrlRx = [&rig, &ctrlCallbacks]() {
+            if (ctrlCallbacks == 0)
+            {
+                rig.ArmExpectedTb(0, 1, 13, 1);
+            }
+            ++ctrlCallbacks;
+        };
+
+        rig.ScheduleTxDlCtrl(tCtrl0, ctrlDur);
+        rig.ScheduleTxDlData(tData0, dataDur, 1, 13);
+        rig.ScheduleTxDlCtrl(tCtrl1, ctrlDur);
+
+        Time delayCtrl0;
+        Time delayData0;
+        Time delayCtrl1;
+        Simulator::Schedule(tCtrl0, [&rig, &delayCtrl0]() {
+            delayCtrl0 = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+        Simulator::Schedule(tData0, [&rig, &delayData0]() {
+            delayData0 = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+        Simulator::Schedule(tCtrl1, [&rig, &delayCtrl1]() {
+            delayCtrl1 = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+
+        Simulator::Stop(MilliSeconds(15));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_LT(tData0 + delayData0,
+                              tCtrl0 + delayCtrl0 + ctrlDur,
+                              "Two-hop transparent 1-sym DL CTRL must contract past 2 ns gap");
+        NS_TEST_ASSERT_MSG_LT(tCtrl1 + delayCtrl1,
+                              tData0 + delayData0 + dataDur,
+                              "Two-hop transparent 13-sym DL DATA must contract past slot gap");
+        NS_TEST_EXPECT_MSG_EQ(rig.ctrlMsgCount,
+                              2u,
+                              "Both slot-0 and slot-1 DL CTRL bursts must be received cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              "Slot-0 DL DATA burst must decode cleanly under two-hop contraction");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqAckCount, 1u, "Slot-0 DL DATA TB must ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqNackCount, 0u, "Slot-0 DL DATA TB must not NACK");
+    }
+
+    /**
+     * Sub-test 3: Consecutive back-to-back DL DATA -> DL DATA bursts (6-sym + 7-sym, 2 ns TX gap)
+     * under approaching LEO (-7500 m/s -> ~10.7 ns contraction).
+     * Verifies the second TB is not discarded as a misaligned simultaneous reception.
+     */
+    void RunBackToBackDataApproachingCheck()
+    {
+        ApproachingLeoSpectrumRig rig(-7500.0);
+
+        const Time tData1 = MilliSeconds(1);
+        const Time dur1 = NanoSeconds(6 * SYM_NS_MU0 - 2);
+        const Time tData2 = tData1 + dur1 + NanoSeconds(2);
+        const Time dur2 = NanoSeconds(7 * SYM_NS_MU0 - 2);
+
+        uint32_t completedTbs = 0;
+        rig.onDataHarqDone = [&rig, &completedTbs]() {
+            ++completedTbs;
+            if (completedTbs == 1)
+            {
+                rig.ArmExpectedTb(1, 7, 7, 1);
+            }
+        };
+
+        rig.ArmExpectedTb(0, 1, 6, 1);
+        rig.ScheduleTxDlData(tData1, dur1, 1, 6);
+        rig.ScheduleTxDlData(tData2, dur2, 7, 7);
+
+        Time delay1;
+        Time delay2;
+        Simulator::Schedule(tData1, [&rig, &delay1]() {
+            delay1 = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+        Simulator::Schedule(tData2, [&rig, &delay2]() {
+            delay2 = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+
+        Simulator::Stop(MilliSeconds(10));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_LT(tData2 + delay2,
+                              tData1 + delay1 + dur1,
+                              "Back-to-back DL DATA #2 must arrive before uncompressed end of #1");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              "Both consecutive DL DATA bursts must be decoded without drop");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqAckCount, 2u, "Both consecutive DL DATA TBs must ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqNackCount, 0u, "Neither DL DATA TB may NACK");
+    }
+
+    /**
+     * Sub-test 4: Consecutive back-to-back DL CTRL -> DL CTRL bursts (3-sym + 1-sym, 1 ns TX gap)
+     * under approaching LEO (-7500 m/s -> ~5.4 ns contraction).
+     * Reproduces NrInterferenceBase::StartRx / StartRxDlCtrl overlap crash.
+     */
+    void RunBackToBackCtrlApproachingCheck()
+    {
+        ApproachingLeoSpectrumRig rig(-7500.0);
+
+        const Time tCtrl1 = MilliSeconds(1);
+        const Time dur1 = NanoSeconds(3 * SYM_NS_MU0 - 1);
+        const Time tCtrl2 = tCtrl1 + dur1 + NanoSeconds(1);
+        const Time dur2 = NanoSeconds(SYM_NS_MU0 - 1);
+
+        rig.ScheduleTxDlCtrl(tCtrl1, dur1);
+        rig.ScheduleTxDlCtrl(tCtrl2, dur2);
+
+        Time delay1;
+        Time delay2;
+        Simulator::Schedule(tCtrl1, [&rig, &delay1]() {
+            delay1 = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+        Simulator::Schedule(tCtrl2, [&rig, &delay2]() {
+            delay2 = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+        });
+
+        Simulator::Stop(MilliSeconds(10));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_LT(tCtrl2 + delay2,
+                              tCtrl1 + delay1 + dur1,
+                              "Back-to-back DL CTRL #2 must arrive before uncompressed end of #1");
+        NS_TEST_EXPECT_MSG_EQ(rig.ctrlMsgCount,
+                              2u,
+                              "Both consecutive DL CTRL bursts must be received cleanly");
+    }
+
+    /**
+     * Sub-test 5: 10 consecutive mu = 0 slots (exact NrGnbPhy 1-sym DL CTRL + 13-sym DL DATA
+     * cadence) across approaching (-7500 m/s), receding (+7500 m/s), and stationary (0 m/s)
+     * motion, verifying zero crashes and 100% CTRL/DATA reception across all Doppler regimes.
+     *
+     * @param radialVelMps Radial velocity along LOS in m/s.
+     * @param label Regime description for assertion diagnostics.
+     */
+    void RunMultiSlotChainCheck(double radialVelMps, const std::string& label)
+    {
+        ApproachingLeoSpectrumRig rig(radialVelMps);
+
+        constexpr uint32_t NUM_SLOTS = 10;
+        const Time ctrlDur = NanoSeconds(SYM_NS_MU0 - 1);
+        const Time dataDur = NanoSeconds(13 * SYM_NS_MU0 - 2);
+
+        uint32_t nextTbSlot = 0;
+        rig.onCtrlRx = [&rig, &nextTbSlot]() {
+            const uint8_t harqId = static_cast<uint8_t>(nextTbSlot % 16);
+            rig.ArmExpectedTb(harqId, 1, 13, nextTbSlot + 1);
+            ++nextTbSlot;
+        };
+
+        for (uint32_t s = 0; s < NUM_SLOTS; ++s)
+        {
+            const Time slotStart = MilliSeconds(1 + s);
+            rig.ScheduleTxDlCtrl(slotStart, ctrlDur);
+            rig.ScheduleTxDlData(slotStart + NanoSeconds(SYM_NS_MU0 + 1), dataDur, 1, 13);
+        }
+
+        Simulator::Stop(MilliSeconds(20));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.ctrlMsgCount,
+                              NUM_SLOTS,
+                              label << ": all 10 DL CTRL frames must be received");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              NUM_SLOTS,
+                              label << ": all 10 DL DATA TBs must be decoded");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqAckCount,
+                              NUM_SLOTS,
+                              label << ": all 10 DL DATA TBs must ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqNackCount,
+                              0u,
+                              label << ": zero DL DATA NACKs expected at +20 dB SNR");
+    }
+
+    void DoRun() override
+    {
+        RunMultiSlotChainCheck(0.0, "Stationary terrestrial (0 m/s)");
+        RunMultiSlotChainCheck(+7500.0, "Receding LEO (+7500 m/s)");
+        RunDataToCtrlApproachingCheck();
+        RunCtrlToDataSingleHopCheck();
+        RunTransparentTwoHopApproachingCheck();
+        RunBackToBackDataApproachingCheck();
+        RunBackToBackCtrlApproachingCheck();
+        RunMultiSlotChainCheck(-7500.0, "Approaching LEO (-7500 m/s)");
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Full-stack end-to-end approaching-LEO 600 km test verifying NrGnbPhy +
+ *        NrSpectrumPhy + NrUePhy under continuous Doppler propagation-delay contraction
+ *        (LeoCircularOrbitMobilityModel starting at argument of latitude -8 deg approaching
+ *        ground UE at (0, 0), elevation ~29 deg, radial range rate ~-6.3 km/s, ~-21 ns/ms)
+ *        with Real RRC and bidirectional UDP traffic across numerologies and CORESET sizes
+ *        (3GPP TR 38.811 Sec. 6.2.1, TR 38.821 Sec. 5.1, TS 38.211 Sec. 4.3.2).
+ */
+class NrNtnApproachingLeoEndToEndTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param name Descriptive test case name.
+     * @param freqDlHz Downlink carrier frequency in Hz.
+     * @param freqUlHz Uplink carrier frequency in Hz.
+     * @param bwHz Carrier bandwidth in Hz.
+     * @param numerology 3GPP NR numerology mu (0..2).
+     * @param dlCtrlSyms Number of DL control (PDCCH CORESET) symbols per slot (1..3).
+     */
+    NrNtnApproachingLeoEndToEndTestCase(std::string name,
+                                        double freqDlHz,
+                                        double freqUlHz,
+                                        double bwHz,
+                                        uint8_t numerology,
+                                        uint8_t dlCtrlSyms)
+        : TestCase(std::move(name)),
+          m_freqDlHz(freqDlHz),
+          m_freqUlHz(freqUlHz),
+          m_bwHz(bwHz),
+          m_numerology(numerology),
+          m_dlCtrlSyms(dlCtrlSyms)
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        // 1. Approaching LEO 600 km satellite: starts at argument of latitude -8 deg on an
+        //    inclined 53 deg orbit approaching the ground UE at (0, 0) at ~-6.3 km/s (~-21 ns/ms).
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(600.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        satNodes.Get(0)->AggregateObject(satMob);
+        satMob->SetPosition(Vector(0.0, -8.0, 0.0));
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        const Time initialOneWay = delayModel->GetDelay(satMob, ueMob);
+        const Time maxRtt = initialOneWay * 2;
+        const Time slotPeriod = MilliSeconds(1) / (1U << m_numerology);
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+        const uint32_t harqTimeoutSlots = kOffsetSlots + 32;
+
+        // 2. Paired FDD bands with REAL ConstantSpeedPropagationDelayModel
+        CcBwpCreator ccBwpCreator;
+        CcBwpCreator::SimpleOperationBandConf bandConfDl(m_freqDlHz, m_bwHz, 1);
+        CcBwpCreator::SimpleOperationBandConf bandConfUl(m_freqUlHz, m_bwHz, 1);
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(bandConfDl);
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(bandConfUl);
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("DlCtrlSymbols", UintegerValue(m_dlCtrlSyms));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(harqTimeoutSlots));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(maxRtt + MilliSeconds(20)));
+
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(100000));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(maxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(maxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(maxRtt * 3 + MilliSeconds(200)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(m_numerology));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(m_numerology));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute(
+            "MaxTaResidualTolerance",
+            TimeValue(NanoSeconds(4700 / (1U << m_numerology))));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        ueDlPhy->SetDlCtrlSyms(m_dlCtrlSyms);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+
+        // UE DL NrSpectrumPhy retains its default MaxTaResidualTolerance (0 ns).
+        TimeValue ueDlTol;
+        ueDlPhy->GetSpectrumPhy()->GetAttribute("MaxTaResidualTolerance", ueDlTol);
+        NS_TEST_ASSERT_MSG_EQ(ueDlTol.Get(),
+                              Time(0),
+                              "UE DL NrSpectrumPhy must keep default MaxTaResidualTolerance = 0");
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        Ipv4InterfaceContainer ueIpIfaces = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        const Time appStart = maxRtt * 4 + MilliSeconds(400);
+        const Time simStop = appStart + maxRtt * 4 + MilliSeconds(800);
+        const uint32_t dlNumPackets = (m_numerology >= 2) ? 24 : 6;
+        const uint32_t dlPktSize = (m_numerology >= 2) ? 1400 : 500;
+        const Time dlPktInterval = (m_numerology >= 2) ? MicroSeconds(50) : MilliSeconds(20);
+        constexpr uint32_t ulNumPackets = 6;
+        constexpr uint32_t ulPktSize = 500;
+        const Time ulPktInterval = MilliSeconds(20);
+
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), 2100));
+        ApplicationContainer dlServerApps = dlSink.Install(ueNodes.Get(0));
+        UdpClientHelper dlClient(ueIpIfaces.GetAddress(0), 2100);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(dlNumPackets));
+        dlClient.SetAttribute("PacketSize", UintegerValue(dlPktSize));
+        dlClient.SetAttribute("Interval", TimeValue(dlPktInterval));
+        ApplicationContainer dlClientApps = dlClient.Install(remoteHost);
+
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), 3100));
+        ApplicationContainer ulServerApps = ulSink.Install(remoteHost);
+        UdpClientHelper ulClient(remoteHostAddr, 3100);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(ulNumPackets));
+        ulClient.SetAttribute("PacketSize", UintegerValue(ulPktSize));
+        ulClient.SetAttribute("Interval", TimeValue(ulPktInterval));
+        ApplicationContainer ulClientApps = ulClient.Install(ueNodes.Get(0));
+
+        Time firstDlRxTime = Seconds(0);
+        Time firstUlRxTime = Seconds(0);
+        DynamicCast<PacketSink>(dlServerApps.Get(0))
+            ->TraceConnectWithoutContext(
+                "Rx",
+                MakeBoundCallback(
+                    +[](Time* outTime, Ptr<const Packet>, const Address&) {
+                        if (outTime->IsZero())
+                        {
+                            *outTime = Simulator::Now();
+                        }
+                    },
+                    &firstDlRxTime));
+        DynamicCast<PacketSink>(ulServerApps.Get(0))
+            ->TraceConnectWithoutContext(
+                "Rx",
+                MakeBoundCallback(
+                    +[](Time* outTime, Ptr<const Packet>, const Address&) {
+                        if (outTime->IsZero())
+                        {
+                            *outTime = Simulator::Now();
+                        }
+                    },
+                    &firstUlRxTime));
+
+        dlServerApps.Start(appStart - MilliSeconds(100));
+        ulServerApps.Start(appStart - MilliSeconds(100));
+        dlClientApps.Start(appStart);
+        ulClientApps.Start(appStart);
+        dlServerApps.Stop(simStop);
+        ulServerApps.Stop(simStop);
+        dlClientApps.Stop(simStop - maxRtt - MilliSeconds(100));
+        ulClientApps.Stop(simStop - maxRtt - MilliSeconds(100));
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        const Time finalOneWay = delayModel->GetDelay(satMob, ueMob);
+        NS_TEST_ASSERT_MSG_LT(finalOneWay,
+                              initialOneWay,
+                              "Approaching LEO propagation delay must strictly decrease over run");
+        const double contractionRateSecPerSec =
+            (initialOneWay - finalOneWay).GetSeconds() / simStop.GetSeconds();
+        NS_TEST_ASSERT_MSG_GT(contractionRateSecPerSec,
+                              1.5e-5,
+                              "Approaching LEO delay contraction rate must exceed 15 ns/ms");
+
+        const uint64_t expectedDlBytes = dlNumPackets * dlPktSize;
+        const uint64_t expectedUlBytes = ulNumPackets * ulPktSize;
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlServerApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulServerApps.Get(0))->GetTotalRx();
+
+        NS_TEST_EXPECT_MSG_EQ(dlRx,
+                              expectedDlBytes,
+                              "Approaching-LEO DL must deliver all UDP packets cleanly");
+        NS_TEST_EXPECT_MSG_EQ(ulRx,
+                              expectedUlBytes,
+                              "Approaching-LEO UL must deliver all UDP packets cleanly");
+
+        const Time dlObservedDelay = firstDlRxTime - appStart;
+        const Time ulObservedDelay = firstUlRxTime - appStart;
+        NS_TEST_EXPECT_MSG_GT(dlObservedDelay,
+                              finalOneWay * 0.85,
+                              "Observed DL delay must reflect physical speed-of-light propagation");
+        NS_TEST_EXPECT_MSG_GT(ulObservedDelay,
+                              finalOneWay * 0.9,
+                              "Observed UL delay must reflect physical speed-of-light propagation");
+    }
+
+    double m_freqDlHz;    ///< Downlink carrier frequency in Hz
+    double m_freqUlHz;    ///< Uplink carrier frequency in Hz
+    double m_bwHz;        ///< Carrier bandwidth in Hz
+    uint8_t m_numerology; ///< 3GPP NR numerology mu
+    uint8_t m_dlCtrlSyms; ///< Number of DL control symbols per slot
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -1115,6 +2054,34 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnRarTaCommandTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTaOffsetTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSib19EcefEphemerisTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnApproachingLeoSpectrumRxTestCase(), Duration::QUICK);
+        // Approaching LEO 600 km, S-band FDD (n256), mu = 0, 1-sym DL CTRL, Real RRC
+        AddTestCase(new NrNtnApproachingLeoEndToEndTestCase(
+                        "Approaching-LEO-600km-Sband-mu0-1SymCtrl-RealRrc",
+                        2.185e9,
+                        1.995e9,
+                        10e6,
+                        0,
+                        1),
+                    Duration::QUICK);
+        // Approaching LEO 600 km, S-band FDD (n256), mu = 0, 2-sym DL CTRL, Real RRC
+        AddTestCase(new NrNtnApproachingLeoEndToEndTestCase(
+                        "Approaching-LEO-600km-Sband-mu0-2SymCtrl-RealRrc",
+                        2.185e9,
+                        1.995e9,
+                        10e6,
+                        0,
+                        2),
+                    Duration::QUICK);
+        // Approaching LEO 600 km, Ka-band FR2 FDD, 50 MHz, mu = 2 (60 kHz SCS), Real RRC
+        AddTestCase(new NrNtnApproachingLeoEndToEndTestCase(
+                        "Approaching-LEO-600km-Kaband-mu2-RealRrc",
+                        20.0e9,
+                        30.0e9,
+                        50e6,
+                        2,
+                        1),
+                    Duration::QUICK);
         // LEO 600 km, S-band FDD (n256), mu=0, 2 UEs with differential delay, Real RRC
         AddTestCase(new NrNtnOrbitTimingSyncTestCase("LEO-600km-Sband-FDD-2UE-RealRrc",
                                                      600.0,
