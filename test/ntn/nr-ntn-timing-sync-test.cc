@@ -24,6 +24,7 @@
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-mac-short-bsr-ce.h"
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
@@ -5653,6 +5654,876 @@ class NrNtnUePhyNumerologyRestartE2eTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Minimal NrPhySapProvider mock capturing UL SlotAllocInfo emitted by NrGnbMac.
+ */
+class InflightBsrStubPhySapProvider : public NrPhySapProvider
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param rbNum Number of physical resource blocks on the BWP.
+     */
+    explicit InflightBsrStubPhySapProvider(uint32_t rbNum)
+        : m_rbNum(rbNum)
+    {
+    }
+
+    void SendMacPdu(const Ptr<Packet>&, const SfnSf&, uint8_t, uint16_t) override
+    {
+    }
+
+    void SendControlMessage(Ptr<NrControlMessage>) override
+    {
+    }
+
+    void SendRachPreamble(uint8_t, uint8_t) override
+    {
+    }
+
+    void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override
+    {
+        m_lastSlotAlloc = slotAllocInfo;
+        m_hasSlotAlloc = true;
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    BeamId GetBeamId(uint8_t) const override
+    {
+        return BeamId(0, 120.0);
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() override
+    {
+        return nullptr;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return 0;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    uint32_t GetRbNum() const override
+    {
+        return m_rbNum;
+    }
+
+    void RegisterToGnb(uint16_t) override
+    {
+    }
+
+    uint32_t GetArfcn() const override
+    {
+        return 0;
+    }
+
+    /**
+     * Reset captured allocation state before invoking the next slot indication.
+     */
+    void ClearLastSlotAlloc()
+    {
+        m_hasSlotAlloc = false;
+        m_lastSlotAlloc = SlotAllocInfo(SfnSf(0, 0, 0, 0));
+    }
+
+    /**
+     * Retrieve the last SlotAllocInfo installed by NrGnbMac.
+     *
+     * @return Reference to the last captured SlotAllocInfo.
+     */
+    const SlotAllocInfo& GetLastSlotAlloc() const
+    {
+        return m_lastSlotAlloc;
+    }
+
+    /**
+     * Check whether SetSlotAllocInfo was called since the last ClearLastSlotAlloc().
+     *
+     * @return True if an allocation was captured.
+     */
+    bool HasSlotAlloc() const
+    {
+        return m_hasSlotAlloc;
+    }
+
+  private:
+    uint32_t m_rbNum{50};                             ///< Configured number of RBs on the UL BWP
+    bool m_hasSlotAlloc{false};                       ///< Whether a slot allocation was captured
+    SlotAllocInfo m_lastSlotAlloc{SfnSf(0, 0, 0, 0)}; ///< Last captured SlotAllocInfo
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrCcmMacSapUser mock forwarding received BSR MAC CEs back to NrGnbMac,
+ *        mirroring BwpManagerGnb::DoUlReceiveMacCe().
+ */
+class InflightBsrStubCcmMacSapUser : public NrCcmMacSapUser
+{
+  public:
+    /**
+     * Set the target NrCcmMacSapProvider on the gNB MAC under test.
+     *
+     * @param provider CCM MAC SAP provider exposed by NrGnbMac.
+     */
+    void SetProvider(NrCcmMacSapProvider* provider)
+    {
+        m_provider = provider;
+    }
+
+    void UlReceiveMacCe(nr::MacCeListElement_s bsr, uint8_t) override
+    {
+        if (m_provider)
+        {
+            m_provider->ReportMacCeToScheduler(bsr);
+        }
+    }
+
+    void UlReceiveSr(uint16_t rnti, uint8_t) override
+    {
+        if (m_provider)
+        {
+            m_provider->ReportSrToScheduler(rnti);
+        }
+    }
+
+    void NotifyPrbOccupancy(double, uint8_t) override
+    {
+    }
+
+    void NotifyTxOpportunity(TxOpportunityParameters) override
+    {
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+    void ReceivePdu(ReceivePduParameters) override
+    {
+    }
+
+  private:
+    NrCcmMacSapProvider* m_provider{nullptr}; ///< Target NrGnbMac CCM SAP provider
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring a real NrGnbMac to a real NrMacSchedulerTdmaRR via production SAPs,
+ *        with deterministic cleanup before stack mocks go out of scope.
+ */
+struct InflightBsrGnbMacRig
+{
+    static constexpr uint16_t TEST_RNTI = 1; ///< Target UE C-RNTI
+    static constexpr uint32_t NUM_RBS = 50;  ///< UL BWP width in RBs (1 RB per RBG)
+    static constexpr uint8_t UL_MCS = 14;    ///< Fixed UL MCS index (~131 B/symbol)
+
+    InflightBsrStubPhySapProvider phyProvider{NUM_RBS}; ///< Stub PHY SAP provider
+    InflightBsrStubCcmMacSapUser ccmUser;               ///< Loopback CCM SAP user
+    Ptr<NrGnbMac> mac;                                  ///< Real NrGnbMac under test
+    Ptr<NrMacSchedulerTdmaRR> sched;                    ///< Real TDMA RR scheduler under test
+    Ptr<NrAmc> ulAmc;                                   ///< UL AMC used by the scheduler
+    SfnSf nextSlot{0, 0, 1, 0};                         ///< Next UL slot to schedule
+
+    /**
+     * Construct and configure a gNB MAC + scheduler pair with a single UE and 4 UL LCGs
+     * (LCG 0 = LCID 1 SRB1, LCG 1 = LCID 3, LCG 2 = LCID 4, LCG 3 = LCID 5).
+     *
+     * @param enableInflightAccounting Value for EnableNtnInflightBsrAccounting attribute.
+     */
+    explicit InflightBsrGnbMacRig(bool enableInflightAccounting)
+    {
+        Config::Reset();
+
+        mac = CreateObject<NrGnbMac>();
+        mac->SetAttribute("NumHarqProcess", UintegerValue(32));
+        mac->SetNumRbPerRbg(1);
+
+        sched = CreateObject<NrMacSchedulerTdmaRR>();
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(UL_MCS));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(UL_MCS));
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(200));
+        sched->SetAttribute("EnableNtnInflightBsrAccounting",
+                            BooleanValue(enableInflightAccounting));
+        sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+        sched->SetAttribute("MaxHarqReTx", UintegerValue(3));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+
+        ulAmc = CreateObject<NrAmc>();
+        sched->InstallDlAmc(CreateObject<NrAmc>());
+        sched->InstallUlAmc(ulAmc);
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+
+        mac->SetPhySapProvider(&phyProvider);
+        mac->SetNrCcmMacSapUser(&ccmUser);
+        ccmUser.SetProvider(mac->GetNrCcmMacSapProvider());
+        mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        mac->SetNrMacCschedSapProvider(sched->GetMacCschedSapProvider());
+        sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+        sched->SetMacCschedSapUser(mac->GetNrMacCschedSapUser());
+
+        mac->GetGnbCmacSapProvider()->ConfigureMac(NUM_RBS, NUM_RBS);
+        mac->GetGnbCmacSapProvider()->AddUe(TEST_RNTI);
+
+        const std::array<std::pair<uint8_t, uint8_t>, 4> lcMap = {
+            {{0, 1}, {1, 3}, {2, 4}, {3, 5}}};
+        for (const auto& [lcg, lcId] : lcMap)
+        {
+            NrGnbCmacSapProvider::LcInfo lcInfo{};
+            lcInfo.rnti = TEST_RNTI;
+            lcInfo.lcId = lcId;
+            lcInfo.lcGroup = lcg;
+            lcInfo.fiveQi = 9;
+            lcInfo.resourceType = nr::LogicalChannelConfigListElement_s::QBT_NON_GBR;
+            mac->GetGnbCmacSapProvider()->AddLc(lcInfo, nullptr);
+        }
+    }
+
+    /**
+     * Detach SAP pointers, dispose ns-3 objects, and destroy simulator state cleanly.
+     */
+    ~InflightBsrGnbMacRig()
+    {
+        ccmUser.SetProvider(nullptr);
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (mac)
+        {
+            mac->SetNrMacSchedSapProvider(nullptr);
+            mac->SetNrMacCschedSapProvider(nullptr);
+            mac->SetPhySapProvider(nullptr);
+            mac->SetNrCcmMacSapUser(nullptr);
+            mac->Dispose();
+            mac = nullptr;
+        }
+        ulAmc = nullptr;
+        Simulator::Destroy();
+    }
+
+    /**
+     * Inject a real SHORT_BSR MAC CE packet through NrGnbMac::DoReceivePhyPdu().
+     *
+     * @param lcgLevels Four 5-bit Short BSR buffer size levels for LCGs 0..3.
+     */
+    void DeliverShortBsr(const std::array<uint8_t, 4>& lcgLevels)
+    {
+        Ptr<Packet> pkt = Create<Packet>();
+        NrMacShortBsrCe bsrCe;
+        bsrCe.m_bufferSizeLevel_0 = lcgLevels[0];
+        bsrCe.m_bufferSizeLevel_1 = lcgLevels[1];
+        bsrCe.m_bufferSizeLevel_2 = lcgLevels[2];
+        bsrCe.m_bufferSizeLevel_3 = lcgLevels[3];
+        pkt->AddHeader(bsrCe);
+        NrRadioBearerTag tag(TEST_RNTI, NrMacHeaderFsUl::SHORT_BSR, 0);
+        pkt->AddPacketTag(tag);
+        mac->GetPhySapUser()->ReceivePhyPdu(pkt);
+    }
+
+    /**
+     * Inject an UL HARQ feedback indication into NrGnbMac::DoUlHarqFeedback().
+     *
+     * @param harqProcessId HARQ process ID.
+     * @param ok True for ACK (UlHarqInfo::Ok), false for NACK (UlHarqInfo::NotOk).
+     * @param numRetx Number of previous retransmissions (RV index).
+     */
+    void DeliverUlHarqFeedback(uint8_t harqProcessId, bool ok, uint8_t numRetx = 0)
+    {
+        UlHarqInfo info{};
+        info.m_rnti = TEST_RNTI;
+        info.m_harqProcessId = harqProcessId;
+        info.m_bwpIndex = 0;
+        info.m_tpc = 0;
+        info.m_numRetx = numRetx;
+        info.m_receptionStatus = ok ? UlHarqInfo::Ok : UlHarqInfo::NotOk;
+        mac->GetPhySapUser()->UlHarqFeedback(info);
+    }
+
+    /**
+     * Trigger one UL slot scheduling cycle through NrGnbMac::DoSlotUlIndication() and
+     * return the UL DATA DCI allocated to TEST_RNTI, if any.
+     *
+     * @return Shared pointer to the allocated UL DATA DCI, or nullptr if none was scheduled.
+     */
+    std::shared_ptr<DciInfoElementTdma> StepUlSlot()
+    {
+        const SfnSf slot = nextSlot;
+        nextSlot.Add(1);
+        phyProvider.ClearLastSlotAlloc();
+        mac->GetPhySapUser()->SetCurrentSfn(slot);
+        mac->GetPhySapUser()->SlotUlIndication(slot, LteNrTddSlotType::UL);
+        if (!phyProvider.HasSlotAlloc())
+        {
+            return nullptr;
+        }
+        for (const auto& alloc : phyProvider.GetLastSlotAlloc().m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == DciInfoElementTdma::UL &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA &&
+                alloc.m_dci->m_rnti == TEST_RNTI)
+            {
+                return alloc.m_dci;
+            }
+        }
+        return nullptr;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.321 Sec. 5.4.5 and Sec. 5.4.2.1 compliance for
+ *        EnableNtnInflightBsrAccounting:
+ *        (1) no self-TB subtraction when a TB delivers a BSR with same-TTI UL HARQ ACK,
+ *        (2) no 4x per-LCG over-subtraction wiping legitimate UL/SRB buffers across LCGs,
+ *        (3) no double-subtraction of active HARQ retransmissions (NDI = 0 / RV > 0), and
+ *        (4) preservation of true anti-double-granting subtraction for genuinely in-flight
+ *            initial-TX grants (NDI = 1, RV = 0, unACKed).
+ */
+class NrNtnInflightBsrAccountingTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnInflightBsrAccountingTestCase()
+        : TestCase("NTN inflight BSR accounting: no self-TB, 4x per-LCG, or retx "
+                   "over-subtraction (3GPP TS 38.321 Sec. 5.4.5, 5.4.2.1)")
+    {
+    }
+
+  private:
+    static constexpr uint8_t BSR_L8 = 8;   ///< 3GPP Table 6.1.3-1 level 8 = 102 B
+    static constexpr uint8_t BSR_L11 = 11; ///< 3GPP Table 6.1.3-1 level 11 = 276 B
+    static constexpr uint8_t BSR_L12 = 12; ///< 3GPP Table 6.1.3-1 level 12 = 384 B
+    static constexpr uint8_t BSR_L13 = 13; ///< 3GPP Table 6.1.3-1 level 13 = 535 B
+    static constexpr uint8_t BSR_L14 = 14; ///< 3GPP Table 6.1.3-1 level 14 = 745 B
+    static constexpr uint8_t BSR_L15 = 15; ///< 3GPP Table 6.1.3-1 level 15 = 1038 B
+
+    static constexpr uint32_t BSR_L8_BYTES = 102;   ///< Bytes for BSR_L8
+    static constexpr uint32_t BSR_L11_BYTES = 276;  ///< Bytes for BSR_L11
+    static constexpr uint32_t BSR_L12_BYTES = 384;  ///< Bytes for BSR_L12
+    static constexpr uint32_t BSR_L13_BYTES = 535;  ///< Bytes for BSR_L13
+    static constexpr uint32_t BSR_L14_BYTES = 745;  ///< Bytes for BSR_L14
+    static constexpr uint32_t BSR_L15_BYTES = 1038; ///< Bytes for BSR_L15
+
+    /**
+     * Sub-bug 1a (3GPP TS 38.321 Sec. 5.4.5): a UL TB decoded OK in the same TTI carries
+     * a SHORT_BSR reporting remaining DRB bytes (< self TBS). The already-ACKed self-TB must
+     * not be subtracted from its own BSR.
+     */
+    void RunSelfTbSubtractionDrbCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Initial UL grant must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(dci0->m_ndi, 1, "Initial UL grant must have NDI = 1");
+        NS_TEST_ASSERT_MSG_GT(dci0->m_tbSize,
+                              BSR_L11_BYTES,
+                              "Precondition: self-TB TBS must exceed remaining BSR");
+
+        // Self-TB decodes OK and delivers SHORT_BSR before the same DoSlotUlIndication.
+        rig.DeliverUlHarqFeedback(dci0->m_harqProcess, true, 0);
+        rig.DeliverShortBsr({0, BSR_L11, 0, 0});
+        auto dci1 = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dci1,
+            nullptr,
+            "Same-TTI ACKed self-TB must NOT subtract itself and wipe remaining DRB BSR "
+            "(TS 38.321 Sec. 5.4.5)");
+        if (dci1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci1->m_ndi, 1, "Follow-up UL grant must be new TX (NDI = 1)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dci1->m_tbSize,
+                                        BSR_L11_BYTES,
+                                        "Follow-up UL grant must cover remaining 276 B DRB buffer");
+        }
+    }
+
+    /**
+     * Sub-bug 1b (3GPP TS 38.321 Sec. 5.4.5): same-TTI ACKed self-TB must not wipe out
+     * a small pending SRB1 buffer on LCG 0 regardless of intra-slot PDU/ACK arrival order.
+     */
+    void RunSelfTbSubtractionSrbReverseOrderCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Initial UL grant must be scheduled");
+        NS_TEST_ASSERT_MSG_GT(dci0->m_tbSize,
+                              BSR_L8_BYTES,
+                              "Precondition: self-TB TBS must exceed SRB1 BSR");
+
+        // Reverse intra-slot arrival order: SHORT_BSR (SRB1 on LCG 0) arrives before HARQ ACK.
+        rig.DeliverShortBsr({BSR_L8, 0, 0, 0});
+        rig.DeliverUlHarqFeedback(dci0->m_harqProcess, true, 0);
+        auto dci1 = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dci1,
+            nullptr,
+            "Same-TTI ACKed self-TB must NOT wipe pending SRB1 buffer on LCG 0 "
+            "(TS 38.321 Sec. 5.4.5)");
+        if (dci1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci1->m_ndi, 1, "SRB1 UL grant must be new TX (NDI = 1)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dci1->m_tbSize,
+                                        BSR_L8_BYTES,
+                                        "SRB1 UL grant must cover 102 B signaling buffer");
+        }
+    }
+
+    /**
+     * Sub-bug 1c (3GPP TS 38.321 Sec. 5.4.5): when self-TB pid0 is ACKed in the same TTI while
+     * a second initial-TX grant pid1 remains genuinely in flight, only pid1 (not pid0) is
+     * subtracted from the incoming BSR.
+     */
+    void RunSelfTbWithOtherInflightGrantCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        // Slot 1: schedule pid0 (~535+ B).
+        rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Slot 1 grant pid0 must be scheduled");
+
+        // Slot 2: while pid0 is still in flight, report 1038 B so pid1 is scheduled for remainder.
+        rig.DeliverShortBsr({0, BSR_L15, 0, 0});
+        auto dci1 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci1, nullptr, "Slot 2 grant pid1 must be scheduled for remainder");
+        NS_TEST_ASSERT_MSG_NE(dci1->m_harqProcess,
+                              dci0->m_harqProcess,
+                              "pid1 must use a distinct HARQ process ID from pid0");
+
+        const uint32_t tbs0 = dci0->m_tbSize;
+        const uint32_t tbs1 = dci1->m_tbSize;
+        NS_TEST_ASSERT_MSG_LT(tbs1,
+                              BSR_L14_BYTES,
+                              "Precondition: pid1 TBS must be strictly below 745 B");
+        NS_TEST_ASSERT_MSG_GT(tbs0 + tbs1,
+                              BSR_L14_BYTES,
+                              "Precondition: pid0 + pid1 TBS must exceed 745 B");
+
+        // Slot 3: pid0 decodes OK and delivers BSR = 745 B; pid1 remains genuinely in flight.
+        rig.DeliverUlHarqFeedback(dci0->m_harqProcess, true, 0);
+        rig.DeliverShortBsr({0, BSR_L14, 0, 0});
+        auto dci2 = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dci2,
+            nullptr,
+            "ACKed self-TB pid0 must be excluded so 745 B - tbs1 remains positive");
+        if (dci2)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci2->m_ndi, 1, "Slot 3 grant must be new TX (NDI = 1)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dci2->m_tbSize,
+                                        BSR_L14_BYTES - tbs1,
+                                        "Slot 3 grant must cover 745 B minus genuinely inflight "
+                                        "pid1 only (not self-TB pid0)");
+            NS_TEST_EXPECT_MSG_LT(dci2->m_tbSize,
+                                  BSR_L14_BYTES,
+                                  "Genuinely inflight pid1 must still be subtracted from 745 B");
+        }
+    }
+
+    /**
+     * Sub-bug 2a (3GPP TS 38.321 Sec. 5.4.5): a single genuinely in-flight UL grant must not
+     * be subtracted 4 times (once per LCG), which wipes out all 4 active LCGs when each
+     * individual LCG is smaller than the grant TBS but their sum far exceeds it.
+     */
+    void RunFourLcgPerLcgSubtractionCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        // Slot 1: create 1 genuinely in-flight initial-TX grant on LCG 3 (~535+ B).
+        rig.DeliverShortBsr({0, 0, 0, BSR_L13});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Slot 1 grant pid0 must be scheduled");
+        const uint32_t tbs0 = dci0->m_tbSize;
+        NS_TEST_ASSERT_MSG_GT(tbs0,
+                              BSR_L12_BYTES,
+                              "Precondition: single inflight grant TBS must exceed per-LCG 384 B");
+
+        // Slot 2: pid0 is still in flight (unACKed); BSR reports 384 B on each of LCG 0..3
+        // (total 1536 B >> tbs0).
+        constexpr uint32_t totalReported = 4 * BSR_L12_BYTES;
+        NS_TEST_ASSERT_MSG_GT(totalReported,
+                              tbs0,
+                              "Precondition: 4-LCG total reported bytes must exceed tbs0");
+        rig.DeliverShortBsr({BSR_L12, BSR_L12, BSR_L12, BSR_L12});
+        auto dci1 = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dci1,
+            nullptr,
+            "Inflight grant must be subtracted at most once across the UE, NOT 4x per LCG "
+            "(total 1536 B - tbs0 must remain scheduled)");
+        if (dci1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci1->m_ndi, 1, "Slot 2 grant must be new TX (NDI = 1)");
+            NS_TEST_EXPECT_MSG_NE(dci1->m_harqProcess,
+                                  dci0->m_harqProcess,
+                                  "Slot 2 grant must use a new HARQ process");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dci1->m_tbSize,
+                totalReported - tbs0,
+                "Scheduled UL grant must cover at least (1536 B - tbs0) across the 4 LCGs");
+            NS_TEST_EXPECT_MSG_LT(
+                dci1->m_tbSize,
+                totalReported,
+                "Inflight grant tbs0 must still be subtracted once from total reported 1536 B");
+        }
+    }
+
+    /**
+     * Sub-bug 2b (3GPP TS 38.321 Sec. 5.4.5): a single genuinely in-flight DRB grant must not
+     * be subtracted independently from both LCG 0 (SRB1) and LCG 3 (DRB3), wiping out SRB1
+     * and DRB3 when each is individually below the grant TBS while their sum exceeds it.
+     */
+    void RunSrbAndDrbMultiLcgSubtractionCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        rig.DeliverShortBsr({0, 0, 0, BSR_L13});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Slot 1 DRB grant pid0 must be scheduled");
+        const uint32_t tbs0 = dci0->m_tbSize;
+        NS_TEST_ASSERT_MSG_GT(tbs0,
+                              BSR_L13_BYTES,
+                              "Precondition: tbs0 must exceed both 384 B and 535 B");
+
+        constexpr uint32_t totalReported = BSR_L12_BYTES + BSR_L13_BYTES; // 384 + 535 = 919 B
+        NS_TEST_ASSERT_MSG_GT(totalReported,
+                              tbs0,
+                              "Precondition: SRB1 + DRB3 total (919 B) must exceed tbs0");
+
+        rig.DeliverShortBsr({BSR_L12, 0, 0, BSR_L13});
+        auto dci1 = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dci1,
+            nullptr,
+            "Single inflight grant must NOT be subtracted twice to wipe out SRB1 + DRB3");
+        if (dci1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci1->m_ndi, 1, "Slot 2 grant must be new TX (NDI = 1)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dci1->m_tbSize,
+                totalReported - tbs0,
+                "Slot 2 grant must preserve at least (SRB1 + DRB3 - tbs0) bytes");
+            NS_TEST_EXPECT_MSG_LT(dci1->m_tbSize,
+                                  totalReported,
+                                  "Inflight grant tbs0 must still be deducted once");
+        }
+    }
+
+    /**
+     * Sub-bug 3a (3GPP TS 38.321 Sec. 5.4.2.1, Sec. 5.4.5): an active UL HARQ retransmission
+     * (NDI = 0, RV = 1) retransmits the already-assembled HARQ buffer and drains 0 new bytes
+     * from UE RLC queues; it must not be double-subtracted from incoming BSRs.
+     */
+    void RunHarqRetxDoubleSubtractionDrbCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        // Slot 1: initial TX pid0 (~535+ B).
+        rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Initial UL grant pid0 must be scheduled");
+        const uint8_t pid0 = dci0->m_harqProcess;
+        const uint32_t tbs0 = dci0->m_tbSize;
+
+        // Slot 2: NACK pid0 -> scheduler issues HARQ retransmission (NDI = 0, RV = 1).
+        rig.DeliverUlHarqFeedback(pid0, false, 0);
+        auto dciRetx = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dciRetx, nullptr, "HARQ retx DCI must be scheduled after NACK");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx->m_harqProcess, pid0, "Retx must reuse pid0");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx->m_ndi, 0, "Retx DCI must have NDI = 0");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx->m_rv, 1, "First retx DCI must have RV = 1");
+
+        // Slot 3: while pid0 retx is in flight (WAITING_FEEDBACK, NDI = 0), BSR reports 276 B.
+        rig.DeliverShortBsr({0, BSR_L11, 0, 0});
+        auto dciNew = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dciNew,
+            nullptr,
+            "In-flight HARQ retransmission (NDI = 0, RV = 1) drains 0 RLC bytes and must NOT "
+            "be double-subtracted from BSR (TS 38.321 Sec. 5.4.2.1)");
+        if (dciNew)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dciNew->m_ndi, 1, "New UL grant must have NDI = 1");
+            NS_TEST_EXPECT_MSG_EQ(dciNew->m_rv, 0, "New UL grant must have RV = 0");
+            NS_TEST_EXPECT_MSG_NE(dciNew->m_harqProcess,
+                                  pid0,
+                                  "New UL grant must use a different HARQ process from retx pid0");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dciNew->m_tbSize,
+                                        BSR_L11_BYTES,
+                                        "New UL grant must cover full 276 B DRB buffer "
+                                        "(tbs0=" << tbs0 << " B retx must contribute 0)");
+        }
+    }
+
+    /**
+     * Sub-bug 3b (3GPP TS 38.321 Sec. 5.4.2.1, Sec. 5.4.5): a multi-attempt UL HARQ
+     * retransmission (NDI = 0, RV = 2) must not wipe out a small SRB1 buffer on LCG 0.
+     */
+    void RunHarqRetxMultiAttemptDoubleSubtractionSrbCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Initial UL grant pid0 must be scheduled");
+        const uint8_t pid0 = dci0->m_harqProcess;
+
+        // First NACK -> RV = 1 retx.
+        rig.DeliverUlHarqFeedback(pid0, false, 0);
+        auto dciRetx1 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dciRetx1, nullptr, "First HARQ retx (RV = 1) must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx1->m_rv, 1, "First retx must have RV = 1");
+
+        // Second NACK -> RV = 2 retx.
+        rig.DeliverUlHarqFeedback(pid0, false, 1);
+        auto dciRetx2 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dciRetx2, nullptr, "Second HARQ retx (RV = 2) must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx2->m_ndi, 0, "Second retx must have NDI = 0");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx2->m_rv, 2, "Second retx must have RV = 2");
+
+        // While RV = 2 retx is in flight, SRB1 (LCG 0) reports 102 B.
+        rig.DeliverShortBsr({BSR_L8, 0, 0, 0});
+        auto dciSrb = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dciSrb,
+            nullptr,
+            "In-flight RV = 2 HARQ retransmission must NOT wipe pending SRB1 buffer on LCG 0");
+        if (dciSrb)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dciSrb->m_ndi, 1, "SRB1 grant must be new TX (NDI = 1)");
+            NS_TEST_EXPECT_MSG_NE(dciSrb->m_harqProcess,
+                                  pid0,
+                                  "SRB1 grant must not collide with retx pid0");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dciSrb->m_tbSize,
+                                        BSR_L8_BYTES,
+                                        "SRB1 grant must cover full 102 B signaling buffer");
+        }
+    }
+
+    /**
+     * Sub-bug 3c (3GPP TS 38.321 Sec. 5.4.2.1, Sec. 5.4.5): when one HARQ process (pid0) is
+     * in flight as a retransmission (NDI = 0, RV = 1) and another HARQ process (pid1) is in
+     * flight as an initial new-data transmission (NDI = 1, RV = 0), only pid1 is subtracted.
+     */
+    void RunMixedRetxAndNewInflightGrantCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        // Slot 1: initial TX pid0 (~535+ B).
+        rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Slot 1 grant pid0 must be scheduled");
+        const uint8_t pid0 = dci0->m_harqProcess;
+        const uint32_t tbs0 = dci0->m_tbSize;
+
+        // Slot 2: while pid0 is still initial-TX in flight, report 1038 B so pid1 is scheduled.
+        rig.DeliverShortBsr({0, BSR_L15, 0, 0});
+        auto dci1 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci1, nullptr, "Slot 2 grant pid1 must be scheduled");
+        const uint8_t pid1 = dci1->m_harqProcess;
+        const uint32_t tbs1 = dci1->m_tbSize;
+        NS_TEST_ASSERT_MSG_NE(pid1, pid0, "pid1 must be distinct from pid0");
+        NS_TEST_ASSERT_MSG_LT(tbs1, BSR_L14_BYTES, "Precondition: tbs1 < 745 B");
+        NS_TEST_ASSERT_MSG_GT(tbs0 + tbs1, BSR_L14_BYTES, "Precondition: tbs0 + tbs1 > 745 B");
+
+        // Slot 3: NACK pid0 -> pid0 becomes an in-flight RETX (NDI = 0, RV = 1) while pid1 stays
+        // an in-flight initial TX (NDI = 1, RV = 0).
+        rig.DeliverUlHarqFeedback(pid0, false, 0);
+        auto dciRetx = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dciRetx, nullptr, "Slot 3 must schedule pid0 retx");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx->m_harqProcess, pid0, "Slot 3 retx must be pid0");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx->m_ndi, 0, "Slot 3 retx must have NDI = 0");
+
+        // Slot 4: BSR reports 745 B. Retx pid0 must contribute 0; initial-TX pid1 subtracts tbs1.
+        rig.DeliverShortBsr({0, BSR_L14, 0, 0});
+        auto dci2 = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dci2,
+            nullptr,
+            "Mixed retx pid0 + initial-TX pid1 must subtract only pid1, leaving 745 B - tbs1 > 0");
+        if (dci2)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dci2->m_ndi, 1, "Slot 4 grant must be new TX (NDI = 1)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dci2->m_tbSize,
+                BSR_L14_BYTES - tbs1,
+                "Slot 4 grant must cover 745 B - tbs1 (retx pid0 excluded)");
+            NS_TEST_EXPECT_MSG_LT(dci2->m_tbSize,
+                                  BSR_L14_BYTES,
+                                  "Initial-TX pid1 must still be subtracted from 745 B");
+        }
+    }
+
+    /**
+     * Positive anti-double-granting guard: EnableNtnInflightBsrAccounting = true must still
+     * subtract genuinely in-flight unACKed initial-TX grants (NDI = 1, RV = 0) from stale BSRs,
+     * while EnableNtnInflightBsrAccounting = false must not subtract them.
+     */
+    void RunTrueInflightAntiDoubleGrantCheck()
+    {
+        // Case 4a: EnableNtnInflightBsrAccounting = true, stale BSR <= inflight initial-TX TBS.
+        {
+            InflightBsrGnbMacRig rig(true);
+            rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot();
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Slot 1 grant must be scheduled");
+            NS_TEST_ASSERT_MSG_GT(dci0->m_tbSize, BSR_L12_BYTES, "Precondition: tbs0 > 384 B");
+
+            // Stale BSR arrives while pid0 (NDI = 1, RV = 0) is still genuinely in flight.
+            rig.DeliverShortBsr({0, BSR_L12, 0, 0});
+            auto dci1 = rig.StepUlSlot();
+            NS_TEST_EXPECT_MSG_EQ(
+                dci1,
+                nullptr,
+                "EnableNtnInflightBsrAccounting = true must suppress double-grant when a genuinely "
+                "in-flight initial-TX grant already covers the stale BSR");
+        }
+
+        // Case 4b: EnableNtnInflightBsrAccounting = false baseline must NOT subtract inflight TBS.
+        {
+            InflightBsrGnbMacRig rig(false);
+            rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot();
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Slot 1 grant must be scheduled");
+
+            rig.DeliverShortBsr({0, BSR_L12, 0, 0});
+            auto dci1 = rig.StepUlSlot();
+            NS_TEST_EXPECT_MSG_NE(
+                dci1,
+                nullptr,
+                "EnableNtnInflightBsrAccounting = false must schedule full reported 384 B");
+            if (dci1)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dci1->m_tbSize,
+                                            BSR_L12_BYTES,
+                                            "Disabled accounting must grant >= 384 B");
+            }
+        }
+
+        // Case 4c: EnableNtnInflightBsrAccounting = true, partial subtraction when BSR > tbs0.
+        {
+            InflightBsrGnbMacRig rig(true);
+            rig.DeliverShortBsr({0, BSR_L12, 0, 0});
+            auto dci0 = rig.StepUlSlot();
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Slot 1 grant must be scheduled");
+            const uint32_t tbs0 = dci0->m_tbSize;
+            NS_TEST_ASSERT_MSG_LT(tbs0, BSR_L15_BYTES, "Precondition: tbs0 < 1038 B");
+
+            rig.DeliverShortBsr({0, BSR_L15, 0, 0});
+            auto dci1 = rig.StepUlSlot();
+            NS_TEST_EXPECT_MSG_NE(dci1,
+                                  nullptr,
+                                  "Partial inflight subtraction must schedule remaining delta");
+            if (dci1)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dci1->m_ndi, 1, "Delta grant must have NDI = 1");
+                NS_TEST_EXPECT_MSG_NE(dci1->m_harqProcess,
+                                      dci0->m_harqProcess,
+                                      "Delta grant must use a new HARQ process");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dci1->m_tbSize,
+                                            BSR_L15_BYTES - tbs0,
+                                            "Delta grant must cover 1038 B - tbs0");
+                NS_TEST_EXPECT_MSG_LT(dci1->m_tbSize,
+                                      BSR_L15_BYTES,
+                                      "Delta grant must be reduced by genuinely inflight tbs0");
+            }
+        }
+    }
+
+    /**
+     * Combined interaction check: a HARQ retransmission TB decodes OK and delivers a multi-LCG
+     * (SRB1 + DRB1) SHORT_BSR in the same TTI. Neither the self-TB nor the retx may be
+     * subtracted from either LCG.
+     */
+    void RunSameTtiRetxAckAndSelfBsrCheck()
+    {
+        InflightBsrGnbMacRig rig(true);
+
+        rig.DeliverShortBsr({0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "Initial UL grant pid0 must be scheduled");
+        const uint8_t pid0 = dci0->m_harqProcess;
+
+        rig.DeliverUlHarqFeedback(pid0, false, 0);
+        auto dciRetx = rig.StepUlSlot();
+        NS_TEST_ASSERT_MSG_NE(dciRetx, nullptr, "HARQ retx pid0 must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(dciRetx->m_ndi, 0, "Retx must have NDI = 0");
+
+        // Retx TB decodes OK and delivers SHORT_BSR carrying both SRB1 (102 B) and DRB1 (276 B).
+        rig.DeliverUlHarqFeedback(pid0, true, 1);
+        rig.DeliverShortBsr({BSR_L8, BSR_L11, 0, 0});
+        auto dciNew = rig.StepUlSlot();
+
+        NS_TEST_EXPECT_MSG_NE(
+            dciNew,
+            nullptr,
+            "Same-TTI retx ACK + self-TB multi-LCG BSR must preserve full SRB1 + DRB1 buffer");
+        if (dciNew)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dciNew->m_ndi, 1, "Follow-up grant must have NDI = 1");
+            NS_TEST_EXPECT_MSG_EQ(dciNew->m_rv, 0, "Follow-up grant must have RV = 0");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dciNew->m_tbSize,
+                                        BSR_L8_BYTES + BSR_L11_BYTES,
+                                        "Follow-up grant must cover full 102 + 276 = 378 B");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunSelfTbSubtractionDrbCheck();
+        RunSelfTbSubtractionSrbReverseOrderCheck();
+        RunSelfTbWithOtherInflightGrantCheck();
+        RunFourLcgPerLcgSubtractionCheck();
+        RunSrbAndDrbMultiLcgSubtractionCheck();
+        RunHarqRetxDoubleSubtractionDrbCheck();
+        RunHarqRetxMultiAttemptDoubleSubtractionSrbCheck();
+        RunMixedRetxAndNewInflightGrantCheck();
+        RunTrueInflightAntiDoubleGrantCheck();
+        RunSameTtiRetxAckAndSelfBsrCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -5669,6 +6540,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnUePhyNumerologyRestartTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUePhyNumerologyRestartE2eTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnApproachingLeoSpectrumRxTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnInflightBsrAccountingTestCase(), Duration::QUICK);
         // Approaching LEO 600 km, S-band FDD (n256), mu = 0, 1-sym DL CTRL, Real RRC
         AddTestCase(new NrNtnApproachingLeoEndToEndTestCase(
                         "Approaching-LEO-600km-Sband-mu0-1SymCtrl-RealRrc",

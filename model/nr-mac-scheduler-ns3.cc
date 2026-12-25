@@ -264,9 +264,10 @@ NrMacSchedulerNs3::GetTypeId()
                           MakeUintegerAccessor(&NrMacSchedulerNs3::m_harqTimeoutSlots),
                           MakeUintegerChecker<uint32_t>())
             .AddAttribute("EnableNtnInflightBsrAccounting",
-                          "If true, subtract bytes already granted on active in-flight UL HARQ "
-                          "processes when applying incoming BSR updates (prevents double-granting "
-                          "under long NTN RTTs).",
+                          "If true, subtract bytes already granted on active in-flight initial-TX "
+                          "UL HARQ processes (NDI = 1, RV = 0) once across UE LCGs after "
+                          "same-TTI UL HARQ feedback processing when applying incoming BSR "
+                          "updates (prevents double-granting under long NTN RTTs).",
                           BooleanValue(false),
                           MakeBooleanAccessor(&NrMacSchedulerNs3::m_enableNtnInflightBsrAccounting),
                           MakeBooleanChecker())
@@ -802,6 +803,8 @@ NrMacSchedulerNs3::DoCschedUeReleaseReq(
     m_schedulerSrs->RemoveUe(itUe->second->m_srsOffset);
     m_ueMap.erase(itUe);
     std::erase(m_srList, params.m_rnti);
+    std::erase_if(m_pendingUlBsr,
+                  [rnti = params.m_rnti](const auto& ce) { return ce.m_rnti == rnti; });
 
     // Drop any msg3 retransmission state still keyed to this RNTI. Without
     // this, an entry from a TC-RNTI that never completed random access
@@ -1026,6 +1029,25 @@ NrMacSchedulerNs3::BSRReceivedFromUe(const MacCeElement& bsr)
     // no longer owed: from here on the uplink allocation follows the reported buffer.
     UeInfoOf(*itUe)->m_srBytesPending = 0;
 
+    // Compute the UE-wide in-flight initial-TX UL grant budget once across all LCGs.
+    // HARQ retransmissions (NDI = 0 / RV > 0 / m_txAttempts > 1) retransmit an already-assembled
+    // HARQ buffer and drain zero new RLC bytes (3GPP TS 38.321 Sec. 5.4.2.1, Sec. 5.4.5).
+    uint32_t remainingInflightBytes = 0;
+    if (m_enableNtnInflightBsrAccounting)
+    {
+        for (auto hIt = UeInfoOf(*itUe)->m_ulHarq.Begin(); hIt != UeInfoOf(*itUe)->m_ulHarq.End();
+             ++hIt)
+        {
+            const auto& process = hIt->second;
+            if (process.m_active && process.m_status == HarqProcess::WAITING_FEEDBACK &&
+                process.m_dciElement && process.m_dciElement->m_ndi == 1 &&
+                process.m_dciElement->m_rv == 0 && process.m_txAttempts <= 1)
+            {
+                remainingInflightBytes += process.m_dciElement->m_tbSize;
+            }
+        }
+    }
+
     // The UE only notifies the buf size as sum of all components.
     // see nr-ue-mac.cc:395
     for (uint8_t lcg = 0; lcg < 4; ++lcg)
@@ -1042,26 +1064,17 @@ NrMacSchedulerNs3::BSRReceivedFromUe(const MacCeElement& bsr)
             continue;
         }
 
+        if (remainingInflightBytes > 0 && bufSize > 0)
+        {
+            const uint32_t deducted = std::min(bufSize, remainingInflightBytes);
+            bufSize -= deducted;
+            remainingInflightBytes -= deducted;
+        }
+
         if (itLcg->second->GetTotalSize() > 0 || bufSize > 0)
         {
             NS_LOG_INFO("Updating UL LCG " << static_cast<uint32_t>(lcg) << " for UE " << bsr.m_rnti
                                            << " size " << bufSize);
-        }
-
-        if (m_enableNtnInflightBsrAccounting && bufSize > 0)
-        {
-            uint32_t inflightBytes = 0;
-            for (auto hIt = UeInfoOf(*itUe)->m_ulHarq.Begin();
-                 hIt != UeInfoOf(*itUe)->m_ulHarq.End();
-                 ++hIt)
-            {
-                if (hIt->second.m_active && hIt->second.m_status == HarqProcess::WAITING_FEEDBACK &&
-                    hIt->second.m_dciElement)
-                {
-                    inflightBytes += hIt->second.m_dciElement->m_tbSize;
-                }
-            }
-            bufSize = (bufSize > inflightBytes) ? (bufSize - inflightBytes) : 0;
         }
 
         itLcg->second->UpdateInfo(bufSize);
@@ -1085,7 +1098,17 @@ NrMacSchedulerNs3::DoSchedUlMacCtrlInfoReq(
     {
         if (element.m_macCeType == MacCeElement::BSR)
         {
-            BSRReceivedFromUe(element);
+            if (m_enableNtnInflightBsrAccounting)
+            {
+                // Defer BSR application until DoSchedUlTriggerReq() processes same-TTI UL HARQ
+                // feedback so an ACKed self-TB is not subtracted from its own BSR
+                // (3GPP TS 38.321 Sec. 5.4.5).
+                m_pendingUlBsr.push_back(element);
+            }
+            else
+            {
+                BSRReceivedFromUe(element);
+            }
         }
         else
         {
@@ -3264,6 +3287,19 @@ NrMacSchedulerNs3::DoSchedUlTriggerReq(
         }
 
         ProcessHARQFeedbacks(&ulHarqFeedback, NrMacSchedulerUeInfo::GetUlHarqVector, "UL");
+    }
+
+    if (!m_pendingUlBsr.empty())
+    {
+        auto pendingBsr = std::move(m_pendingUlBsr);
+        m_pendingUlBsr.clear();
+        for (const auto& bsr : pendingBsr)
+        {
+            if (m_ueMap.find(bsr.m_rnti) != m_ueMap.end())
+            {
+                BSRReceivedFromUe(bsr);
+            }
+        }
     }
 
     ScheduleUl(params, ulHarqFeedback);
