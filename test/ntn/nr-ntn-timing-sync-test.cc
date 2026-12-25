@@ -4,18 +4,22 @@
 #include "ns3/boolean.h"
 #include "ns3/cc-bwp-helper.h"
 #include "ns3/constant-position-mobility-model.h"
+#include "ns3/constant-velocity-mobility-model.h"
 #include "ns3/core-module.h"
+#include "ns3/geocentric-constant-position-mobility-model.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-control-messages.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-spectrum-phy.h"
@@ -23,7 +27,6 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/nr-ntn-common.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
 #include "ns3/uniform-planar-array.h"
@@ -681,6 +684,427 @@ class NrNtnTaOffsetTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify that NrGnbPhy SIB19 automatic ephemeris refresh broadcasts ECEF
+ *        coordinates via nr_ntn::GetEcefPosition() per 3GPP TS 38.331 PositionVelocity-r17,
+ *        rather than topocentric coordinates from MobilityModel::GetPosition().
+ */
+class NrNtnSib19EcefEphemerisTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnSib19EcefEphemerisTestCase()
+        : TestCase("Verify SIB19 auto-refreshed ephemeris broadcasts ECEF coordinates per "
+                   "TS 38.331 PositionVelocity-r17")
+    {
+    }
+
+  private:
+    /**
+     * Trace sink recording transmitted SIB19 control messages from NrGnbPhy.
+     *
+     * @param out Destination vector for captured SIB19 payloads.
+     * @param sfnSf Slot index.
+     * @param nodeId Transmitting cell/node ID.
+     * @param rnti Control RNTI.
+     * @param bwpId Bandwidth part ID.
+     * @param msg Transmitted control message.
+     */
+    static void RecordTxSib19(std::vector<NrRrcSap::SystemInformationBlockType19>* out,
+                              SfnSf sfnSf,
+                              uint16_t nodeId,
+                              uint16_t rnti,
+                              uint8_t bwpId,
+                              Ptr<const NrControlMessage> msg)
+    {
+        (void)sfnSf;
+        (void)nodeId;
+        (void)rnti;
+        (void)bwpId;
+        if (msg && msg->GetMessageType() == NrControlMessage::SIB19)
+        {
+            Ptr<const NrSib19Message> sib19Msg = DynamicCast<const NrSib19Message>(msg);
+            if (sib19Msg)
+            {
+                out->push_back(sib19Msg->GetSib19());
+            }
+        }
+    }
+
+    /**
+     * Compare two 3D vectors component-by-component within a tolerance.
+     *
+     * @param actual Observed vector.
+     * @param expected Expected vector.
+     * @param tolM Per-axis tolerance.
+     * @param label Context label for failure messages.
+     */
+    void ExpectVectorEqTol(const Vector& actual,
+                           const Vector& expected,
+                           double tolM,
+                           const std::string& label)
+    {
+        NS_TEST_EXPECT_MSG_EQ_TOL(actual.x, expected.x, tolM, label << " (X)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(actual.y, expected.y, tolM, label << " (Y)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(actual.z, expected.z, tolM, label << " (Z)");
+    }
+
+    /**
+     * Verify GeocentricConstantPositionMobilityModel satellite SIB19 broadcast,
+     * periodic auto-refresh after movement, UE reception, and open-loop ephemeris TA.
+     */
+    void RunGeocentricEndToEndCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        std::vector<NrRrcSap::SystemInformationBlockType19> txSib19s;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        const Vector refPoint(37.5665, 126.9780, 0.0);
+        const Vector satGeo1(37.5665, 126.9780, 600000.0);
+        const Vector satGeo2(38.0, 127.5, 600000.0);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricConstantPositionMobilityModel> satMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        satMob->SetCoordinateTranslationReferencePoint(refPoint);
+        satMob->SetGeographicPosition(satGeo1);
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricConstantPositionMobilityModel> ueMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        ueMob->SetCoordinateTranslationReferencePoint(refPoint);
+        ueMob->SetGeographicPosition(refPoint);
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        const Vector expectedEcef1 = satMob->GetGeocentricPosition();
+        const Vector topo1 = satMob->GetPosition();
+        NS_TEST_ASSERT_MSG_GT(
+            CalculateDistance(expectedEcef1, topo1),
+            6.0e6,
+            "GeocentricConstantPositionMobilityModel topocentric vs ECEF offset must exceed "
+            "6000 km");
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetTxPower(46.0);
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+
+        gnbDlPhy->TraceConnectWithoutContext("GnbPhyTxedCtrlMsgsTrace",
+                                             MakeBoundCallback(&RecordTxSib19, &txSib19s));
+
+        NrRrcSap::SystemInformationBlockType19 initSib19;
+        initSib19.satPositionEcef = Vector(0.0, 0.0, 0.0);
+        initSib19.taCommonSec = 0.0;
+        initSib19.ntnUlSyncValidityDuration = Seconds(60.0);
+        gnbDlPhy->SetSib19(initSib19);
+        gnbDlPhy->SetSib19Periodicity(MilliSeconds(20));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetAttribute("UseIdealOpenLoopTa", BooleanValue(false));
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(satMob);
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ueTa);
+
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        Vector expectedEcef2;
+        Vector topo2;
+        Simulator::Schedule(MilliSeconds(15), [satMob, satGeo2, &expectedEcef2, &topo2]() {
+            satMob->SetGeographicPosition(satGeo2);
+            expectedEcef2 = satMob->GetGeocentricPosition();
+            topo2 = satMob->GetPosition();
+        });
+
+        Simulator::Stop(MilliSeconds(55));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(txSib19s.size(),
+                              2u,
+                              "gNB must transmit initial and refreshed SIB19 messages");
+        NS_TEST_ASSERT_MSG_GT(
+            CalculateDistance(expectedEcef2, topo2),
+            6.0e6,
+            "Moved GeocentricConstantPositionMobilityModel ECEF vs topocentric offset must "
+            "exceed 6000 km");
+
+        ExpectVectorEqTol(txSib19s.front().satPositionEcef,
+                          expectedEcef1,
+                          1e-3,
+                          "Initial SIB19 satPositionEcef must match ECEF coordinates");
+        ExpectVectorEqTol(txSib19s.back().satPositionEcef,
+                          expectedEcef2,
+                          1e-3,
+                          "Refreshed SIB19 satPositionEcef must match updated ECEF coordinates");
+        ExpectVectorEqTol(gnbDlPhy->GetSib19().satPositionEcef,
+                          expectedEcef2,
+                          1e-3,
+                          "NrGnbPhy::GetSib19() must store updated ECEF coordinates");
+        NS_TEST_EXPECT_MSG_GT(
+            CalculateDistance(txSib19s.back().satPositionEcef, topo2),
+            6.0e6,
+            "Broadcast SIB19 satPositionEcef must not equal topocentric ENU coordinates");
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(ueDlPhy->GetSib19RxCount(),
+                              2u,
+                              "UE must receive initial and refreshed SIB19 broadcasts");
+        ExpectVectorEqTol(ueDlPhy->GetLastSib19().satPositionEcef,
+                          expectedEcef2,
+                          1e-3,
+                          "UE received SIB19 satPositionEcef must match updated ECEF coordinates");
+
+        const double expectedDistM =
+            CalculateDistance(ueMob->GetGeocentricPosition(), expectedEcef2);
+        const double expectedTaSec = 2.0 * expectedDistM / nr_ntn::SPEED_OF_LIGHT_MPS;
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueTa->GetUeSpecificTa(Simulator::Now()).GetSeconds(),
+            expectedTaSec,
+            1e-6,
+            "UE open-loop TA computed from SIB19 ephemeris must match true 2-way slant-range RTT");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueTa->GetResidualTaError(Simulator::Now()).GetSeconds(),
+            0.0,
+            1e-6,
+            "UE open-loop TA residual error from SIB19 ECEF ephemeris must be near zero");
+    }
+
+    /**
+     * Verify default GeographicReferencePoint (0,0,0) on a GEO geocentric satellite
+     * and verify SetAutoUpdateSib19Ephemeris(false) preserves manual ECEF coordinates.
+     */
+    void RunDefaultGeoAndDisableAutoUpdateCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        std::vector<NrRrcSap::SystemInformationBlockType19> txSib19s;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricConstantPositionMobilityModel> satMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 128.0, 35786000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        const Vector expectedGeoEcef = satMob->GetGeocentricPosition();
+        const Vector geoTopo = satMob->GetPosition();
+        NS_TEST_ASSERT_MSG_GT(
+            CalculateDistance(expectedGeoEcef, geoTopo),
+            6.0e6,
+            "GEO GeocentricConstantPositionMobilityModel ECEF vs topocentric offset must exceed "
+            "6000 km");
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->AssignChannelsToBands({bandDl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl});
+
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        Ptr<NrGnbPhy> gnbPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        gnbPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbPhy->TraceConnectWithoutContext("GnbPhyTxedCtrlMsgsTrace",
+                                           MakeBoundCallback(&RecordTxSib19, &txSib19s));
+
+        NrRrcSap::SystemInformationBlockType19 initSib19;
+        initSib19.satPositionEcef = Vector(0.0, 0.0, 0.0);
+        gnbPhy->SetSib19(initSib19);
+        gnbPhy->SetSib19Periodicity(MilliSeconds(20));
+
+        const Vector manualEcef(7100000.0, 123456.0, -234567.0);
+        Simulator::Schedule(MilliSeconds(15), [gnbPhy, satMob, manualEcef]() {
+            gnbPhy->SetAutoUpdateSib19Ephemeris(false);
+            NrRrcSap::SystemInformationBlockType19 manualSib19 = gnbPhy->GetSib19();
+            manualSib19.satPositionEcef = manualEcef;
+            gnbPhy->SetSib19(manualSib19);
+            satMob->SetGeographicPosition(Vector(0.0, 130.0, 35786000.0));
+        });
+
+        Simulator::Stop(MilliSeconds(35));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(txSib19s.size(),
+                              2u,
+                              "gNB must broadcast both auto-updated and manual SIB19 frames");
+        ExpectVectorEqTol(txSib19s.front().satPositionEcef,
+                          expectedGeoEcef,
+                          1e-3,
+                          "GEO SIB19 auto-update must broadcast ECEF coordinates");
+        ExpectVectorEqTol(txSib19s.back().satPositionEcef,
+                          manualEcef,
+                          1e-3,
+                          "Disabling auto-update must preserve manually configured ECEF position");
+    }
+
+    /**
+     * Verify non-geocentric ConstantVelocityMobilityModel still broadcasts position
+     * and velocity via nr_ntn::GetEcefPosition() fallback without regression.
+     */
+    void RunConstantVelocityFallbackCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        std::vector<NrRrcSap::SystemInformationBlockType19> txSib19s;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        const Vector initPos(6971000.0, 0.0, 0.0);
+        const Vector vel(0.0, 7558.0, 0.0);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<ConstantVelocityMobilityModel> satMob = CreateObject<ConstantVelocityMobilityModel>();
+        satMob->SetPosition(initPos);
+        satMob->SetVelocity(vel);
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("RMa", "LOS", "ThreeGpp");
+        channelHelper->AssignChannelsToBands({bandDl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl});
+
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        Ptr<NrGnbPhy> gnbPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        gnbPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbPhy->TraceConnectWithoutContext("GnbPhyTxedCtrlMsgsTrace",
+                                           MakeBoundCallback(&RecordTxSib19, &txSib19s));
+
+        NrRrcSap::SystemInformationBlockType19 initSib19;
+        gnbPhy->SetSib19(initSib19);
+        gnbPhy->SetSib19Periodicity(MilliSeconds(20));
+
+        Simulator::Stop(MilliSeconds(30));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(txSib19s.size(),
+                              2u,
+                              "ConstantVelocityMobilityModel gNB must broadcast periodic SIB19");
+        NS_TEST_EXPECT_MSG_EQ(txSib19s[0].epochTime,
+                              Seconds(0),
+                              "First SIB19 epochTime must be 0 ms");
+        NS_TEST_EXPECT_MSG_EQ(txSib19s[1].epochTime,
+                              MilliSeconds(20),
+                              "Second SIB19 epochTime must match 20 ms periodicity");
+
+        ExpectVectorEqTol(txSib19s[0].satPositionEcef,
+                          initPos,
+                          1e-3,
+                          "Initial ConstantVelocity SIB19 position must match GetPosition()");
+        ExpectVectorEqTol(txSib19s[0].satVelocityEcef,
+                          vel,
+                          1e-6,
+                          "Initial ConstantVelocity SIB19 velocity must match GetVelocity()");
+
+        const Vector expectedPosAt20ms(initPos.x + vel.x * 0.020,
+                                       initPos.y + vel.y * 0.020,
+                                       initPos.z + vel.z * 0.020);
+        ExpectVectorEqTol(txSib19s[1].satPositionEcef,
+                          expectedPosAt20ms,
+                          1e-3,
+                          "Refreshed ConstantVelocity SIB19 position must track satellite motion");
+        ExpectVectorEqTol(txSib19s[1].satVelocityEcef,
+                          vel,
+                          1e-6,
+                          "Refreshed ConstantVelocity SIB19 velocity must match GetVelocity()");
+    }
+
+    void DoRun() override
+    {
+        RunGeocentricEndToEndCheck();
+        RunDefaultGeoAndDisableAutoUpdateCheck();
+        RunConstantVelocityFallbackCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -690,6 +1114,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnCommonHelpersTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRarTaCommandTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTaOffsetTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSib19EcefEphemerisTestCase(), Duration::QUICK);
         // LEO 600 km, S-band FDD (n256), mu=0, 2 UEs with differential delay, Real RRC
         AddTestCase(new NrNtnOrbitTimingSyncTestCase("LEO-600km-Sband-FDD-2UE-RealRrc",
                                                      600.0,
