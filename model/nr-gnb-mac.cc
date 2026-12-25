@@ -267,6 +267,7 @@ class NrMacMemberMacSchedSapUser : public NrMacSchedSapUser
     bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
     uint32_t GetDlCqiCtrlLatency() const override;
     uint8_t GetRaResponseWindowSize() const override;
+    void NotifyRachExpired(uint16_t rnti) override;
 
   private:
     NrGnbMac* m_mac;
@@ -374,6 +375,12 @@ uint8_t
 NrMacMemberMacSchedSapUser::GetRaResponseWindowSize() const
 {
     return m_mac->GetRaResponseWindowSize();
+}
+
+void
+NrMacMemberMacSchedSapUser::NotifyRachExpired(uint16_t rnti)
+{
+    m_mac->DoNotifyRachExpired(rnti);
 }
 
 class NrMacMemberMacCschedSapUser : public NrMacCschedSapUser
@@ -1411,6 +1418,13 @@ NrGnbMac::DoBuildRarList(SlotAllocInfo& slotAllocInfo)
     }
 }
 
+void
+NrGnbMac::DoNotifyRachExpired(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    m_rapIdRntiMap.erase(rnti);
+}
+
 bool
 NrGnbMac::HasMsg3Allocations(const SlotAllocInfo& slotInfo)
 {
@@ -1721,6 +1735,7 @@ NrGnbMac::DoRemoveUe(uint16_t rnti)
     m_macCschedSapProvider->CschedUeReleaseReq(params);
     m_miDlHarqProcessesPackets.erase(rnti);
     m_rlcAttached.erase(rnti);
+    m_rapIdRntiMap.erase(rnti);
     if (m_sharedUeTaMap)
     {
         m_sharedUeTaMap->erase(rnti);

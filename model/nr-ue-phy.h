@@ -580,9 +580,10 @@ class NR_EXPORT NrUePhy : public NrPhy
     bool IsDlCtrlMsgRelevantForHdFdd(const Ptr<const NrControlMessage>& msg) const;
 
     /**
-     * @brief Check whether this UE has a decoded DL DATA allocation in the current slot.
+     * @brief Check whether this UE has a decoded DL DATA allocation in the current slot
+     *        (either queued in m_currSlotAllocInfo or popped and in-flight).
      *
-     * @return True if m_currSlotAllocInfo contains a DL DATA allocation for this UE.
+     * @return True if this UE has a scheduled DL DATA allocation in the current slot.
      */
     bool HasScheduledDlData() const;
 
@@ -1208,6 +1209,7 @@ class NR_EXPORT NrUePhy : public NrPhy
              //!< configured by MAC through phy SAP provider interface
 
     SfnSf m_currentSlot;
+    bool m_hasStartedSlot{false}; ///< True once m_currentSlot has been initialized
     Ptr<NrNtnTimingAdvance> m_ntnTa; //!< Optional 3GPP Rel-17 NTN TA/sync manager
     NrRrcSap::SystemInformationBlockType19 m_lastSib19{}; //!< Latest received SIB19
     bool m_hasSib19{false};                               //!< True after first SIB19 received
@@ -1222,6 +1224,8 @@ class NR_EXPORT NrUePhy : public NrPhy
     bool m_halfDuplexFdd{false};                          ///< Enable UE-side HD-FDD RF exclusion
     Time m_hdFddSwitchGuard{MicroSeconds(25)};            ///< UE HD-FDD Rx<->Tx switching guard
     std::shared_ptr<HdFddUeRfState> m_hdFddRfState;       ///< Shared RF state across UE BWPs
+    std::shared_ptr<DciInfoElementTdma>
+        m_inFlightVarTti; ///< Popped VarTti DCI awaiting or executing StartVarTti..EndVarTti
     void ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19);
     void ApplyRarTaToAllBwps(uint16_t taCommand12Bit);
     void ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit);

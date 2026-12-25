@@ -409,13 +409,21 @@ class NR_EXPORT NrGnbMac : public Object
 
     /**
      * @brief Create RAR elements and set DCI,
-     * RA premable to the RAR elements to be sent by
+     * RA preamble to the RAR elements to be sent by
      * PHY through RAR control message
-     * @param rarList list of messages that come from scheduler
+     * @param slotAllocInfo Allocations that come from scheduler
      *
-     * Clears m_rapIdRntiMap.
+     * Removes matched entries from m_rapIdRntiMap.
      */
     void DoBuildRarList(SlotAllocInfo& slotAllocInfo);
+
+    /**
+     * @brief Clean up RAPID-to-RNTI state for a deferred RACH request that expired past
+     *        ra-ResponseWindow.
+     *
+     * @param rnti Expired RACH RNTI.
+     */
+    void DoNotifyRachExpired(uint16_t rnti);
 
   private:
     bool HasMsg3Allocations(const SlotAllocInfo& slotInfo);

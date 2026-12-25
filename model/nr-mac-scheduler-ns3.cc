@@ -340,8 +340,20 @@ NrMacSchedulerNs3::DoSchedDlRachInfoReq(
     for (const auto& req : params.m_rachList)
     {
         m_rachDeferCount[req.m_rnti] = 0;
+        auto it = std::find_if(m_rachList.begin(),
+                               m_rachList.end(),
+                               [rnti = req.m_rnti](const auto& existing) {
+                                   return existing.m_rnti == rnti;
+                               });
+        if (it != m_rachList.end())
+        {
+            *it = req;
+        }
+        else
+        {
+            m_rachList.push_back(req);
+        }
     }
-    m_rachList.insert(m_rachList.end(), params.m_rachList.begin(), params.m_rachList.end());
 }
 
 void
@@ -3291,6 +3303,10 @@ NrMacSchedulerNs3::DoScheduleUlMsg3(PointInFTPlane* sPoint,
         else
         {
             m_rachDeferCount.erase(req.m_rnti);
+            if (m_macSchedSapUser)
+            {
+                m_macSchedSapUser->NotifyRachExpired(req.m_rnti);
+            }
         }
     };
 

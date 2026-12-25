@@ -776,9 +776,21 @@ NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
         const int64_t sfNs = MilliSeconds(1).GetNanoSeconds();
         const int64_t perNs = primary->m_sib19Periodicity.GetNanoSeconds();
         const int64_t effPeriodNs = ((perNs + sfNs - 1) / sfNs) * sfNs;
-        const int64_t cycleNs = MilliSeconds(10240).GetNanoSeconds();
-        const int64_t wrapOffsetNs = (Simulator::Now().GetNanoSeconds() / cycleNs) * cycleNs;
-        const int64_t dlTimeNs = wrapOffsetNs + (slotPeriod * dlSfn.Normalize()).GetNanoSeconds();
+        // SfnSf::m_frameNum is a monotonic 32-bit frame counter (GetSfn() wraps modulo 1024),
+        // so Normalize() does not wrap at 10.24 s; derive dlTimeNs directly from slot index.
+        int64_t dlTimeNs = 0;
+        if (primary->m_hasStartedSlot &&
+            primary->m_currentSlot.GetNumerology() == dlSfn.GetNumerology())
+        {
+            const int64_t slotDelta = static_cast<int64_t>(dlSfn.Normalize()) -
+                                      static_cast<int64_t>(primary->m_currentSlot.Normalize());
+            dlTimeNs =
+                primary->m_lastSlotStart.GetNanoSeconds() + slotDelta * slotPeriod.GetNanoSeconds();
+        }
+        else
+        {
+            dlTimeNs = (slotPeriod * dlSfn.Normalize()).GetNanoSeconds();
+        }
         const int64_t anchorNs = (primary->m_lastSib19TxTime == Time::Min())
                                      ? 0
                                      : primary->m_lastSib19TxTime.GetNanoSeconds();
@@ -1094,6 +1106,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
 
     m_currentSlot = startSlot;
     m_lastSlotStart = Simulator::Now();
+    m_hasStartedSlot = true;
 
     Simulator::Schedule(GetSlotPeriod(), &NrGnbPhy::EndSlot, this);
 

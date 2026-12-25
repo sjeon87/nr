@@ -343,6 +343,17 @@ class NR_EXPORT NrMacSchedSapUser
     {
         return 10;
     }
+
+    /**
+     * @brief Notify the MAC that a deferred RACH request expired past ra-ResponseWindow.
+     *
+     * Allows the MAC to clean up stale RAPID-to-RNTI mappings for expired RACH entries.
+     *
+     * @param rnti Expired RACH RNTI.
+     */
+    virtual void NotifyRachExpired([[maybe_unused]] uint16_t rnti)
+    {
+    }
 };
 
 inline std::ostream&

@@ -946,6 +946,7 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     Sib19ProviderCallback m_sib19ProviderCallback;    //!< Optional custom SIB19 updater
     void QueueSib19();                                //!< Enqueue wireless SIB19 broadcast
     Time m_lastSlotStart;                         //!< Time at which the last slot started
+    bool m_hasStartedSlot{false};                 ///< True once StartSlot has initialized m_currentSlot
     uint8_t m_currSymStart{0}; //!< Symbol at which the current allocation started
     std::unordered_map<uint8_t, std::vector<bool>>
         m_rbgAllocationPerSym; //!< RBG allocation in each sym
