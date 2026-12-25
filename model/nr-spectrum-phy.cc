@@ -78,6 +78,22 @@ void
 NrSpectrumPhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    if (m_endRxDataEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxDataEvent);
+    }
+    if (m_endRxCtrlEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxCtrlEvent);
+    }
+    if (m_endRxSrsEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxSrsEvent);
+    }
+    m_activeRxDataSignals.clear();
+    m_activeRxCtrlSignals.clear();
+    m_activeRxSrsSignals.clear();
+
     if (m_channel)
     {
         m_channel->Dispose();
@@ -699,15 +715,6 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
         }
     }
 
-    // pass it to interference calculations regardless of the type (nr or non-nr)
-    m_interferenceData->AddSignalMimo(params, duration);
-
-    // pass the signal to the interference calculator regardless of the type (nr or non-nr)
-    if (m_interferenceSrs)
-    {
-        m_interferenceSrs->AddSignalMimo(params, duration);
-    }
-
     Ptr<NrSpectrumSignalParametersDlCtrlFrame> dlCtrlRxParams =
         DynamicCast<NrSpectrumSignalParametersDlCtrlFrame>(params);
 
@@ -716,6 +723,20 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
 
     Ptr<NrSpectrumSignalParametersCsiRs> csiRsRxParams =
         DynamicCast<NrSpectrumSignalParametersCsiRs>(params);
+
+    // If an approaching satellite (single-hop or two-hop bent-pipe) contracts propagation delay
+    // so that a consecutive burst arrives before the uncompressed end of the previous burst,
+    // complete and clean up the previous burst before adding this signal to interference tracking.
+    MaybeCompleteContractedRx(nrDataRxParams, dlCtrlRxParams, ulCtrlRxParams, duration);
+
+    // pass it to interference calculations regardless of the type (nr or non-nr)
+    m_interferenceData->AddSignalMimo(params, duration);
+
+    // pass the signal to the interference calculator regardless of the type (nr or non-nr)
+    if (m_interferenceSrs)
+    {
+        m_interferenceSrs->AddSignalMimo(params, duration);
+    }
 
     if (nrDataRxParams)
     {
@@ -1284,6 +1305,174 @@ NrSpectrumPhy::AddSrsSnrReportCallback(SrsSnrReportCallback callback)
 
 // private
 
+Time
+NrSpectrumPhy::GetNormalCpDuration() const
+{
+    // 3GPP TS 38.211 Sec. 4.3.2: normal OFDM cyclic prefix duration
+    // N_CP,l^mu * Tc = 144 * 64 * 2^(-mu) / (480e3 * 4096) s = 4687.5 / 2^mu ns.
+    const uint16_t mu = m_phy ? std::min<uint16_t>(m_phy->GetNumerology(), 6) : 0;
+    return Seconds(144.0 / (2048.0 * 15000.0 * static_cast<double>(1U << mu)));
+}
+
+void
+NrSpectrumPhy::MaybeCompleteContractedRx(
+    const Ptr<NrSpectrumSignalParametersDataFrame>& nrDataRxParams,
+    const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& dlCtrlRxParams,
+    const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& ulCtrlRxParams,
+    const Time& duration)
+{
+    if (!m_phy || !m_firstRxDuration.IsStrictlyPositive())
+    {
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+    if (now <= m_firstRxStart || now > rxEnd)
+    {
+        return;
+    }
+
+    const uint16_t cellId = GetCellId();
+    if (m_firstRxCellId != cellId)
+    {
+        return;
+    }
+
+    const Time rem = rxEnd - now;
+    const Time cpTol = GetNormalCpDuration();
+
+    if (!m_isGnb)
+    {
+        if (m_state != RX_DATA && m_state != RX_DL_CTRL)
+        {
+            return;
+        }
+
+        const bool isIntendedDlData = nrDataRxParams && (nrDataRxParams->cellId == cellId) &&
+                                      ((nrDataRxParams->rnti == m_rnti) || !m_hasRnti);
+        const bool isServingDlCtrl = dlCtrlRxParams && (dlCtrlRxParams->cellId == cellId);
+        if (!isIntendedDlData && !isServingDlCtrl)
+        {
+            return;
+        }
+
+        if (isIntendedDlData)
+        {
+            if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+            {
+                if (uePhy->HasHdFddUlTxConflict(now, now + duration))
+                {
+                    return;
+                }
+            }
+        }
+
+        // Physical approaching-LEO Doppler contraction (single-hop TR 38.811 Sec. 6.2.1 or
+        // two-hop transparent TR 38.821 Sec. 5.1) stays well inside the normal cyclic prefix
+        // (TS 38.211 Sec. 4.3.2); cap at half the active burst so genuine scheduling overlaps
+        // (>= 1 OFDM symbol) are never masked.
+        const Time maxContraction = std::min(cpTol, m_firstRxDuration / 2);
+        if (rem > maxContraction)
+        {
+            return;
+        }
+
+        NS_LOG_INFO("Completing Doppler-contracted DL " << m_state << " early by " << rem
+                                                        << " before next serving-cell DL burst");
+        if (m_state == RX_DATA)
+        {
+            if (m_endRxDataEvent.IsPending())
+            {
+                Simulator::Cancel(m_endRxDataEvent);
+            }
+            EndRxDataInternal(true);
+        }
+        else
+        {
+            if (m_endRxCtrlEvent.IsPending())
+            {
+                Simulator::Cancel(m_endRxCtrlEvent);
+            }
+            EndRxCtrlInternal(true);
+        }
+        return;
+    }
+
+    // gNB uplink reception: distinguish simultaneous multi-UE OFDMA arrivals near m_firstRxStart
+    // from consecutive UL bursts arriving early at the tail of an active reception.
+    if (m_state != RX_DATA && m_state != RX_UL_CTRL && m_state != RX_UL_SRS)
+    {
+        return;
+    }
+
+    const bool isServingUlData = nrDataRxParams && (nrDataRxParams->cellId == cellId);
+    const bool isServingUlSrs = ulCtrlRxParams && (ulCtrlRxParams->cellId == cellId) &&
+                                !ulCtrlRxParams->ctrlMsgList.empty() &&
+                                IsOnlySrs(ulCtrlRxParams->ctrlMsgList);
+    const bool isServingUlCtrl =
+        ulCtrlRxParams && (ulCtrlRxParams->cellId == cellId) && !isServingUlSrs;
+    if (!isServingUlData && !isServingUlCtrl && !isServingUlSrs)
+    {
+        return;
+    }
+
+    const Time ulTol = std::max(cpTol, m_maxTaResidualTolerance);
+    const bool sameChannelType =
+        (isServingUlData && m_state == RX_DATA) || (isServingUlCtrl && m_state == RX_UL_CTRL);
+    if (sameChannelType)
+    {
+        const Time startSkew = now - m_firstRxStart;
+        if (startSkew <= m_maxTaResidualTolerance && m_firstRxDuration == duration && rem > cpTol)
+        {
+            // Simultaneous multi-UE UL reception within TA residual tolerance; do not flush.
+            return;
+        }
+        const Time tailTol = std::min(ulTol, m_firstRxDuration / 2);
+        if (rem > tailTol)
+        {
+            return;
+        }
+    }
+    else
+    {
+        const Time tailTol = (m_firstRxDuration > NanoSeconds(1))
+                                 ? std::min(ulTol, m_firstRxDuration - NanoSeconds(1))
+                                 : Time(0);
+        if (rem > tailTol)
+        {
+            return;
+        }
+    }
+
+    NS_LOG_INFO("Completing Doppler-contracted UL " << m_state << " early by " << rem
+                                                    << " before next serving-cell UL burst");
+    if (m_state == RX_DATA)
+    {
+        if (m_endRxDataEvent.IsPending())
+        {
+            Simulator::Cancel(m_endRxDataEvent);
+        }
+        EndRxDataInternal(true);
+    }
+    else if (m_state == RX_UL_CTRL)
+    {
+        if (m_endRxCtrlEvent.IsPending())
+        {
+            Simulator::Cancel(m_endRxCtrlEvent);
+        }
+        EndRxCtrlInternal(true);
+    }
+    else
+    {
+        if (m_endRxSrsEvent.IsPending())
+        {
+            Simulator::Cancel(m_endRxSrsEvent);
+        }
+        EndRxSrsInternal(true);
+    }
+}
+
 void
 NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& params)
 {
@@ -1418,10 +1607,13 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
             // first transmission, i.e., we're IDLE and we start RX
             m_firstRxStart = Simulator::Now();
             m_firstRxDuration = params->duration;
+            m_firstRxCellId = params->cellId;
+            m_activeRxDataSignals.clear();
             NS_LOG_LOGIC(this << " scheduling EndRx with delay " << params->duration.GetSeconds()
                               << "s");
 
-            Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxData, this);
+            m_endRxDataEvent =
+                Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxData, this);
         }
         else
         {
@@ -1434,6 +1626,7 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
                       (m_firstRxDuration == params->duration));
         }
 
+        m_activeRxDataSignals.push_back(params);
         ChangeState(RX_DATA, params->duration);
 
         if (params->packetBurst && !params->packetBurst->GetPackets().empty())
@@ -1486,6 +1679,11 @@ NrSpectrumPhy::StartRxDlCtrl(const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& p
         NS_ASSERT(m_rxControlMessageList.empty());
         NS_LOG_LOGIC(this << "receiving DL CTRL from cellId:" << params->cellId
                           << "and scheduling EndRx with delay " << params->duration);
+        m_firstRxStart = Simulator::Now();
+        m_firstRxDuration = params->duration;
+        m_firstRxCellId = params->cellId;
+        m_activeRxCtrlSignals.clear();
+        m_activeRxCtrlSignals.push_back(params);
         // Track actual received DL CTRL end time (accounts for non-zero propagation delay)
         m_ctrlEndTime = Simulator::Now() + params->duration;
         if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
@@ -1506,7 +1704,7 @@ NrSpectrumPhy::StartRxDlCtrl(const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& p
         }
         // store the DCIs
         m_rxControlMessageList = params->ctrlMsgList;
-        Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxCtrl, this);
+        m_endRxCtrlEvent = Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxCtrl, this);
         ChangeState(RX_DL_CTRL, params->duration);
         break;
     }
@@ -1586,10 +1784,14 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
             NS_ASSERT(m_rxControlMessageList.empty());
             m_firstRxStart = Simulator::Now();
             m_firstRxDuration = params->duration;
+            m_firstRxCellId = params->cellId;
+            m_activeRxCtrlSignals.clear();
+            m_activeRxCtrlSignals.push_back(params);
             NS_LOG_LOGIC(this << " scheduling EndRx with delay " << params->duration);
             // store the DCIs
             m_rxControlMessageList = params->ctrlMsgList;
-            Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxCtrl, this);
+            m_endRxCtrlEvent =
+                Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxCtrl, this);
             ChangeState(RX_UL_CTRL, params->duration);
         }
         else // already in RX_UL_CTRL state, just add new CTRL messages from other UE
@@ -1599,6 +1801,7 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
                                        : (m_firstRxStart - Simulator::Now());
             if (startSkew <= m_maxTaResidualTolerance && m_firstRxDuration == params->duration)
             {
+                m_activeRxCtrlSignals.push_back(params);
                 m_rxControlMessageList.insert(m_rxControlMessageList.end(),
                                               params->ctrlMsgList.begin(),
                                               params->ctrlMsgList.end());
@@ -1702,11 +1905,14 @@ NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& para
         NS_ASSERT(m_rxControlMessageList.empty());
         m_firstRxStart = Simulator::Now();
         m_firstRxDuration = params->duration;
+        m_firstRxCellId = params->cellId;
+        m_activeRxSrsSignals.clear();
+        m_activeRxSrsSignals.push_back(params);
         NS_LOG_LOGIC(this << " scheduling EndRx for SRS signal reception with delay "
                           << params->duration);
         // store the SRS message in the CTRL message list
         m_rxControlMessageList = params->ctrlMsgList;
-        Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxSrs, this);
+        m_endRxSrsEvent = Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxSrs, this);
         ChangeState(RX_UL_SRS, params->duration);
     }
     break;
@@ -2073,10 +2279,17 @@ void
 NrSpectrumPhy::ProcessReceivedPacketBurst()
 {
     NS_LOG_FUNCTION(this);
+    // Move received bursts and expected TB state out before invoking callbacks so any callback
+    // that immediately arms the next transport block (AddExpectedTb) is not erased afterwards.
+    auto rxPacketBurstList = std::move(m_rxPacketBurstList);
+    m_rxPacketBurstList.clear();
+    auto transportBlocks = std::move(m_transportBlocks);
+    m_transportBlocks.clear();
+
     Ptr<NrGnbNetDevice> gnbRx = DynamicCast<NrGnbNetDevice>(GetDevice());
     Ptr<NrUeNetDevice> ueRx = DynamicCast<NrUeNetDevice>(GetDevice());
     std::map<uint16_t, DlHarqInfo> harqDlInfoMap;
-    for (auto packetBurst : m_rxPacketBurstList)
+    for (auto packetBurst : rxPacketBurstList)
     {
         for (auto packet : packetBurst->GetPackets())
         {
@@ -2092,8 +2305,8 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
             }
             uint16_t rnti = bearerTag.GetRnti();
 
-            auto itTb = m_transportBlocks.find(rnti);
-            if (itTb == m_transportBlocks.end())
+            auto itTb = transportBlocks.find(rnti);
+            if (itTb == transportBlocks.end())
             {
                 // Packet for other device...
                 continue;
@@ -2180,21 +2393,46 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
 void
 NrSpectrumPhy::EndRxData()
 {
-    NS_LOG_FUNCTION(this);
+    EndRxDataInternal(false);
+}
+
+void
+NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
+{
+    NS_LOG_FUNCTION(this << endSignalsEarly);
+    m_endRxDataEvent = EventId();
+    auto activeSignals = std::move(m_activeRxDataSignals);
+    m_activeRxDataSignals.clear();
+
     m_interferenceData->EndRx();
+
+    if (endSignalsEarly)
+    {
+        for (const auto& sig : activeSignals)
+        {
+            m_interferenceData->EndSignalMimoEarly(sig);
+            if (m_interferenceSrs)
+            {
+                m_interferenceSrs->EndSignalMimoEarly(sig);
+            }
+        }
+    }
 
     NS_ASSERT(m_state == RX_DATA);
 
     // check if transport blocks are corrupted
     CheckTransportBlockCorruptionStatus();
 
+    auto rxControlMessageList = std::move(m_rxControlMessageList);
+    m_rxControlMessageList.clear();
+
     // trace packet bursts, then receive non-corrupted and send harq feedback
     ProcessReceivedPacketBurst();
 
     // forward control messages of this frame to NrPhy
-    if (!m_rxControlMessageList.empty() && m_phyRxCtrlEndOkCallback)
+    if (!rxControlMessageList.empty() && m_phyRxCtrlEndOkCallback)
     {
-        m_phyRxCtrlEndOkCallback(m_rxControlMessageList, GetBwpId());
+        m_phyRxCtrlEndOkCallback(rxControlMessageList, GetBwpId());
     }
 
     // if in unlicensed mode check after reception if the state should be
@@ -2207,27 +2445,56 @@ NrSpectrumPhy::EndRxData()
     {
         ChangeState(IDLE, Seconds(0));
     }
-
-    m_rxPacketBurstList.clear();
-    m_transportBlocks.clear();
-    m_rxControlMessageList.clear();
 }
 
 void
 NrSpectrumPhy::EndRxCtrl()
 {
-    NS_LOG_FUNCTION(this);
+    EndRxCtrlInternal(false);
+}
+
+void
+NrSpectrumPhy::EndRxCtrlInternal(bool endSignalsEarly)
+{
+    NS_LOG_FUNCTION(this << endSignalsEarly);
     NS_ASSERT(m_state == RX_DL_CTRL || m_state == RX_UL_CTRL);
+    m_endRxCtrlEvent = EventId();
+    auto activeSignals = std::move(m_activeRxCtrlSignals);
+    m_activeRxCtrlSignals.clear();
+    const bool wasDlCtrl = (m_state == RX_DL_CTRL);
 
     m_interferenceCtrl->EndRx();
 
+    if (endSignalsEarly)
+    {
+        if (wasDlCtrl)
+        {
+            m_ctrlEndTime = Simulator::Now();
+        }
+        for (const auto& sig : activeSignals)
+        {
+            m_interferenceData->EndSignalMimoEarly(sig);
+            if (wasDlCtrl)
+            {
+                m_interferenceCtrl->EndSignalMimoEarly(sig);
+            }
+            if (m_interferenceSrs)
+            {
+                m_interferenceSrs->EndSignalMimoEarly(sig);
+            }
+        }
+    }
+
+    auto rxControlMessageList = std::move(m_rxControlMessageList);
+    m_rxControlMessageList.clear();
+
     // control error model not supported
     // forward control messages of this frame to NrPhy
-    if (!m_rxControlMessageList.empty())
+    if (!rxControlMessageList.empty())
     {
         if (m_phyRxCtrlEndOkCallback)
         {
-            m_phyRxCtrlEndOkCallback(m_rxControlMessageList, GetNrPhy()->DoGetArfcn());
+            m_phyRxCtrlEndOkCallback(rxControlMessageList, GetNrPhy()->DoGetArfcn());
         }
     }
 
@@ -2240,24 +2507,43 @@ NrSpectrumPhy::EndRxCtrl()
     {
         ChangeState(IDLE, Seconds(0));
     }
-
-    m_rxControlMessageList.clear();
 }
 
 void
 NrSpectrumPhy::EndRxSrs()
 {
-    NS_LOG_FUNCTION(this);
+    EndRxSrsInternal(false);
+}
+
+void
+NrSpectrumPhy::EndRxSrsInternal(bool endSignalsEarly)
+{
+    NS_LOG_FUNCTION(this << endSignalsEarly);
     NS_ASSERT(m_state == RX_UL_SRS && m_rxControlMessageList.size() == 1);
+    m_endRxSrsEvent = EventId();
+    auto activeSignals = std::move(m_activeRxSrsSignals);
+    m_activeRxSrsSignals.clear();
 
     // notify interference calculator that the reception of SRS is finished,
     // so that chunk processors can be notified to calculate SINR, and if other
     // processor is registered
     m_interferenceSrs->EndRx();
 
+    if (endSignalsEarly)
+    {
+        for (const auto& sig : activeSignals)
+        {
+            m_interferenceData->EndSignalMimoEarly(sig);
+            m_interferenceSrs->EndSignalMimoEarly(sig);
+        }
+    }
+
+    auto rxControlMessageList = std::move(m_rxControlMessageList);
+    m_rxControlMessageList.clear();
+
     if (m_phyRxCtrlEndOkCallback)
     {
-        m_phyRxCtrlEndOkCallback(m_rxControlMessageList, GetBwpId());
+        m_phyRxCtrlEndOkCallback(rxControlMessageList, GetBwpId());
     }
 
     // if in unlicensed mode check after reception if we are in IDLE or CCA_BUSY mode
@@ -2269,8 +2555,6 @@ NrSpectrumPhy::EndRxSrs()
     {
         ChangeState(IDLE, Seconds(0));
     }
-
-    m_rxControlMessageList.clear();
 }
 
 void

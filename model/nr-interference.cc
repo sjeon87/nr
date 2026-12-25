@@ -74,6 +74,14 @@ NrInterference::DoDispose()
 {
     NS_LOG_FUNCTION(this);
 
+    for (auto& entry : m_pendingMimoSignals)
+    {
+        if (entry.subtractEvent.IsPending())
+        {
+            Simulator::Cancel(entry.subtractEvent);
+        }
+    }
+    m_pendingMimoSignals.clear();
     m_mimoChunkProcessors.clear();
     m_rxSignalsMimo.clear();
     m_allSignalsMimo.clear();
@@ -421,13 +429,17 @@ NrInterference::AddSignalMimo(Ptr<const SpectrumSignalParameters> params, const 
     {
         m_lastSignalIdBeforeReset += NR_LTE_SIGNALID_INCR;
     }
-    Simulator::Schedule(duration,
-                        &NrInterference::DoSubtractSignalMimo,
-                        this,
-                        params,
-                        m_lastSignalId);
+    const Time now = Simulator::Now();
+    const Time endTime = now + duration;
+    EventId subtractEvent = Simulator::Schedule(duration,
+                                                &NrInterference::DoSubtractSignalMimo,
+                                                this,
+                                                params,
+                                                m_lastSignalId);
+    m_pendingMimoSignals.push_back(
+        PendingMimoSignal{params, subtractEvent, m_lastSignalId, endTime, rxPowerW});
 
-    AppendEvent(Simulator::Now(), Simulator::Now() + duration, rxPowerW);
+    AppendEvent(now, endTime, rxPowerW);
 }
 
 void
@@ -462,6 +474,16 @@ NrInterference::StartRxMimo(Ptr<const SpectrumSignalParameters> params)
 void
 NrInterference::DoSubtractSignalMimo(Ptr<const SpectrumSignalParameters> params, uint32_t signalId)
 {
+    auto pendingIt = std::find_if(m_pendingMimoSignals.begin(),
+                                  m_pendingMimoSignals.end(),
+                                  [&params, signalId](const PendingMimoSignal& entry) {
+                                      return entry.params == params && entry.signalId == signalId;
+                                  });
+    if (pendingIt != m_pendingMimoSignals.end())
+    {
+        m_pendingMimoSignals.erase(pendingIt);
+    }
+
     DoSubtractSignal(params->psd, signalId);
     auto numSignals = m_allSignalsMimo.size();
     // In many instances the signal subtracted is the last signal. Check first for speedup.
@@ -479,6 +501,48 @@ NrInterference::DoSubtractSignalMimo(Ptr<const SpectrumSignalParameters> params,
     }
     NS_ASSERT_MSG(m_allSignalsMimo.size() == (numSignals - 1),
                   "MIMO signal was not found for removal");
+}
+
+void
+NrInterference::EndSignalMimoEarly(Ptr<const SpectrumSignalParameters> params)
+{
+    NS_LOG_FUNCTION(this << params);
+    auto pendingIt = std::find_if(
+        m_pendingMimoSignals.begin(),
+        m_pendingMimoSignals.end(),
+        [&params](const PendingMimoSignal& entry) { return entry.params == params; });
+    if (pendingIt == m_pendingMimoSignals.end())
+    {
+        return;
+    }
+
+    PendingMimoSignal entry = *pendingIt;
+    m_pendingMimoSignals.erase(pendingIt);
+
+    if (entry.subtractEvent.IsPending())
+    {
+        Simulator::Cancel(entry.subtractEvent);
+    }
+
+    // Shift the negative energy-change step from the uncompressed endTime to Simulator::Now()
+    // so CCA energy detection reflects the physically contracted signal end.
+    const Time now = Simulator::Now();
+    if (entry.endTime > now)
+    {
+        auto niIt = std::find_if(m_niChanges.begin(),
+                                 m_niChanges.end(),
+                                 [&entry](const NiChange& change) {
+                                     return change.GetTime() == entry.endTime &&
+                                            change.GetDelta() == -entry.rxPowerW;
+                                 });
+        if (niIt != m_niChanges.end())
+        {
+            m_niChanges.erase(niIt);
+            AddNiChangeEvent(NiChange(now, -entry.rxPowerW));
+        }
+    }
+
+    DoSubtractSignalMimo(entry.params, entry.signalId);
 }
 
 void

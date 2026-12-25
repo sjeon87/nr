@@ -719,6 +719,56 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     std::vector<MimoSinrChunk> GetMimoSinrForRnti(uint16_t rnti, uint8_t rank);
 
     /**
+     * @brief Compute the 3GPP TS 38.211 Sec. 4.3.2 normal OFDM cyclic prefix duration for the
+     *        active numerology.
+     *
+     * @return Normal cyclic prefix duration (4687.5 / 2^mu ns).
+     */
+    Time GetNormalCpDuration() const;
+
+    /**
+     * @brief Complete an active reception early when a consecutive burst arrives before the
+     *        uncompressed channel end time due to approaching-satellite Doppler propagation-delay
+     *        contraction (3GPP TR 38.811 Sec. 6.2.1, TR 38.821 Sec. 5.1, TS 38.211 Sec. 4.3.2).
+     *
+     * Invoked before adding the newly arrived signal to interference calculators so neither the
+     * finishing burst nor the incoming burst experiences phantom self-interference.
+     *
+     * @param nrDataRxParams Incoming data frame parameters, or nullptr if not DATA.
+     * @param dlCtrlRxParams Incoming DL CTRL frame parameters, or nullptr if not DL CTRL.
+     * @param ulCtrlRxParams Incoming UL CTRL/SRS frame parameters, or nullptr if not UL CTRL/SRS.
+     * @param duration Nominal duration of the incoming signal.
+     */
+    void MaybeCompleteContractedRx(const Ptr<NrSpectrumSignalParametersDataFrame>& nrDataRxParams,
+                                   const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& dlCtrlRxParams,
+                                   const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& ulCtrlRxParams,
+                                   const Time& duration);
+
+    /**
+     * @brief Internal implementation of EndRxData.
+     *
+     * @param endSignalsEarly If true, cancel pending subtraction events and remove active RX
+     *        signals from interference calculators immediately after EndRx.
+     */
+    void EndRxDataInternal(bool endSignalsEarly);
+
+    /**
+     * @brief Internal implementation of EndRxCtrl.
+     *
+     * @param endSignalsEarly If true, cancel pending subtraction events and remove active RX
+     *        signals from interference calculators immediately after EndRx.
+     */
+    void EndRxCtrlInternal(bool endSignalsEarly);
+
+    /**
+     * @brief Internal implementation of EndRxSrs.
+     *
+     * @param endSignalsEarly If true, cancel pending subtraction events and remove active RX
+     *        signals from interference calculators immediately after EndRx.
+     */
+    void EndRxSrsInternal(bool endSignalsEarly);
+
+    /**
      * @brief Function that is called when the spectrum phy finishes the reception of DATA. This
      * function processed the data being received and generated HARQ feedback.
      * It also updates spectrum phy state.
@@ -866,6 +916,16 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     Time m_firstRxStart{
         Seconds(0)}; //!< this is needed to save the time at which we lock down onto signal
     Time m_firstRxDuration{Seconds(0)}; //!< the duration of the current reception
+    uint16_t m_firstRxCellId{0};        ///< Cell ID of the currently active reception
+    EventId m_endRxDataEvent;           ///< Pending scheduled EndRxData event
+    EventId m_endRxCtrlEvent;           ///< Pending scheduled EndRxCtrl event
+    EventId m_endRxSrsEvent;            ///< Pending scheduled EndRxSrs event
+    std::vector<Ptr<const SpectrumSignalParameters>>
+        m_activeRxDataSignals; ///< Signals currently received in RX_DATA
+    std::vector<Ptr<const SpectrumSignalParameters>>
+        m_activeRxCtrlSignals; ///< Signals currently received in RX_DL_CTRL or RX_UL_CTRL
+    std::vector<Ptr<const SpectrumSignalParameters>>
+        m_activeRxSrsSignals; ///< Signals currently received in RX_UL_SRS
     Time m_maxTaResidualTolerance{
         Time(0)}; //!< Max arrival-time skew tolerated across simultaneous UEs (CP in NTN)
     State m_state{IDLE};                //!< spectrum phy state

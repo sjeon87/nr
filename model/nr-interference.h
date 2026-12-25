@@ -8,6 +8,7 @@
 #include "nr-chunk-processor.h"
 #include "nr-interference-base.h"
 
+#include "ns3/event-id.h"
 #include "ns3/nr-export.h"
 #include "ns3/nstime.h"
 #include "ns3/object.h"
@@ -117,6 +118,17 @@ class NR_EXPORT NrInterference : public NrInterferenceBase
     virtual void DoSubtractSignalMimo(Ptr<const SpectrumSignalParameters> params,
                                       uint32_t signalId);
 
+    /**
+     * @brief Terminate a previously added MIMO signal early.
+     *
+     * Cancels the pending scheduled subtraction of @p params and immediately removes it
+     * from the active signal and interference-energy tracking structures so that
+     * Doppler-contracted consecutive receptions do not experience phantom self-interference.
+     *
+     * @param params The spectrum signal parameters of the signal to end early.
+     */
+    virtual void EndSignalMimoEarly(Ptr<const SpectrumSignalParameters> params);
+
     /// @brief Add a chunk processor for MIMO signals
     /// @param cp The NrMimoChunkProcessor to be added
     virtual void AddMimoChunkProcessor(Ptr<NrMimoChunkProcessor> cp);
@@ -154,6 +166,21 @@ class NR_EXPORT NrInterference : public NrInterferenceBase
     /// @return the SINR of the receive signal
     NrSinrMatrix ComputeSinr(NrCovMat& outOfCellInterfCov,
                              Ptr<const SpectrumSignalParameters> rxSignal) const;
+
+    /**
+     * Pending scheduled subtraction metadata for an active MIMO signal.
+     */
+    struct PendingMimoSignal
+    {
+        Ptr<const SpectrumSignalParameters> params; ///< Active signal parameters
+        EventId subtractEvent;                      ///< Scheduled DoSubtractSignalMimo event
+        uint32_t signalId{0};                       ///< Matching NrInterferenceBase signal ID
+        Time endTime{Seconds(0)};                   ///< Originally scheduled subtraction time
+        double rxPowerW{0.0};                       ///< Integrated signal power in Watts
+    };
+
+    /// Active MIMO signals with pending scheduled DoSubtractSignalMimo events
+    std::vector<PendingMimoSignal> m_pendingMimoSignals;
 
     /// Stores the params of all incoming signals, including the interference signals
     std::vector<Ptr<const SpectrumSignalParameters>> m_allSignalsMimo;
