@@ -1228,6 +1228,27 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
                       "RNTI of the receiving UE must match the RNTI of the TB");
     }
 
+    // Per 3GPP TS 38.321 clauses 5.3.2.2 and 5.4.2.2, arming a new transmission (NDI == 1)
+    // immediately resets both the soft-combining buffer and the decoded-TB flag so that even
+    // if this initial burst is dropped or never arrives, a subsequent retransmission (NDI == 0)
+    // neither combines with stale history nor gets falsely suppressed by a prior TB.
+    if (expectedTb.m_ndi == 1)
+    {
+        if (expectedTb.m_isDownlink)
+        {
+            m_harqPhyModule.ResetDlHarqProcessStatus(expectedTb.m_rnti,
+                                                     expectedTb.m_harqProcessId);
+        }
+        else
+        {
+            m_harqPhyModule.ResetUlHarqProcessStatus(expectedTb.m_rnti,
+                                                     expectedTb.m_harqProcessId);
+        }
+        m_harqPhyModule.ResetHarqProcessDecoded(expectedTb.m_isDownlink,
+                                                expectedTb.m_rnti,
+                                                expectedTb.m_harqProcessId);
+    }
+
     auto it = m_transportBlocks.find(expectedTb.m_rnti);
     if (it != m_transportBlocks.end())
     {
@@ -1861,14 +1882,11 @@ NrSpectrumPhy::CheckTransportBlockCorruptionStatus()
 
         tbInfo.UpdatePerceivedSinr(m_sinrPerceived, tbInfo.m_expected.m_rbBitmap);
 
-        if (m_rxPacketBurstList.empty())
-        {
-            continue;
-        }
-
         // A new transmission (NDI set) must not soft-combine with history left
         // on this HARQ process by an earlier corrupted transport block, and must
-        // clear any prior decoded status so the new TB can be delivered.
+        // clear any prior decoded status so the new TB can be delivered. Keep
+        // this reset idempotent ahead of the empty-burst check so empty-burst
+        // EndRxData() calls and direct unit tests always flush stale state.
         if (tbInfo.m_expected.m_ndi == 1)
         {
             if (isDl)
@@ -1882,7 +1900,14 @@ NrSpectrumPhy::CheckTransportBlockCorruptionStatus()
             m_harqPhyModule.ResetHarqProcessDecoded(isDl, rnti, harqProcId);
             tbInfo.m_isAlreadyDecoded = false;
         }
-        else if (m_harqPhyModule.IsHarqProcessDecoded(isDl, rnti, harqProcId))
+
+        if (m_rxPacketBurstList.empty())
+        {
+            continue;
+        }
+
+        if (tbInfo.m_expected.m_ndi != 1 &&
+            m_harqPhyModule.IsHarqProcessDecoded(isDl, rnti, harqProcId))
         {
             // 3GPP TS 38.321 clause 5.3.2.2 / 5.4.2.2: a retransmission (NDI == 0) of an
             // already-decoded TB is not re-decoded, does not modify the soft buffer, and
