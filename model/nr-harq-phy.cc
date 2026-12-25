@@ -17,6 +17,8 @@ NrHarqPhy::~NrHarqPhy()
     NS_LOG_FUNCTION(this);
     m_dlHistory.clear();
     m_ulHistory.clear();
+    m_dlDecoded.clear();
+    m_ulDecoded.clear();
 }
 
 const NrErrorModel::NrErrorModelHistory&
@@ -63,6 +65,34 @@ NrHarqPhy::ResetUlHarqProcessStatus(uint16_t rnti, uint8_t id)
 {
     NS_LOG_FUNCTION(this);
     ResetHarqProcessStatus(&m_ulHistory, rnti, id);
+}
+
+void
+NrHarqPhy::IndicateHarqProcessDecoded(bool dl, uint16_t rnti, uint8_t harqProcId)
+{
+    NS_LOG_FUNCTION(this << dl << rnti << +harqProcId);
+    auto& decodedMap = dl ? m_dlDecoded : m_ulDecoded;
+    decodedMap[rnti].insert(harqProcId);
+}
+
+void
+NrHarqPhy::ResetHarqProcessDecoded(bool dl, uint16_t rnti, uint8_t harqProcId)
+{
+    NS_LOG_FUNCTION(this << dl << rnti << +harqProcId);
+    auto& decodedMap = dl ? m_dlDecoded : m_ulDecoded;
+    if (auto it = decodedMap.find(rnti); it != decodedMap.end())
+    {
+        it->second.erase(harqProcId);
+    }
+}
+
+bool
+NrHarqPhy::IsHarqProcessDecoded(bool dl, uint16_t rnti, uint8_t harqProcId) const
+{
+    NS_LOG_FUNCTION(this << dl << rnti << +harqProcId);
+    const auto& decodedMap = dl ? m_dlDecoded : m_ulDecoded;
+    auto it = decodedMap.find(rnti);
+    return it != decodedMap.end() && it->second.find(harqProcId) != it->second.end();
 }
 
 NrHarqPhy::HistoryMap::iterator

@@ -1228,6 +1228,27 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
                       "RNTI of the receiving UE must match the RNTI of the TB");
     }
 
+    // Per 3GPP TS 38.321 clauses 5.3.2.2 and 5.4.2.2, arming a new transmission (NDI == 1)
+    // immediately resets both the soft-combining buffer and the decoded-TB flag so that even
+    // if this initial burst is dropped or never arrives, a subsequent retransmission (NDI == 0)
+    // neither combines with stale history nor gets falsely suppressed by a prior TB.
+    if (expectedTb.m_ndi == 1)
+    {
+        if (expectedTb.m_isDownlink)
+        {
+            m_harqPhyModule.ResetDlHarqProcessStatus(expectedTb.m_rnti,
+                                                     expectedTb.m_harqProcessId);
+        }
+        else
+        {
+            m_harqPhyModule.ResetUlHarqProcessStatus(expectedTb.m_rnti,
+                                                     expectedTb.m_harqProcessId);
+        }
+        m_harqPhyModule.ResetHarqProcessDecoded(expectedTb.m_isDownlink,
+                                                expectedTb.m_rnti,
+                                                expectedTb.m_harqProcessId);
+    }
+
     auto it = m_transportBlocks.find(expectedTb.m_rnti);
     if (it != m_transportBlocks.end())
     {
@@ -1856,37 +1877,53 @@ NrSpectrumPhy::CheckTransportBlockCorruptionStatus()
     {
         auto rnti = tbIt.first;
         auto& tbInfo = tbIt.second;
+        const bool isDl = tbInfo.m_expected.m_isDownlink;
+        const uint8_t harqProcId = tbInfo.m_expected.m_harqProcessId;
 
         tbInfo.UpdatePerceivedSinr(m_sinrPerceived, tbInfo.m_expected.m_rbBitmap);
 
-        if ((!m_dataErrorModelEnabled) || (m_rxPacketBurstList.empty()))
+        // A new transmission (NDI set) must not soft-combine with history left
+        // on this HARQ process by an earlier corrupted transport block, and must
+        // clear any prior decoded status so the new TB can be delivered. Keep
+        // this reset idempotent ahead of the empty-burst check so empty-burst
+        // EndRxData() calls and direct unit tests always flush stale state.
+        if (tbInfo.m_expected.m_ndi == 1)
+        {
+            if (isDl)
+            {
+                m_harqPhyModule.ResetDlHarqProcessStatus(rnti, harqProcId);
+            }
+            else
+            {
+                m_harqPhyModule.ResetUlHarqProcessStatus(rnti, harqProcId);
+            }
+            m_harqPhyModule.ResetHarqProcessDecoded(isDl, rnti, harqProcId);
+            tbInfo.m_isAlreadyDecoded = false;
+        }
+
+        if (m_rxPacketBurstList.empty())
         {
             continue;
         }
 
-        // A new transmission (NDI set) must not soft-combine with history left
-        // on this HARQ process by an earlier corrupted transport block. Such
-        // history can survive process reuse when the retransmission chain ends
-        // without a successful reception (e.g. the chain reaches MaxHarqReTx
-        // and is released, or HARQ retransmissions are disabled), so clearing
-        // it here on NDI = 1 is what guarantees a fresh transport block starts
-        // from an empty soft buffer.
-        if (tbInfo.m_expected.m_ndi == 1)
+        if (tbInfo.m_expected.m_ndi != 1 &&
+            m_harqPhyModule.IsHarqProcessDecoded(isDl, rnti, harqProcId))
         {
-            if (tbInfo.m_expected.m_isDownlink)
-            {
-                m_harqPhyModule.ResetDlHarqProcessStatus(rnti, tbInfo.m_expected.m_harqProcessId);
-            }
-            else
-            {
-                m_harqPhyModule.ResetUlHarqProcessStatus(rnti, tbInfo.m_expected.m_harqProcessId);
-            }
+            // 3GPP TS 38.321 clause 5.3.2.2 / 5.4.2.2: a retransmission (NDI == 0) of an
+            // already-decoded TB is not re-decoded, does not modify the soft buffer, and
+            // must not be re-delivered to upper layers.
+            tbInfo.m_isAlreadyDecoded = true;
+            tbInfo.m_isCorrupted = false;
+            continue;
+        }
+
+        if (!m_dataErrorModelEnabled)
+        {
+            continue;
         }
 
         const NrErrorModel::NrErrorModelHistory& harqInfoList =
-            m_harqPhyModule.GetHarqProcessInfoDlUl(tbInfo.m_expected.m_isDownlink,
-                                                   rnti,
-                                                   tbInfo.m_expected.m_harqProcessId);
+            m_harqPhyModule.GetHarqProcessInfoDlUl(isDl, rnti, harqProcId);
 
         NS_ABORT_MSG_IF(!m_errorModelType.IsChildOf(NrErrorModel::GetTypeId()),
                         "The error model must be a child of NrErrorModel");
@@ -1952,6 +1989,41 @@ NrSpectrumPhy::CheckTransportBlockCorruptionStatus()
 }
 
 void
+NrSpectrumPhy::UpdateHarqProcessStatus(uint16_t rnti, const TransportBlockInfo& tbInfo)
+{
+    const bool isDl = tbInfo.m_expected.m_isDownlink;
+    const uint8_t harqProcId = tbInfo.m_expected.m_harqProcessId;
+
+    if (!tbInfo.m_isCorrupted)
+    {
+        NS_LOG_DEBUG("Reset " << (isDl ? "Dl" : "Ul") << " process: " << +harqProcId << " for RNTI "
+                              << rnti);
+        m_harqPhyModule.IndicateHarqProcessDecoded(isDl, rnti, harqProcId);
+        if (isDl)
+        {
+            m_harqPhyModule.ResetDlHarqProcessStatus(rnti, harqProcId);
+        }
+        else
+        {
+            m_harqPhyModule.ResetUlHarqProcessStatus(rnti, harqProcId);
+        }
+    }
+    else if (tbInfo.m_outputOfEM)
+    {
+        NS_LOG_DEBUG("Update " << (isDl ? "Dl" : "Ul") << " process: " << +harqProcId
+                               << " for RNTI " << rnti);
+        if (isDl)
+        {
+            m_harqPhyModule.UpdateDlHarqProcessStatus(rnti, harqProcId, tbInfo.m_outputOfEM);
+        }
+        else
+        {
+            m_harqPhyModule.UpdateUlHarqProcessStatus(rnti, harqProcId, tbInfo.m_outputOfEM);
+        }
+    }
+}
+
+void
 NrSpectrumPhy::SendUlHarqFeedback(uint16_t rnti, TransportBlockInfo& tbInfo)
 {
     // Generate the feedback
@@ -1971,18 +2043,6 @@ NrSpectrumPhy::SendUlHarqFeedback(uint16_t rnti, TransportBlockInfo& tbInfo)
 
     // Send the feedback
     m_phyUlHarqFeedbackCallback(harqUlInfo);
-
-    // Arrange the history
-    if (!tbInfo.m_isCorrupted)
-    {
-        m_harqPhyModule.ResetUlHarqProcessStatus(rnti, tbInfo.m_expected.m_harqProcessId);
-    }
-    else
-    {
-        m_harqPhyModule.UpdateUlHarqProcessStatus(rnti,
-                                                  tbInfo.m_expected.m_harqProcessId,
-                                                  tbInfo.m_outputOfEM);
-    }
 }
 
 DlHarqInfo
@@ -2006,21 +2066,6 @@ NrSpectrumPhy::SendDlHarqFeedback(uint16_t rnti, TransportBlockInfo& tbInfo)
     // Send the feedback
     m_phyDlHarqFeedbackCallback(harqDlInfo);
 
-    // Arrange the history
-    if (!tbInfo.m_isCorrupted)
-    {
-        NS_LOG_DEBUG("Reset Dl process: " << +tbInfo.m_expected.m_harqProcessId << " for RNTI "
-                                          << rnti);
-        m_harqPhyModule.ResetDlHarqProcessStatus(rnti, tbInfo.m_expected.m_harqProcessId);
-    }
-    else
-    {
-        NS_LOG_DEBUG("Update Dl process: " << +tbInfo.m_expected.m_harqProcessId << " for RNTI "
-                                           << rnti);
-        m_harqPhyModule.UpdateDlHarqProcessStatus(rnti,
-                                                  tbInfo.m_expected.m_harqProcessId,
-                                                  tbInfo.m_outputOfEM);
-    }
     return harqDlInfo;
 }
 
@@ -2055,9 +2100,14 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
             }
             auto& tbInfo = itTb->second;
 
-            if (!tbInfo.m_isCorrupted)
+            if (!tbInfo.m_isCorrupted && !tbInfo.m_isAlreadyDecoded)
             {
                 m_phyRxDataEndOkCallback(packet);
+            }
+            else if (tbInfo.m_isAlreadyDecoded)
+            {
+                NS_LOG_INFO("Suppressing duplicate delivery of already-decoded TB for RNTI "
+                            << rnti << " HARQ " << +tbInfo.m_expected.m_harqProcessId);
             }
             else
             {
@@ -2096,10 +2146,16 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
                 }
             }
 
-            // send HARQ feedback (if not already done for this TB and feedback is enabled)
+            // update HARQ soft-combining/decoded state once per TB, then send HARQ feedback
+            // if enabled for this HARQ process
             if (!tbInfo.m_harqFeedbackSent)
             {
                 tbInfo.m_harqFeedbackSent = true;
+                if (!tbInfo.m_isAlreadyDecoded)
+                {
+                    UpdateHarqProcessStatus(rnti, tbInfo);
+                }
+
                 if (tbInfo.m_expected.m_harqFeedbackDisabled)
                 {
                     NS_LOG_DEBUG("Skipping HARQ feedback for RNTI "
