@@ -180,9 +180,11 @@ class NR_EXPORT NrNtnRlcAm : public NrRlc
     uint32_t m_pollSn{0};
     uint32_t m_pduWithoutPoll{0};
     uint32_t m_byteWithoutPoll{0};
+    bool m_pollRetransmitPending{false}; ///< Poll pending due to t-PollRetransmit expiry
 
-    uint32_t m_rxNext{0};        //!< RX_Next (VR(R))
-    uint32_t m_rxNextHighest{0}; //!< RX_Next_Highest (VR(H))
+    uint32_t m_rxNext{0};              //!< RX_Next (VR(R))
+    uint32_t m_rxHighestStatus{0};     ///< RX_Highest_Status (VR(MS))
+    uint32_t m_rxNextHighest{0};       //!< RX_Next_Highest (VR(H))
     uint32_t m_rxNextStatusTrigger{0}; //!< RX_Next_Status_Trigger (VR(X))
     bool m_statusTriggered{false};
 

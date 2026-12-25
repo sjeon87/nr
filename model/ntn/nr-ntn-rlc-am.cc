@@ -333,6 +333,8 @@ NrNtnRlcAm::DoDispose()
     m_txedMap.clear();
     m_retxSnQueue.clear();
     m_rxMap.clear();
+    m_pollRetransmitPending = false;
+    m_statusTriggered = false;
     NrRlc::DoDispose();
 }
 
@@ -419,24 +421,31 @@ NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes, NrMacSapUser::TxOpportunityParamete
 {
     NrNtnRlcAmHeader hdr;
     hdr.SetControlPdu(m_snFieldLength >= 18);
-    hdr.SetAckSn(m_rxNext);
-
-    const uint32_t mod = GetSnModulus();
-    uint32_t sn = m_rxNext;
-    while (sn != m_rxNextHighest && hdr.GetSerializedSize() + 3 <= maxBytes)
-    {
-        auto it = m_rxMap.find(sn);
-        if (it == m_rxMap.end() || !it->second.complete)
-        {
-            hdr.PushNack(sn);
-        }
-        sn = (sn + 1) % mod;
-    }
-
     if (hdr.GetSerializedSize() > maxBytes)
     {
         return;
     }
+
+    const uint32_t mod = GetSnModulus();
+    uint32_t sn = m_rxNext;
+    // TS 38.322 Sec. 5.3.4 and 6.2.3.14: report missing SDUs in [RX_Next, RX_Highest_Status)
+    // while NACKs fit, and set ACK_SN to the next not-received SDU not reported as missing.
+    while (sn != m_rxHighestStatus)
+    {
+        auto it = m_rxMap.find(sn);
+        const bool isComplete = (it != m_rxMap.end() && it->second.complete);
+        if (!isComplete)
+        {
+            if (hdr.GetSerializedSize() + 3 > maxBytes || hdr.GetNacks().size() >= 0xFFFFU)
+            {
+                break;
+            }
+            hdr.PushNack(sn);
+        }
+        sn = (sn + 1) % mod;
+    }
+    hdr.SetAckSn(sn);
+
     Ptr<Packet> pkt = Create<Packet>();
     pkt->AddHeader(hdr);
     NrRlcTag rlcTag(Simulator::Now());
@@ -462,17 +471,18 @@ void
 NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
 {
     NS_LOG_FUNCTION(this << txOpParams.bytes);
-    const bool is18 = (m_snFieldLength >= 18);
-    const uint32_t minHeader = is18 ? 6 : 5;
-    if (txOpParams.bytes < minHeader + 1)
-    {
-        return;
-    }
 
     // 1. Highest priority: STATUS PDU
     if (m_statusTriggered && !m_statusProhibitTimer.IsPending() && txOpParams.bytes >= 6)
     {
         SendStatusPdu(txOpParams.bytes, txOpParams);
+        return;
+    }
+
+    const bool is18 = (m_snFieldLength >= 18);
+    const uint32_t minHeader = is18 ? 6 : 5;
+    if (txOpParams.bytes < minHeader + 1)
+    {
         return;
     }
 
@@ -547,12 +557,20 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
             }
         }
 
-        // Poll on final retx segment when queue drains
-        const bool setPoll = isLastSeg && (m_txQueue.empty() && m_retxSnQueue.empty());
+        // TS 38.322 Sec. 5.3.3.2 and 5.3.3.4: include a poll when buffers become empty,
+        // when no new SDU can be transmitted (window stall), or after t-PollRetransmit expiry.
+        const bool windowFull = (SnDist(m_txNext, m_txNextAck) >= GetWindowSize());
+        const bool setPoll =
+            (isLastSeg && m_retxSnQueue.empty() && (m_txQueue.empty() || windowFull)) ||
+            m_pollRetransmitPending;
         hdr.SetPollingBit(setPoll);
         if (setPoll)
         {
-            m_pollSn = (m_txNext + GetSnModulus() - 1) % GetSnModulus();
+            m_pollRetransmitPending = false;
+            m_pduWithoutPoll = 0;
+            m_byteWithoutPoll = 0;
+            const bool partialFront = (!m_txQueue.empty() && m_txQueue.front().offset > 0);
+            m_pollSn = partialFront ? m_txNext : ((m_txNext + GetSnModulus() - 1) % GetSnModulus());
             m_pollRetransmitTimer.Cancel();
             m_pollRetransmitTimer = Simulator::Schedule(m_pollRetransmitTimerVal,
                                                         &NrNtnRlcAm::ExpirePollRetransmitTimer,
@@ -641,13 +659,16 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
     m_byteWithoutPoll += segLen;
     const bool windowFull = (SnDist(m_txNext, m_txNextAck) >= GetWindowSize());
     const bool setPoll = (m_pduWithoutPoll >= m_pollPdu) || (m_byteWithoutPoll >= m_pollByte) ||
-                         (m_txQueue.empty() && m_retxSnQueue.empty()) || windowFull;
+                         (m_txQueue.empty() && m_retxSnQueue.empty()) || windowFull ||
+                         m_pollRetransmitPending;
     hdr.SetPollingBit(setPoll);
     if (setPoll)
     {
+        m_pollRetransmitPending = false;
         m_pduWithoutPoll = 0;
         m_byteWithoutPoll = 0;
-        m_pollSn = (m_txNext + GetSnModulus() - 1) % GetSnModulus();
+        const bool partialFront = (!m_txQueue.empty() && m_txQueue.front().offset > 0);
+        m_pollSn = partialFront ? m_txNext : ((m_txNext + GetSnModulus() - 1) % GetSnModulus());
         m_pollRetransmitTimer.Cancel();
         m_pollRetransmitTimer = Simulator::Schedule(m_pollRetransmitTimerVal,
                                                     &NrNtnRlcAm::ExpirePollRetransmitTimer,
@@ -681,9 +702,11 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
 {
     const uint32_t ackSn = hdr.GetAckSn();
     const uint32_t mod = GetSnModulus();
+    const uint32_t oldTxNextAck = m_txNextAck;
 
     // Validate ackSn lies within [m_txNextAck, m_txNext]
-    if (SnDist(ackSn, m_txNextAck) > SnDist(m_txNext, m_txNextAck))
+    const uint32_t ackDist = SnDist(ackSn, oldTxNextAck);
+    if (ackDist > SnDist(m_txNext, oldTxNextAck))
     {
         return;
     }
@@ -695,19 +718,13 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
     }
 
     // Acknowledge all SNs in [m_txNextAck, ackSn) that are not NACKed
-    uint32_t sn = m_txNextAck;
-    uint32_t newTxNextAck = ackSn;
-    bool foundUnacked = false;
+    bool erasedAny = false;
+    uint32_t sn = oldTxNextAck;
     while (sn != ackSn)
     {
         auto it = m_txedMap.find(sn);
         if (nacked.count(sn) > 0)
         {
-            if (!foundUnacked)
-            {
-                newTxNextAck = sn;
-                foundUnacked = true;
-            }
             if (it != m_txedMap.end() && !it->second.inRetxQueue)
             {
                 it->second.inRetxQueue = true;
@@ -724,24 +741,47 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
                 m_retxBytes = (m_retxBytes >= rem) ? (m_retxBytes - rem) : 0;
             }
             m_txedMap.erase(it);
+            erasedAny = true;
         }
         sn = (sn + 1) % mod;
     }
-    m_txNextAck = newTxNextAck;
 
-    // Cancel poll retransmit timer if POLL_SN is acknowledged
-    if (SnDist(m_txNextAck, m_pollSn) > 0 && SnDist(m_txNextAck, m_pollSn) <= GetWindowSize())
+    if (erasedAny && !m_retxSnQueue.empty())
+    {
+        m_retxSnQueue.erase(
+            std::remove_if(m_retxSnQueue.begin(),
+                           m_retxSnQueue.end(),
+                           [this](uint32_t queuedSn) {
+                               return m_txedMap.find(queuedSn) == m_txedMap.end();
+                           }),
+            m_retxSnQueue.end());
+    }
+
+    // TS 38.322 Sec. 5.2.3.1.1: advance TX_Next_Ack to the smallest unacked SN in
+    // [TX_Next_Ack, TX_Next].
+    while (m_txNextAck != m_txNext && m_txedMap.find(m_txNextAck) == m_txedMap.end())
+    {
+        m_txNextAck = (m_txNextAck + 1) % mod;
+    }
+
+    // TS 38.322 Sec. 5.3.3.3: stop and reset t-PollRetransmit if the STATUS PDU
+    // positively or negatively acknowledges POLL_SN, or if all unacked PDUs are acked.
+    const bool pollSnCovered =
+        (SnDist(m_pollSn, oldTxNextAck) < ackDist) ||
+        (SnDist(m_txNextAck, m_pollSn) > 0 && SnDist(m_txNextAck, m_pollSn) <= GetWindowSize());
+    if (pollSnCovered || m_txNextAck == m_txNext)
     {
         m_pollRetransmitTimer.Cancel();
-    }
-    if (m_txNextAck == m_txNext)
-    {
-        m_pollRetransmitTimer.Cancel();
+        m_pollRetransmitPending = false;
     }
 
-    if (!m_retxSnQueue.empty())
+    if (!m_retxSnQueue.empty() || (m_txNextAck != oldTxNextAck && !m_txQueue.empty()))
     {
         SendBufferStatusReport();
+        if (!m_bsrTimer.IsPending())
+        {
+            m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+        }
     }
 }
 
@@ -852,12 +892,28 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         m_rxNextHighest = nextAfterSn;
     }
 
+    // TS 38.322 Sec. 5.2.3.2.3: advance RX_Highest_Status when its SDU becomes complete
+    // (must run before DeliverContiguousRxSdus erases delivered entries from m_rxMap).
+    if (entry.complete && sn == m_rxHighestStatus)
+    {
+        while (m_rxHighestStatus != m_rxNextHighest)
+        {
+            auto it = m_rxMap.find(m_rxHighestStatus);
+            if (it == m_rxMap.end() || !it->second.complete)
+            {
+                break;
+            }
+            m_rxHighestStatus = (m_rxHighestStatus + 1) % mod;
+        }
+    }
+
     DeliverContiguousRxSdus();
 
-    // Manage t-Reassembly (TS 38.322 5.2.3.2.3)
+    // Manage t-Reassembly (TS 38.322 Sec. 5.2.3.2.3)
     if (m_reassemblyTimer.IsPending())
     {
-        if (m_rxNextStatusTrigger == m_rxNext)
+        const uint32_t trigDist = SnDist(m_rxNextStatusTrigger, m_rxNext);
+        if (trigDist == 0 || trigDist > GetWindowSize())
         {
             m_reassemblyTimer.Cancel();
         }
@@ -884,7 +940,10 @@ NrNtnRlcAm::ReestablishRxSide()
 {
     m_rxMap.clear();
     m_rxNext = 0;
+    m_rxHighestStatus = 0;
     m_rxNextHighest = 0;
+    m_rxNextStatusTrigger = 0;
+    m_statusTriggered = false;
     m_reassemblyTimer.Cancel();
     m_statusProhibitTimer.Cancel();
 }
@@ -897,31 +956,77 @@ NrNtnRlcAm::ExpirePollRetransmitTimer()
     {
         return;
     }
-    // Move oldest unacknowledged PDU to retx queue (TS 38.322 5.3.3.4)
-    if (m_txQueue.empty() && m_retxSnQueue.empty())
+
+    // TS 38.322 Sec. 5.3.3.4: include a poll in the next transmitted AMD PDU.
+    m_pollRetransmitPending = true;
+
+    // TS 38.322 Sec. 5.3.3.4: if both transmission and retransmission buffers are empty,
+    // or if no new RLC SDU can be transmitted due to window stalling, consider an
+    // unacknowledged RLC SDU for retransmission.
+    const bool buffersEmpty = m_txQueue.empty() && m_retxSnQueue.empty();
+    const bool windowStalled = (SnDist(m_txNext, m_txNextAck) >= GetWindowSize());
+    if ((buffersEmpty || windowStalled) && m_retxSnQueue.empty())
     {
         auto it = m_txedMap.find(m_txNextAck);
+        if (it == m_txedMap.end())
+        {
+            const uint32_t lastSn = (m_txNext + GetSnModulus() - 1) % GetSnModulus();
+            it = m_txedMap.find(lastSn);
+            if (it == m_txedMap.end() && !m_txedMap.empty())
+            {
+                it = m_txedMap.begin();
+            }
+        }
         if (it != m_txedMap.end() && !it->second.inRetxQueue)
         {
             it->second.inRetxQueue = true;
             it->second.retxOffset = 0;
-            m_retxSnQueue.push_back(m_txNextAck);
+            m_retxSnQueue.push_back(it->first);
             m_retxBytes += it->second.sdu->GetSize();
         }
     }
+
     SendBufferStatusReport();
+    if (!m_bsrTimer.IsPending() &&
+        (m_txQueueBytes > 0 || m_retxBytes > 0 ||
+         (m_statusTriggered && !m_statusProhibitTimer.IsPending())))
+    {
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+    }
 }
 
 void
 NrNtnRlcAm::ExpireReassemblyTimer()
 {
     NS_LOG_FUNCTION(this);
+    const uint32_t mod = GetSnModulus();
+
+    // TS 38.322 Sec. 5.2.3.2.4: update RX_Highest_Status to the SN of the first RLC SDU
+    // with SN >= RX_Next_Status_Trigger for which not all bytes have been received.
+    const uint32_t trigDist = SnDist(m_rxNextStatusTrigger, m_rxNext);
+    const uint32_t highestStatusDist = SnDist(m_rxHighestStatus, m_rxNext);
+    const uint32_t nextHighestDist = SnDist(m_rxNextHighest, m_rxNext);
+    if (trigDist <= nextHighestDist && trigDist > highestStatusDist)
+    {
+        m_rxHighestStatus = m_rxNextStatusTrigger;
+    }
+    while (m_rxHighestStatus != m_rxNextHighest)
+    {
+        auto it = m_rxMap.find(m_rxHighestStatus);
+        if (it == m_rxMap.end() || !it->second.complete)
+        {
+            break;
+        }
+        m_rxHighestStatus = (m_rxHighestStatus + 1) % mod;
+    }
+
     m_statusTriggered = true;
     if (!m_statusProhibitTimer.IsPending())
     {
         SendBufferStatusReport();
     }
-    if (m_rxNextHighest != m_rxNext)
+
+    if (SnDist(m_rxNextHighest, m_rxNext) > SnDist(m_rxHighestStatus, m_rxNext))
     {
         m_rxNextStatusTrigger = m_rxNextHighest;
         m_reassemblyTimer =
