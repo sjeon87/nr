@@ -1079,11 +1079,13 @@ class NR_EXPORT NrUeRrc : public Object
      */
     struct CondTriggerState
     {
-        bool fulfilled{false};   ///< True while condition is satisfied (after TTT, before leaving)
-        bool tttRunning{false};  ///< True while time-to-trigger timer is running
-        EventId tttTimer;        ///< Pending time-to-trigger expiry event
-        EventId t1StartTimer;    ///< CondEventT1 entering boundary timer (at t1Threshold)
-        EventId t1ExpiryTimer;   ///< CondEventT1 leaving boundary timer (at t1Threshold + duration)
+        bool fulfilled{false};         ///< True while condition is satisfied (after TTT, before leaving TTT)
+        bool tttRunning{false};        ///< True while entering time-to-trigger timer is running
+        EventId tttTimer;              ///< Pending entering time-to-trigger expiry event
+        bool leavingTttRunning{false}; ///< True while leaving time-to-trigger timer is running
+        EventId leavingTttTimer;       ///< Pending leaving time-to-trigger expiry event
+        EventId t1StartTimer;          ///< CondEventT1 entering boundary timer (at t1Threshold)
+        EventId t1ExpiryTimer;         ///< CondEventT1 leaving boundary timer (at t1Threshold + duration)
     };
 
     /**
@@ -1151,6 +1153,16 @@ class NR_EXPORT NrUeRrc : public Object
                                  uint16_t targetCellId);
 
     /**
+     * @brief Check whether a single leaving inequality currently holds (used at leaving TTT expiry).
+     *
+     * @param cond Trigger configuration.
+     * @param targetCellId Candidate target physical cell ID.
+     * @return True if leaving inequality currently holds.
+     */
+    bool IsCondLeavingSatisfiedNow(const NrRrcSap::CondTriggerConfig& cond,
+                                   uint16_t targetCellId);
+
+    /**
      * @brief Check if any candidate in VarConditionalReconfig has all conditions fulfilled and
      *        schedule autonomous execution if so.
      *
@@ -1182,12 +1194,21 @@ class NR_EXPORT NrUeRrc : public Object
     void OnChoT1Expiry(uint8_t condReconfigId, std::size_t condIdx);
 
     /**
-     * @brief Timer callback when timeToTrigger expires for CondEventD1 or CondEventA3.
+     * @brief Timer callback when entering timeToTrigger expires for CondEventD1 or CondEventA3.
      *
      * @param condReconfigId Conditional reconfiguration ID.
      * @param condIdx Index into condExecutionCond.
      */
     void OnChoConditionTttExpiry(uint8_t condReconfigId, std::size_t condIdx);
+
+    /**
+     * @brief Timer callback when leaving timeToTrigger expires for CondEventD1 or CondEventA3
+     *        (TS 38.331 Sec. 5.5.4.1).
+     *
+     * @param condReconfigId Conditional reconfiguration ID.
+     * @param condIdx Index into condExecutionCond.
+     */
+    void OnChoConditionLeavingTttExpiry(uint8_t condReconfigId, std::size_t condIdx);
 
     /**
      * @brief Callback invoked on UE mobility CourseChange to re-evaluate CondEventD1 immediately.

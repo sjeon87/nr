@@ -51,6 +51,10 @@ class NR_EXPORT NrRrcSap
 
     /// Constraint values
     static const uint8_t MaxReportCells = 8;
+    /// Maximum number of CHO candidate cells (3GPP TS 38.331 Sec. 6.4 maxNrofCondCells-r16)
+    static const uint8_t MaxNrofCondCells = 8;
+    /// Maximum number of CHO execution conditions per candidate (TS 38.331 Sec. 6.3.2 SIZE (1..2))
+    static const uint8_t MaxCondExecutionCond = 2;
 
     // Information Elements
     /// PlmnIdentityInfo structure

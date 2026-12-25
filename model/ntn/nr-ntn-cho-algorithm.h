@@ -48,7 +48,18 @@ class NR_EXPORT NrNtnChoAlgorithm : public NrHandoverAlgorithm
     {
         COND_EVENT_T1 = 1, ///< Time-based CondEventT1 (Earth-fixed cell tService + duration-r17)
         COND_EVENT_D1 = 2, ///< Distance-based CondEventD1 (reference location + hysteresis + TTT)
-        HYBRID_A3_NTN = 3, ///< Dual-condition CondEventA3 (with hysteresis) AND NTN condition
+        HYBRID_A3_NTN = 3, ///< Dual-condition CondEventA3 (with hysteresis) AND one NTN condition
+    };
+
+    /**
+     * @brief Selection of the single NTN condition paired with CondEventA3 in HYBRID_A3_NTN mode
+     *        so condExecutionCond strictly obeys TS 38.331 Sec. 6.3.2 SIZE (1..2).
+     */
+    enum HybridNtnEventType : uint8_t
+    {
+        HYBRID_NTN_AUTO = 0, ///< Prefer CondEventT1 when tServiceStop > 0, else CondEventD1
+        HYBRID_NTN_T1 = 1,   ///< Pair CondEventA3 with CondEventT1
+        HYBRID_NTN_D1 = 2,   ///< Pair CondEventA3 with CondEventD1
     };
 
     /**
@@ -159,7 +170,8 @@ class NR_EXPORT NrNtnChoAlgorithm : public NrHandoverAlgorithm
     NrHandoverManagementSapUser* m_handoverManagementSapUser{nullptr};         ///< SAP user (gNB RRC)
     NrHandoverManagementSapProvider* m_handoverManagementSapProvider{nullptr}; ///< SAP provider
 
-    ChoTriggerMode m_triggerMode{COND_EVENT_T1}; ///< Standardized 3GPP NTN CHO mode
+    ChoTriggerMode m_triggerMode{COND_EVENT_T1};       ///< Standardized 3GPP NTN CHO mode
+    HybridNtnEventType m_hybridNtnEvent{HYBRID_NTN_AUTO}; ///< NTN condition paired with A3 in hybrid mode
     Time m_t1LeadTime{MilliSeconds(200)};        ///< CondEventT1 lead time before tServiceStop
     Time m_t1Duration{MilliSeconds(200)};        ///< CondEventT1 duration-r17 validity window
     double m_d1ServingMaxM{250000.0};            ///< CondEventD1 distanceThreshFromReference1 [m]

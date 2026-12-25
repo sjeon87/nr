@@ -69,6 +69,58 @@ MakeChoTriggerModeChecker()
     return checker;
 }
 
+/**
+ * @brief EnumValue subclass for HybridNtnEventType that returns false from
+ *        DeserializeFromString() on unknown strings instead of aborting via NS_ASSERT.
+ */
+class SafeHybridNtnEventValue : public EnumValue<NrNtnChoAlgorithm::HybridNtnEventType>
+{
+  public:
+    using EnumValue<NrNtnChoAlgorithm::HybridNtnEventType>::EnumValue;
+
+    bool DeserializeFromString(std::string value, Ptr<const AttributeChecker> checker) override
+    {
+        if (value == "Auto")
+        {
+            Set(NrNtnChoAlgorithm::HYBRID_NTN_AUTO);
+            return true;
+        }
+        if (value == "CondEventT1")
+        {
+            Set(NrNtnChoAlgorithm::HYBRID_NTN_T1);
+            return true;
+        }
+        if (value == "CondEventD1")
+        {
+            Set(NrNtnChoAlgorithm::HYBRID_NTN_D1);
+            return true;
+        }
+        return false;
+    }
+};
+
+/**
+ * @brief EnumChecker subclass returning SafeHybridNtnEventValue from Create().
+ */
+class SafeHybridNtnEventChecker : public EnumChecker<NrNtnChoAlgorithm::HybridNtnEventType>
+{
+  public:
+    Ptr<AttributeValue> Create() const override
+    {
+        return ns3::Create<SafeHybridNtnEventValue>();
+    }
+};
+
+Ptr<const AttributeChecker>
+MakeHybridNtnEventChecker()
+{
+    Ptr<SafeHybridNtnEventChecker> checker = Create<SafeHybridNtnEventChecker>();
+    checker->AddDefault(NrNtnChoAlgorithm::HYBRID_NTN_AUTO, "Auto");
+    checker->Add(NrNtnChoAlgorithm::HYBRID_NTN_T1, "CondEventT1");
+    checker->Add(NrNtnChoAlgorithm::HYBRID_NTN_D1, "CondEventD1");
+    return checker;
+}
+
 } // namespace
 
 TypeId
@@ -85,6 +137,12 @@ NrNtnChoAlgorithm::GetTypeId()
                           EnumValue(COND_EVENT_T1),
                           MakeEnumAccessor<ChoTriggerMode>(&NrNtnChoAlgorithm::m_triggerMode),
                           MakeChoTriggerModeChecker())
+            .AddAttribute("HybridNtnEvent",
+                          "Single NTN condition paired with CondEventA3 in HybridA3Ntn mode "
+                          "(Auto, CondEventT1, CondEventD1) per TS 38.331 Sec. 6.3.2 SIZE (1..2).",
+                          EnumValue(HYBRID_NTN_AUTO),
+                          MakeEnumAccessor<HybridNtnEventType>(&NrNtnChoAlgorithm::m_hybridNtnEvent),
+                          MakeHybridNtnEventChecker())
             .AddAttribute("T1LeadTime",
                           "CondEventT1 lead time prior to serving cell tService stop "
                           "(t1-Threshold = tServiceStop - T1LeadTime).",
@@ -280,7 +338,9 @@ NrNtnChoAlgorithm::BuildCandidateConfigs() const
         }
 
         case HYBRID_A3_NTN: {
-            // 3GPP TS 38.331 Sec. 5.3.5.13.4: CondEventA3 AND configured NTN condition(s).
+            // 3GPP TS 38.331 Sec. 5.3.5.13.4 & Sec. 6.3.2: condExecutionCond carries at most
+            // two conditions (SIZE (1..2)), pairing CondEventA3 with a single NTN condition
+            // (CondEventT1 or CondEventD1) evaluated with logical AND at the UE.
             NrRrcSap::CondTriggerConfig a3Cfg{};
             a3Cfg.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_A3;
             a3Cfg.a3OffsetDb = m_a3OffsetDb;
@@ -288,22 +348,44 @@ NrNtnChoAlgorithm::BuildCandidateConfigs() const
             a3Cfg.timeToTrigger = m_a3TimeToTrigger;
             cand.condExecutionCond.push_back(a3Cfg);
 
-            bool hasNtnCond = false;
-            if (m_servingCell.tServiceStop > Time(0) && m_t1Duration > Time(0))
+            const bool hasT1 = (m_servingCell.tServiceStop > Time(0) && m_t1Duration > Time(0));
+            const bool hasD1 = (m_servingCell.referenceLocationEcef.GetLength() > 0.0 &&
+                                nCtx.referenceLocationEcef.GetLength() > 0.0);
+
+            bool addedNtnCond = false;
+            switch (m_hybridNtnEvent)
             {
-                cand.condExecutionCond.push_back(makeT1Config());
-                hasNtnCond = true;
+            case HYBRID_NTN_T1:
+                if (hasT1)
+                {
+                    cand.condExecutionCond.push_back(makeT1Config());
+                    addedNtnCond = true;
+                }
+                break;
+            case HYBRID_NTN_D1:
+                if (hasD1)
+                {
+                    cand.condExecutionCond.push_back(makeD1Config(nCtx));
+                    addedNtnCond = true;
+                }
+                break;
+            case HYBRID_NTN_AUTO:
+                if (hasT1)
+                {
+                    cand.condExecutionCond.push_back(makeT1Config());
+                    addedNtnCond = true;
+                }
+                else if (hasD1)
+                {
+                    cand.condExecutionCond.push_back(makeD1Config(nCtx));
+                    addedNtnCond = true;
+                }
+                break;
             }
-            if (m_servingCell.referenceLocationEcef.GetLength() > 0.0 &&
-                nCtx.referenceLocationEcef.GetLength() > 0.0)
-            {
-                cand.condExecutionCond.push_back(makeD1Config(nCtx));
-                hasNtnCond = true;
-            }
-            if (!hasNtnCond)
+            if (!addedNtnCond)
             {
                 NS_LOG_WARN("HYBRID_A3_NTN candidate cell "
-                            << cid << " skipped: neither T1 nor D1 NTN context configured");
+                            << cid << " skipped: requested NTN condition is not configured");
                 continue;
             }
             break;
@@ -312,6 +394,8 @@ NrNtnChoAlgorithm::BuildCandidateConfigs() const
 
         if (!cand.condExecutionCond.empty())
         {
+            NS_ASSERT_MSG(cand.condExecutionCond.size() <= NrRrcSap::MaxCondExecutionCond,
+                          "TS 38.331 Sec. 6.3.2 limits condExecutionCond to SIZE (1..2)");
             candidates.push_back(std::move(cand));
         }
     }
@@ -392,29 +476,10 @@ NrNtnChoAlgorithm::DoReportUeMeas(uint16_t rnti, NrRrcSap::MeasResults measResul
         return;
     }
 
-    // In 3GPP TS 38.300 Sec. 9.2.3.4 UE-autonomous CHO, the source gNB never issues a reactive
-    // handover command upon measurement reports; it only pre-prepares CHO candidates and enforces
-    // A3 hysteresis on any reported neighbor measurements.
-    if (m_triggerMode == HYBRID_A3_NTN && measResults.haveMeasResultNeighCells)
-    {
-        const double servingRsrp = static_cast<double>(measResults.measResultPCell.rsrpResult);
-        for (const auto& neigh : measResults.measResultListEutra)
-        {
-            if (!neigh.haveRsrpResult)
-            {
-                continue;
-            }
-            const double marginDb = static_cast<double>(neigh.rsrpResult) - servingRsrp;
-            if (marginDb <= m_a3HysteresisDb + m_a3OffsetDb)
-            {
-                NS_LOG_LOGIC("RNTI " << rnti << " neighbor cell " << neigh.physCellId
-                                     << " RSRP margin " << marginDb
-                                     << " dB <= A3 hysteresis+offset ("
-                                     << (m_a3HysteresisDb + m_a3OffsetDb) << " dB)");
-            }
-        }
-    }
-
+    // Per 3GPP TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13, CHO execution criteria
+    // (including CondEventA3 hysteresis m_a3HysteresisDb) are evaluated autonomously at the UE.
+    // The source gNB never issues reactive TriggerHandover() on measurement reports and only
+    // ensures CHO candidate pre-preparation is up to date.
     PrepareUe(rnti);
 }
 

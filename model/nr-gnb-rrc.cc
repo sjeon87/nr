@@ -379,7 +379,10 @@ NrUeManager::CancelHandoverPreparation()
 void
 NrUeManager::DoDispose()
 {
-    m_handoverPreparationTimeout.Cancel();
+    CancelPendingEvents();
+    m_choCandidates.clear();
+    m_pendingChoRemoveIds.clear();
+    m_deferredChoCandidates.clear();
     delete m_drbPdcpSapUser;
     // delete eventual X2-U TEIDs
     for (auto it = m_drbMap.begin(); it != m_drbMap.end(); ++it)
@@ -847,6 +850,47 @@ NrUeManager::PrepareHandover(uint16_t cellId)
     }
 }
 
+uint8_t
+NrUeManager::AllocateCondReconfigId() const
+{
+    std::set<uint8_t> usedIds = m_pendingChoRemoveIds;
+    for (const auto& [cid, cand] : m_choCandidates)
+    {
+        usedIds.insert(cand.condReconfigId);
+    }
+    for (uint8_t id = 1; id <= NrRrcSap::MaxNrofCondCells; ++id)
+    {
+        if (!usedIds.contains(id))
+        {
+            return id;
+        }
+    }
+    return 0;
+}
+
+void
+NrUeManager::DispatchDeferredChoPreparation()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_deferredChoCandidates.empty())
+    {
+        return;
+    }
+    auto deferred = std::move(m_deferredChoCandidates);
+    m_deferredChoCandidates.clear();
+    PrepareConditionalHandover(deferred);
+}
+
+void
+NrUeManager::NotifyHandoverAlgUeConnected()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_rrc != nullptr && m_rrc->m_handoverManagementSapProvider != nullptr)
+    {
+        m_rrc->m_handoverManagementSapProvider->NotifyUeConnected(m_rnti);
+    }
+}
+
 void
 NrUeManager::PrepareConditionalHandover(
     const std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>& candidates)
@@ -879,10 +923,14 @@ NrUeManager::PrepareConditionalHandover(
     bool anyNewOrUpdated = false;
     bool anyPendingAck = false;
 
+    // Collect valid, allowed target cell IDs from the requested candidate set.
+    std::vector<const NrHandoverManagementSapUser::ChoCandidateConfig*> validCandidates;
+    std::set<uint16_t> requestedTargets;
     for (const auto& cand : candidates)
     {
         if (cand.targetCellId == 0 || cand.targetCellId == sourceCellId ||
-            cand.condExecutionCond.empty())
+            cand.condExecutionCond.empty() ||
+            cand.condExecutionCond.size() > NrRrcSap::MaxCondExecutionCond)
         {
             continue;
         }
@@ -898,13 +946,48 @@ NrUeManager::PrepareConditionalHandover(
                 continue;
             }
         }
+        if (requestedTargets.insert(cand.targetCellId).second)
+        {
+            validCandidates.push_back(&cand);
+        }
+    }
 
+    // Drop any previously prepared candidates omitted from the updated set via X2 HANDOVER CANCEL
+    // and queue their condReconfigIds in condReconfigToRemoveList (TS 38.331 Sec. 5.3.5.13.3).
+    for (auto it = m_choCandidates.begin(); it != m_choCandidates.end();)
+    {
+        if (!requestedTargets.contains(it->first))
+        {
+            if (it->second.ackReceived && it->second.targetX2apId != 0)
+            {
+                m_rrc->SendChoHandoverCancel(m_rnti,
+                                             it->second.targetX2apId,
+                                             sourceCellId,
+                                             it->first);
+            }
+            if (it->second.deliveredToUe)
+            {
+                m_pendingChoRemoveIds.insert(it->second.condReconfigId);
+            }
+            it = m_choCandidates.erase(it);
+            anyNewOrUpdated = true;
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    for (const auto* candPtr : validCandidates)
+    {
+        const auto& cand = *candPtr;
         auto existingIt = m_choCandidates.find(cand.targetCellId);
         if (existingIt != m_choCandidates.end())
         {
             if (existingIt->second.condExecutionCond != cand.condExecutionCond)
             {
                 existingIt->second.condExecutionCond = cand.condExecutionCond;
+                existingIt->second.dirty = true;
                 anyNewOrUpdated = true;
             }
             if (!existingIt->second.ackReceived)
@@ -914,17 +997,31 @@ NrUeManager::PrepareConditionalHandover(
             continue;
         }
 
+        const uint8_t newCondId = AllocateCondReconfigId();
+        if (newCondId == 0)
+        {
+            NS_LOG_WARN("CHO maxNrofCondCells-r16 ("
+                        << static_cast<uint32_t>(NrRrcSap::MaxNrofCondCells)
+                        << ") reached for RNTI " << m_rnti << "; skipping candidate cell "
+                        << cand.targetCellId);
+            continue;
+        }
+
         ChoCandidateState state;
-        state.condReconfigId = m_nextCondReconfigId++;
+        state.condReconfigId = newCondId;
         state.targetCellId = cand.targetCellId;
         state.condExecutionCond = cand.condExecutionCond;
         state.ackReceived = false;
+        state.deliveredToUe = false;
+        state.dirty = true;
         m_choCandidates[cand.targetCellId] = std::move(state);
 
         NrEpcX2SapProvider::HandoverRequestParams params =
             BuildHandoverRequestParams(cand.targetCellId, NrEpcX2SapProvider::ConditionalHandover);
-        NS_LOG_INFO("CHO pre-preparing target cell " << cand.targetCellId << " for RNTI "
-                                                     << m_rnti << " over X2");
+        ++m_rrc->m_pendingChoPreps[{m_rnti, cand.targetCellId}];
+        NS_LOG_INFO("CHO pre-preparing target cell " << cand.targetCellId << " (condReconfigId="
+                                                     << static_cast<uint32_t>(newCondId)
+                                                     << ") for RNTI " << m_rnti << " over X2");
         m_rrc->m_x2SapProvider->SendHandoverRequest(params);
         anyNewOrUpdated = true;
         anyPendingAck = true;
@@ -941,18 +1038,29 @@ void
 NrUeManager::SendConditionalReconfigurationIfReady()
 {
     NS_LOG_FUNCTION(this);
-    if (m_choCandidates.empty())
+    if (m_choCandidates.empty() && m_pendingChoRemoveIds.empty())
     {
         m_pendingChoReconfiguration = false;
         return;
     }
 
+    bool anyDirty = false;
     for (const auto& [cid, cand] : m_choCandidates)
     {
         if (!cand.ackReceived)
         {
             return;
         }
+        if (cand.dirty)
+        {
+            anyDirty = true;
+        }
+    }
+
+    if (!anyDirty && m_pendingChoRemoveIds.empty())
+    {
+        m_pendingChoReconfiguration = false;
+        return;
     }
 
     if (m_state != CONNECTED_NORMALLY)
@@ -969,20 +1077,35 @@ NrUeManager::SendConditionalReconfigurationIfReady()
     msg.haveNonCriticalExtension = false;
     msg.haveConditionalReconfiguration = true;
 
-    for (const auto& [cid, cand] : m_choCandidates)
+    for (uint8_t removeId : m_pendingChoRemoveIds)
     {
+        msg.conditionalReconfiguration.condReconfigToRemoveList.push_back(removeId);
+    }
+    m_pendingChoRemoveIds.clear();
+
+    // Only transmit newly ACKed or modified candidates in condReconfigToAddModList so active
+    // UE TTT timers for unmodified candidates are not disturbed (TS 38.331 Sec. 5.3.5.13.3).
+    for (auto& [cid, cand] : m_choCandidates)
+    {
+        if (!cand.dirty)
+        {
+            continue;
+        }
         NrRrcSap::CondReconfigToAddMod item{};
         item.condReconfigId = cand.condReconfigId;
         item.condExecutionCond = cand.condExecutionCond;
         item.condRrcReconfig =
             std::make_shared<NrRrcSap::RrcConnectionReconfiguration>(cand.condRrcReconfig);
         msg.conditionalReconfiguration.condReconfigToAddModList.push_back(std::move(item));
+        cand.dirty = false;
+        cand.deliveredToUe = true;
     }
 
     m_pendingChoReconfiguration = false;
-    NS_LOG_INFO("Delivering conditionalReconfiguration with "
+    NS_LOG_INFO("Delivering conditionalReconfiguration (addMod="
                 << msg.conditionalReconfiguration.condReconfigToAddModList.size()
-                << " candidate(s) to RNTI " << m_rnti);
+                << ", remove=" << msg.conditionalReconfiguration.condReconfigToRemoveList.size()
+                << ") to RNTI " << m_rnti);
     m_rrc->m_rrcSapUser->SendRrcConnectionReconfiguration(m_rnti, msg);
     SwitchToState(CONNECTION_RECONFIGURATION);
 }
@@ -993,73 +1116,81 @@ NrUeManager::CancelAllChoCandidates(uint16_t excludeTargetCellId)
     NS_LOG_FUNCTION(this << excludeTargetCellId);
     if (m_choCandidates.empty())
     {
+        m_pendingChoRemoveIds.clear();
+        m_pendingChoReconfiguration = false;
+        m_deferredChoCandidates.clear();
         return;
     }
     const uint16_t sourceCellId = m_rrc->ComponentCarrierToCellId(m_componentCarrierId);
-    if (m_rrc->m_x2SapProvider != nullptr)
+    for (const auto& [candCellId, cand] : m_choCandidates)
     {
-        for (const auto& [candCellId, cand] : m_choCandidates)
+        if (candCellId == excludeTargetCellId || !cand.ackReceived || cand.targetX2apId == 0)
         {
-            if (candCellId == excludeTargetCellId || !cand.ackReceived || cand.targetX2apId == 0)
-            {
-                continue;
-            }
-            NrEpcX2Sap::HandoverCancelParams cancelParams{};
-            cancelParams.oldGnbUeX2apId = m_rnti;
-            cancelParams.newGnbUeX2apId = cand.targetX2apId;
-            cancelParams.sourceCellId = sourceCellId;
-            cancelParams.targetCellId = candCellId;
-            cancelParams.cause = NrEpcX2Sap::ConditionalHandover;
-            NS_LOG_INFO("Sending X2 HANDOVER CANCEL for unused CHO candidate cell "
-                        << candCellId << " (target RNTI " << cand.targetX2apId << ")");
-            m_rrc->m_x2SapProvider->SendHandoverCancel(cancelParams);
+            continue;
         }
+        m_rrc->SendChoHandoverCancel(m_rnti, cand.targetX2apId, sourceCellId, candCellId);
     }
     m_choCandidates.clear();
+    m_pendingChoRemoveIds.clear();
     m_pendingChoReconfiguration = false;
     m_deferredChoCandidates.clear();
 }
 
 void
-NrUeManager::RecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams params)
+NrUeManager::RecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams params, bool isChoPrep)
 {
-    NS_LOG_FUNCTION(this);
-    if (m_state != HANDOVER_PREPARATION)
+    NS_LOG_FUNCTION(this << isChoPrep);
+    if (isChoPrep)
     {
         auto choIt = m_choCandidates.find(params.targetCellId);
-        if (choIt != m_choCandidates.end())
+        if (m_state == HANDOVER_PREPARATION || m_state == HANDOVER_LEAVING ||
+            choIt == m_choCandidates.end())
         {
-            NS_ASSERT_MSG(params.notAdmittedBearers.empty(),
-                          "not admission of some bearers upon CHO is not supported");
-            NS_ASSERT_MSG(params.admittedBearers.size() == m_drbMap.size(),
-                          "not enough bearers in admittedBearers");
-
-            Ptr<Packet> encodedHandoverCommand = params.rrcContext;
-            NrRrcSap::RrcConnectionReconfiguration handoverCommand =
-                m_rrc->m_rrcSapUser->DecodeHandoverCommand(encodedHandoverCommand);
-            if (handoverCommand.haveNonCriticalExtension)
-            {
-                if (handoverCommand.nonCriticalExtension.sCellToAddModList.size() + 1 !=
-                    m_rrc->m_numberOfComponentCarriers)
-                {
-                    NS_FATAL_ERROR(
-                        "The source and target gNBs have unequal number of component carriers. "
-                        "Target gNB CCs = "
-                        << handoverCommand.nonCriticalExtension.sCellToAddModList.size() + 1
-                        << " Source gNB CCs = " << m_rrc->m_numberOfComponentCarriers);
-                }
-            }
-            NS_ASSERT(handoverCommand.haveMobilityControlInfo);
-            choIt->second.targetX2apId = params.newGnbUeX2apId;
-            choIt->second.condRrcReconfig = handoverCommand;
-            choIt->second.ackReceived = true;
-            m_pendingChoReconfiguration = true;
-            NS_LOG_INFO("Received CHO X2 HANDOVER REQUEST ACK from candidate cell "
-                        << params.targetCellId << " (target RNTI " << params.newGnbUeX2apId
-                        << ") for source RNTI " << m_rnti);
-            SendConditionalReconfigurationIfReady();
+            // CHO candidate was cancelled/dropped while the X2 preparation was in flight;
+            // cancel the prepared target context so it does not leak indefinitely.
+            const uint16_t sourceCellId = m_rrc->ComponentCarrierToCellId(m_componentCarrierId);
+            m_rrc->SendChoHandoverCancel(m_rnti,
+                                         params.newGnbUeX2apId,
+                                         sourceCellId,
+                                         params.targetCellId);
             return;
         }
+
+        NS_ASSERT_MSG(params.notAdmittedBearers.empty(),
+                      "not admission of some bearers upon CHO is not supported");
+        NS_ASSERT_MSG(params.admittedBearers.size() == m_drbMap.size(),
+                      "not enough bearers in admittedBearers");
+
+        Ptr<Packet> encodedHandoverCommand = params.rrcContext;
+        NrRrcSap::RrcConnectionReconfiguration handoverCommand =
+            m_rrc->m_rrcSapUser->DecodeHandoverCommand(encodedHandoverCommand);
+        if (handoverCommand.haveNonCriticalExtension)
+        {
+            if (handoverCommand.nonCriticalExtension.sCellToAddModList.size() + 1 !=
+                m_rrc->m_numberOfComponentCarriers)
+            {
+                NS_FATAL_ERROR(
+                    "The source and target gNBs have unequal number of component carriers. "
+                    "Target gNB CCs = "
+                    << handoverCommand.nonCriticalExtension.sCellToAddModList.size() + 1
+                    << " Source gNB CCs = " << m_rrc->m_numberOfComponentCarriers);
+            }
+        }
+        NS_ASSERT(handoverCommand.haveMobilityControlInfo);
+        choIt->second.targetX2apId = params.newGnbUeX2apId;
+        choIt->second.condRrcReconfig = handoverCommand;
+        choIt->second.ackReceived = true;
+        choIt->second.dirty = true;
+        m_pendingChoReconfiguration = true;
+        NS_LOG_INFO("Received CHO X2 HANDOVER REQUEST ACK from candidate cell "
+                    << params.targetCellId << " (target RNTI " << params.newGnbUeX2apId
+                    << ") for source RNTI " << m_rnti);
+        SendConditionalReconfigurationIfReady();
+        return;
+    }
+
+    if (m_state != HANDOVER_PREPARATION)
+    {
         // An answer after the preparation timed out: the handover is over.
         NS_LOG_INFO("ignoring a late handover request ack in state " << ToString(m_state));
         return;
@@ -1961,6 +2092,10 @@ NrUeManager::CancelPendingEvents()
     m_connectionSetupTimeout.Cancel();
     m_handoverJoiningTimeout.Cancel();
     m_handoverLeavingTimeout.Cancel();
+    m_handoverPreparationTimeout.Cancel();
+    m_deferredChoPrepEvent.Cancel();
+    m_sendChoReconfigEvent.Cancel();
+    m_notifyUeConnectedEvent.Cancel();
 }
 
 NrEpcX2Sap::HandoverPreparationFailureParams
@@ -2220,13 +2355,16 @@ NrUeManager::SwitchToState(State newState)
         {
             if (!m_deferredChoCandidates.empty())
             {
-                auto deferred = std::move(m_deferredChoCandidates);
-                m_deferredChoCandidates.clear();
-                Simulator::ScheduleNow(&NrUeManager::PrepareConditionalHandover, this, deferred);
+                m_deferredChoPrepEvent.Cancel();
+                m_deferredChoPrepEvent =
+                    Simulator::ScheduleNow(&NrUeManager::DispatchDeferredChoPreparation, this);
             }
             else if (m_pendingChoReconfiguration)
             {
-                Simulator::ScheduleNow(&NrUeManager::SendConditionalReconfigurationIfReady, this);
+                m_sendChoReconfigEvent.Cancel();
+                m_sendChoReconfigEvent =
+                    Simulator::ScheduleNow(&NrUeManager::SendConditionalReconfigurationIfReady,
+                                           this);
             }
             else if (m_choCandidates.empty() &&
                      (oldState == CONNECTION_RECONFIGURATION ||
@@ -2234,9 +2372,9 @@ NrUeManager::SwitchToState(State newState)
                       (oldState == CONNECTION_SETUP && m_rrc->m_s1SapProvider == nullptr)) &&
                      m_rrc->m_handoverManagementSapProvider != nullptr)
             {
-                Simulator::ScheduleNow(&NrHandoverManagementSapProvider::NotifyUeConnected,
-                                       m_rrc->m_handoverManagementSapProvider,
-                                       m_rnti);
+                m_notifyUeConnectedEvent.Cancel();
+                m_notifyUeConnectedEvent =
+                    Simulator::ScheduleNow(&NrUeManager::NotifyHandoverAlgUeConnected, this);
             }
         }
     }
@@ -2425,6 +2563,7 @@ NrGnbRrc::DoDispose()
         reserved.second.Cancel();
     }
     m_reservedRntis.clear();
+    m_pendingChoPreps.clear();
     m_ueMap.clear();
     delete m_handoverManagementSapUser;
     delete m_ccmRrcSapUser;
@@ -3809,6 +3948,42 @@ NrGnbRrc::DoRecvHandoverRequest(NrEpcX2SapUser::HandoverRequestParams req)
     }
 }
 
+bool
+NrGnbRrc::HasPendingChoPrepForRnti(uint16_t rnti) const
+{
+    for (const auto& [key, count] : m_pendingChoPreps)
+    {
+        if (key.first == rnti && count > 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+NrGnbRrc::SendChoHandoverCancel(uint16_t oldRnti,
+                                uint16_t targetX2apId,
+                                uint16_t sourceCellId,
+                                uint16_t targetCellId)
+{
+    NS_LOG_FUNCTION(this << oldRnti << targetX2apId << sourceCellId << targetCellId);
+    if (m_x2SapProvider == nullptr || targetX2apId == 0)
+    {
+        return;
+    }
+    NrEpcX2Sap::HandoverCancelParams cancelParams{};
+    cancelParams.oldGnbUeX2apId = oldRnti;
+    cancelParams.newGnbUeX2apId = targetX2apId;
+    cancelParams.sourceCellId = sourceCellId;
+    cancelParams.targetCellId = targetCellId;
+    cancelParams.cause = NrEpcX2Sap::ConditionalHandover;
+    NS_LOG_INFO("Sending X2 HANDOVER CANCEL for CHO candidate cell "
+                << targetCellId << " (source RNTI " << oldRnti << ", target RNTI " << targetX2apId
+                << ")");
+    m_x2SapProvider->SendHandoverCancel(cancelParams);
+}
+
 void
 NrGnbRrc::DoRecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams params)
 {
@@ -3822,8 +3997,35 @@ NrGnbRrc::DoRecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams para
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
 
     uint16_t rnti = params.oldGnbUeX2apId;
+    bool wasChoPrep = false;
+    auto prepIt = m_pendingChoPreps.find({rnti, params.targetCellId});
+    if (prepIt != m_pendingChoPreps.end())
+    {
+        wasChoPrep = true;
+        if (--prepIt->second == 0)
+        {
+            m_pendingChoPreps.erase(prepIt);
+        }
+    }
+    if (!HasUeManager(rnti))
+    {
+        NS_LOG_WARN("DoRecvHandoverRequestAck: no UeManager for RNTI "
+                    << rnti << " (UE already released/handed over); wasChoPrep=" << wasChoPrep);
+        if (wasChoPrep)
+        {
+            SendChoHandoverCancel(rnti,
+                                  params.newGnbUeX2apId,
+                                  params.sourceCellId,
+                                  params.targetCellId);
+            if (!HasPendingChoPrepForRnti(rnti))
+            {
+                ReleaseRntiReservation(rnti);
+            }
+        }
+        return;
+    }
     Ptr<NrUeManager> ueManager = GetUeManager(rnti);
-    ueManager->RecvHandoverRequestAck(params);
+    ueManager->RecvHandoverRequestAck(params, wasChoPrep);
 }
 
 void
@@ -3840,12 +4042,21 @@ NrGnbRrc::DoRecvHandoverPreparationFailure(NrEpcX2SapUser::HandoverPreparationFa
     NS_LOG_LOGIC("criticalityDiagnostics = " << params.criticalityDiagnostics);
 
     uint16_t rnti = params.oldGnbUeX2apId;
+    auto prepIt = m_pendingChoPreps.find({rnti, params.targetCellId});
+    if (prepIt != m_pendingChoPreps.end() && --prepIt->second == 0)
+    {
+        m_pendingChoPreps.erase(prepIt);
+    }
 
     // check if the RNTI is not stale
     if (HasUeManager(rnti))
     {
         Ptr<NrUeManager> ueManager = GetUeManager(rnti);
         ueManager->RecvHandoverPreparationFailure(params.targetCellId);
+    }
+    else if (!HasPendingChoPrepForRnti(rnti))
+    {
+        ReleaseRntiReservation(rnti);
     }
 }
 
@@ -3890,8 +4101,11 @@ NrGnbRrc::DoRecvUeContextRelease(NrEpcX2SapUser::UeContextReleaseParams params)
         RemoveUe(rnti);
     }
     // The handover this message concludes is over, so the RNTI it names may be handed out
-    // again, whether the context was removed just now or earlier by an interrupted handover.
-    ReleaseRntiReservation(rnti);
+    // again unless in-flight CHO preparations for other candidates still reference this RNTI.
+    if (!HasPendingChoPrepForRnti(rnti))
+    {
+        ReleaseRntiReservation(rnti);
+    }
 }
 
 void
@@ -4231,8 +4445,10 @@ NrGnbRrc::RemoveUe(uint16_t rnti)
     // name this RNTI. Keep it out of the allocation pool until the handover concludes, so a
     // late message cannot address whichever UE would otherwise have inherited it.
     NrUeManager::State state = it->second->GetState();
+    const bool hasPendingChoPrepForRnti = HasPendingChoPrepForRnti(rnti);
     if (state == NrUeManager::HANDOVER_PREPARATION || state == NrUeManager::HANDOVER_JOINING ||
-        state == NrUeManager::HANDOVER_PATH_SWITCH || state == NrUeManager::HANDOVER_LEAVING)
+        state == NrUeManager::HANDOVER_PATH_SWITCH || state == NrUeManager::HANDOVER_LEAVING ||
+        hasPendingChoPrepForRnti)
     {
         NS_LOG_INFO("Reserving RNTI " << rnti << " removed in state " << ToString(state));
         ReleaseRntiReservation(rnti);

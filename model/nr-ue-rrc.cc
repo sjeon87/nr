@@ -4957,6 +4957,10 @@ NrUeRrc::CancelCondEntryTimers(StoredCondReconfig& entry)
         {
             Simulator::Cancel(st.tttTimer);
         }
+        if (st.leavingTttTimer.IsPending())
+        {
+            Simulator::Cancel(st.leavingTttTimer);
+        }
         if (st.t1StartTimer.IsPending())
         {
             Simulator::Cancel(st.t1StartTimer);
@@ -4966,6 +4970,7 @@ NrUeRrc::CancelCondEntryTimers(StoredCondReconfig& entry)
             Simulator::Cancel(st.t1ExpiryTimer);
         }
         st.tttRunning = false;
+        st.leavingTttRunning = false;
         st.fulfilled = false;
     }
 }
@@ -5006,16 +5011,39 @@ NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfigurat
 
     for (const auto& item : cfg.condReconfigToAddModList)
     {
+        if (item.condReconfigId < 1 || item.condReconfigId > NrRrcSap::MaxNrofCondCells ||
+            item.condExecutionCond.empty() ||
+            item.condExecutionCond.size() > NrRrcSap::MaxCondExecutionCond)
+        {
+            NS_LOG_WARN("Ignoring invalid CondReconfigToAddMod id="
+                        << static_cast<uint32_t>(item.condReconfigId)
+                        << " condCount=" << item.condExecutionCond.size());
+            continue;
+        }
         auto it = m_varConditionalReconfig.find(item.condReconfigId);
         if (it != m_varConditionalReconfig.end())
         {
-            CancelCondEntryTimers(it->second);
-            it->second.condExecutionCond = item.condExecutionCond;
-            if (item.condRrcReconfig)
+            const bool sameCond = (it->second.condExecutionCond == item.condExecutionCond);
+            const bool sameTarget =
+                (!item.condRrcReconfig) ||
+                (it->second.condRrcReconfig &&
+                 item.condRrcReconfig->haveMobilityControlInfo ==
+                     it->second.condRrcReconfig->haveMobilityControlInfo &&
+                 (!item.condRrcReconfig->haveMobilityControlInfo ||
+                  (item.condRrcReconfig->mobilityControlInfo.targetPhysCellId ==
+                       it->second.condRrcReconfig->mobilityControlInfo.targetPhysCellId &&
+                   item.condRrcReconfig->mobilityControlInfo.newUeIdentity ==
+                       it->second.condRrcReconfig->mobilityControlInfo.newUeIdentity)));
+            if (!sameCond || !sameTarget)
             {
-                it->second.condRrcReconfig = item.condRrcReconfig;
+                CancelCondEntryTimers(it->second);
+                it->second.condExecutionCond = item.condExecutionCond;
+                if (item.condRrcReconfig)
+                {
+                    it->second.condRrcReconfig = item.condRrcReconfig;
+                }
+                it->second.condStates.assign(item.condExecutionCond.size(), CondTriggerState{});
             }
-            it->second.condStates.assign(item.condExecutionCond.size(), CondTriggerState{});
         }
         else
         {
@@ -5117,6 +5145,53 @@ NrUeRrc::IsCondEntrySatisfiedNow(const NrRrcSap::CondTriggerConfig& cond, uint16
 }
 
 bool
+NrUeRrc::IsCondLeavingSatisfiedNow(const NrRrcSap::CondTriggerConfig& cond, uint16_t targetCellId)
+{
+    switch (cond.eventType)
+    {
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_T1: {
+        if (cond.t1Duration <= Time(0))
+        {
+            return true;
+        }
+        return Simulator::Now() > (cond.t1Threshold + cond.t1Duration);
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_D1: {
+        Ptr<const MobilityModel> mob = GetOwnMobilityModel();
+        if (!mob)
+        {
+            return true;
+        }
+        const Vector uePos = nr_ntn::GetEcefPosition(mob);
+        const double ml1 = CalculateDistance(uePos, cond.referenceLocation1Ecef);
+        const double ml2 = CalculateDistance(uePos, cond.referenceLocation2Ecef);
+        // TS 38.331 Sec. 5.5.4.18 Inequalities D1-3 and D1-4:
+        // D1-3: Ml1 + Hys < Thresh1; D1-4: Ml2 - Hys > Thresh2
+        const bool d13 = (ml1 + cond.hysteresisLocationM) < cond.distanceThresh1M;
+        const bool d14 = (ml2 - cond.hysteresisLocationM) > cond.distanceThresh2M;
+        return d13 || d14;
+    }
+
+    case NrRrcSap::CondTriggerConfig::COND_EVENT_A3: {
+        auto servIt = m_storedMeasValues.find(m_cellId);
+        auto neighIt = m_storedMeasValues.find(targetCellId);
+        if (servIt == m_storedMeasValues.end() || neighIt == m_storedMeasValues.end())
+        {
+            return false;
+        }
+        const double mp = servIt->second.rsrp;
+        const double mn = neighIt->second.rsrp;
+        const double ocp = GetCellIndividualOffset(m_cellId);
+        const double ocn = GetCellIndividualOffset(targetCellId);
+        // TS 38.331 Sec. 5.5.4.4 Inequality A3-2: Mn + Ocn + Hys < Mp + Ocp + Off
+        return (mn + ocn + cond.a3HysteresisDb) < (mp + ocp + cond.a3OffsetDb);
+    }
+    }
+    return false;
+}
+
+bool
 NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
                                    std::size_t condIdx,
                                    const NrRrcSap::CondTriggerConfig& cond,
@@ -5192,9 +5267,9 @@ NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
         const double ml1 = CalculateDistance(uePos, cond.referenceLocation1Ecef);
         const double ml2 = CalculateDistance(uePos, cond.referenceLocation2Ecef);
 
-        // TS 38.331 Sec. 5.5.4.18:
-        // Entering: D1-1 (Ml1 - Hys > Thresh1) AND D1-2 (Ml2 + Hys < Thresh2)
-        // Leaving:  D1-3 (Ml1 + Hys < Thresh1) OR  D1-4 (Ml2 - Hys > Thresh2)
+        // TS 38.331 Sec. 5.5.4.1 & Sec. 5.5.4.18:
+        // Entering: D1-1 (Ml1 - Hys > Thresh1) AND D1-2 (Ml2 + Hys < Thresh2) for TTT
+        // Leaving:  D1-3 (Ml1 + Hys < Thresh1) OR  D1-4 (Ml2 - Hys > Thresh2) for TTT
         const bool entryCond = ((ml1 - cond.hysteresisLocationM) > cond.distanceThresh1M) &&
                                ((ml2 + cond.hysteresisLocationM) < cond.distanceThresh2M);
         const bool leavingCond = ((ml1 + cond.hysteresisLocationM) < cond.distanceThresh1M) ||
@@ -5202,6 +5277,14 @@ NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
 
         if (!state.fulfilled)
         {
+            if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
             if (entryCond)
             {
                 if (cond.timeToTrigger <= Time(0))
@@ -5227,14 +5310,41 @@ NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
                 state.tttRunning = false;
             }
         }
-        else if (leavingCond)
+        else
         {
-            state.fulfilled = false;
-            if (state.tttTimer.IsPending())
+            if (state.tttRunning)
             {
-                Simulator::Cancel(state.tttTimer);
+                if (state.tttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.tttTimer);
+                }
+                state.tttRunning = false;
             }
-            state.tttRunning = false;
+            if (leavingCond)
+            {
+                if (cond.timeToTrigger <= Time(0))
+                {
+                    state.fulfilled = false;
+                }
+                else if (!state.leavingTttRunning)
+                {
+                    state.leavingTttRunning = true;
+                    state.leavingTttTimer =
+                        Simulator::Schedule(cond.timeToTrigger,
+                                            &NrUeRrc::OnChoConditionLeavingTttExpiry,
+                                            this,
+                                            condReconfigId,
+                                            condIdx);
+                }
+            }
+            else if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
         }
         return state.fulfilled;
     }
@@ -5252,6 +5362,14 @@ NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
                 }
                 state.tttRunning = false;
             }
+            if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
             return state.fulfilled;
         }
         const double mp = servIt->second.rsrp;
@@ -5259,14 +5377,22 @@ NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
         const double ocp = GetCellIndividualOffset(m_cellId);
         const double ocn = GetCellIndividualOffset(targetCellId);
 
-        // TS 38.331 Sec. 5.5.4.4:
-        // Entering A3-1: Mn + Ocn - Hys > Mp + Ocp + Off
-        // Leaving  A3-2: Mn + Ocn + Hys < Mp + Ocp + Off
+        // TS 38.331 Sec. 5.5.4.1 & Sec. 5.5.4.4:
+        // Entering A3-1: Mn + Ocn - Hys > Mp + Ocp + Off for TTT
+        // Leaving  A3-2: Mn + Ocn + Hys < Mp + Ocp + Off for TTT
         const bool entryCond = (mn + ocn - cond.a3HysteresisDb) > (mp + ocp + cond.a3OffsetDb);
         const bool leavingCond = (mn + ocn + cond.a3HysteresisDb) < (mp + ocp + cond.a3OffsetDb);
 
         if (!state.fulfilled)
         {
+            if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
             if (entryCond)
             {
                 if (cond.timeToTrigger <= Time(0))
@@ -5292,14 +5418,41 @@ NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
                 state.tttRunning = false;
             }
         }
-        else if (leavingCond)
+        else
         {
-            state.fulfilled = false;
-            if (state.tttTimer.IsPending())
+            if (state.tttRunning)
             {
-                Simulator::Cancel(state.tttTimer);
+                if (state.tttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.tttTimer);
+                }
+                state.tttRunning = false;
             }
-            state.tttRunning = false;
+            if (leavingCond)
+            {
+                if (cond.timeToTrigger <= Time(0))
+                {
+                    state.fulfilled = false;
+                }
+                else if (!state.leavingTttRunning)
+                {
+                    state.leavingTttRunning = true;
+                    state.leavingTttTimer =
+                        Simulator::Schedule(cond.timeToTrigger,
+                                            &NrUeRrc::OnChoConditionLeavingTttExpiry,
+                                            this,
+                                            condReconfigId,
+                                            condIdx);
+                }
+            }
+            else if (state.leavingTttRunning)
+            {
+                if (state.leavingTttTimer.IsPending())
+                {
+                    Simulator::Cancel(state.leavingTttTimer);
+                }
+                state.leavingTttRunning = false;
+            }
         }
         return state.fulfilled;
     }
@@ -5477,6 +5630,37 @@ NrUeRrc::OnChoConditionTttExpiry(uint8_t condReconfigId, std::size_t condIdx)
     {
         state.fulfilled = true;
         CheckAndScheduleChoExecution();
+    }
+}
+
+void
+NrUeRrc::OnChoConditionLeavingTttExpiry(uint8_t condReconfigId, std::size_t condIdx)
+{
+    NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId) << condIdx);
+    if (m_state != CONNECTED_NORMALLY)
+    {
+        return;
+    }
+    auto it = m_varConditionalReconfig.find(condReconfigId);
+    if (it == m_varConditionalReconfig.end() || condIdx >= it->second.condExecutionCond.size() ||
+        !it->second.condRrcReconfig || !it->second.condRrcReconfig->haveMobilityControlInfo)
+    {
+        return;
+    }
+
+    CondTriggerState& state = it->second.condStates[condIdx];
+    if (!state.leavingTttRunning)
+    {
+        return;
+    }
+    state.leavingTttRunning = false;
+
+    const uint16_t targetCellId =
+        it->second.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+    if (state.fulfilled &&
+        IsCondLeavingSatisfiedNow(it->second.condExecutionCond[condIdx], targetCellId))
+    {
+        state.fulfilled = false;
     }
 }
 

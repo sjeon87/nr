@@ -240,9 +240,11 @@ class NR_EXPORT NrUeManager : public Object
     /**
      * take the necessary actions in response to the reception of an X2 HANDOVER REQUEST ACK message
      *
-     * @param params
+     * @param params X2 HANDOVER REQUEST ACK parameters
+     * @param isChoPrep True when the corresponding X2 HANDOVER REQUEST was a CHO preparation
      */
-    void RecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams params);
+    void RecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams params,
+                                bool isChoPrep = false);
 
     /**
      *
@@ -753,11 +755,30 @@ class NR_EXPORT NrUeManager : public Object
         uint16_t targetCellId{0};   ///< Candidate target physical cell ID
         uint16_t targetX2apId{0};   ///< Target gNB UE X2AP ID (allocated RNTI at target)
         bool ackReceived{false};    ///< True once X2 HANDOVER REQUEST ACK is received
+        bool deliveredToUe{false};  ///< True once delivered to the UE in conditionalReconfiguration
+        bool dirty{true};           ///< True when candidate must be sent in condReconfigToAddModList
         std::vector<NrRrcSap::CondTriggerConfig>
             condExecutionCond; ///< Configured CHO execution conditions
         NrRrcSap::RrcConnectionReconfiguration
             condRrcReconfig; ///< Pre-prepared target cell handover command
     };
+
+    /**
+     * @brief Allocate the lowest unused condReconfigId in 1..NrRrcSap::MaxNrofCondCells (1..8).
+     *
+     * @return Allocated condReconfigId in 1..8, or 0 if all 8 slots are occupied.
+     */
+    uint8_t AllocateCondReconfigId() const;
+
+    /**
+     * @brief Dispatch deferred CHO candidate preparation after entering CONNECTED_NORMALLY.
+     */
+    void DispatchDeferredChoPreparation();
+
+    /**
+     * @brief Notify handover management SAP provider that this UE entered CONNECTED_NORMALLY.
+     */
+    void NotifyHandoverAlgUeConnected();
 
     /**
      * @brief Build X2 HANDOVER REQUEST parameters for legacy or conditional handover.
@@ -776,11 +797,14 @@ class NR_EXPORT NrUeManager : public Object
     void SendConditionalReconfigurationIfReady();
 
     std::map<uint16_t, ChoCandidateState>
-        m_choCandidates;              ///< Prepared CHO candidates keyed by target cell ID
-    uint8_t m_nextCondReconfigId{1};  ///< Next conditional reconfiguration ID to assign
+        m_choCandidates;                   ///< Prepared CHO candidates keyed by target cell ID
+    std::set<uint8_t> m_pendingChoRemoveIds; ///< Removed condReconfigIds queued for UE removal
     bool m_pendingChoReconfiguration{false}; ///< True when CHO RRCReconfig waits for CONNECTED_NORMALLY
     std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>
-        m_deferredChoCandidates; ///< CHO candidates deferred until CONNECTED_NORMALLY
+        m_deferredChoCandidates;           ///< CHO candidates deferred until CONNECTED_NORMALLY
+    EventId m_deferredChoPrepEvent;        ///< Tracked ScheduleNow for deferred CHO preparation
+    EventId m_sendChoReconfigEvent;        ///< Tracked ScheduleNow for CHO reconfiguration send
+    EventId m_notifyUeConnectedEvent;      ///< Tracked ScheduleNow for NotifyUeConnected callback
 
 }; // end of `class NrUeManager`
 
@@ -2172,6 +2196,35 @@ class NR_EXPORT NrGnbRrc : public Object
 
     std::map<uint32_t, uint32_t>
         m_ulCarrierPairing; ///< DL carrier ARFCN -> paired UL carrier ARFCN, advertised to UEs
+
+    /**
+     * @brief Send X2 HANDOVER CANCEL with ConditionalHandover cause to release a target-side
+     *        CHO preparation context.
+     *
+     * @param oldRnti Source gNB UE X2AP ID (source RNTI).
+     * @param targetX2apId Target gNB UE X2AP ID (target RNTI).
+     * @param sourceCellId Source physical cell ID.
+     * @param targetCellId Target physical cell ID.
+     */
+    void SendChoHandoverCancel(uint16_t oldRnti,
+                               uint16_t targetX2apId,
+                               uint16_t sourceCellId,
+                               uint16_t targetCellId);
+
+    /**
+     * @brief Check whether any CHO X2 HANDOVER REQUEST is still in flight for the given source RNTI.
+     *
+     * @param rnti Source RNTI to query.
+     * @return True if at least one CHO preparation request is still awaiting ACK/Failure.
+     */
+    bool HasPendingChoPrepForRnti(uint16_t rnti) const;
+
+    /**
+     * @brief Count of in-flight CHO X2 HANDOVER REQUESTs keyed by (source RNTI, target cell ID)
+     *        so late orphaned ACKs arriving after UE removal or candidate cancellation can be
+     *        cancelled cleanly without leaking target resources or affecting legacy HO timeouts.
+     */
+    std::map<std::pair<uint16_t, uint16_t>, uint32_t> m_pendingChoPreps;
 
 }; // end of `class NrGnbRrc`
 
