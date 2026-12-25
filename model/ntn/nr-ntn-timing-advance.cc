@@ -6,6 +6,7 @@
 #include "ns3/double.h"
 #include "ns3/log.h"
 #include "ns3/simulator.h"
+#include "ns3/uinteger.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,7 +36,15 @@ NrNtnTimingAdvance::GetTypeId()
                           "ephemeris is absent or matches true RTT.",
                           BooleanValue(true),
                           MakeBooleanAccessor(&NrNtnTimingAdvance::m_useIdealOpenLoopTa),
-                          MakeBooleanChecker());
+                          MakeBooleanChecker())
+            .AddAttribute("NTaOffsetTc",
+                          "Fixed timing advance offset N_TA_offset in Tc units "
+                          "(3GPP TS 38.213 Sec. 4.2 / TS 38.133 Table 7.1.2-2; "
+                          "e.g., 0, 13792, 25600, 39936).",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&NrNtnTimingAdvance::SetNTaOffsetTc,
+                                               &NrNtnTimingAdvance::GetNTaOffsetTc),
+                          MakeUintegerChecker<uint32_t>());
     return tid;
 }
 
@@ -103,20 +112,49 @@ NrNtnTimingAdvance::IsUlSyncValid(Time now) const
 void
 NrNtnTimingAdvance::ApplyRarTaCommand(uint16_t taCommand12Bit, uint8_t numerology)
 {
-    // TS 38.213 Sec. 4.2: N_TA = T_A * 16 * 64 / 2^mu (in Tc units)
+    NS_LOG_FUNCTION(this << taCommand12Bit << static_cast<uint32_t>(numerology));
+    NS_ABORT_MSG_IF(numerology > 6, "Invalid NR numerology");
+    uint16_t taIndex = taCommand12Bit;
+    if (taIndex > MAX_RAR_TA_COMMAND)
+    {
+        NS_LOG_WARN("12-bit RAR TA command " << taIndex << " exceeds TS 38.213 Sec. 4.2 max ("
+                                             << MAX_RAR_TA_COMMAND << "); clamping");
+        taIndex = MAX_RAR_TA_COMMAND;
+    }
+    // TS 38.213 Sec. 4.2: N_TA = T_A * 16 * 64 / 2^mu (in Tc units), unsigned T_A in {0..3846}
     const double stepSec = 16.0 * 64.0 * NR_TC_SECONDS / static_cast<double>(1U << numerology);
-    // Treat 12-bit command centered at 2048 for signed NTN residual correction when > 0
-    const int32_t signedDelta = static_cast<int32_t>(taCommand12Bit) - 2048;
-    m_closedLoopTaSec = static_cast<double>(signedDelta) * stepSec;
+    m_closedLoopTaSec = static_cast<double>(taIndex) * stepSec;
 }
 
 void
 NrNtnTimingAdvance::ApplyMacCeTaCommand(uint8_t taCommand6Bit, uint8_t numerology)
 {
+    NS_LOG_FUNCTION(this << static_cast<uint32_t>(taCommand6Bit)
+                         << static_cast<uint32_t>(numerology));
+    NS_ABORT_MSG_IF(numerology > 6, "Invalid NR numerology");
     // TS 38.213 Sec. 4.2: delta N_TA = (T_A - 31) * 16 * 64 / 2^mu (in Tc units)
     const double stepSec = 16.0 * 64.0 * NR_TC_SECONDS / static_cast<double>(1U << numerology);
     const int32_t signedDelta = static_cast<int32_t>(taCommand6Bit & 0x3F) - 31;
     m_closedLoopTaSec += static_cast<double>(signedDelta) * stepSec;
+}
+
+void
+NrNtnTimingAdvance::SetNTaOffsetTc(uint32_t nTaOffsetTc)
+{
+    NS_LOG_FUNCTION(this << nTaOffsetTc);
+    m_nTaOffsetTc = nTaOffsetTc;
+}
+
+uint32_t
+NrNtnTimingAdvance::GetNTaOffsetTc() const
+{
+    return m_nTaOffsetTc;
+}
+
+Time
+NrNtnTimingAdvance::GetTaOffset() const
+{
+    return Seconds(static_cast<double>(m_nTaOffsetTc) * NR_TC_SECONDS);
 }
 
 void
@@ -173,22 +211,26 @@ NrNtnTimingAdvance::GetCommonTa(Time now) const
 Time
 NrNtnTimingAdvance::GetTotalTa(Time now) const
 {
+    const double taOffsetSec = static_cast<double>(m_nTaOffsetTc) * NR_TC_SECONDS;
     if (m_useIdealOpenLoopTa && m_delayModel && m_taCommon.taCommonSec == 0.0 &&
+        m_taCommon.taCommonDriftSecPerSec == 0.0 && m_taCommon.taCommonDriftVariant == 0.0 &&
         m_gnssErrorStdM == 0.0)
     {
         // Ideal mode with arbitrary 1-hop or 2-hop propagation delay model
-        Time total = GetTrueOneWayDelay() * 2 + Seconds(m_closedLoopTaSec);
-        return total.IsNegative() ? Time(0) : total;
+        const double totalSec =
+            (GetTrueOneWayDelay() * 2).GetSeconds() + m_closedLoopTaSec + taOffsetSec;
+        return Seconds(std::max(0.0, totalSec));
     }
-    double totalSec =
-        GetCommonTa(now).GetSeconds() + GetUeSpecificTa(now).GetSeconds() + m_closedLoopTaSec;
+    // TS 38.213 Sec. 4.2: T_TA = (N_TA + N_TA_adj_common + N_TA_adj_UE + N_TA_offset) * Tc
+    const double totalSec = GetCommonTa(now).GetSeconds() + GetUeSpecificTa(now).GetSeconds() +
+                            m_closedLoopTaSec + taOffsetSec;
     return Seconds(std::max(0.0, totalSec));
 }
 
 Time
 NrNtnTimingAdvance::GetResidualTaError(Time now) const
 {
-    return (GetTrueOneWayDelay() * 2) - GetTotalTa(now);
+    return (GetTrueOneWayDelay() * 2) + GetTaOffset() - GetTotalTa(now);
 }
 
 uint32_t
