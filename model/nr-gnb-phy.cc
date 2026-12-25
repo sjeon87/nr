@@ -1107,6 +1107,19 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
     m_currentSlot = startSlot;
     m_lastSlotStart = Simulator::Now();
     m_hasStartedSlot = true;
+    m_startSlotFinished = false;
+    m_dlCtrlScheduledInCurrentSlot = false;
+    m_statsGeneratedInCurrentSlot = false;
+
+    struct StartSlotFinishGuard
+    {
+        bool& flag;
+
+        ~StartSlotFinishGuard()
+        {
+            flag = true;
+        }
+    } startSlotFinishGuard{m_startSlotFinished};
 
     Simulator::Schedule(GetSlotPeriod(), &NrGnbPhy::EndSlot, this);
 
@@ -1144,15 +1157,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
                 hasPendingSystemInfo && IsDlCapableSlot(GetCurrentSlotType());
             if (canSendSystemInfo)
             {
-                if (!m_currSlotAllocInfo.ContainsDlCtrlAllocation())
-                {
-                    VarTtiAllocInfo dlCtrlSlot(m_phySapUser->GetDlCtrlDci());
-                    m_currSlotAllocInfo.m_varTtiAllocInfo.push_front(dlCtrlSlot);
-                    m_currSlotAllocInfo.m_numSymAlloc += m_phySapUser->GetDlCtrlSymbols();
-                    NS_ASSERT_MSG(m_currSlotAllocInfo.m_numSymAlloc <= 14,
-                                  "Invalid number of symbols: " << m_currSlotAllocInfo.m_numSymAlloc
-                                                                << " symbols. ");
-                }
+                EnsureDlCtrlAllocation();
 
                 if (m_pendingMib)
                 {
@@ -1173,18 +1178,9 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
     }
 
     if (!m_ctrlMsgs.empty() && IsDlCapableSlot(GetCurrentSlotType()) &&
-        m_currSlotAllocInfo.m_varTtiAllocInfo.empty())
+        !m_currSlotAllocInfo.ContainsDlCtrlAllocation())
     {
-        VarTtiAllocInfo dlCtrlSlot(m_phySapUser->GetDlCtrlDci());
-        m_currSlotAllocInfo.m_varTtiAllocInfo.push_front(dlCtrlSlot);
-        m_currSlotAllocInfo.m_numSymAlloc += m_phySapUser->GetDlCtrlSymbols();
-        if (m_currSlotAllocInfo.m_type == SlotAllocInfo::NONE)
-        {
-            m_currSlotAllocInfo.m_type = SlotAllocInfo::DL;
-        }
-        NS_ASSERT_MSG(m_currSlotAllocInfo.m_numSymAlloc <= 14,
-                      "Invalid number of symbols: " << m_currSlotAllocInfo.m_numSymAlloc
-                                                    << " symbols. ");
+        EnsureDlCtrlAllocation();
     }
 
     if (m_channelStatus == GRANTED)
@@ -1248,7 +1244,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
         // will come from another BWP.
         if (m_currSlotAllocInfo.ContainsDataAllocation() ||
             m_currSlotAllocInfo.ContainsDlCtrlAllocation() ||
-            m_currSlotAllocInfo.ContainsUlMsg3Allocation() || hasFutureDci)
+            m_currSlotAllocInfo.ContainsUlMsg3Allocation() || hasFutureDci || !IsCtrlMsgListEmpty())
         {
             // Request the channel access
             if (m_channelStatus == NONE)
@@ -1357,6 +1353,93 @@ NrGnbPhy::DoCheckOrReleaseChannel()
                                              << (GetSlotPeriod() - lastDataTime).GetMicroSeconds()
                                              << " us, so we're NOT going to lose the channel");
     }
+}
+
+std::shared_ptr<DciInfoElementTdma>
+NrGnbPhy::EnsureDlCtrlAllocation()
+{
+    NS_LOG_FUNCTION(this);
+    for (const auto& alloc : m_currSlotAllocInfo.m_varTtiAllocInfo)
+    {
+        if (alloc.m_dci->m_type == DciInfoElementTdma::CTRL &&
+            alloc.m_dci->m_format == DciInfoElementTdma::DL)
+        {
+            return alloc.m_dci;
+        }
+    }
+
+    auto dlCtrlDci = m_phySapUser->GetDlCtrlDci();
+    VarTtiAllocInfo dlCtrlSlot(dlCtrlDci);
+    m_currSlotAllocInfo.m_varTtiAllocInfo.push_front(dlCtrlSlot);
+    m_currSlotAllocInfo.m_numSymAlloc = m_currSlotAllocInfo.GetAllocInfoNumSymbols();
+    if (m_currSlotAllocInfo.m_type == SlotAllocInfo::NONE)
+    {
+        m_currSlotAllocInfo.m_type = SlotAllocInfo::DL;
+    }
+    else if (m_currSlotAllocInfo.m_type == SlotAllocInfo::UL)
+    {
+        m_currSlotAllocInfo.m_type = SlotAllocInfo::BOTH;
+    }
+    NS_ASSERT_MSG(m_currSlotAllocInfo.m_numSymAlloc <= GetSymbolsPerSlot(),
+                  "Invalid number of symbols: " << m_currSlotAllocInfo.m_numSymAlloc
+                                                << " symbols. ");
+    return dlCtrlDci;
+}
+
+void
+NrGnbPhy::EncodeCtrlMsg(const Ptr<NrControlMessage>& msg)
+{
+    NS_LOG_FUNCTION(this);
+    NrPhy::EncodeCtrlMsg(msg);
+
+    // Wake up a DL-capable PHY when another BWP routes a control message here
+    // at the current slot boundary after StartSlot() already finished without
+    // scheduling DL CTRL (e.g., DL-before-UL BWP order on empty startup slots
+    // or TDD F slots carrying only UL allocations).
+    if (!m_hasStartedSlot || !m_startSlotFinished || m_lastSlotStart != Simulator::Now() ||
+        m_dlCtrlScheduledInCurrentSlot || !IsDlCapableSlot(GetCurrentSlotType()) ||
+        m_phySapUser == nullptr)
+    {
+        return;
+    }
+
+    if (m_channelStatus == NONE)
+    {
+        if (m_cam == nullptr)
+        {
+            return;
+        }
+        NS_LOG_INFO("Channel not granted for routed DL CTRL, request the channel");
+        m_channelStatus = REQUESTED;
+        m_cam->RequestAccess();
+        if (m_channelStatus == GRANTED)
+        {
+            DoCheckOrReleaseChannel();
+        }
+    }
+
+    if (m_channelStatus != GRANTED && m_channelStatus != TO_LOSE)
+    {
+        return;
+    }
+
+    std::shared_ptr<DciInfoElementTdma> dlCtrlDci;
+    if (!m_statsGeneratedInCurrentSlot)
+    {
+        dlCtrlDci = EnsureDlCtrlAllocation();
+        GenerateAllocationStatistics(m_currSlotAllocInfo);
+        m_statsGeneratedInCurrentSlot = true;
+        m_currSlotAllocInfo.m_varTtiAllocInfo.clear();
+    }
+    else
+    {
+        dlCtrlDci = m_phySapUser->GetDlCtrlDci();
+    }
+
+    m_dlCtrlScheduledInCurrentSlot = true;
+    const Time varTtiStart = GetSymbolPeriod() * dlCtrlDci->m_symStart;
+    Simulator::Schedule(varTtiStart, &NrGnbPhy::StartVarTti, this, dlCtrlDci);
+    NS_LOG_INFO("Scheduled late-routed DL CTRL allocation " << *dlCtrlDci << " at " << varTtiStart);
 }
 
 void
@@ -1471,22 +1554,14 @@ NrGnbPhy::DoStartSlot()
 
     RetrievePrepareEncodeCtrlMsgs();
 
-    if (m_currSlotAllocInfo.m_varTtiAllocInfo.empty() && !m_ctrlMsgs.empty() &&
-        IsDlCapableSlot(GetCurrentSlotType()))
+    if (!m_ctrlMsgs.empty() && IsDlCapableSlot(GetCurrentSlotType()) &&
+        !m_currSlotAllocInfo.ContainsDlCtrlAllocation())
     {
-        VarTtiAllocInfo dlCtrlSlot(m_phySapUser->GetDlCtrlDci());
-        m_currSlotAllocInfo.m_varTtiAllocInfo.push_front(dlCtrlSlot);
-        m_currSlotAllocInfo.m_numSymAlloc += m_phySapUser->GetDlCtrlSymbols();
-        if (m_currSlotAllocInfo.m_type == SlotAllocInfo::NONE)
-        {
-            m_currSlotAllocInfo.m_type = SlotAllocInfo::DL;
-        }
-        NS_ASSERT_MSG(m_currSlotAllocInfo.m_numSymAlloc <= 14,
-                      "Invalid number of symbols: " << m_currSlotAllocInfo.m_numSymAlloc
-                                                    << " symbols. ");
+        EnsureDlCtrlAllocation();
     }
 
     GenerateAllocationStatistics(m_currSlotAllocInfo);
+    m_statsGeneratedInCurrentSlot = true;
 
     if (m_currSlotAllocInfo.m_varTtiAllocInfo.empty())
     {
@@ -1614,6 +1689,12 @@ NrGnbPhy::FillTheEvent()
     for (const auto& allocation : m_currSlotAllocInfo.m_varTtiAllocInfo)
     {
         NS_ASSERT(lastSymStart <= allocation.m_dci->m_symStart);
+
+        if (allocation.m_dci->m_type == DciInfoElementTdma::CTRL &&
+            allocation.m_dci->m_format == DciInfoElementTdma::DL)
+        {
+            m_dlCtrlScheduledInCurrentSlot = true;
+        }
 
         auto varTtiStart = GetSymbolPeriod() * allocation.m_dci->m_symStart;
         Simulator::Schedule(varTtiStart, &NrGnbPhy::StartVarTti, this, allocation.m_dci);
