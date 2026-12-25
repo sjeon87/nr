@@ -790,6 +790,13 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     void ProcessReceivedPacketBurst();
 
     /**
+     * @brief Update HARQ process soft-combining buffer and decoded status for a TB
+     * @param rnti UE RNTI
+     * @param tbInfo TransportBlockInfo of corresponding packet burst
+     */
+    void UpdateHarqProcessStatus(uint16_t rnti, const TransportBlockInfo& tbInfo);
+
+    /**
      * @brief Send uplink HARQ feedback
      * @param rnti UE RNTI
      * @param tbInfo TransportBlockInfo of corresponding packet burst

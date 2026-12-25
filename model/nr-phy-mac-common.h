@@ -632,6 +632,7 @@ struct NR_EXPORT TransportBlockInfo
     ExpectedTb m_expected;          //!< Expected data from the PHY. Filled by AddExpectedTb
     bool m_isCorrupted{false};      //!< True if the ErrorModel indicates that the TB is corrupted.
                                     //    Filled at the end of data rx/tx
+    bool m_isAlreadyDecoded{false}; ///< True if a prior TX of this TB was already decoded
     bool m_harqFeedbackSent{false}; //!< Indicate if the feedback has been sent for an entire TB
     Ptr<NrErrorModelOutput> m_outputOfEM; //!< Output of the Error Model (depends on the EM type)
     double m_sinrAvg{0.0};                //!< AVG SINR (only for the RB used to transmit the TB)
@@ -664,7 +665,7 @@ struct NR_EXPORT RxPacketTraceParams
           m_harqProcessId(tbInfo.m_expected.m_harqProcessId),
           m_sinr(tbInfo.m_sinrAvg),
           m_sinrMin(tbInfo.m_sinrMin),
-          m_tbler(errorModelEnabled ? tbInfo.m_outputOfEM->m_tbler : 0),
+          m_tbler((errorModelEnabled && tbInfo.m_outputOfEM) ? tbInfo.m_outputOfEM->m_tbler : 0),
           m_corrupt(errorModelEnabled && tbInfo.m_isCorrupted),
           m_bwpId(bwpId),
           m_rbAssignedNum(static_cast<uint32_t>(tbInfo.m_expected.m_rbBitmap.size())),

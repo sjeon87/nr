@@ -185,6 +185,7 @@ NrMacSchedulerHarqRr::ScheduleDlHarq(
                                                             reshapedDci.m_tpc);
             dci->m_rbgBitmask = reshapedDci.m_rbgBitmask;
             dci->m_harqProcess = reshapedDci.m_harqProcess;
+            dci->m_harqFeedbackDisabled = reshapedDci.m_harqFeedbackDisabled;
             harqProcess.m_dciElement = dci;
             harqProcess.m_txAttempts++;
             retransmittingUes.push_back(dci->m_rnti);
@@ -604,6 +605,7 @@ NrMacSchedulerHarqRr::ScheduleUlHarq(
                                                             dciInfoReTx->m_tpc);
             dci->m_rbgBitmask = rbgs;
             dci->m_harqProcess = harqId;
+            dci->m_harqFeedbackDisabled = dciInfoReTx->m_harqFeedbackDisabled;
             harqProcess.m_dciElement = dci;
             harqProcess.m_txAttempts = nextAttempts;
             dciInfoReTx = harqProcess.m_dciElement;

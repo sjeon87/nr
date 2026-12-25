@@ -10,6 +10,7 @@
 #include "ns3/nr-export.h"
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ns3
@@ -104,6 +105,31 @@ class NR_EXPORT NrHarqPhy
      */
     void ResetUlHarqProcessStatus(uint16_t rnti, uint8_t id);
 
+    /**
+     * @brief Mark a DL/UL HARQ process as having successfully decoded its current TB
+     * @param dl true for downlink, false for uplink
+     * @param rnti the RNTI
+     * @param harqProcId the HARQ process id
+     */
+    void IndicateHarqProcessDecoded(bool dl, uint16_t rnti, uint8_t harqProcId);
+
+    /**
+     * @brief Clear the decoded status of a DL/UL HARQ process
+     * @param dl true for downlink, false for uplink
+     * @param rnti the RNTI
+     * @param harqProcId the HARQ process id
+     */
+    void ResetHarqProcessDecoded(bool dl, uint16_t rnti, uint8_t harqProcId);
+
+    /**
+     * @brief Check whether the current TB of a DL/UL HARQ process was already decoded
+     * @param dl true for downlink, false for uplink
+     * @param rnti the RNTI
+     * @param harqProcId the HARQ process id
+     * @return true if the current TB on this HARQ process has already been decoded
+     */
+    bool IsHarqProcessDecoded(bool dl, uint16_t rnti, uint8_t harqProcId) const;
+
   protected:
     /**
      * @brief Map between a process id and its HARQ history (a vector of pointers)
@@ -160,8 +186,15 @@ class NR_EXPORT NrHarqPhy
                                                                 uint8_t harqProcId) const;
 
   private:
-    HistoryMap m_dlHistory; //!< HARQ history map for DL
-    HistoryMap m_ulHistory; //!< HARQ history map for UL
+    /**
+     * @brief Map between an RNTI and HARQ process IDs whose current TB is already decoded
+     */
+    typedef std::unordered_map<uint16_t, std::unordered_set<uint8_t>> DecodedProcessMap;
+
+    HistoryMap m_dlHistory;        ///< HARQ history map for DL
+    HistoryMap m_ulHistory;        ///< HARQ history map for UL
+    DecodedProcessMap m_dlDecoded; ///< Decoded current-TB process map for DL
+    DecodedProcessMap m_ulDecoded; ///< Decoded current-TB process map for UL
 };
 
 } // namespace ns3
