@@ -297,8 +297,9 @@ class NR_EXPORT NrUeManager : public Object
      * message
      *
      * @param cellId id of the target cell
+     * @param isChoPrep True when the failed X2 preparation belonged to CHO pre-preparation
      */
-    void RecvHandoverPreparationFailure(uint16_t cellId);
+    void RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep = false);
 
     /**
      * Take the necessary actions in response to the reception of an X2 SN STATUS TRANSFER message
@@ -800,6 +801,8 @@ class NR_EXPORT NrUeManager : public Object
         m_choCandidates;                   ///< Prepared CHO candidates keyed by target cell ID
     std::set<uint8_t> m_pendingChoRemoveIds; ///< Removed condReconfigIds queued for UE removal
     bool m_pendingChoReconfiguration{false}; ///< True when CHO RRCReconfig waits for CONNECTED_NORMALLY
+    bool m_choDelivered{false};              ///< True while UE may hold a delivered CHO config
+    bool m_ueConnectedNotified{false};       ///< True once HO algorithm was notified of UE attach
     std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>
         m_deferredChoCandidates;           ///< CHO candidates deferred until CONNECTED_NORMALLY
     EventId m_deferredChoPrepEvent;        ///< Tracked ScheduleNow for deferred CHO preparation

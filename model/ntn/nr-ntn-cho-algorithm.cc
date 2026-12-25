@@ -218,7 +218,6 @@ NrNtnChoAlgorithm::DoDispose()
     delete m_handoverManagementSapProvider;
     m_handoverManagementSapProvider = nullptr;
     m_neighborCells.clear();
-    m_triggeredRntis.clear();
     m_triggeredTargetByRnti.clear();
     NrHandoverAlgorithm::DoDispose();
 }
@@ -462,7 +461,6 @@ void
 NrNtnChoAlgorithm::DoNotifyChoCompleted(uint16_t rnti, uint16_t targetCellId)
 {
     NS_LOG_FUNCTION(this << rnti << targetCellId);
-    m_triggeredRntis.insert(rnti);
     m_triggeredTargetByRnti[rnti] = targetCellId;
     ++m_hoTriggeredCount;
 }

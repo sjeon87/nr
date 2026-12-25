@@ -14,7 +14,6 @@
 
 #include <cstdint>
 #include <map>
-#include <set>
 #include <vector>
 
 namespace ns3
@@ -184,7 +183,6 @@ class NR_EXPORT NrNtnChoAlgorithm : public NrHandoverAlgorithm
 
     CellNtnContext m_servingCell{};                      ///< Serving cell NTN context
     std::map<uint16_t, CellNtnContext> m_neighborCells;  ///< Candidate neighbor NTN contexts
-    std::set<uint16_t> m_triggeredRntis;                 ///< RNTIs that completed CHO
     std::map<uint16_t, uint16_t> m_triggeredTargetByRnti; ///< Chosen target cell ID per RNTI
 
     Time m_evalPeriod{MilliSeconds(50)}; ///< Periodic preparation refresh interval

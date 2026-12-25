@@ -221,6 +221,7 @@ NrUeRrcProtocolIdeal::SetGnbRrcSapProvider()
     Ptr<NrGnbRrcProtocolIdeal> gnbRrcProtocolIdeal =
         gnbDev->GetRrc()->GetObject<NrGnbRrcProtocolIdeal>();
     gnbRrcProtocolIdeal->SetUeRrcSapProvider(m_rnti, m_ueRrcSapProvider);
+    gnbRrcProtocolIdeal->SetUeRrc(m_rnti, m_rrc);
 }
 
 NS_OBJECT_ENSURE_REGISTERED(NrGnbRrcProtocolIdeal);
@@ -242,6 +243,9 @@ NrGnbRrcProtocolIdeal::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     delete m_gnbRrcSapUser;
+    m_gnbRrcSapUser = nullptr;
+    m_gnbRrcSapProviderMap.clear();
+    m_ueRrcMap.clear();
 }
 
 TypeId
@@ -291,10 +295,84 @@ NrGnbRrcProtocolIdeal::SetUeRrcSapProvider(uint16_t rnti, NrUeRrcSapProvider* p)
 }
 
 void
+NrGnbRrcProtocolIdeal::SetUeRrc(uint16_t rnti, Ptr<NrUeRrc> ueRrc)
+{
+    auto it = m_gnbRrcSapProviderMap.find(rnti);
+    if (it == m_gnbRrcSapProviderMap.end())
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal::SetUeRrc: RNTI "
+                    << rnti << " not found (UE context already removed). Dropping.");
+        return;
+    }
+    m_ueRrcMap[rnti] = ueRrc;
+}
+
+bool
+NrGnbRrcProtocolIdeal::IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) const
+{
+    if (!ueRrc)
+    {
+        return true;
+    }
+    Ptr<NrGnbRrc> gnbRrc = GetObject<NrGnbRrc>();
+    if (!gnbRrc)
+    {
+        return true;
+    }
+    return gnbRrc->HasCellId(ueRrc->GetCellId()) && ueRrc->GetRnti() == rnti;
+}
+
+void
+NrGnbRrcProtocolIdeal::DeliverRrcConnectionReconfiguration(
+    uint16_t rnti,
+    NrUeRrcSapProvider* ueSap,
+    Ptr<NrUeRrc> ueRrc,
+    NrRrcSap::RrcConnectionReconfiguration msg)
+{
+    auto sapIt = m_gnbRrcSapProviderMap.find(rnti);
+    if (sapIt == m_gnbRrcSapProviderMap.end() || sapIt->second != ueSap || ueSap == nullptr)
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal: dropping stale RrcConnectionReconfiguration for "
+                    "removed RNTI "
+                    << rnti);
+        return;
+    }
+    if (!IsUeAttachedToGnb(rnti, ueRrc))
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal: dropping stale RrcConnectionReconfiguration for RNTI "
+                    << rnti << " (UE now on cell " << ueRrc->GetCellId() << ", RNTI "
+                    << ueRrc->GetRnti() << ")");
+        return;
+    }
+    ueSap->RecvRrcConnectionReconfiguration(msg);
+}
+
+void
+NrGnbRrcProtocolIdeal::DeliverRrcConnectionRelease(uint16_t rnti,
+                                                   NrUeRrcSapProvider* ueSap,
+                                                   Ptr<NrUeRrc> ueRrc,
+                                                   NrRrcSap::RrcConnectionRelease msg)
+{
+    if (ueSap == nullptr)
+    {
+        return;
+    }
+    if (!IsUeAttachedToGnb(rnti, ueRrc))
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal: dropping stale RrcConnectionRelease for RNTI "
+                    << rnti << " (UE now on cell " << ueRrc->GetCellId() << ", RNTI "
+                    << ueRrc->GetRnti() << ")");
+        return;
+    }
+    ueSap->RecvRrcConnectionRelease(msg);
+}
+
+void
 NrGnbRrcProtocolIdeal::DoSetupUe(uint16_t rnti, NrGnbRrcSapUser::SetupUeParameters params)
 {
     NS_LOG_FUNCTION(this << rnti);
     m_gnbRrcSapProviderMap[rnti] = nullptr;
+    m_ueRrcMap.erase(rnti);
 }
 
 void
@@ -302,6 +380,7 @@ NrGnbRrcProtocolIdeal::DoRemoveUe(uint16_t rnti)
 {
     NS_LOG_FUNCTION(this << rnti);
     m_gnbRrcSapProviderMap.erase(rnti);
+    m_ueRrcMap.erase(rnti);
 }
 
 void
@@ -349,9 +428,34 @@ NrGnbRrcProtocolIdeal::DoSendRrcConnectionReconfiguration(
     uint16_t rnti,
     NrRrcSap::RrcConnectionReconfiguration msg)
 {
+    auto sapIt = m_gnbRrcSapProviderMap.find(rnti);
+    if (sapIt == m_gnbRrcSapProviderMap.end() || sapIt->second == nullptr)
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal::DoSendRrcConnectionReconfiguration: unknown or null "
+                    "SAP provider for RNTI "
+                    << rnti << "; dropping");
+        return;
+    }
+    Ptr<NrUeRrc> ueRrc;
+    auto ueIt = m_ueRrcMap.find(rnti);
+    if (ueIt != m_ueRrcMap.end())
+    {
+        ueRrc = ueIt->second;
+    }
+    if (!IsUeAttachedToGnb(rnti, ueRrc))
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal::DoSendRrcConnectionReconfiguration: dropping stale "
+                    "message for RNTI "
+                    << rnti << " (UE now on cell " << ueRrc->GetCellId() << ", RNTI "
+                    << ueRrc->GetRnti() << ")");
+        return;
+    }
     Simulator::Schedule(RRC_IDEAL_MSG_DELAY,
-                        &NrUeRrcSapProvider::RecvRrcConnectionReconfiguration,
-                        GetUeRrcSapProvider(rnti),
+                        &NrGnbRrcProtocolIdeal::DeliverRrcConnectionReconfiguration,
+                        this,
+                        rnti,
+                        sapIt->second,
+                        ueRrc,
                         msg);
 }
 
@@ -380,9 +484,34 @@ NrGnbRrcProtocolIdeal::DoSendRrcConnectionReestablishmentReject(
 void
 NrGnbRrcProtocolIdeal::DoSendRrcConnectionRelease(uint16_t rnti, NrRrcSap::RrcConnectionRelease msg)
 {
+    auto sapIt = m_gnbRrcSapProviderMap.find(rnti);
+    if (sapIt == m_gnbRrcSapProviderMap.end() || sapIt->second == nullptr)
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal::DoSendRrcConnectionRelease: unknown or null SAP "
+                    "provider for RNTI "
+                    << rnti << "; dropping");
+        return;
+    }
+    Ptr<NrUeRrc> ueRrc;
+    auto ueIt = m_ueRrcMap.find(rnti);
+    if (ueIt != m_ueRrcMap.end())
+    {
+        ueRrc = ueIt->second;
+    }
+    if (!IsUeAttachedToGnb(rnti, ueRrc))
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolIdeal::DoSendRrcConnectionRelease: dropping stale message "
+                    "for RNTI "
+                    << rnti << " (UE now on cell " << ueRrc->GetCellId() << ", RNTI "
+                    << ueRrc->GetRnti() << ")");
+        return;
+    }
     Simulator::Schedule(RRC_IDEAL_MSG_DELAY,
-                        &NrUeRrcSapProvider::RecvRrcConnectionRelease,
-                        GetUeRrcSapProvider(rnti),
+                        &NrGnbRrcProtocolIdeal::DeliverRrcConnectionRelease,
+                        this,
+                        rnti,
+                        sapIt->second,
+                        ueRrc,
                         msg);
 }
 

@@ -135,6 +135,14 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
     NrUeRrcSapProvider* GetUeRrcSapProvider(uint16_t rnti);
     void SetUeRrcSapProvider(uint16_t rnti, NrUeRrcSapProvider* p);
 
+    /**
+     * @brief Associate a UE RRC instance with an RNTI for ideal-RRC attachment verification.
+     *
+     * @param rnti The C-RNTI assigned to the UE at this gNB.
+     * @param ueRrc Pointer to the UE RRC instance.
+     */
+    void SetUeRrc(uint16_t rnti, Ptr<NrUeRrc> ueRrc);
+
   private:
     // methods forwarded from NrGnbRrcSapUser
     void DoSetupUe(uint16_t rnti, NrGnbRrcSapUser::SetupUeParameters params);
@@ -155,10 +163,47 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
     Ptr<Packet> DoEncodeHandoverCommand(NrRrcSap::RrcConnectionReconfiguration msg);
     NrRrcSap::RrcConnectionReconfiguration DoDecodeHandoverCommand(Ptr<Packet> p);
 
+    /**
+     * @brief Check whether a tracked UE is still attached to a cell of this gNB with the
+     *        expected RNTI.
+     *
+     * @param rnti Expected UE RNTI at this gNB.
+     * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @return True if the UE is still attached (or untracked); false if detached or moved.
+     */
+    bool IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) const;
+
+    /**
+     * @brief Deliver a scheduled RrcConnectionReconfiguration if the UE is still attached.
+     *
+     * @param rnti Expected UE RNTI at this gNB.
+     * @param ueSap UE RRC SAP provider to invoke.
+     * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @param msg RrcConnectionReconfiguration message to deliver.
+     */
+    void DeliverRrcConnectionReconfiguration(uint16_t rnti,
+                                             NrUeRrcSapProvider* ueSap,
+                                             Ptr<NrUeRrc> ueRrc,
+                                             NrRrcSap::RrcConnectionReconfiguration msg);
+
+    /**
+     * @brief Deliver a scheduled RrcConnectionRelease if the UE is still attached.
+     *
+     * @param rnti Expected UE RNTI at this gNB.
+     * @param ueSap UE RRC SAP provider to invoke.
+     * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @param msg RrcConnectionRelease message to deliver.
+     */
+    void DeliverRrcConnectionRelease(uint16_t rnti,
+                                     NrUeRrcSapProvider* ueSap,
+                                     Ptr<NrUeRrc> ueRrc,
+                                     NrRrcSap::RrcConnectionRelease msg);
+
     uint16_t m_rnti;
     NrGnbRrcSapProvider* m_gnbRrcSapProvider;
     NrGnbRrcSapUser* m_gnbRrcSapUser;
     std::map<uint16_t, NrUeRrcSapProvider*> m_gnbRrcSapProviderMap;
+    std::map<uint16_t, Ptr<NrUeRrc>> m_ueRrcMap; ///< Tracked UE RRC per RNTI
 };
 
 } // namespace ns3

@@ -222,8 +222,12 @@ NrEpcGnbApplication::DoUeContextRelease(uint16_t rnti)
         for (auto qfiIt = rntiIt->second.begin(); qfiIt != rntiIt->second.end(); ++qfiIt)
         {
             uint32_t teid = qfiIt->second;
-            m_teidRqfiMap.erase(teid);
-            NS_LOG_INFO("TEID: " << teid << " erased");
+            auto teidIt = m_teidRqfiMap.find(teid);
+            if (teidIt != m_teidRqfiMap.end() && teidIt->second.m_rnti == rnti)
+            {
+                m_teidRqfiMap.erase(teidIt);
+                NS_LOG_INFO("TEID: " << teid << " erased");
+            }
         }
         NS_LOG_INFO("RNTI: " << rnti << " erased from RNTI/QFI to TEID map");
         m_rqfiTeidMap.erase(rntiIt);

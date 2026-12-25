@@ -1793,8 +1793,11 @@ NrUeRrc::DoRecvRrcConnectionReconfiguration(NrRrcSap::RrcConnectionReconfigurati
     case IDLE_WAIT_SIB2:
     case IDLE_RANDOM_ACCESS:
     case IDLE_CONNECTING:
+    case CONNECTED_HANDOVER:
+    case CONNECTED_PHY_PROBLEM:
         // The reconfiguration belongs to a connection the UE has already left, e.g., a
-        // handover command sent by the source cell after the UE declared a radio link failure
+        // stale source-cell reconfiguration arriving after the UE declared a radio link
+        // failure or autonomously initiated conditional handover execution.
         NS_LOG_WARN("Ignoring RrcConnectionReconfiguration of a previous connection in state "
                     << ToString(m_state));
         break;
