@@ -341,7 +341,16 @@ class NrNtnSib19AndClosedLoopTaTestCase : public TestCase
   private:
     void DoRun() override
     {
+        struct Sib19TestCleanupGuard
+        {
+            ~Sib19TestCleanupGuard()
+            {
+                Simulator::Destroy();
+            }
+        };
+
         auto s = BuildFddNtnLink(600000.0, false, false, false, false);
+        Sib19TestCleanupGuard cleanup;
         Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
         Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
 
@@ -374,10 +383,23 @@ class NrNtnSib19AndClosedLoopTaTestCase : public TestCase
         NS_TEST_ASSERT_MSG_GT(ueDev->GetPhy(0)->GetSib19RxCount(),
                               0,
                               "UE must receive wireless SIB19 broadcast");
-        NS_TEST_ASSERT_MSG_EQ_TOL(s.ueTa->GetTaCommonInfo().taCommonSec,
-                                  0.005,
-                                  1e-9,
-                                  "UE NrNtnTimingAdvance must adopt SIB19 taCommonSec");
+        const NrNtnTaCommonInfo rxTaCommon = s.ueTa->GetTaCommonInfo();
+        NS_TEST_ASSERT_MSG_GT(rxTaCommon.epochTime,
+                              Seconds(0),
+                              "Auto-updated SIB19 epochTime must advance across periodic "
+                              "broadcasts");
+        const double expectedTaCommonAtEpoch = 0.005 + 1e-6 * rxTaCommon.epochTime.GetSeconds();
+        NS_TEST_ASSERT_MSG_EQ_TOL(
+            rxTaCommon.taCommonSec,
+            expectedTaCommonAtEpoch,
+            1e-9,
+            "UE NrNtnTimingAdvance must adopt drift-propagated SIB19 taCommonSec at epochTime");
+        NS_TEST_ASSERT_MSG_EQ_TOL(
+            s.ueTa->GetCommonTa(Simulator::Now()).GetSeconds(),
+            0.005 + 1e-6 * Simulator::Now().GetSeconds(),
+            2e-9,
+            "UE evaluated common TA must preserve cumulative drift from t=0 across SIB19 "
+            "refreshes");
 
         // Total closed-loop shift = RAR(10) + MAC-CE(41-31=10) = 20 units * 16 * 64 * Tc
         const double expectedClosedLoop = 20.0 * 16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS;
@@ -396,8 +418,6 @@ class NrNtnSib19AndClosedLoopTaTestCase : public TestCase
         NS_TEST_ASSERT_MSG_GT(gnbDev->GetMac(1)->GetUeReportedTa(rnti).GetSeconds(),
                               0.005,
                               "Reported TA must include both service-link and common TA");
-
-        Simulator::Destroy();
     }
 };
 

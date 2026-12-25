@@ -1030,8 +1030,8 @@ void
 NrGnbPhy::QueueSib19()
 {
     NS_LOG_FUNCTION(this);
+    const Time now = Simulator::Now();
     NrRrcSap::SystemInformationBlockType19 sib19 = m_sib19;
-    sib19.epochTime = Simulator::Now();
     sib19.cellSpecificKoffsetSlots = m_cellSpecificKoffset;
     sib19.kMacSlots = m_kMac;
     if (!m_sib19ProviderCallback.IsNull())
@@ -1040,16 +1040,30 @@ NrGnbPhy::QueueSib19()
     }
     else if (m_autoUpdateSib19Ephemeris && m_spectrumPhy && m_spectrumPhy->GetMobility())
     {
+        const double dt = (now - sib19.epochTime).GetSeconds();
+        if (dt != 0.0)
+        {
+            // TS 38.331 Sec. 6.3.1 (TA-Info-r17) / TS 38.213 Sec. 4.2:
+            // Re-center the quadratic common-TA polynomial from sib19.epochTime to now.
+            NrNtnTaCommonInfo taInfo;
+            taInfo.taCommonSec = sib19.taCommonSec;
+            taInfo.taCommonDriftSecPerSec = sib19.taCommonDriftSecPerSec;
+            taInfo.taCommonDriftVariant = sib19.taCommonDriftVariantSecPerSec2;
+            taInfo.epochTime = sib19.epochTime;
+            sib19.taCommonSec = taInfo.Evaluate(now);
+            sib19.taCommonDriftSecPerSec += sib19.taCommonDriftVariantSecPerSec2 * dt;
+        }
         Ptr<MobilityModel> mob = m_spectrumPhy->GetMobility();
         sib19.satPositionEcef = nr_ntn::GetEcefPosition(mob);
         sib19.satVelocityEcef = mob->GetVelocity();
+        sib19.epochTime = now;
     }
     m_sib19 = sib19;
     Ptr<NrSib19Message> msg = Create<NrSib19Message>();
     msg->SetSib19(sib19);
     msg->SetSourceBwpArfcn(DoGetArfcn());
     EnqueueCtrlMsgNow(msg);
-    m_lastSib19TxTime = Simulator::Now();
+    m_lastSib19TxTime = now;
 }
 
 bool
