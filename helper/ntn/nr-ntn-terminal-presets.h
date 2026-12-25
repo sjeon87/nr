@@ -5,8 +5,8 @@
 
 #include "ns3/nr-export.h"
 #include "ns3/nr-helper.h"
+#include "ns3/nr-ntn-common.h"
 #include "ns3/nstime.h"
-#include "ns3/aerospace-common.h"
 #include "ns3/uniform-planar-array.h"
 
 #include <cstdint>
@@ -49,7 +49,7 @@ enum class NrNtnTerminalPresetId : uint8_t
 struct NR_EXPORT NrNtnOrbitPreset
 {
     NrNtnOrbitPresetId id{NrNtnOrbitPresetId::LEO_600};
-    aerospace::AerospaceOrbitType orbitType{aerospace::AerospaceOrbitType::LEO};
+    NrNtnOrbitType orbitType{NrNtnOrbitType::LEO};
     std::string name;
     double altitudeKm{600.0};
     double inclinationDeg{53.0};
@@ -66,7 +66,7 @@ struct NR_EXPORT NrNtnOrbitPreset
 struct NR_EXPORT NrNtnTerminalPreset
 {
     NrNtnTerminalPresetId id{NrNtnTerminalPresetId::HANDHELD_SBAND_FDD};
-    aerospace::AerospaceTerminalType terminalType{aerospace::AerospaceTerminalType::HANDHELD};
+    NrNtnTerminalType terminalType{NrNtnTerminalType::HANDHELD};
     std::string name;
 
     // Spectrum & Numerology (paired FDD)

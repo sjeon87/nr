@@ -41,9 +41,9 @@ main(int argc, char* argv[])
     cmd.Parse(argc, argv);
 
     const bool isGeo = (orbitStr != "meo");
-    const aerospace::AerospacePayloadType payload = (payloadStr == "transparent")
-                                            ? aerospace::AerospacePayloadType::TRANSPARENT
-                                            : aerospace::AerospacePayloadType::REGENERATIVE_FULL_GNB;
+    const NrNtnPayloadType payload = (payloadStr == "transparent")
+                                         ? NrNtnPayloadType::TRANSPARENT
+                                         : NrNtnPayloadType::REGENERATIVE_FULL_GNB;
 
     NodeContainer satNodes;
     satNodes.Create(1);
@@ -89,7 +89,7 @@ main(int argc, char* argv[])
     std::cout << "=== NR NTN MEO/GEO Ka-band VSAT Summary ===\n"
               << "  Orbit            : " << res.orbitPreset.name << " ("
               << res.orbitPreset.altitudeKm << " km)\n"
-              << "  Payload          : " << aerospace::ToString(payload) << "\n"
+              << "  Payload          : " << ToString(payload) << "\n"
               << "  HARQ Feedback    : " << (disableHarq ? "DISABLED (Rel-17)" : "ENABLED") << "\n"
               << "  Rain Rate        : " << rainRateMmHr << " mm/hr\n"
               << "  K_offset         : " << res.kOffsetSlots << " slots\n"

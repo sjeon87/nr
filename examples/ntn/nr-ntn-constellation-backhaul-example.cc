@@ -41,9 +41,9 @@ main(int argc, char* argv[])
     cmd.Parse(argc, argv);
 
     const uint32_t totalSats = numPlanes * satsPerPlane;
-    const aerospace::AerospacePayloadType payload = (payloadStr == "regenerative")
-                                            ? aerospace::AerospacePayloadType::REGENERATIVE_FULL_GNB
-                                            : aerospace::AerospacePayloadType::REGENERATIVE_DU;
+    const NrNtnPayloadType payload = (payloadStr == "regenerative")
+                                         ? NrNtnPayloadType::REGENERATIVE_FULL_GNB
+                                         : NrNtnPayloadType::REGENERATIVE_DU;
 
     NodeContainer satNodes;
     satNodes.Create(totalSats);
@@ -96,7 +96,7 @@ main(int argc, char* argv[])
     std::cout << "=== NR NTN Constellation Backhaul Summary ===\n"
               << "  Constellation    : " << numPlanes << " planes x " << satsPerPlane
               << " sats (" << totalSats << " total) @ " << altitudeKm << " km\n"
-              << "  Payload          : " << aerospace::ToString(payload) << "\n"
+              << "  Payload          : " << ToString(payload) << "\n"
               << "  ISL Path 0->" << (totalSats - 1) << " : "
               << (islPath.reachable ? "REACHABLE" : "UNREACHABLE") << " (" << islPath.hops.size()
               << " nodes, " << islPath.totalDelay.GetSeconds() * 1000.0 << " ms)\n"

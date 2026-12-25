@@ -23,7 +23,7 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/aerospace-common.h"
+#include "ns3/nr-ntn-common.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
 #include "ns3/uniform-planar-array.h"
@@ -78,7 +78,7 @@ class NrNtnOrbitTimingSyncTestCase : public TestCase
         satMob->SetAttribute("Altitude", DoubleValue(m_altitudeKm));
         satMob->SetAttribute("Inclination", DoubleValue(m_altitudeKm > 30000.0 ? 0.0 : 53.0));
         satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
-        satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(aerospace::SIDEREAL_DAY_SECONDS)));
+        satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
         satNodes.Get(0)->AggregateObject(satMob);
         satMob->SetPosition(Vector(0.0, 0.0, 0.0));
 
@@ -102,7 +102,7 @@ class NrNtnOrbitTimingSyncTestCase : public TestCase
                 ueNodes.Get(i)->GetObject<GeocentricConstantPositionMobilityModel>());
             maxDistM = std::max(maxDistM, d);
         }
-        const Time maxOneWay = Seconds(maxDistM / aerospace::SPEED_OF_LIGHT_MPS);
+        const Time maxOneWay = Seconds(maxDistM / nr_ntn::SPEED_OF_LIGHT_MPS);
         const Time maxRtt = maxOneWay * 2;
         const Time slotPeriod = MilliSeconds(1) / (1U << m_numerology);
         const uint32_t kOffsetSlots =
@@ -337,12 +337,44 @@ class NrNtnOrbitTimingSyncTestCase : public TestCase
     bool m_useRealRrc;
 };
 
+class NrNtnCommonHelpersTestCase : public TestCase
+{
+  public:
+    NrNtnCommonHelpersTestCase()
+        : TestCase("Verify NR NTN ephemeris prediction and SIB19 common TA evaluation")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        NrNtnEphemerisState eph;
+        eph.positionEcef = Vector(7000e3, 0.0, 0.0);
+        eph.velocityEcef = Vector(0.0, 7500.0, 0.0);
+        eph.epochTime = Seconds(1.0);
+        Vector p = eph.PredictPosition(Seconds(3.0));
+        NS_TEST_ASSERT_MSG_EQ_TOL(p.x, 7000e3, 1e-6, "X mismatch");
+        NS_TEST_ASSERT_MSG_EQ_TOL(p.y, 15000.0, 1e-6, "Y mismatch");
+
+        NrNtnTaCommonInfo ta;
+        ta.taCommonSec = 0.010;
+        ta.taCommonDriftSecPerSec = -1e-5;
+        ta.taCommonDriftVariant = 2e-6;
+        ta.epochTime = Seconds(0.0);
+        NS_TEST_ASSERT_MSG_EQ_TOL(ta.Evaluate(Seconds(2.0)),
+                                  0.010 - 2e-5 + 4e-6,
+                                  1e-12,
+                                  "TA common quadratic mismatch");
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
     NrNtnTimingSyncTestSuite()
         : TestSuite("nr-ntn-timing-sync-test", Type::SYSTEM)
     {
+        AddTestCase(new NrNtnCommonHelpersTestCase(), Duration::QUICK);
         // LEO 600 km, S-band FDD (n256), mu=0, 2 UEs with differential delay, Real RRC
         AddTestCase(new NrNtnOrbitTimingSyncTestCase("LEO-600km-Sband-FDD-2UE-RealRrc",
                                                      600.0,

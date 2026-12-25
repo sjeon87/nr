@@ -2555,13 +2555,13 @@ NrUePhy::GetSib19RxCount() const
 void
 NrUePhy::ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19)
 {
-    aerospace::AerospaceEphemerisState eph;
+    NrNtnEphemerisState eph;
     eph.positionEcef = sib19.satPositionEcef;
     eph.velocityEcef = sib19.satVelocityEcef;
     eph.epochTime = sib19.epochTime;
     eph.validityDuration = sib19.ntnUlSyncValidityDuration;
 
-    aerospace::AerospaceTaCommonInfo taInfo;
+    NrNtnTaCommonInfo taInfo;
     taInfo.taCommonSec = sib19.taCommonSec;
     taInfo.taCommonDriftSecPerSec = sib19.taCommonDriftSecPerSec;
     taInfo.taCommonDriftVariant = sib19.taCommonDriftVariantSecPerSec2;

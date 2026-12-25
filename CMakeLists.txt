@@ -61,47 +61,58 @@ if(opengym
   )
 endif()
 
-option(NR_NTN "Build NR NTN support" ON)
-message(STATUS "nr: NTN support ${NR_NTN}")
+option(NR_NTN "Build NR NTN aerospace integration (helper, transparent relay, KPI, examples)" ON)
+message(STATUS "nr: NTN aerospace integration ${NR_NTN}")
 
-set(ntn_sources)
-set(ntn_headers)
-set(ntn_tests)
+# Core NR NTN protocol layer (independent of contrib/aerospace)
+set(ntn_sources
+    helper/ntn/nr-ntn-terminal-presets.cc
+    model/ntn/nr-ntn-cho-algorithm.cc
+    model/ntn/nr-ntn-common.cc
+    model/ntn/nr-ntn-doppler-model.cc
+    model/ntn/nr-ntn-f1-split.cc
+    model/ntn/nr-ntn-rlc-am.cc
+    model/ntn/nr-ntn-s1ap-socket-proxy.cc
+    model/ntn/nr-ntn-timing-advance.cc
+)
+set(ntn_headers
+    helper/ntn/nr-ntn-terminal-presets.h
+    model/ntn/nr-ntn-cho-algorithm.h
+    model/ntn/nr-ntn-common.h
+    model/ntn/nr-ntn-doppler-model.h
+    model/ntn/nr-ntn-f1-split.h
+    model/ntn/nr-ntn-rlc-am.h
+    model/ntn/nr-ntn-s1ap-socket-proxy.h
+    model/ntn/nr-ntn-timing-advance.h
+)
+set(ntn_tests
+    test/ntn/nr-ntn-cho-group-ho-test.cc
+    test/ntn/nr-ntn-phase2-test.cc
+    test/ntn/nr-ntn-timing-sync-test.cc
+)
 set(ntn_libraries)
+
+# Aerospace-integrated NTN scenario/relay layer (optional, requires contrib/aerospace)
 if(${NR_NTN} AND aerospace IN_LIST contrib_libs_to_build)
-  set(ntn_sources
+  list(APPEND ntn_sources
       helper/ntn/nr-ntn-helper.cc
       helper/ntn/nr-ntn-kpi-collector.cc
-      helper/ntn/nr-ntn-terminal-presets.cc
-      model/ntn/nr-ntn-cho-algorithm.cc
-      model/ntn/nr-ntn-doppler-model.cc
-      model/ntn/nr-ntn-f1-split.cc
-      model/ntn/nr-ntn-rlc-am.cc
-      model/ntn/nr-ntn-s1ap-socket-proxy.cc
-      model/ntn/nr-ntn-timing-advance.cc
       model/ntn/nr-ntn-transparent-relay.cc
   )
-  set(ntn_headers
+  list(APPEND ntn_headers
       helper/ntn/nr-ntn-helper.h
       helper/ntn/nr-ntn-kpi-collector.h
-      helper/ntn/nr-ntn-terminal-presets.h
-      model/ntn/nr-ntn-cho-algorithm.h
-      model/ntn/nr-ntn-doppler-model.h
-      model/ntn/nr-ntn-f1-split.h
-      model/ntn/nr-ntn-rlc-am.h
-      model/ntn/nr-ntn-s1ap-socket-proxy.h
-      model/ntn/nr-ntn-timing-advance.h
       model/ntn/nr-ntn-transparent-relay.h
   )
-  set(ntn_tests
-      test/ntn/nr-ntn-cho-group-ho-test.cc
+  list(APPEND ntn_tests
       test/ntn/nr-ntn-f1-split-test.cc
       test/ntn/nr-ntn-payload-architecture-test.cc
-      test/ntn/nr-ntn-phase2-test.cc
-      test/ntn/nr-ntn-timing-sync-test.cc
   )
-  set(ntn_libraries
-      ${libaerospace}
+  # Reference libaerospace indirectly so ns3-filter-modules.cmake does not treat this
+  # optional integration as a mandatory dependency when --disable-modules=aerospace is used.
+  set(_ntn_aerospace_lib_var "libaerospace")
+  list(APPEND ntn_libraries
+      ${${_ntn_aerospace_lib_var}}
   )
 endif()
 

@@ -46,7 +46,7 @@ struct NR_EXPORT NrNtnScenarioResult
 {
     NrNtnOrbitPreset orbitPreset;
     NrNtnTerminalPreset terminalPreset;
-    aerospace::AerospacePayloadType payloadType{aerospace::AerospacePayloadType::TRANSPARENT};
+    NrNtnPayloadType payloadType{NrNtnPayloadType::TRANSPARENT};
 
     NodeContainer satNodes;
     NodeContainer ueNodes;
@@ -105,7 +105,7 @@ class NR_EXPORT NrNtnHelper : public Object
     void SetOrbitPreset(const NrNtnOrbitPreset& customOrbit);
     void SetTerminalPreset(NrNtnTerminalPresetId terminalId);
     void SetTerminalPreset(const NrNtnTerminalPreset& customTerminal);
-    void SetPayloadType(aerospace::AerospacePayloadType payloadType);
+    void SetPayloadType(NrNtnPayloadType payloadType);
 
     // --- Channel & Impairments ---
     void SetScenario(const std::string& scenario);   //!< e.g. "NTN-Rural", "NTN-Urban"
@@ -152,7 +152,7 @@ class NR_EXPORT NrNtnHelper : public Object
 
     NrNtnOrbitPreset m_orbitPreset;
     NrNtnTerminalPreset m_terminalPreset;
-    aerospace::AerospacePayloadType m_payloadType{aerospace::AerospacePayloadType::TRANSPARENT};
+    NrNtnPayloadType m_payloadType{NrNtnPayloadType::TRANSPARENT};
 
     std::string m_scenario{"NTN-Rural"};
     std::string m_condition{"LOS"};

@@ -81,7 +81,7 @@ NrNtnHelper::SetTerminalPreset(const NrNtnTerminalPreset& customTerminal)
 }
 
 void
-NrNtnHelper::SetPayloadType(aerospace::AerospacePayloadType payloadType)
+NrNtnHelper::SetPayloadType(NrNtnPayloadType payloadType)
 {
     m_payloadType = payloadType;
 }
@@ -332,7 +332,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         m_hdFddOverride.has_value() ? *m_hdFddOverride : m_terminalPreset.halfDuplexFdd;
     const bool useNtnRlcAm =
         m_useNtnRlcAmOverride.has_value() ? *m_useNtnRlcAmOverride : m_terminalPreset.use18BitNtnRlcAm;
-    const bool isTransparent = (m_payloadType == aerospace::AerospacePayloadType::TRANSPARENT);
+    const bool isTransparent = (m_payloadType == NrNtnPayloadType::TRANSPARENT);
 
     // 1. Ensure satellite mobility (default to SGP4 circular/Walker orbit if unset)
     const uint32_t nSats = satNodes.GetN();
@@ -641,7 +641,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         }
         res.feederControllers.push_back(feederCtrl);
 
-        if (m_payloadType == aerospace::AerospacePayloadType::TRANSPARENT)
+        if (m_payloadType == NrNtnPayloadType::TRANSPARENT)
         {
             Ptr<NrNtnTransparentRelay> relay = CreateObject<NrNtnTransparentRelay>();
             relay->Configure(gnb, satMob, gwMob, res.twoHopDelayModel, feederCtrl);
@@ -664,7 +664,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
             gnb->GetPhy(0)->SetSib19(sib19);
             gnb->GetPhy(0)->SetSib19Periodicity(m_sib19Periodicity);
 
-            if (m_payloadType == aerospace::AerospacePayloadType::REGENERATIVE_FULL_GNB && mmeApp)
+            if (m_payloadType == NrNtnPayloadType::REGENERATIVE_FULL_GNB && mmeApp)
             {
                 Ptr<NrEpcGnbApplication> gnbApp;
                 for (uint32_t a = 0; a < satNodes.Get(g)->GetNApplications(); ++a)
@@ -686,7 +686,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
                     res.s1apProxies.push_back(proxy);
                 }
             }
-            else if (m_payloadType == aerospace::AerospacePayloadType::REGENERATIVE_DU)
+            else if (m_payloadType == NrNtnPayloadType::REGENERATIVE_DU)
             {
                 Ptr<NrNtnF1SplitManager> f1Mgr = CreateObject<NrNtnF1SplitManager>();
                 f1Mgr->Install(

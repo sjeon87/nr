@@ -33,7 +33,7 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/aerospace-common.h"
+#include "ns3/nr-ntn-common.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
@@ -85,7 +85,7 @@ BuildFddNtnLink(double satAltM,
     const uint8_t mu = 0; // 1 ms slot, 15 kHz SCS
     const Time slotPeriod = MilliSeconds(1);
 
-    const double approxRttSec = 2.0 * satAltM / aerospace::SPEED_OF_LIGHT_MPS;
+    const double approxRttSec = 2.0 * satAltM / nr_ntn::SPEED_OF_LIGHT_MPS;
     const uint32_t kOffset =
         NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(Seconds(approxRttSec * 1.15), slotPeriod, 4);
     const uint32_t harqTimeout = kOffset + 40;
@@ -140,7 +140,7 @@ BuildFddNtnLink(double satAltM,
     satMob->SetAttribute("Altitude", DoubleValue(satAltM / 1000.0));
     satMob->SetAttribute("Inclination", DoubleValue(isGeo ? 0.0 : 53.0));
     satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
-    satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(aerospace::SIDEREAL_DAY_SECONDS)));
+    satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
     s.gnbNodes.Get(0)->AggregateObject(satMob);
     satMob->SetPosition(Vector(0.0, 0.0, 0.0));
 
@@ -460,7 +460,7 @@ class NrNtnDopplerIciAndFeederSnrTestCase : public TestCase
                                                                     Vector(0, 0, 0),
                                                                     20.0e9);
         NS_TEST_ASSERT_MSG_EQ_TOL(fd,
-                                  7500.0 / aerospace::SPEED_OF_LIGHT_MPS * 20.0e9,
+                                  7500.0 / nr_ntn::SPEED_OF_LIGHT_MPS * 20.0e9,
                                   1.0,
                                   "Radial Doppler at 20 GHz approaching 7.5 km/s must match");
 

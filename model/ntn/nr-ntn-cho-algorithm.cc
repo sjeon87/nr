@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "nr-ntn-cho-algorithm.h"
+#include "nr-ntn-common.h"
 
 #include "ns3/double.h"
 #include "ns3/enum.h"
 #include "ns3/log.h"
-#include "ns3/aerospace-common.h"
-#include "ns3/aerospace-satellite-attitude.h"
 #include "ns3/simulator.h"
 
 #include <algorithm>
@@ -188,7 +187,7 @@ NrNtnChoAlgorithm::EvaluateUeCho(uint16_t rnti, uint16_t& chosenTargetCellId) co
     {
         return false;
     }
-    const Vector uePos = aerospace::GetEcefPosition(ueIt->second);
+    const Vector uePos = nr_ntn::GetEcefPosition(ueIt->second);
     const Time now = Simulator::Now();
 
     switch (m_triggerMode)
@@ -210,9 +209,9 @@ NrNtnChoAlgorithm::EvaluateUeCho(uint16_t rnti, uint16_t& chosenTargetCellId) co
             double score = 0.0;
             if (nCtx.satMob)
             {
-                score = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(
+                score = nr_ntn::ComputeElevationAngleDeg(
                     uePos,
-                    aerospace::GetEcefPosition(nCtx.satMob));
+                    nr_ntn::GetEcefPosition(nCtx.satMob));
             }
             if (score > bestScore)
             {
@@ -259,9 +258,9 @@ NrNtnChoAlgorithm::EvaluateUeCho(uint16_t rnti, uint16_t& chosenTargetCellId) co
         {
             return false;
         }
-        const double servElev = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(
+        const double servElev = nr_ntn::ComputeElevationAngleDeg(
             uePos,
-            aerospace::GetEcefPosition(m_servingCell.satMob));
+            nr_ntn::GetEcefPosition(m_servingCell.satMob));
         if (servElev >= m_minServingElevDeg)
         {
             return false;
@@ -274,9 +273,9 @@ NrNtnChoAlgorithm::EvaluateUeCho(uint16_t rnti, uint16_t& chosenTargetCellId) co
             {
                 continue;
             }
-            const double candElev = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(
+            const double candElev = nr_ntn::ComputeElevationAngleDeg(
                 uePos,
-                aerospace::GetEcefPosition(nCtx.satMob));
+                nr_ntn::GetEcefPosition(nCtx.satMob));
             if (candElev > bestElev)
             {
                 bestElev = candElev;
@@ -345,9 +344,9 @@ NrNtnChoAlgorithm::DoReportUeMeas(uint16_t rnti, NrRrcSap::MeasResults measResul
             if (nIt != m_neighborCells.end() && nIt->second.satMob &&
                 uIt != m_ueMobilities.end() && uIt->second)
             {
-                const double el = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(
-                    aerospace::GetEcefPosition(uIt->second),
-                    aerospace::GetEcefPosition(nIt->second.satMob));
+                const double el = nr_ntn::ComputeElevationAngleDeg(
+                    nr_ntn::GetEcefPosition(uIt->second),
+                    nr_ntn::GetEcefPosition(nIt->second.satMob));
                 visible = (el >= m_minTargetElevDeg);
             }
             if (visible)
