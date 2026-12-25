@@ -265,6 +265,95 @@ class NR_EXPORT NrMacSchedSapUser
      * @param slotAllocInfo Allocations
      */
     virtual void BuildRarList(SlotAllocInfo& slotAllocInfo) = 0;
+
+    /**
+     * @brief Retrieve the UE total timing advance known at the gNB.
+     *
+     * @param rnti UE RNTI.
+     * @return UE total timing advance (Time(0) for terrestrial or mock SAP users).
+     */
+    virtual Time GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const
+    {
+        return Time(0);
+    }
+
+    /**
+     * @brief Retrieve the DL DCI-to-PDSCH K0 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K0 delay in slots (0 for mock SAP users).
+     */
+    virtual uint32_t GetDlK0Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Retrieve the PDSCH-to-HARQ-ACK K1 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K1 delay in slots (0 for mock SAP users).
+     */
+    virtual uint32_t GetDlK1Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Retrieve the UL DCI-to-PUSCH/SRS/MSG3 K2 delay in slots for a target UL slot.
+     *
+     * @param ulSfn Target UL slot.
+     * @return K2 delay in slots (0 for mock SAP users).
+     */
+    virtual uint32_t GetUlK2Delay([[maybe_unused]] const SfnSf& ulSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Check whether a DL slot carries primary cell broadcast DL CTRL (MIB/SIB1/SIB19).
+     *
+     * @param dlSfn Candidate DL slot.
+     * @return True if broadcast DL CTRL is transmitted in dlSfn (false for mock SAP users).
+     */
+    virtual bool IsBroadcastDlCtrlSlot([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Retrieve the DL slot latency before UE-generated DL CQI reaches UL CTRL.
+     *
+     * @return DL CQI control latency in slots (0 for mock SAP users).
+     */
+    virtual uint32_t GetDlCqiCtrlLatency() const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Retrieve the configured RACH random access response (RAR) window size in slots.
+     *
+     * Used to bound deferral of queued Msg3/RAR requests to the UE's ra-ResponseWindow
+     * (TS 38.321 Sec. 5.1.4).
+     *
+     * @return RAR response window size in slots (defaults to 10 for mock SAP users).
+     */
+    virtual uint8_t GetRaResponseWindowSize() const
+    {
+        return 10;
+    }
+
+    /**
+     * @brief Notify the MAC that a deferred RACH request expired past ra-ResponseWindow.
+     *
+     * Allows the MAC to clean up stale RAPID-to-RNTI mappings for expired RACH entries.
+     *
+     * @param rnti Expired RACH RNTI.
+     */
+    virtual void NotifyRachExpired([[maybe_unused]] uint16_t rnti)
+    {
+    }
 };
 
 inline std::ostream&

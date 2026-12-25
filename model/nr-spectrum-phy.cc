@@ -1268,6 +1268,28 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
 {
     NS_LOG_FUNCTION(this);
 
+    if (!m_isGnb)
+    {
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            const Time rxStart = Simulator::Now();
+            const Time rxEnd = rxStart + params->duration;
+            if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
+            {
+                NS_LOG_DEBUG(
+                    "HD-FDD UE RF switch in UL TX/guard; ignoring overlapping DL DATA signal");
+                return;
+            }
+            if (!m_hasRnti || params->cellId != GetCellId() || params->rnti != m_rnti ||
+                (!m_transportBlocks.contains(m_rnti) && !uePhy->HasScheduledDlData()))
+            {
+                NS_LOG_DEBUG("HD-FDD UE has no scheduled PDSCH TB in this slot; ignoring DL DATA");
+                return;
+            }
+            uePhy->RecordHdFddDlRx(rxStart, rxEnd);
+        }
+    }
+
     m_rxDataTrace(m_phy->GetCurrentSfnSf(),
                   params->psd,
                   params->duration,
@@ -1445,6 +1467,22 @@ NrSpectrumPhy::StartRxDlCtrl(const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& p
                           << "and scheduling EndRx with delay " << params->duration);
         // Track actual received DL CTRL end time (accounts for non-zero propagation delay)
         m_ctrlEndTime = Simulator::Now() + params->duration;
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            const Time rxStart = Simulator::Now();
+            const Time rxEnd = rxStart + params->duration;
+            if (!uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
+            {
+                for (const auto& ctrlMsg : params->ctrlMsgList)
+                {
+                    if (uePhy->IsDlCtrlMsgRelevantForHdFdd(ctrlMsg))
+                    {
+                        uePhy->RecordHdFddDlRx(rxStart, rxEnd);
+                        break;
+                    }
+                }
+            }
+        }
         // store the DCIs
         m_rxControlMessageList = params->ctrlMsgList;
         Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxCtrl, this);

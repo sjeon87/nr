@@ -141,6 +141,91 @@ class NR_EXPORT NrPhySapProvider
     }
 
     /**
+     * @brief Retrieve the gNB cell-side reference timing advance fallback.
+     *
+     * @param rnti UE RNTI.
+     * @return Cell-side reference timing advance (Time(0) for terrestrial cells).
+     */
+    virtual Time GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const
+    {
+        return Time(0);
+    }
+
+    /**
+     * @brief Retrieve the cell common timing advance from SIB19 ta-Info.
+     *
+     * @return Current evaluated SIB19 common timing advance (Time(0) if unset).
+     */
+    virtual Time GetCellCommonTa() const
+    {
+        return Time(0);
+    }
+
+    /**
+     * @brief Retrieve the configured NR subcarrier spacing numerology mu.
+     *
+     * @return Numerology index mu (0 by default).
+     */
+    virtual uint16_t GetNumerology() const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Check whether a DL slot carries primary cell broadcast DL CTRL (MIB/SIB1/SIB19).
+     *
+     * @param dlSfn Candidate DL slot.
+     * @return True if broadcast DL CTRL is transmitted in dlSfn.
+     */
+    virtual bool IsBroadcastDlCtrlSlot([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Retrieve the DL slot latency before UE-generated DL CQI reaches UL CTRL.
+     *
+     * @return DL CQI control latency in slots (0 if disabled or unknown).
+     */
+    virtual uint32_t GetDlCqiCtrlLatency() const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Retrieve the DL DCI-to-PDSCH K0 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K0 delay in slots.
+     */
+    virtual uint32_t GetDlK0Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Retrieve the PDSCH-to-HARQ-ACK K1 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K1 delay in slots.
+     */
+    virtual uint32_t GetDlK1Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Retrieve the UL DCI-to-PUSCH/SRS/MSG3 K2 delay in slots for a target UL slot.
+     *
+     * @param ulSfn Target UL slot.
+     * @return K2 delay in slots.
+     */
+    virtual uint32_t GetUlK2Delay([[maybe_unused]] const SfnSf& ulSfn) const
+    {
+        return 0;
+    }
+
+    /**
      * @brief Retrieve the number of resource blocks
      * @return Get the number of resource blocks configured
      */

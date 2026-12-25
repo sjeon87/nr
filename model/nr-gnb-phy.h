@@ -220,6 +220,14 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void SetKmac(uint32_t kMacSlots);
     uint32_t GetKmac() const;
 
+    Time GetUeTimingAdvance(uint16_t rnti) const override;
+    Time GetCellCommonTa() const override;
+    bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
+    uint32_t GetDlCqiCtrlLatency() const override;
+    uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
+    uint32_t GetDlK1Delay(const SfnSf& dlSfn) const override;
+    uint32_t GetUlK2Delay(const SfnSf& ulSfn) const override;
+
     /**
      * @brief Get the BeamId for the selected user
      * @param rnti the selected UE
@@ -767,6 +775,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     bool IsDlCapableSlot(LteNrTddSlotType slotType) const;
 
     /**
+     * @brief Return the primary DL PHY belonging to this gNB device (or this PHY if standalone).
+     *
+     * @return Primary gNB PHY pointer.
+     */
+    Ptr<const NrGnbPhy> GetPrimaryGnbPhy() const;
+
+    /**
      * @brief Effectively start the slot, as we have the channel.
      *
      * For each variable TTI, schedule a call to StartVarTti.
@@ -931,6 +946,7 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     Sib19ProviderCallback m_sib19ProviderCallback;    //!< Optional custom SIB19 updater
     void QueueSib19();                                //!< Enqueue wireless SIB19 broadcast
     Time m_lastSlotStart;                         //!< Time at which the last slot started
+    bool m_hasStartedSlot{false};                 ///< True once StartSlot has initialized m_currentSlot
     uint8_t m_currSymStart{0}; //!< Symbol at which the current allocation started
     std::unordered_map<uint8_t, std::vector<bool>>
         m_rbgAllocationPerSym; //!< RBG allocation in each sym

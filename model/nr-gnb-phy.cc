@@ -21,6 +21,7 @@
 #include "ns3/boolean.h"
 #include "ns3/double.h"
 #include "ns3/enum.h"
+#include "ns3/geographic-positions.h"
 #include "ns3/log.h"
 #include "ns3/node-list.h"
 #include "ns3/node.h"
@@ -652,6 +653,225 @@ NrGnbPhy::GetKmac() const
     return m_kMac;
 }
 
+Ptr<const NrGnbPhy>
+NrGnbPhy::GetPrimaryGnbPhy() const
+{
+    if (m_isPrimary || !m_netDevice)
+    {
+        return this;
+    }
+    if (auto gnbDev = DynamicCast<NrGnbNetDevice>(m_netDevice))
+    {
+        for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
+        {
+            Ptr<NrGnbPhy> phy = gnbDev->GetPhy(cc);
+            if (phy && phy->m_isPrimary)
+            {
+                return phy;
+            }
+        }
+        if (gnbDev->GetCcMapSize() > 0)
+        {
+            return gnbDev->GetPhy(0);
+        }
+    }
+    return this;
+}
+
+Time
+NrGnbPhy::GetCellCommonTa() const
+{
+    Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+    if (!primary || !primary->m_hasSib19)
+    {
+        return Time(0);
+    }
+    NrNtnTaCommonInfo info;
+    info.taCommonSec = primary->m_sib19.taCommonSec;
+    info.taCommonDriftSecPerSec = primary->m_sib19.taCommonDriftSecPerSec;
+    info.taCommonDriftVariant = primary->m_sib19.taCommonDriftVariantSecPerSec2;
+    info.epochTime = primary->m_sib19.epochTime;
+    return Seconds(info.Evaluate(Simulator::Now()));
+}
+
+Time
+NrGnbPhy::GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const
+{
+    // Pure gNB-side cell reference TA fallback used only before a UE's first
+    // over-the-air NTN_TA_REPORT arrives (TS 38.321 Sec. 5.4.8 / 6.1.3.52).
+    Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+    const bool isNtnCell = (m_cellSpecificKoffset > 0) ||
+                           (primary && (primary->m_hasSib19 || primary->m_cellSpecificKoffset > 0));
+    if (!isNtnCell)
+    {
+        return Time(0);
+    }
+
+    double taSec = GetCellCommonTa().GetSeconds();
+
+    Vector satPos(0.0, 0.0, 0.0);
+    if (m_spectrumPhy && m_spectrumPhy->GetMobility())
+    {
+        satPos = nr_ntn::GetEcefPosition(m_spectrumPhy->GetMobility());
+    }
+    else if (primary && primary->m_hasSib19)
+    {
+        satPos = primary->m_sib19.satPositionEcef;
+    }
+
+    double altM = 0.0;
+    if (satPos.GetLength() > 6.0e6)
+    {
+        altM = std::max(
+            0.0,
+            GeographicPositions::CartesianToGeographicCoordinates(satPos,
+                                                                  GeographicPositions::WGS84)
+                .z);
+    }
+    else if (satPos.z > 0.0)
+    {
+        altM = satPos.z;
+    }
+
+    taSec += (2.0 * altM) / nr_ntn::SPEED_OF_LIGHT_MPS;
+    return Seconds(std::max(0.0, taSec));
+}
+
+bool
+NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
+{
+    Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+    if (!primary || !primary->m_isPrimary)
+    {
+        return false;
+    }
+    if (dlSfn.GetSlot() != 0)
+    {
+        return false;
+    }
+    if (!primary->m_tddPattern.empty())
+    {
+        const uint64_t pos = dlSfn.Normalize() % primary->m_tddPattern.size();
+        if (!primary->IsDlCapableSlot(primary->m_tddPattern[pos]))
+        {
+            return false;
+        }
+    }
+    // Primary DL PHY transmits MIB at subframe 0 slot 0 and SIB1 at subframe 5 slot 0.
+    if (dlSfn.GetSubframe() == 0 || dlSfn.GetSubframe() == 5)
+    {
+        return true;
+    }
+    if (primary->m_hasSib19)
+    {
+        const Time slotPeriod = primary->GetSlotPeriod();
+        if (slotPeriod.IsZero())
+        {
+            return false;
+        }
+        if (primary->m_sib19Periodicity <= MilliSeconds(1))
+        {
+            return true;
+        }
+        const int64_t sfNs = MilliSeconds(1).GetNanoSeconds();
+        const int64_t perNs = primary->m_sib19Periodicity.GetNanoSeconds();
+        const int64_t effPeriodNs = ((perNs + sfNs - 1) / sfNs) * sfNs;
+        // SfnSf::m_frameNum is a monotonic 32-bit frame counter (GetSfn() wraps modulo 1024),
+        // so Normalize() does not wrap at 10.24 s; derive dlTimeNs directly from slot index.
+        int64_t dlTimeNs = 0;
+        if (primary->m_hasStartedSlot &&
+            primary->m_currentSlot.GetNumerology() == dlSfn.GetNumerology())
+        {
+            const int64_t slotDelta = static_cast<int64_t>(dlSfn.Normalize()) -
+                                      static_cast<int64_t>(primary->m_currentSlot.Normalize());
+            dlTimeNs =
+                primary->m_lastSlotStart.GetNanoSeconds() + slotDelta * slotPeriod.GetNanoSeconds();
+        }
+        else
+        {
+            dlTimeNs = (slotPeriod * dlSfn.Normalize()).GetNanoSeconds();
+        }
+        const int64_t anchorNs = (primary->m_lastSib19TxTime == Time::Min())
+                                     ? 0
+                                     : primary->m_lastSib19TxTime.GetNanoSeconds();
+        const int64_t deltaNs = dlTimeNs - anchorNs;
+        if (deltaNs >= 0 && (deltaNs % effPeriodNs) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t
+NrGnbPhy::GetDlCqiCtrlLatency() const
+{
+    return GetL1L2CtrlLatency() + 1;
+}
+
+uint32_t
+NrGnbPhy::GetDlK0Delay(const SfnSf& dlSfn) const
+{
+    if (m_tddPattern.empty())
+    {
+        return m_n0Delay;
+    }
+    const auto patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const auto targetPos = static_cast<uint32_t>(dlSfn.Normalize() % patternSize);
+    for (const auto& [dciPos, k0List] : m_toSendDl)
+    {
+        for (const uint32_t k0 : k0List)
+        {
+            if ((dciPos + k0) % patternSize == targetPos)
+            {
+                return k0;
+            }
+        }
+    }
+    return m_n0Delay;
+}
+
+uint32_t
+NrGnbPhy::GetDlK1Delay(const SfnSf& dlSfn) const
+{
+    if (m_tddPattern.empty() || m_dlHarqfbPosition.empty())
+    {
+        return m_n1Delay + m_cellSpecificKoffset;
+    }
+    const auto patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const uint32_t k0 = GetDlK0Delay(dlSfn);
+    const uint64_t dlIdx = dlSfn.Normalize();
+    const uint64_t dciIdx = (dlIdx >= k0) ? (dlIdx - k0) : 0;
+    const auto dciPos = static_cast<uint32_t>(dciIdx % patternSize);
+    if (auto it = m_dlHarqfbPosition.find(dciPos); it != m_dlHarqfbPosition.end())
+    {
+        return it->second;
+    }
+    return m_n1Delay + m_cellSpecificKoffset;
+}
+
+uint32_t
+NrGnbPhy::GetUlK2Delay(const SfnSf& ulSfn) const
+{
+    if (m_tddPattern.empty())
+    {
+        return m_n2Delay + m_cellSpecificKoffset;
+    }
+    const auto patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const auto targetPos = static_cast<uint32_t>(ulSfn.Normalize() % patternSize);
+    for (const auto& [dciPos, k2List] : m_toSendUl)
+    {
+        for (const uint32_t k2 : k2List)
+        {
+            if ((dciPos + k2) % patternSize == targetPos)
+            {
+                return k2;
+            }
+        }
+    }
+    return m_n2Delay + m_cellSpecificKoffset;
+}
+
 bool
 NrGnbPhy::DoesFhAllocationFit(uint16_t bwpId,
                               uint32_t mcs,
@@ -886,6 +1106,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
 
     m_currentSlot = startSlot;
     m_lastSlotStart = Simulator::Now();
+    m_hasStartedSlot = true;
 
     Simulator::Schedule(GetSlotPeriod(), &NrGnbPhy::EndSlot, this);
 

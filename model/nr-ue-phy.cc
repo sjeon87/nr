@@ -43,6 +43,7 @@ NrUePhy::NrUePhy()
 {
     NS_LOG_FUNCTION(this);
     m_wbCqiLast = Simulator::Now();
+    m_hdFddRfState = std::make_shared<HdFddUeRfState>();
     m_ueCphySapProvider = new MemberNrUeCphySapProvider<NrUePhy>(this);
     m_powerControl = CreateObject<NrUePowerControl>(this);
     m_isConnected = false;
@@ -250,7 +251,31 @@ NrUePhy::GetTypeId()
                           "If true, RLF detection will be enabled.",
                           BooleanValue(true),
                           MakeBooleanAccessor(&NrUePhy::m_enableRlfDetection),
-                          MakeBooleanChecker());
+                          MakeBooleanChecker())
+            .AddAttribute("HalfDuplexFdd",
+                          "If true, enforce Half-Duplex FDD (HD-FDD) RF mutual exclusion and "
+                          "switching guard across paired DL and UL BWPs (TS 38.213 Sec. 11.1).",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NrUePhy::SetHalfDuplexFdd,
+                                              &NrUePhy::IsHalfDuplexFdd),
+                          MakeBooleanChecker())
+            .AddAttribute("HdFddSwitchGuard",
+                          "UE-side Rx<->Tx RF switching guard duration for Half-Duplex FDD.",
+                          TimeValue(MicroSeconds(25)),
+                          MakeTimeAccessor(&NrUePhy::SetHdFddSwitchGuard,
+                                           &NrUePhy::GetHdFddSwitchGuard),
+                          MakeTimeChecker(Time(0)))
+            .AddAttribute("NtnTaReportPeriod",
+                          "Periodic interval for automatic 3GPP Rel-17 NTN TA reporting "
+                          "(TS 38.321 Sec. 5.4.8; Time(0) disables periodic reports).",
+                          TimeValue(MilliSeconds(100)),
+                          MakeTimeAccessor(&NrUePhy::m_ntnTaReportPeriod),
+                          MakeTimeChecker(Time(0)))
+            .AddAttribute("NtnTaReportThreshold",
+                          "TA drift threshold triggering an immediate 3GPP Rel-17 NTN TA report.",
+                          TimeValue(MicroSeconds(1)),
+                          MakeTimeAccessor(&NrUePhy::m_ntnTaReportThreshold),
+                          MakeTimeChecker(Time(0)));
     return tid;
 }
 
@@ -486,10 +511,22 @@ NrUePhy::SetUlCtrlSyms(uint8_t ulCtrlSyms)
     m_ulCtrlSyms = ulCtrlSyms;
 }
 
+uint8_t
+NrUePhy::GetUlCtrlSyms() const
+{
+    return m_ulCtrlSyms;
+}
+
 void
 NrUePhy::SetDlCtrlSyms(uint8_t dlCtrlSyms)
 {
     m_dlCtrlSyms = dlCtrlSyms;
+}
+
+uint8_t
+NrUePhy::GetDlCtrlSyms() const
+{
+    return m_dlCtrlSyms;
 }
 
 void
@@ -546,6 +583,7 @@ void
 NrUePhy::SetCurrentSfnSf(const SfnSf& currentSfnSf)
 {
     m_currentSlot = currentSfnSf;
+    m_hasStartedSlot = true;
 }
 
 void
@@ -589,6 +627,14 @@ void
 NrUePhy::InsertAllocation(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
+
+    if (m_halfDuplexFdd && dci && dci->m_format == DciInfoElementTdma::DL &&
+        dci->m_type == DciInfoElementTdma::DATA && !GetSymbolPeriod().IsZero())
+    {
+        const Time rxStart = m_lastSlotStart + GetSymbolPeriod() * dci->m_symStart;
+        const Time rxEnd = rxStart + GetSymbolPeriod() * dci->m_numSym;
+        RecordHdFddDlRx(rxStart, rxEnd);
+    }
 
     VarTtiAllocInfo varTtiInfo(dci);
     m_currSlotAllocInfo.m_varTtiAllocInfo.push_back(varTtiInfo);
@@ -640,6 +686,28 @@ void
 NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
 {
     NS_LOG_FUNCTION(this);
+
+    if (m_halfDuplexFdd && msg)
+    {
+        Ptr<const NrUePhy> dlPhy = HasDlSlot() ? Ptr<const NrUePhy>(this) : GetPairedDlPhy();
+        const Time rawDlCtrlDur = dlPhy ? (dlPhy->GetSymbolPeriod() * dlPhy->GetDlCtrlSyms())
+                                        : (GetSymbolPeriod() * m_dlCtrlSyms);
+        const Time dlCtrlDur =
+            (rawDlCtrlDur > NanoSeconds(1)) ? (rawDlCtrlDur - NanoSeconds(1)) : Time(0);
+        const Time rxEnd = Simulator::Now();
+        const Time rxStart = (rxEnd > dlCtrlDur) ? (rxEnd - dlCtrlDur) : Time(0);
+        if (HasHdFddUlTxConflict(rxStart, rxEnd))
+        {
+            NS_LOG_DEBUG("HD-FDD UE" << m_rnti
+                                     << " RF switch in UL TX/guard; ignoring DL CTRL msg "
+                                     << msg->GetMessageType());
+            return;
+        }
+        if (IsDlCtrlMsgRelevantForHdFdd(msg))
+        {
+            RecordHdFddDlRx(rxStart, rxEnd);
+        }
+    }
 
     if (msg->GetMessageType() == NrControlMessage::DL_DCI)
     {
@@ -752,6 +820,12 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
         m_lastSib19 = sib19Msg->GetSib19();
         m_hasSib19 = true;
         ++m_sib19RxCount;
+        const Time now = Simulator::Now();
+        if (m_lastSib19RxTime != Time::Min() && now > m_lastSib19RxTime)
+        {
+            m_sib19PeriodEst = now - m_lastSib19RxTime;
+        }
+        m_lastSib19RxTime = now;
         m_phyRxedCtrlMsgsTrace(m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
         ApplySib19ToAllBwps(m_lastSib19);
     }
@@ -995,6 +1069,7 @@ void
 NrUePhy::StartSlot(const SfnSf& s)
 {
     NS_LOG_FUNCTION(this);
+    m_inFlightVarTti.reset();
 
     if (GetNumerology() != s.GetNumerology())
     {
@@ -1022,9 +1097,15 @@ NrUePhy::StartSlot(const SfnSf& s)
     }
     m_currentSlot = s;
     m_lastSlotStart = Simulator::Now();
+    m_hasStartedSlot = true;
 
     // Call MAC before doing anything in PHY
     m_phySapUser->SlotIndication(m_currentSlot); // trigger mac
+
+    if (m_ntnTa && m_rnti > 0 && HasUlSlot())
+    {
+        MaybeSendAutoNtnTaReport();
+    }
 
     // update the current slot object, and insert DL/UL CTRL allocations depending on the TDD
     // pattern
@@ -1104,6 +1185,7 @@ NrUePhy::FinishSlotProcessing(const SfnSf& s, bool nrAllocationExists)
 
     VarTtiAllocInfo allocation = m_currSlotAllocInfo.m_varTtiAllocInfo.front();
     m_currSlotAllocInfo.m_varTtiAllocInfo.pop_front();
+    m_inFlightVarTti = allocation.m_dci;
 
     auto nextVarTtiStart = GetSymbolPeriod() * allocation.m_dci->m_symStart;
 
@@ -1167,6 +1249,11 @@ NrUePhy::UlSrs(const std::shared_ptr<DciInfoElementTdma>& dci)
     srsMsg.emplace_back(srs);
     Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
 
+    if (m_halfDuplexFdd)
+    {
+        RecordHdFddUlTx(Simulator::Now(), Simulator::Now() + varTtiDuration - NanoSeconds(1));
+    }
+
     m_phyTxedCtrlMsgsTrace(m_currentSlot, GetCellId(), dci->m_rnti, GetBwpId(), *srsMsg.begin());
     m_spectrumPhy->StartTxUlControlFrames(srsMsg, varTtiDuration - NanoSeconds(1.0));
 
@@ -1203,6 +1290,66 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
         NS_LOG_INFO("UE" << m_rnti << " has to transmit CTRL but channel not granted");
         m_cam->Cancel();
         return varTtiDuration;
+    }
+
+    if (m_halfDuplexFdd)
+    {
+        const Time txStart = Simulator::Now();
+        const Time txEnd = txStart + varTtiDuration - NanoSeconds(1);
+        if (HasHdFddDlRxConflict(txStart, txEnd))
+        {
+            // Per 3GPP TS 38.213 Sec. 9.2.3 and Sec. 11.1, only autonomous UL CTRL messages
+            // may be deferred to a later conflict-free UL slot; fixed-timing UCI (e.g., DL_HARQ
+            // at n + K1) cannot be deferred to an unscheduled slot and is dropped with a warning.
+            std::list<Ptr<NrControlMessage>> deferredMsgs;
+            for (const auto& msg : m_ctrlMsgs)
+            {
+                if (!msg)
+                {
+                    continue;
+                }
+                const auto msgType = msg->GetMessageType();
+                if (msgType == NrControlMessage::SR || msgType == NrControlMessage::DL_CQI ||
+                    msgType == NrControlMessage::NTN_TA_REPORT ||
+                    msgType == NrControlMessage::RACH_PREAMBLE)
+                {
+                    deferredMsgs.push_back(msg);
+                }
+                else
+                {
+                    NS_LOG_WARN("HD-FDD UE" << m_rnti
+                                            << " dropping fixed-timing UL CTRL msg type " << msgType
+                                            << " in slot " << m_currentSlot
+                                            << " due to DL RX or switching guard conflict");
+                }
+            }
+            m_ctrlMsgs = std::move(deferredMsgs);
+            DeduplicatePendingUlCtrlMsgs();
+            NS_LOG_DEBUG("HD-FDD UE" << m_rnti << " deferring " << m_ctrlMsgs.size()
+                                     << " autonomous UL CTRL msg(s) from slot " << m_currentSlot
+                                     << " due to DL RX or switching guard conflict");
+            m_cam->Cancel();
+            ChannelAccessDenied();
+            return varTtiDuration;
+        }
+        DeduplicatePendingUlCtrlMsgs();
+        // Refresh any deferred NTN_TA_REPORT with instantaneous TA at transmission time.
+        if (m_ntnTa)
+        {
+            const Time now = Simulator::Now();
+            const Time curTa = m_ntnTa->GetTotalTa(now);
+            for (auto& msg : m_ctrlMsgs)
+            {
+                if (msg && msg->GetMessageType() == NrControlMessage::NTN_TA_REPORT)
+                {
+                    DynamicCast<NrNtnTaReportMessage>(msg)->SetReportedTa(curTa);
+                    m_lastReportedTa = curTa;
+                    m_lastTaReportTime = now;
+                    m_hasReportedTa = true;
+                }
+            }
+        }
+        RecordHdFddUlTx(txStart, txEnd);
     }
 
     for (const auto& msg : m_ctrlMsgs)
@@ -1267,6 +1414,12 @@ NrUePhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 
     m_receptionEnabled = true;
     NS_ASSERT(dci->m_rnti == m_rnti);
+    if (m_halfDuplexFdd)
+    {
+        const Time schedStart = m_lastSlotStart + GetSymbolPeriod() * dci->m_symStart;
+        const Time rxStart = std::max(Simulator::Now(), schedStart);
+        RecordHdFddDlRx(rxStart, rxStart + varTtiDuration);
+    }
     m_spectrumPhy->AddExpectedTb({dci->m_ndi,
                                   dci->m_tbSize,
                                   dci->m_mcs,
@@ -1333,6 +1486,12 @@ NrUePhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
     }
     m_reportUlTbSize(m_netDevice->GetObject<NrUeNetDevice>()->GetImsi(), dci->m_tbSize);
 
+    if (m_halfDuplexFdd)
+    {
+        RecordHdFddUlTx(Simulator::Now() + NanoSeconds(1),
+                        Simulator::Now() + varTtiDuration - NanoSeconds(1));
+    }
+
     NS_LOG_DEBUG("UE" << m_rnti << " TXing UL DATA frame for"
                       << " symbols " << +dci->m_symStart << "-"
                       << +(dci->m_symStart + dci->m_numSym - 1) << "\t start " << Simulator::Now()
@@ -1398,6 +1557,7 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
 
     if (m_currSlotAllocInfo.m_varTtiAllocInfo.empty())
     {
+        m_inFlightVarTti.reset();
         // end of slot: compute nextSlot without prematurely mutating m_currentSlot while still
         // inside the current slot (StartSlot updates m_currentSlot when the next slot begins).
         SfnSf nextSlot = m_currentSlot;
@@ -1445,6 +1605,7 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
     {
         VarTtiAllocInfo allocation = m_currSlotAllocInfo.m_varTtiAllocInfo.front();
         m_currSlotAllocInfo.m_varTtiAllocInfo.pop_front();
+        m_inFlightVarTti = allocation.m_dci;
 
         Time nextVarTtiStart = GetSymbolPeriod() * allocation.m_dci->m_symStart;
         Time nextVarTtiTime = nextVarTtiStart + m_lastSlotStart;
@@ -1658,6 +1819,17 @@ NrUePhy::DoReset()
     m_raPreambleId = 255; // value out of range
     m_isConnected = false;
     m_monitorsRadioLink = false;
+    m_hasReportedTa = false;
+    m_lastReportedTa = Seconds(0);
+    m_lastTaReportTime = Time::Min();
+    m_lastSib19RxTime = Time::Min();
+    m_sib19PeriodEst = Seconds(0);
+    m_inFlightVarTti.reset();
+    if (m_hdFddRfState)
+    {
+        m_hdFddRfState->recentUlTx.clear();
+        m_hdFddRfState->recentDlRx.clear();
+    }
     ResetCsiMeasurements();
     PurgeStaleSlotAllocInfo();
     // The PHY leaves its cell: it has no RNTI until the RRC gives it one
@@ -2121,6 +2293,10 @@ NrUePhy::DoSetRnti(uint16_t rnti)
     NS_LOG_FUNCTION(this << rnti);
     GetSpectrumPhy()->SetRnti(rnti);
     m_rnti = rnti;
+    if (m_rnti > 0 && m_ntnTa && HasUlSlot())
+    {
+        SendNtnTaReport();
+    }
 }
 
 void
@@ -2147,6 +2323,10 @@ NrUePhy::NotifyConnectionSuccessful()
     m_isConnected = true;
     // Initialize the parameters for radio link failure detection
     InitializeRlfParams();
+    if (m_rnti > 0 && m_ntnTa && HasUlSlot())
+    {
+        SendNtnTaReport();
+    }
 }
 
 void
@@ -2655,15 +2835,11 @@ NrUePhy::SendNtnTaReport()
     {
         return;
     }
-    Ptr<NrNtnTaReportMessage> msg = Create<NrNtnTaReportMessage>();
-    msg->SetRnti(m_rnti);
-    msg->SetReportedTa(m_ntnTa->GetTotalTa(Simulator::Now()));
-    msg->SetSourceBwpArfcn(DoGetArfcn());
 
+    Ptr<NrUePhy> targetUlPhy = nullptr;
     if (HasUlSlot())
     {
-        msg->SetSourceBwpArfcn(DoGetArfcn());
-        EncodeCtrlMsg(msg);
+        targetUlPhy = this;
     }
     else if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
     {
@@ -2672,12 +2848,454 @@ NrUePhy::SendNtnTaReport()
             Ptr<NrUePhy> ulPhy = ueDev->GetPhy(i);
             if (ulPhy && ulPhy->HasUlSlot())
             {
-                msg->SetSourceBwpArfcn(ulPhy->DoGetArfcn());
-                ulPhy->EncodeCtrlMsg(msg);
+                targetUlPhy = ulPhy;
                 break;
             }
         }
     }
+    if (!targetUlPhy)
+    {
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    const Time reportedTa = m_ntnTa->GetTotalTa(now);
+    targetUlPhy->m_lastReportedTa = reportedTa;
+    targetUlPhy->m_lastTaReportTime = now;
+    targetUlPhy->m_hasReportedTa = true;
+
+    for (auto& existing : targetUlPhy->m_ctrlMsgs)
+    {
+        if (existing && existing->GetMessageType() == NrControlMessage::NTN_TA_REPORT)
+        {
+            auto existingReport = DynamicCast<NrNtnTaReportMessage>(existing);
+            existingReport->SetRnti(m_rnti);
+            existingReport->SetReportedTa(reportedTa);
+            return;
+        }
+    }
+
+    Ptr<NrNtnTaReportMessage> msg = Create<NrNtnTaReportMessage>();
+    msg->SetRnti(m_rnti);
+    msg->SetReportedTa(reportedTa);
+    msg->SetSourceBwpArfcn(targetUlPhy->DoGetArfcn());
+    targetUlPhy->EncodeCtrlMsg(msg);
+}
+
+void
+NrUePhy::MaybeSendAutoNtnTaReport()
+{
+    if (!m_ntnTa || m_rnti == 0 || !HasUlSlot())
+    {
+        return;
+    }
+    const Time now = Simulator::Now();
+    const Time curTa = m_ntnTa->GetTotalTa(now);
+    const Time diff =
+        (curTa >= m_lastReportedTa) ? (curTa - m_lastReportedTa) : (m_lastReportedTa - curTa);
+    const bool driftTriggered = !m_hasReportedTa || (diff >= m_ntnTaReportThreshold);
+    const bool periodTriggered =
+        (m_ntnTaReportPeriod > Time(0)) &&
+        (m_lastTaReportTime == Time::Min() || (now - m_lastTaReportTime >= m_ntnTaReportPeriod));
+    if (driftTriggered || periodTriggered)
+    {
+        SendNtnTaReport();
+    }
+}
+
+void
+NrUePhy::SetHalfDuplexFdd(bool enable)
+{
+    m_halfDuplexFdd = enable;
+}
+
+bool
+NrUePhy::IsHalfDuplexFdd() const
+{
+    return m_halfDuplexFdd;
+}
+
+void
+NrUePhy::SetHdFddSwitchGuard(Time guard)
+{
+    m_hdFddSwitchGuard = guard;
+}
+
+Time
+NrUePhy::GetHdFddSwitchGuard() const
+{
+    return m_hdFddSwitchGuard;
+}
+
+void
+NrUePhy::SetHdFddRfState(std::shared_ptr<HdFddUeRfState> state)
+{
+    if (state)
+    {
+        m_hdFddRfState = std::move(state);
+    }
+}
+
+Ptr<const NrUePhy>
+NrUePhy::GetPairedDlPhy() const
+{
+    if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
+    {
+        for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrUePhy> phy = ueDev->GetPhy(i);
+            if (phy && PeekPointer(phy) != this && phy->HasDlSlot())
+            {
+                return phy;
+            }
+        }
+    }
+    return nullptr;
+}
+
+Ptr<const NrUePhy>
+NrUePhy::GetPairedUlPhy() const
+{
+    if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
+    {
+        for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrUePhy> phy = ueDev->GetPhy(i);
+            if (phy && PeekPointer(phy) != this && phy->HasUlSlot())
+            {
+                return phy;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void
+NrUePhy::RecordHdFddUlTx(Time start, Time end)
+{
+    if (!m_hdFddRfState || end <= start)
+    {
+        return;
+    }
+    m_hdFddRfState->recentUlTx.emplace_back(start, end);
+    while (m_hdFddRfState->recentUlTx.size() > 16)
+    {
+        m_hdFddRfState->recentUlTx.pop_front();
+    }
+}
+
+void
+NrUePhy::RecordHdFddDlRx(Time start, Time end)
+{
+    if (!m_hdFddRfState || end <= start)
+    {
+        return;
+    }
+    for (const auto& [s, e] : m_hdFddRfState->recentDlRx)
+    {
+        if (s == start && e == end)
+        {
+            return;
+        }
+    }
+    m_hdFddRfState->recentDlRx.emplace_back(start, end);
+    while (m_hdFddRfState->recentDlRx.size() > 16)
+    {
+        m_hdFddRfState->recentDlRx.pop_front();
+    }
+}
+
+bool
+NrUePhy::HasHdFddUlTxConflict(Time rxStart, Time rxEnd) const
+{
+    if (!m_halfDuplexFdd || !m_hdFddRfState)
+    {
+        return false;
+    }
+    for (const auto& [txStart, txEnd] : m_hdFddRfState->recentUlTx)
+    {
+        if (rxStart - m_hdFddSwitchGuard < txEnd && txStart - m_hdFddSwitchGuard < rxEnd)
+        {
+            return true;
+        }
+    }
+    Ptr<const NrUePhy> ulPhy = HasUlSlot() ? Ptr<const NrUePhy>(this) : GetPairedUlPhy();
+    if (ulPhy && !ulPhy->GetSymbolPeriod().IsZero())
+    {
+        const Time symPeriod = ulPhy->GetSymbolPeriod();
+        auto conflictsWithUlTx = [&](const std::shared_ptr<DciInfoElementTdma>& dci) {
+            if (!dci || dci->m_format != DciInfoElementTdma::UL ||
+                (dci->m_type != DciInfoElementTdma::DATA &&
+                 dci->m_type != DciInfoElementTdma::MSG3 &&
+                 dci->m_type != DciInfoElementTdma::SRS))
+            {
+                return false;
+            }
+            const Time txStart = ulPhy->m_lastSlotStart + symPeriod * dci->m_symStart;
+            const Time txEnd = txStart + symPeriod * dci->m_numSym;
+            return rxStart - m_hdFddSwitchGuard < txEnd && txStart - m_hdFddSwitchGuard < rxEnd;
+        };
+        if (conflictsWithUlTx(ulPhy->m_inFlightVarTti))
+        {
+            return true;
+        }
+        for (const auto& alloc : ulPhy->m_currSlotAllocInfo.m_varTtiAllocInfo)
+        {
+            if (conflictsWithUlTx(alloc.m_dci))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool
+NrUePhy::HasHdFddDlRxConflict(Time txStart, Time txEnd) const
+{
+    if (!m_halfDuplexFdd || !m_hdFddRfState)
+    {
+        return false;
+    }
+    for (const auto& [rxStart, rxEnd] : m_hdFddRfState->recentDlRx)
+    {
+        if (txStart - m_hdFddSwitchGuard < rxEnd && rxStart - m_hdFddSwitchGuard < txEnd)
+        {
+            return true;
+        }
+    }
+
+    Ptr<const NrUePhy> dlPhy = HasDlSlot() ? Ptr<const NrUePhy>(this) : GetPairedDlPhy();
+    if (!dlPhy || !dlPhy->m_hasStartedSlot || dlPhy->GetSlotPeriod().IsZero() ||
+        dlPhy->GetSymbolPeriod().IsZero())
+    {
+        return false;
+    }
+
+    const Time dlSlotPeriod = dlPhy->GetSlotPeriod();
+    const Time dlSymPeriod = dlPhy->GetSymbolPeriod();
+
+    auto conflictsWithDlData = [&](const std::shared_ptr<DciInfoElementTdma>& dci, Time slotStart) {
+        if (!dci || dci->m_format != DciInfoElementTdma::DL ||
+            dci->m_type != DciInfoElementTdma::DATA || dci->m_rnti != dlPhy->m_rnti)
+        {
+            return false;
+        }
+        const Time rxStart = slotStart + dlSymPeriod * dci->m_symStart;
+        const Time rxEnd = rxStart + dlSymPeriod * dci->m_numSym;
+        return txStart - m_hdFddSwitchGuard < rxEnd && rxStart - m_hdFddSwitchGuard < txEnd;
+    };
+
+    // Check popped/in-flight and queued scheduled DL DATA in current DL slot.
+    if (conflictsWithDlData(dlPhy->m_inFlightVarTti, dlPhy->m_lastSlotStart))
+    {
+        return true;
+    }
+    for (const auto& alloc : dlPhy->m_currSlotAllocInfo.m_varTtiAllocInfo)
+    {
+        if (conflictsWithDlData(alloc.m_dci, dlPhy->m_lastSlotStart))
+        {
+            return true;
+        }
+    }
+
+    // Check future K0 > 0 scheduled DL DATA on paired DL PHY.
+    const uint64_t curDlIdx = dlPhy->m_currentSlot.Normalize();
+    for (const auto& futSlot : dlPhy->GetSlotAllocInfoList())
+    {
+        if (futSlot.m_sfnSf.GetNumerology() != dlPhy->m_currentSlot.GetNumerology())
+        {
+            continue;
+        }
+        const uint64_t futIdx = futSlot.m_sfnSf.Normalize();
+        if (futIdx < curDlIdx)
+        {
+            continue;
+        }
+        const uint64_t delta = futIdx - curDlIdx;
+        if (delta > 64)
+        {
+            continue;
+        }
+        const Time futSlotStart = dlPhy->m_lastSlotStart + dlSlotPeriod * delta;
+        for (const auto& alloc : futSlot.m_varTtiAllocInfo)
+        {
+            if (conflictsWithDlData(alloc.m_dci, futSlotStart))
+            {
+                return true;
+            }
+        }
+    }
+
+    // Check known upcoming broadcast DL CTRL (MIB at sf 0 slot 0, SIB1 at sf 5 slot 0, SIB19).
+    if (dlPhy->m_dlCtrlSyms > 0)
+    {
+        const Time dlCtrlDur = dlSymPeriod * dlPhy->m_dlCtrlSyms;
+        for (uint32_t offset = 0; offset <= 2; ++offset)
+        {
+            SfnSf dSfn = dlPhy->m_currentSlot;
+            dSfn.Add(offset);
+            if (dSfn.GetSlot() != 0)
+            {
+                continue;
+            }
+            bool isBroadcast = (dSfn.GetSubframe() == 0 || dSfn.GetSubframe() == 5);
+            const Time dlCtrlStart = dlPhy->m_lastSlotStart + dlSlotPeriod * offset;
+            if (!isBroadcast && dlPhy->m_hasSib19 && dlPhy->m_sib19PeriodEst > Time(0) &&
+                dlPhy->m_lastSib19RxTime != Time::Min())
+            {
+                const Time lastSib19Start = (dlPhy->m_lastSib19RxTime > dlCtrlDur)
+                                                ? (dlPhy->m_lastSib19RxTime - dlCtrlDur)
+                                                : Time(0);
+                if (dlCtrlStart >= lastSib19Start)
+                {
+                    const int64_t dtNs = (dlCtrlStart - lastSib19Start).GetNanoSeconds();
+                    const int64_t perNs = dlPhy->m_sib19PeriodEst.GetNanoSeconds();
+                    const int64_t remNs = dtNs % perNs;
+                    const int64_t tolNs = (dlSlotPeriod / 2).GetNanoSeconds();
+                    if (remNs <= tolNs || (perNs - remNs) <= tolNs)
+                    {
+                        isBroadcast = true;
+                    }
+                }
+            }
+            if (isBroadcast)
+            {
+                const Time dlCtrlEnd = dlCtrlStart + dlCtrlDur;
+                if (txStart - m_hdFddSwitchGuard < dlCtrlEnd &&
+                    dlCtrlStart - m_hdFddSwitchGuard < txEnd)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+bool
+NrUePhy::IsDlCtrlMsgRelevantForHdFdd(const Ptr<const NrControlMessage>& msg) const
+{
+    if (!msg)
+    {
+        return false;
+    }
+    switch (msg->GetMessageType())
+    {
+    case NrControlMessage::MIB:
+    case NrControlMessage::SIB1:
+    case NrControlMessage::SIB19:
+        return true;
+    case NrControlMessage::DL_DCI: {
+        auto d = ConstCast<NrDlDciMessage>(DynamicCast<const NrDlDciMessage>(msg));
+        return d && d->GetDciInfoElement() &&
+               (d->GetDciInfoElement()->m_rnti == 0 ||
+                (m_rnti > 0 && d->GetDciInfoElement()->m_rnti == m_rnti));
+    }
+    case NrControlMessage::UL_DCI: {
+        auto d = ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+        return d && d->GetDciInfoElement() &&
+               (d->GetDciInfoElement()->m_rnti == 0 ||
+                (m_rnti > 0 && d->GetDciInfoElement()->m_rnti == m_rnti));
+    }
+    case NrControlMessage::TA_CMD: {
+        auto t = ConstCast<NrTaCommandMessage>(DynamicCast<const NrTaCommandMessage>(msg));
+        return t && m_rnti > 0 && t->GetRnti() == m_rnti;
+    }
+    case NrControlMessage::RAR: {
+        Ptr<const NrUePhy> ulPhy = HasUlSlot() ? Ptr<const NrUePhy>(this) : GetPairedUlPhy();
+        const uint32_t activePreamble = ulPhy ? ulPhy->m_raPreambleId : m_raPreambleId;
+        if (activePreamble == 255)
+        {
+            return false;
+        }
+        auto r = ConstCast<NrRarMessage>(DynamicCast<const NrRarMessage>(msg));
+        if (!r)
+        {
+            return false;
+        }
+        for (auto it = r->RarListBegin(); it != r->RarListEnd(); ++it)
+        {
+            if (it->rarPayload.raPreambleId == activePreamble)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+bool
+NrUePhy::HasScheduledDlData() const
+{
+    auto isScheduledDlData = [this](const std::shared_ptr<DciInfoElementTdma>& dci) {
+        return dci && dci->m_format == DciInfoElementTdma::DL &&
+               dci->m_type == DciInfoElementTdma::DATA && dci->m_rnti == m_rnti;
+    };
+    if (isScheduledDlData(m_inFlightVarTti))
+    {
+        return true;
+    }
+    for (const auto& alloc : m_currSlotAllocInfo.m_varTtiAllocInfo)
+    {
+        if (isScheduledDlData(alloc.m_dci))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+NrUePhy::DeduplicatePendingUlCtrlMsgs()
+{
+    if (m_ctrlMsgs.size() <= 1)
+    {
+        return;
+    }
+    Ptr<NrControlMessage> latestCqi;
+    Ptr<NrControlMessage> latestTaReport;
+    bool seenSr = false;
+    std::list<Ptr<NrControlMessage>> deduped;
+    for (const auto& msg : m_ctrlMsgs)
+    {
+        if (!msg)
+        {
+            continue;
+        }
+        switch (msg->GetMessageType())
+        {
+        case NrControlMessage::DL_CQI:
+            latestCqi = msg;
+            break;
+        case NrControlMessage::NTN_TA_REPORT:
+            latestTaReport = msg;
+            break;
+        case NrControlMessage::SR:
+            if (!seenSr)
+            {
+                seenSr = true;
+                deduped.push_back(msg);
+            }
+            break;
+        default:
+            deduped.push_back(msg);
+            break;
+        }
+    }
+    if (latestCqi)
+    {
+        deduped.push_back(latestCqi);
+    }
+    if (latestTaReport)
+    {
+        deduped.push_back(latestTaReport);
+    }
+    m_ctrlMsgs = std::move(deduped);
 }
 
 } // namespace ns3

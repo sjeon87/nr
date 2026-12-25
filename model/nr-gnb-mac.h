@@ -17,6 +17,8 @@
 #include "ns3/nr-export.h"
 #include "ns3/traced-callback.h"
 
+#include <memory>
+
 namespace ns3
 {
 
@@ -189,10 +191,72 @@ class NR_EXPORT NrGnbMac : public Object
     void SetFixedRarTaCommand(uint16_t ta12Bit, bool enable = true);
 
     /**
-     * @brief Retrieve the latest NTN TA report received from a UE (Seconds(0) if none).
+     * @brief Per-UE timing advance state maintained across paired BWPs of a gNB cell.
+     */
+    struct NR_EXPORT UeTaEntry
+    {
+        bool hasReport{false};           ///< True once an over-the-air NTN_TA_REPORT arrived
+        Time reportedTa{Seconds(0)};     ///< Latest UE-reported total timing advance
+        double taCommonAtReportSec{0.0}; ///< SIB19 common TA [s] when report was recorded
+        double closedLoopDeltaSec{0.0};  ///< Cumulative gNB-issued closed-loop TA delta [s]
+        bool hasRarTa{false};            ///< True if gNB issued a 12-bit RAR TA command
+        double rarTaSec{0.0};            ///< 12-bit RAR TA command value [s]
+    };
+
+    /**
+     * @brief Shared gNB-cell timing advance table visible to paired DL and UL BWP MACs.
+     */
+    using UeTaMap = std::unordered_map<uint16_t, UeTaEntry>;
+
+    /**
+     * @brief Attach a shared per-cell timing advance map across paired BWPs of a gNB.
+     *
+     * @param taMap Shared timing advance table pointer.
+     */
+    void SetSharedUeTaMap(std::shared_ptr<UeTaMap> taMap);
+
+    /**
+     * @brief Retrieve the shared per-cell timing advance map.
+     *
+     * @return Shared timing advance table pointer.
+     */
+    std::shared_ptr<UeTaMap> GetSharedUeTaMap() const;
+
+    /**
+     * @brief Retrieve the latest NTN TA report received from a UE (Seconds(0) if none),
+     *        adjusted for subsequent SIB19 common TA drift and gNB closed-loop TA commands.
+     *
+     * @param rnti UE RNTI.
+     * @return Effective UE-reported timing advance, or Seconds(0) if unreported.
      */
     Time GetUeReportedTa(uint16_t rnti) const;
+
+    /**
+     * @brief Check whether an over-the-air NTN TA report has been received for a UE.
+     *
+     * @param rnti UE RNTI.
+     * @return True if at least one NTN_TA_REPORT has been received for rnti.
+     */
     bool HasUeReportedTa(uint16_t rnti) const;
+
+    /**
+     * @brief Retrieve effective gNB-known timing advance for scheduling a UE.
+     *
+     * Prefers over-the-air UE-reported TA (with SIB19 common TA drift and closed-loop
+     * RAR/MAC-CE updates), falling back to gNB cell-side reference TA only prior to the
+     * first NTN_TA_REPORT during initial random access.
+     *
+     * @param rnti UE RNTI.
+     * @return Effective gNB-known timing advance for rnti.
+     */
+    Time GetEffectiveUeTimingAdvance(uint16_t rnti) const;
+
+    /**
+     * @brief Get the configured RACH RAR response window size in slots.
+     *
+     * @return RAR response window size in slots.
+     */
+    uint8_t GetRaResponseWindowSize() const;
 
     /**
      * TracedCallback signature for DL and UL data scheduling events.
@@ -345,13 +409,21 @@ class NR_EXPORT NrGnbMac : public Object
 
     /**
      * @brief Create RAR elements and set DCI,
-     * RA premable to the RAR elements to be sent by
+     * RA preamble to the RAR elements to be sent by
      * PHY through RAR control message
-     * @param rarList list of messages that come from scheduler
+     * @param slotAllocInfo Allocations that come from scheduler
      *
-     * Clears m_rapIdRntiMap.
+     * Removes matched entries from m_rapIdRntiMap.
      */
     void DoBuildRarList(SlotAllocInfo& slotAllocInfo);
+
+    /**
+     * @brief Clean up RAPID-to-RNTI state for a deferred RACH request that expired past
+     *        ra-ResponseWindow.
+     *
+     * @param rnti Expired RACH RNTI.
+     */
+    void DoNotifyRachExpired(uint16_t rnti);
 
   private:
     bool HasMsg3Allocations(const SlotAllocInfo& slotInfo);
@@ -469,7 +541,7 @@ class NR_EXPORT NrGnbMac : public Object
     RarTaCommandCallback m_rarTaCommandCallback;
     uint16_t m_fixedRarTaCommand{0};
     bool m_hasFixedRarTaCommand{false};
-    std::unordered_map<uint16_t, Time> m_ueReportedTaMap;
+    std::shared_ptr<UeTaMap> m_sharedUeTaMap; ///< Per-cell shared UE TA table across paired BWPs
 };
 
 } // namespace ns3

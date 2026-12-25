@@ -15,6 +15,10 @@
 #include "ns3/nr-export.h"
 #include "ns3/traced-callback.h"
 
+#include <deque>
+#include <memory>
+#include <utility>
+
 namespace ns3
 {
 
@@ -242,6 +246,13 @@ class NR_EXPORT NrUePhy : public NrPhy
     void SetUlCtrlSyms(uint8_t ulCtrlSyms);
 
     /**
+     * @brief Retrieve the number of UL CTRL symbols configured on this UE PHY.
+     *
+     * @return Number of UL CTRL symbols per slot.
+     */
+    uint8_t GetUlCtrlSyms() const;
+
+    /**
      * @brief Set the number of DL CTRL symbols
      * @param dlCtrlSyms value
      *
@@ -250,6 +261,13 @@ class NR_EXPORT NrUePhy : public NrPhy
      * registration time.
      */
     void SetDlCtrlSyms(uint8_t dlCtrlSyms);
+
+    /**
+     * @brief Retrieve the number of DL CTRL symbols configured on this UE PHY.
+     *
+     * @return Number of DL CTRL symbols per slot.
+     */
+    uint8_t GetDlCtrlSyms() const;
 
     /**
      * @brief Function that sets the number of RBs per RBG.
@@ -467,6 +485,107 @@ class NR_EXPORT NrUePhy : public NrPhy
      * @brief Transmit a 3GPP Rel-17 NTN Timing Advance Report over UL control channel.
      */
     void SendNtnTaReport();
+
+    /**
+     * @brief Shared UE-local Half-Duplex FDD (HD-FDD) RF transceiver state across paired BWPs.
+     *
+     * Tracks recent UL TX and DL RX wall-clock intervals on the UE's single RF front-end
+     * so paired DL and UL BWP PHYs enforce mutual exclusion and Rx<->Tx switching guard
+     * (3GPP TS 38.213 Sec. 11.1, TR 38.821 Sec. 7.3.1.2).
+     */
+    struct NR_EXPORT HdFddUeRfState
+    {
+        std::deque<std::pair<Time, Time>> recentUlTx; ///< Recent UL TX intervals [start, end]
+        std::deque<std::pair<Time, Time>> recentDlRx; ///< Recent DL RX intervals [start, end]
+    };
+
+    /**
+     * @brief Enable or disable UE-side Half-Duplex FDD (HD-FDD) RF mutual exclusion.
+     *
+     * @param enable True to enforce HD-FDD half-duplex RX/TX mutual exclusion and guard.
+     */
+    void SetHalfDuplexFdd(bool enable);
+
+    /**
+     * @brief Query whether UE-side Half-Duplex FDD (HD-FDD) mode is enabled.
+     *
+     * @return True if HD-FDD is enabled on this UE PHY.
+     */
+    bool IsHalfDuplexFdd() const;
+
+    /**
+     * @brief Configure UE-side HD-FDD Rx<->Tx RF switching guard duration.
+     *
+     * @param guard Switching guard duration (default 25 us per TS 38.213 Sec. 11.1).
+     */
+    void SetHdFddSwitchGuard(Time guard);
+
+    /**
+     * @brief Retrieve UE-side HD-FDD Rx<->Tx RF switching guard duration.
+     *
+     * @return Switching guard duration.
+     */
+    Time GetHdFddSwitchGuard() const;
+
+    /**
+     * @brief Attach a shared UE RF state across all BWP PHYs of the same NrUeNetDevice.
+     *
+     * @param state Shared HD-FDD RF state pointer.
+     */
+    void SetHdFddRfState(std::shared_ptr<HdFddUeRfState> state);
+
+    /**
+     * @brief Record a UE UL transmission window [start, end] in the shared HD-FDD RF state.
+     *
+     * @param start UL TX start time in UE wall-clock time.
+     * @param end UL TX end time in UE wall-clock time.
+     */
+    void RecordHdFddUlTx(Time start, Time end);
+
+    /**
+     * @brief Record a UE DL reception window [start, end] in the shared HD-FDD RF state.
+     *
+     * @param start DL RX start time in UE wall-clock time.
+     * @param end DL RX end time in UE wall-clock time.
+     */
+    void RecordHdFddDlRx(Time start, Time end);
+
+    /**
+     * @brief Check whether a candidate DL RX window conflicts with recent or scheduled UL TX
+     *        within the HD-FDD switching guard.
+     *
+     * @param rxStart Candidate DL RX start time.
+     * @param rxEnd Candidate DL RX end time.
+     * @return True if the UE RF front-end is in UL TX or Tx-to-Rx switching guard.
+     */
+    bool HasHdFddUlTxConflict(Time rxStart, Time rxEnd) const;
+
+    /**
+     * @brief Check whether a candidate UL TX window conflicts with active, recent, or scheduled
+     *        DL RX (including broadcast MIB/SIB1/SIB19) within the HD-FDD switching guard.
+     *
+     * @param txStart Candidate UL TX start time.
+     * @param txEnd Candidate UL TX end time.
+     * @return True if transmitting would overlap or violate switching guard with DL RX.
+     */
+    bool HasHdFddDlRxConflict(Time txStart, Time txEnd) const;
+
+    /**
+     * @brief Check whether a DL control message is relevant to this UE (broadcast or addressed
+     *        to this UE's RNTI / active RACH preamble).
+     *
+     * @param msg Received DL control message.
+     * @return True if this UE monitors/decodes msg.
+     */
+    bool IsDlCtrlMsgRelevantForHdFdd(const Ptr<const NrControlMessage>& msg) const;
+
+    /**
+     * @brief Check whether this UE has a decoded DL DATA allocation in the current slot
+     *        (either queued in m_currSlotAllocInfo or popped and in-flight).
+     *
+     * @return True if this UE has a scheduled DL DATA allocation in the current slot.
+     */
+    bool HasScheduledDlData() const;
 
     /**
      * @brief Called when rsReceivedPower is fired
@@ -1090,13 +1209,47 @@ class NR_EXPORT NrUePhy : public NrPhy
              //!< configured by MAC through phy SAP provider interface
 
     SfnSf m_currentSlot;
+    bool m_hasStartedSlot{false}; ///< True once m_currentSlot has been initialized
     Ptr<NrNtnTimingAdvance> m_ntnTa; //!< Optional 3GPP Rel-17 NTN TA/sync manager
     NrRrcSap::SystemInformationBlockType19 m_lastSib19{}; //!< Latest received SIB19
     bool m_hasSib19{false};                               //!< True after first SIB19 received
     uint32_t m_sib19RxCount{0};                           //!< Count of SIB19 receptions
+    Time m_lastSib19RxTime{Time::Min()};                  ///< Wall-clock end of latest SIB19 RX
+    Time m_sib19PeriodEst{Seconds(0)};                    ///< Estimated SIB19 periodicity
+    Time m_ntnTaReportPeriod{MilliSeconds(100)};          ///< Periodic NTN TA report interval
+    Time m_ntnTaReportThreshold{MicroSeconds(1)};         ///< TA drift trigger threshold
+    Time m_lastReportedTa{Seconds(0)};                    ///< Last TA value sent in NTN_TA_REPORT
+    Time m_lastTaReportTime{Time::Min()};                 ///< Last time NTN_TA_REPORT was queued
+    bool m_hasReportedTa{false};                          ///< True after first NTN_TA_REPORT
+    bool m_halfDuplexFdd{false};                          ///< Enable UE-side HD-FDD RF exclusion
+    Time m_hdFddSwitchGuard{MicroSeconds(25)};            ///< UE HD-FDD Rx<->Tx switching guard
+    std::shared_ptr<HdFddUeRfState> m_hdFddRfState;       ///< Shared RF state across UE BWPs
+    std::shared_ptr<DciInfoElementTdma>
+        m_inFlightVarTti; ///< Popped VarTti DCI awaiting or executing StartVarTti..EndVarTti
     void ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19);
     void ApplyRarTaToAllBwps(uint16_t taCommand12Bit);
     void ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit);
+    /**
+     * @brief Trigger automatic 3GPP Rel-17 NTN TA reporting on periodic or drift criteria.
+     */
+    void MaybeSendAutoNtnTaReport();
+    /**
+     * @brief Retrieve paired DL-only BWP PHY on the same NrUeNetDevice, if present.
+     *
+     * @return Paired DL NrUePhy pointer, or nullptr.
+     */
+    Ptr<const NrUePhy> GetPairedDlPhy() const;
+    /**
+     * @brief Retrieve paired UL-only BWP PHY on the same NrUeNetDevice, if present.
+     *
+     * @return Paired UL NrUePhy pointer, or nullptr.
+     */
+    Ptr<const NrUePhy> GetPairedUlPhy() const;
+    /**
+     * @brief Deduplicate deferred autonomous UL CTRL messages (SR, DL_CQI, NTN_TA_REPORT)
+     *        while preserving all DL_HARQ and RACH_PREAMBLE messages.
+     */
+    void DeduplicatePendingUlCtrlMsgs();
 
     /**
      * @brief Status of the channel for the PHY

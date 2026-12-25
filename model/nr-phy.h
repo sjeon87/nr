@@ -173,6 +173,81 @@ class NR_EXPORT NrPhy : public Object
     }
 
     /**
+     * @brief Get gNB cell-side reference timing advance fallback for this PHY.
+     *
+     * @param rnti UE RNTI.
+     * @return Cell-side reference timing advance (Time(0) by default).
+     */
+    virtual Time GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const
+    {
+        return Time(0);
+    }
+
+    /**
+     * @brief Get current SIB19 common timing advance for this cell.
+     *
+     * @return Current evaluated SIB19 common timing advance (Time(0) by default).
+     */
+    virtual Time GetCellCommonTa() const
+    {
+        return Time(0);
+    }
+
+    /**
+     * @brief Check whether a DL slot carries primary cell broadcast DL CTRL (MIB/SIB1/SIB19).
+     *
+     * @param dlSfn Candidate DL slot.
+     * @return True if broadcast DL CTRL is transmitted in dlSfn.
+     */
+    virtual bool IsBroadcastDlCtrlSlot([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Get DL slot latency before UE-generated DL CQI reaches UL CTRL.
+     *
+     * @return DL CQI control latency in slots (0 by default).
+     */
+    virtual uint32_t GetDlCqiCtrlLatency() const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Get DL DCI-to-PDSCH K0 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K0 delay in slots.
+     */
+    virtual uint32_t GetDlK0Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Get PDSCH-to-HARQ-ACK K1 delay in slots for a target DL slot.
+     *
+     * @param dlSfn Target DL slot.
+     * @return K1 delay in slots.
+     */
+    virtual uint32_t GetDlK1Delay([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Get UL DCI-to-PUSCH/SRS/MSG3 K2 delay in slots for a target UL slot.
+     *
+     * @param ulSfn Target UL slot.
+     * @return K2 delay in slots.
+     */
+    virtual uint32_t GetUlK2Delay([[maybe_unused]] const SfnSf& ulSfn) const
+    {
+        return 0;
+    }
+
+    /**
      * @brief Get SymbolPeriod
      * @return the symbol period; the value changes every time the user changes
      * the numerology
@@ -615,6 +690,16 @@ class NR_EXPORT NrPhy : public Object
      * @return the allocation list size
      */
     size_t SlotAllocInfoSize() const;
+
+    /**
+     * @brief Read-only access to future queued SlotAllocInfo entries.
+     *
+     * @return Const reference to the future slot allocation list.
+     */
+    const std::list<SlotAllocInfo>& GetSlotAllocInfoList() const
+    {
+        return m_slotAllocInfo;
+    }
 
     /**
      * @brief Check if there are no control messages queued for this slot

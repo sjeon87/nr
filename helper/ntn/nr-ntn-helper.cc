@@ -16,6 +16,7 @@
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
+#include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-ue-net-device.h"
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 
 namespace ns3
 {
@@ -584,6 +586,19 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         gnb->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(res.kOffsetSlots));
         gnb->GetPhy(1)->SetNoiseFigure(m_terminalPreset.satNoiseFigureDb);
 
+        if (hdFdd)
+        {
+            auto hdFddMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
+            for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
+            {
+                if (Ptr<NrMacSchedulerNs3> sched =
+                        DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(cc)))
+                {
+                    sched->SetHdFddSlotReservationMap(hdFddMap);
+                }
+            }
+        }
+
         // Allow NTN OFDM cyclic-prefix / ephemeris-drift arrival tolerance across multi-UE UL
         for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
         {
@@ -595,6 +610,20 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         }
     }
 
+    Time hdFddSwitchGuard = MicroSeconds(25);
+    if (hdFdd && res.gnbDevs.GetN() > 0)
+    {
+        if (auto gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0)))
+        {
+            if (auto sched0 = DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(0)))
+            {
+                TimeValue guardVal;
+                sched0->GetAttribute("HdFddSwitchGuard", guardVal);
+                hdFddSwitchGuard = guardVal.Get();
+            }
+        }
+    }
+
     for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
     {
         Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
@@ -602,6 +631,17 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         ue->GetPhy(0)->SetNoiseFigure(m_terminalPreset.ueNoiseFigureDb);
         ue->GetPhy(1)->SetTxPower(m_terminalPreset.ueTxPowerDbm);
         ue->GetPhy(1)->SetNoiseFigure(m_terminalPreset.ueNoiseFigureDb);
+        if (hdFdd)
+        {
+            for (uint32_t cc = 0; cc < ue->GetCcMapSize(); ++cc)
+            {
+                if (ue->GetPhy(cc))
+                {
+                    ue->GetPhy(cc)->SetHalfDuplexFdd(true);
+                    ue->GetPhy(cc)->SetHdFddSwitchGuard(hdFddSwitchGuard);
+                }
+            }
+        }
     }
 
     // 9. Point directional satellite & UE arrays along true ECEF LOS
