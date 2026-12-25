@@ -9,14 +9,18 @@
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-control-messages.h"
 #include "ns3/nr-epc-gnb-application.h"
 #include "ns3/nr-epc-mme-application.h"
 #include "ns3/nr-epc-sgw-application.h"
 #include "ns3/nr-epc-x2.h"
+#include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-helper.h"
+#include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-ntn-helper.h"
 #include "ns3/nr-ntn-s1ap-socket-proxy.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-ntn-transparent-relay.h"
@@ -24,6 +28,7 @@
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
+#include "ns3/nr-ue-rrc.h"
 #include "ns3/aerospace-common.h"
 #include "ns3/aerospace-feeder-link-channel.h"
 #include "ns3/aerospace-isl-topology.h"
@@ -34,6 +39,10 @@
 #include "ns3/test.h"
 
 #include <cmath>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 using namespace ns3;
 
@@ -427,6 +436,486 @@ class NrNtnRegenerativeAndIslTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify NrNtnHelper wires shared HD-FDD reservation maps for HANDHELD_SBAND_HDFDD
+ *        and enforces TA-shifted UE-time non-overlap on live transparent 2-hop traffic.
+ */
+class NrNtnHelperHdFddWiringTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnHelperHdFddWiringTestCase()
+        : TestCase("NrNtnHelper HANDHELD_SBAND_HDFDD reservation map wiring and live HD-FDD")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard destroying simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Recorded UE-side RF activity interval in wall-clock simulation time.
+     */
+    struct UeInterval
+    {
+        Time start; ///< Interval start at UE antenna
+        Time end;   ///< Interval end at UE antenna
+    };
+
+    /**
+     * Recorded gNB scheduling event paired with instantaneous UE TA.
+     */
+    struct GnbSlotRecord
+    {
+        uint64_t absSlot{0}; ///< Normalized gNB slot index
+        uint16_t rnti{0};    ///< Scheduled RNTI
+        Time ta;             ///< UE total TA at scheduling time
+    };
+
+    /**
+     * Verify HANDHELD_SBAND_HDFDD preset wires shared reservation map and enforces live HD-FDD
+     * over a 2-hop transparent 600 km LEO link (~8 ms RTT).
+     */
+    void RunHandheldHdFddPresetAndLiveTraffic()
+    {
+        const Time auditStart = Seconds(0.20);
+        std::vector<GnbSlotRecord> dlGnbSlots;
+        std::vector<GnbSlotRecord> ulGnbSlots;
+        std::vector<UeInterval> rxIntervals;
+        std::vector<UeInterval> txIntervals;
+        uint32_t dlDataCount = 0;
+        uint32_t ulDataCount = 0;
+        uint32_t dlCtrlCount = 0;
+        uint32_t ulHarqCount = 0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_HDFDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(10.0);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes);
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<NrMacSchedulerNs3> dlSched = DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(0));
+        Ptr<NrMacSchedulerNs3> ulSched = DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(1));
+        NS_TEST_ASSERT_MSG_NE(dlSched, nullptr, "gNB BWP 0 scheduler must exist");
+        NS_TEST_ASSERT_MSG_NE(ulSched, nullptr, "gNB BWP 1 scheduler must exist");
+
+        BooleanValue dlAllHd(false);
+        BooleanValue ulAllHd(false);
+        dlSched->GetAttribute("AllUesHalfDuplexFdd", dlAllHd);
+        ulSched->GetAttribute("AllUesHalfDuplexFdd", ulAllHd);
+        NS_TEST_ASSERT_MSG_EQ(dlAllHd.Get(),
+                              true,
+                              "HANDHELD_SBAND_HDFDD must enable AllUesHalfDuplexFdd on DL BWP");
+        NS_TEST_ASSERT_MSG_EQ(ulAllHd.Get(),
+                              true,
+                              "HANDHELD_SBAND_HDFDD must enable AllUesHalfDuplexFdd on UL BWP");
+
+        auto dlMap = dlSched->GetHdFddSlotReservationMap();
+        auto ulMap = ulSched->GetHdFddSlotReservationMap();
+        NS_TEST_ASSERT_MSG_NE(dlMap,
+                              nullptr,
+                              "NrNtnHelper HANDHELD_SBAND_HDFDD must call "
+                              "SetHdFddSlotReservationMap() on DL scheduler");
+        NS_TEST_ASSERT_MSG_NE(ulMap,
+                              nullptr,
+                              "NrNtnHelper HANDHELD_SBAND_HDFDD must call "
+                              "SetHdFddSlotReservationMap() on UL scheduler");
+        NS_TEST_ASSERT_MSG_EQ(dlMap,
+                              ulMap,
+                              "NrNtnHelper HANDHELD_SBAND_HDFDD must share the same "
+                              "HdFddSlotReservationMap across paired DL and UL schedulers");
+
+        const uint8_t mu = gnb->GetPhy(0)->GetNumerology();
+        const Time symPeriod = ue->GetPhy(0)->GetSymbolPeriod();
+        const Time dlCtrlDur = symPeriod * dlSched->GetDlCtrlSyms() - NanoSeconds(1);
+        const Time ulCtrlDur = symPeriod * ulSched->GetUlCtrlSyms() - NanoSeconds(1);
+        Ptr<NrNtnTimingAdvance> ueTa = res.ueTimingAdvances.at(0);
+
+        gnb->GetMac(0)->TraceConnectWithoutContext(
+            "DlScheduling",
+            MakeBoundCallback(
+                +[](std::vector<GnbSlotRecord>* out,
+                    Ptr<NrNtnTimingAdvance> ta,
+                    Time startT,
+                    uint8_t numerology,
+                    NrSchedulingCallbackInfo info) {
+                    if (Simulator::Now() < startT)
+                    {
+                        return;
+                    }
+                    SfnSf sfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, numerology);
+                    out->push_back(
+                        {sfn.Normalize(), info.m_rnti, ta->GetTotalTa(Simulator::Now())});
+                },
+                &dlGnbSlots,
+                ueTa,
+                auditStart,
+                mu));
+
+        gnb->GetMac(1)->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeBoundCallback(
+                +[](std::vector<GnbSlotRecord>* out,
+                    Ptr<NrNtnTimingAdvance> ta,
+                    Time startT,
+                    uint8_t numerology,
+                    NrSchedulingCallbackInfo info) {
+                    if (Simulator::Now() < startT)
+                    {
+                        return;
+                    }
+                    SfnSf sfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, numerology);
+                    out->push_back(
+                        {sfn.Normalize(), info.m_rnti, ta->GetTotalTa(Simulator::Now())});
+                },
+                &ulGnbSlots,
+                ueTa,
+                auditStart,
+                mu));
+
+        ue->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxDataTrace",
+            MakeBoundCallback(
+                +[](std::vector<UeInterval>* out,
+                    uint32_t* cnt,
+                    Time startT,
+                    const SfnSf&,
+                    Ptr<const SpectrumValue>,
+                    const Time& duration,
+                    uint16_t,
+                    uint16_t) {
+                    const Time now = Simulator::Now();
+                    if (now < startT)
+                    {
+                        return;
+                    }
+                    out->push_back({now, now + duration});
+                    ++(*cnt);
+                },
+                &rxIntervals,
+                &dlDataCount,
+                auditStart));
+
+        ue->GetPhy(1)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "TxDataTrace",
+            MakeBoundCallback(
+                +[](std::vector<UeInterval>* out, uint32_t* cnt, Time startT, Time duration) {
+                    const Time now = Simulator::Now();
+                    if (now < startT)
+                    {
+                        return;
+                    }
+                    out->push_back({now, now + duration});
+                    ++(*cnt);
+                },
+                &txIntervals,
+                &ulDataCount,
+                auditStart));
+
+        ue->GetPhy(0)->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](std::vector<UeInterval>* out,
+                    uint32_t* cnt,
+                    Time startT,
+                    Time ctrlDur,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t rnti,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    const Time now = Simulator::Now();
+                    if (now < startT || !msg)
+                    {
+                        return;
+                    }
+                    bool addressed = false;
+                    if (msg->GetMessageType() == NrControlMessage::DL_DCI)
+                    {
+                        auto d = ConstCast<NrDlDciMessage>(DynamicCast<const NrDlDciMessage>(msg));
+                        addressed = d && d->GetDciInfoElement() && rnti > 0 &&
+                                    d->GetDciInfoElement()->m_rnti == rnti;
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::UL_DCI)
+                    {
+                        auto d = ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+                        addressed = d && d->GetDciInfoElement() && rnti > 0 &&
+                                    d->GetDciInfoElement()->m_rnti == rnti;
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::RAR)
+                    {
+                        addressed = true;
+                    }
+                    if (addressed)
+                    {
+                        const Time st = (now > ctrlDur) ? (now - ctrlDur) : Time(0);
+                        out->push_back({st, now});
+                        ++(*cnt);
+                    }
+                },
+                &rxIntervals,
+                &dlCtrlCount,
+                auditStart,
+                dlCtrlDur));
+
+        ue->GetPhy(1)->TraceConnectWithoutContext(
+            "UePhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](std::vector<UeInterval>* out,
+                    uint32_t* cnt,
+                    Time startT,
+                    Time ctrlDur,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    const Time now = Simulator::Now();
+                    if (now < startT || !msg)
+                    {
+                        return;
+                    }
+                    if (msg->GetMessageType() == NrControlMessage::DL_HARQ)
+                    {
+                        out->push_back({now, now + ctrlDur});
+                        ++(*cnt);
+                    }
+                },
+                &txIntervals,
+                &ulHarqCount,
+                auditStart,
+                ulCtrlDur));
+
+        const uint16_t dlPort = 9300;
+        const uint16_t ulPort = 9301;
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSink.Install(ueNodes.Get(0));
+        auto ulSinkApps = ulSink.Install(res.remoteHost);
+        dlSinkApps.Start(Seconds(0.1));
+        dlSinkApps.Stop(Seconds(0.85));
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(0.85));
+
+        UdpClientHelper dlClient(res.ueIpIfaces.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(300));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(300));
+        auto dlClientApps = dlClient.Install(res.remoteHost);
+        dlClientApps.Start(Seconds(0.25));
+        dlClientApps.Stop(Seconds(0.75));
+
+        UdpClientHelper ulClient(res.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(300));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(300));
+        auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.25));
+        ulClientApps.Stop(Seconds(0.75));
+
+        Simulator::Stop(Seconds(0.85));
+        Simulator::Run();
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_ASSERT_MSG_GT(dlRx, 0, "NrNtnHelper HANDHELD_SBAND_HDFDD must deliver DL traffic");
+        NS_TEST_ASSERT_MSG_GT(ulRx, 0, "NrNtnHelper HANDHELD_SBAND_HDFDD must deliver UL traffic");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(dlDataCount,
+                                    10u,
+                                    "Live HANDHELD_SBAND_HDFDD run must schedule >= 10 DL slots");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(ulDataCount,
+                                    10u,
+                                    "Live HANDHELD_SBAND_HDFDD run must schedule >= 10 UL slots");
+        NS_TEST_ASSERT_MSG_GT(dlCtrlCount, 0u, "UE must receive scheduled DL CTRL");
+        NS_TEST_ASSERT_MSG_GT(ulHarqCount, 0u, "UE must transmit UL CTRL HARQ-ACK");
+
+        // Verify zero TA-shifted gNB slot collisions (transparent 600 km 2-hop RTT ~8 ms).
+        std::set<std::pair<uint64_t, uint16_t>> ulSet;
+        for (const auto& u : ulGnbSlots)
+        {
+            ulSet.emplace(u.absSlot, u.rnti);
+        }
+        const double slotSec = gnb->GetPhy(0)->GetSlotPeriod().GetSeconds();
+        uint32_t taShiftedConflicts = 0;
+        for (const auto& d : dlGnbSlots)
+        {
+            const double taSlotsExact = d.ta.GetSeconds() / slotSec;
+            const auto taFloor = static_cast<uint64_t>(std::floor(taSlotsExact));
+            const auto taCeil = static_cast<uint64_t>(std::ceil(taSlotsExact));
+            const double frac = taSlotsExact - static_cast<double>(taFloor);
+            if (frac < 0.85 && ulSet.contains({d.absSlot + taFloor, d.rnti}))
+            {
+                ++taShiftedConflicts;
+            }
+            if (frac > 0.15 && taCeil > taFloor && ulSet.contains({d.absSlot + taCeil, d.rnti}))
+            {
+                ++taShiftedConflicts;
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(taShiftedConflicts,
+                              0u,
+                              "NrNtnHelper HANDHELD_SBAND_HDFDD must prevent TA-shifted "
+                              "DL/UL slot collisions on 2-hop transparent RTT");
+
+        // Verify zero UE wall-clock overlap and >= 10 us switching guard across DATA and CTRL.
+        uint32_t overlapCount = 0;
+        uint32_t guardViolations = 0;
+        Time minGap = Time::Max();
+        for (const auto& rx : rxIntervals)
+        {
+            for (const auto& tx : txIntervals)
+            {
+                if (rx.start < tx.end && tx.start < rx.end)
+                {
+                    ++overlapCount;
+                }
+                else
+                {
+                    const Time gap =
+                        (rx.end <= tx.start) ? (tx.start - rx.end) : (rx.start - tx.end);
+                    if (gap < minGap)
+                    {
+                        minGap = gap;
+                    }
+                    if (gap < MicroSeconds(10))
+                    {
+                        ++guardViolations;
+                    }
+                }
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(overlapCount,
+                              0u,
+                              "NrNtnHelper HANDHELD_SBAND_HDFDD must have zero UE wall-clock "
+                              "RX/TX overlap");
+        NS_TEST_ASSERT_MSG_EQ(guardViolations,
+                              0u,
+                              "NrNtnHelper HANDHELD_SBAND_HDFDD must enforce >= 10 us switching "
+                              "guard (min gap="
+                                  << minGap.As(Time::US) << ")");
+    }
+
+    /**
+     * Verify SetHalfDuplexFdd(true) override wires isolated per-gNB maps across multi-sat cells,
+     * while full-duplex HANDHELD_SBAND_FDD leaves reservation maps unset.
+     */
+    void RunOverrideMultiSatAndFullDuplexNegative()
+    {
+        // 1. SetHalfDuplexFdd(true) override on 2 satellites must wire isolated per-gNB maps.
+        {
+            SimDestroyGuard simGuard;
+            Config::Reset();
+            NodeContainer sats;
+            sats.Create(2);
+            NodeContainer ues;
+            ues.Create(1);
+
+            Ptr<NrNtnHelper> hdHelper = CreateObject<NrNtnHelper>();
+            hdHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            hdHelper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+            hdHelper->SetHalfDuplexFdd(true);
+            hdHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+
+            NrNtnScenarioResult res = hdHelper->InstallScenario(sats, ues, NodeContainer(), false);
+            Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+            auto map0Dl = DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(0))
+                              ->GetHdFddSlotReservationMap();
+            auto map0Ul = DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(1))
+                              ->GetHdFddSlotReservationMap();
+            auto map1Dl = DynamicCast<NrMacSchedulerNs3>(gnb1->GetScheduler(0))
+                              ->GetHdFddSlotReservationMap();
+            auto map1Ul = DynamicCast<NrMacSchedulerNs3>(gnb1->GetScheduler(1))
+                              ->GetHdFddSlotReservationMap();
+
+            NS_TEST_ASSERT_MSG_NE(map0Dl,
+                                  nullptr,
+                                  "SetHalfDuplexFdd(true) must wire reservation map on sat 0");
+            NS_TEST_ASSERT_MSG_EQ(map0Dl,
+                                  map0Ul,
+                                  "Sat 0 DL and UL schedulers must share one reservation map");
+            NS_TEST_ASSERT_MSG_NE(map1Dl,
+                                  nullptr,
+                                  "SetHalfDuplexFdd(true) must wire reservation map on sat 1");
+            NS_TEST_ASSERT_MSG_EQ(map1Dl,
+                                  map1Ul,
+                                  "Sat 1 DL and UL schedulers must share one reservation map");
+            NS_TEST_ASSERT_MSG_NE(map0Dl,
+                                  map1Dl,
+                                  "Distinct gNB cells must not share one HD-FDD reservation map");
+        }
+
+        // 2. Full-duplex HANDHELD_SBAND_FDD must leave HD-FDD reservation maps unset.
+        {
+            SimDestroyGuard simGuard;
+            Config::Reset();
+            NodeContainer sats;
+            sats.Create(1);
+            NodeContainer ues;
+            ues.Create(1);
+
+            Ptr<NrNtnHelper> fdHelper = CreateObject<NrNtnHelper>();
+            fdHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            fdHelper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+            fdHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+
+            NrNtnScenarioResult res = fdHelper->InstallScenario(sats, ues, NodeContainer(), false);
+            Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            auto dlSched = DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(0));
+            auto ulSched = DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(1));
+            BooleanValue dlAllHd(true);
+            dlSched->GetAttribute("AllUesHalfDuplexFdd", dlAllHd);
+            NS_TEST_ASSERT_MSG_EQ(dlAllHd.Get(),
+                                  false,
+                                  "Full-duplex HANDHELD_SBAND_FDD must keep AllUesHalfDuplexFdd "
+                                  "false");
+            NS_TEST_ASSERT_MSG_EQ(dlSched->GetHdFddSlotReservationMap(),
+                                  nullptr,
+                                  "Full-duplex HANDHELD_SBAND_FDD must not attach HD-FDD map on "
+                                  "DL BWP");
+            NS_TEST_ASSERT_MSG_EQ(ulSched->GetHdFddSlotReservationMap(),
+                                  nullptr,
+                                  "Full-duplex HANDHELD_SBAND_FDD must not attach HD-FDD map on "
+                                  "UL BWP");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunHandheldHdFddPresetAndLiveTraffic();
+        RunOverrideMultiSatAndFullDuplexNegative();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -435,6 +924,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
     {
         AddTestCase(new NrNtnTransparentPayloadTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRegenerativeAndIslTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHelperHdFddWiringTestCase(), Duration::QUICK);
     }
 };
 

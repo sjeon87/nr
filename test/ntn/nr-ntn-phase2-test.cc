@@ -13,7 +13,9 @@
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
 #include "ns3/mobility-module.h"
+#include "ns3/nr-amc.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-control-messages.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
@@ -40,8 +42,11 @@
 
 #include <cmath>
 #include <deque>
+#include <functional>
+#include <limits>
 #include <map>
 #include <set>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -748,41 +753,379 @@ class NrNtnRlcAmAndPdcpTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Recorded UE-side RF activity window (RX or TX) in wall-clock simulation time.
+ */
+struct HdFddUeInterval
+{
+    Time start;       ///< Activity start time at UE antenna
+    Time end;         ///< Activity end time at UE antenna
+    std::string kind; ///< Channel label (DL_DATA, DL_CTRL, UL_DATA, UL_SRS, UL_HARQ)
+};
+
+/**
+ * @ingroup tests
+ * @brief Recorded gNB scheduling event paired with instantaneous UE timing advance.
+ */
+struct HdFddGnbSlotRecord
+{
+    uint64_t absSlot{0}; ///< Normalized gNB slot index (SfnSf::Normalize())
+    uint16_t rnti{0};    ///< Scheduled UE RNTI
+    Time ta;             ///< UE total TA at scheduling time
+};
+
+/**
+ * @ingroup tests
+ * @brief Summary of HD-FDD UE wall-clock conflict and switching-guard audit.
+ */
+struct HdFddUeAuditResult
+{
+    uint32_t overlapCount{0};        ///< Number of overlapping RX/TX interval pairs
+    uint32_t guardViolationCount{0}; ///< Number of non-overlapping pairs below guard threshold
+    Time minGap{Time::Max()};        ///< Minimum observed non-overlapping RX<->TX gap
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII guard ensuring Simulator::Destroy() runs before local trace targets unwind.
+ */
+struct HdFddSimDestroyGuard
+{
+    /**
+     * Destroy simulator state on scope exit.
+     */
+    ~HdFddSimDestroyGuard()
+    {
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Audit UE wall-clock RX vs TX intervals for HD-FDD overlap and switching guard.
+ *
+ * Per 3GPP TS 38.213 Sec. 11.1 and TR 38.821 Sec. 7.3.1.2, a half-duplex FDD UE cannot
+ * receive and transmit simultaneously and requires a non-zero RF switching guard between
+ * DL reception and UL transmission.
+ *
+ * @param rxIntervals Recorded UE DL reception intervals.
+ * @param txIntervals Recorded UE UL transmission intervals.
+ * @param minSwitchGuard Minimum required Rx-to-Tx and Tx-to-Rx switching guard duration.
+ * @return Audit counters and minimum observed separation gap.
+ */
+HdFddUeAuditResult
+AuditHdFddUeIntervals(const std::vector<HdFddUeInterval>& rxIntervals,
+                      const std::vector<HdFddUeInterval>& txIntervals,
+                      Time minSwitchGuard)
+{
+    HdFddUeAuditResult res;
+    for (const auto& rx : rxIntervals)
+    {
+        for (const auto& tx : txIntervals)
+        {
+            if (rx.start < tx.end && tx.start < rx.end)
+            {
+                ++res.overlapCount;
+            }
+            else
+            {
+                const Time gap = (rx.end <= tx.start) ? (tx.start - rx.end) : (rx.start - tx.end);
+                if (gap < res.minGap)
+                {
+                    res.minGap = gap;
+                }
+                if (gap < minSwitchGuard)
+                {
+                    ++res.guardViolationCount;
+                }
+            }
+        }
+    }
+    return res;
+}
+
+/**
+ * @ingroup tests
+ * @brief Count TA-shifted DL/UL gNB slot collisions where DL slot n overlaps UL slot m at the UE.
+ *
+ * In NTN FDD, UL slot m is transmitted by the UE T_TA earlier than gNB reception, so DL slot n
+ * overlaps UL slot m = n + floor(T_TA / T_slot) (and also n + ceil(T_TA / T_slot) when the
+ * fractional TA offset is significant).
+ *
+ * @param dlRecords Recorded gNB DL scheduling events.
+ * @param ulRecords Recorded gNB UL scheduling events.
+ * @param slotPeriod Slot duration T_slot.
+ * @param floorConflicts Output count of hard collisions at n + floor(T_TA / T_slot).
+ * @param ceilConflicts Output count of hard collisions at n + ceil(T_TA / T_slot).
+ */
+void
+CountTaShiftedGnbSlotConflicts(const std::vector<HdFddGnbSlotRecord>& dlRecords,
+                               const std::vector<HdFddGnbSlotRecord>& ulRecords,
+                               Time slotPeriod,
+                               uint32_t& floorConflicts,
+                               uint32_t& ceilConflicts)
+{
+    floorConflicts = 0;
+    ceilConflicts = 0;
+    std::set<std::pair<uint64_t, uint16_t>> ulSet;
+    for (const auto& u : ulRecords)
+    {
+        ulSet.emplace(u.absSlot, u.rnti);
+    }
+    const double slotSec = slotPeriod.GetSeconds();
+    for (const auto& d : dlRecords)
+    {
+        const double taSlotsExact = d.ta.GetSeconds() / slotSec;
+        const auto taFloor = static_cast<uint64_t>(std::floor(taSlotsExact));
+        const auto taCeil = static_cast<uint64_t>(std::ceil(taSlotsExact));
+        const double frac = taSlotsExact - static_cast<double>(taFloor);
+        if (frac < 0.85 && ulSet.contains({d.absSlot + taFloor, d.rnti}))
+        {
+            ++floorConflicts;
+        }
+        if (frac > 0.15 && taCeil > taFloor && ulSet.contains({d.absSlot + taCeil, d.rnti}))
+        {
+            ++ceilConflicts;
+        }
+    }
+}
+
+/**
+ * @ingroup tests
+ * @brief Attach UE PHY/SpectrumPhy and gNB MAC traces to capture HD-FDD activity windows.
+ *
+ * Captures scheduler-controlled UE RX (DL DATA, UE-addressed DL CTRL) and UE TX
+ * (UL DATA/MSG3, UL SRS, UL CTRL DL_HARQ) in wall-clock UE time, plus gNB DL/UL slot indices.
+ */
+struct HdFddTraceCollector
+{
+    Time auditStart{Seconds(0.18)};               ///< Ignore pre-attach transient before this time
+    std::vector<HdFddGnbSlotRecord> dlGnbSlots;   ///< gNB DL data allocations
+    std::vector<HdFddGnbSlotRecord> ulGnbSlots;   ///< gNB UL data allocations
+    std::vector<HdFddUeInterval> dlDataIntervals; ///< UE DL PDSCH reception windows
+    std::vector<HdFddUeInterval> dlCtrlIntervals; ///< UE-addressed DL CTRL (DCI/RAR) RX windows
+    std::vector<HdFddUeInterval> ulDataIntervals; ///< UE UL PUSCH/MSG3 transmission windows
+    std::vector<HdFddUeInterval> ulSrsIntervals;  ///< UE UL SRS transmission windows
+    std::vector<HdFddUeInterval> ulHarqIntervals; ///< UE UL CTRL (DL_HARQ) transmission windows
+
+    /**
+     * Connect all gNB MAC and UE PHY/SpectrumPhy traces for a single paired FDD NTN UE.
+     *
+     * @param gnbDev Serving gNB net device (BWP 0 = DL, BWP 1 = UL).
+     * @param ueDev Target UE net device (BWP 0 = DL, BWP 1 = UL).
+     * @param ueTa UE NTN timing advance object.
+     */
+    void Connect(Ptr<NrGnbNetDevice> gnbDev,
+                 Ptr<NrUeNetDevice> ueDev,
+                 Ptr<NrNtnTimingAdvance> ueTa)
+    {
+        const uint8_t mu = gnbDev->GetPhy(0)->GetNumerology();
+        const Time symPeriod = ueDev->GetPhy(0)->GetSymbolPeriod();
+        const uint8_t dlCtrlSyms =
+            DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(0))->GetDlCtrlSyms();
+        const uint8_t ulCtrlSyms =
+            DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1))->GetUlCtrlSyms();
+        const Time dlCtrlDur = symPeriod * dlCtrlSyms - NanoSeconds(1);
+        const Time ulCtrlDur = symPeriod * ulCtrlSyms - NanoSeconds(1);
+        const Time srsSymDur = symPeriod - NanoSeconds(1);
+
+        gnbDev->GetMac(0)->TraceConnectWithoutContext(
+            "DlScheduling",
+            MakeBoundCallback(
+                +[](HdFddTraceCollector* col,
+                    Ptr<NrNtnTimingAdvance> ta,
+                    uint8_t numerology,
+                    NrSchedulingCallbackInfo info) {
+                    if (Simulator::Now() < col->auditStart)
+                    {
+                        return;
+                    }
+                    SfnSf sfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, numerology);
+                    col->dlGnbSlots.push_back(
+                        {sfn.Normalize(), info.m_rnti, ta->GetTotalTa(Simulator::Now())});
+                },
+                this,
+                ueTa,
+                mu));
+
+        gnbDev->GetMac(1)->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeBoundCallback(
+                +[](HdFddTraceCollector* col,
+                    Ptr<NrNtnTimingAdvance> ta,
+                    uint8_t numerology,
+                    NrSchedulingCallbackInfo info) {
+                    if (Simulator::Now() < col->auditStart)
+                    {
+                        return;
+                    }
+                    SfnSf sfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, numerology);
+                    col->ulGnbSlots.push_back(
+                        {sfn.Normalize(), info.m_rnti, ta->GetTotalTa(Simulator::Now())});
+                },
+                this,
+                ueTa,
+                mu));
+
+        ueDev->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxDataTrace",
+            MakeBoundCallback(
+                +[](HdFddTraceCollector* col,
+                    const SfnSf&,
+                    Ptr<const SpectrumValue>,
+                    const Time& duration,
+                    uint16_t,
+                    uint16_t) {
+                    const Time now = Simulator::Now();
+                    if (now < col->auditStart)
+                    {
+                        return;
+                    }
+                    col->dlDataIntervals.push_back({now, now + duration, "DL_DATA"});
+                },
+                this));
+
+        ueDev->GetPhy(1)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "TxDataTrace",
+            MakeBoundCallback(
+                +[](HdFddTraceCollector* col, Time duration) {
+                    const Time now = Simulator::Now();
+                    if (now < col->auditStart)
+                    {
+                        return;
+                    }
+                    col->ulDataIntervals.push_back({now, now + duration, "UL_DATA"});
+                },
+                this));
+
+        ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](HdFddTraceCollector* col,
+                    Time ctrlDur,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t rnti,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    const Time now = Simulator::Now();
+                    if (now < col->auditStart || !msg)
+                    {
+                        return;
+                    }
+                    bool addressedToUe = false;
+                    if (msg->GetMessageType() == NrControlMessage::DL_DCI)
+                    {
+                        auto dciMsg =
+                            ConstCast<NrDlDciMessage>(DynamicCast<const NrDlDciMessage>(msg));
+                        addressedToUe = dciMsg && dciMsg->GetDciInfoElement() && rnti > 0 &&
+                                        dciMsg->GetDciInfoElement()->m_rnti == rnti;
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::UL_DCI)
+                    {
+                        auto dciMsg =
+                            ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+                        addressedToUe = dciMsg && dciMsg->GetDciInfoElement() && rnti > 0 &&
+                                        dciMsg->GetDciInfoElement()->m_rnti == rnti;
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::RAR)
+                    {
+                        addressedToUe = true;
+                    }
+                    if (addressedToUe)
+                    {
+                        const Time start = (now > ctrlDur) ? (now - ctrlDur) : Time(0);
+                        col->dlCtrlIntervals.push_back({start, now, "DL_CTRL"});
+                    }
+                },
+                this,
+                dlCtrlDur));
+
+        ueDev->GetPhy(1)->TraceConnectWithoutContext(
+            "UePhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](HdFddTraceCollector* col,
+                    Time srsDur,
+                    Time harqDur,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    const Time now = Simulator::Now();
+                    if (now < col->auditStart || !msg)
+                    {
+                        return;
+                    }
+                    if (msg->GetMessageType() == NrControlMessage::SRS)
+                    {
+                        col->ulSrsIntervals.push_back({now, now + srsDur, "UL_SRS"});
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::DL_HARQ)
+                    {
+                        col->ulHarqIntervals.push_back({now, now + harqDur, "UL_HARQ"});
+                    }
+                },
+                this,
+                srsSymDur,
+                ulCtrlDur));
+    }
+
+    /**
+     * Collect all scheduler-controlled UE RX intervals (DL DATA + UE-addressed DL CTRL).
+     *
+     * @return Combined RX interval vector.
+     */
+    std::vector<HdFddUeInterval> GetAllRxIntervals() const
+    {
+        std::vector<HdFddUeInterval> out = dlDataIntervals;
+        out.insert(out.end(), dlCtrlIntervals.begin(), dlCtrlIntervals.end());
+        return out;
+    }
+
+    /**
+     * Collect all scheduler-controlled UE TX intervals (UL DATA/MSG3 + UL SRS + UL CTRL DL_HARQ).
+     *
+     * @return Combined TX interval vector.
+     */
+    std::vector<HdFddUeInterval> GetAllTxIntervals() const
+    {
+        std::vector<HdFddUeInterval> out = ulDataIntervals;
+        out.insert(out.end(), ulSrsIntervals.begin(), ulSrsIntervals.end());
+        out.insert(out.end(), ulHarqIntervals.begin(), ulHarqIntervals.end());
+        return out;
+    }
+};
+
 // -----------------------------------------------------------------------------
-// Case 5: Half-Duplex FDD (HD-FDD) Handheld Mutual Exclusion
+// Case 5: Half-Duplex FDD (HD-FDD) Handheld TA-Shifted UE-Time Mutual Exclusion
 // -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Verify LEO 600 km HD-FDD enforces TA-shifted UE-time non-overlap and switching guard.
+ */
 class NrNtnHalfDuplexFddTestCase : public TestCase
 {
   public:
+    /**
+     * Constructor.
+     */
     NrNtnHalfDuplexFddTestCase()
-        : TestCase("LEO Half-Duplex FDD handheld non-overlapping DL and UL scheduling")
+        : TestCase("LEO Half-Duplex FDD handheld TA-shifted UE-time non-overlapping DL and UL")
     {
     }
 
   private:
     void DoRun() override
     {
+        HdFddTraceCollector collector;
+        HdFddSimDestroyGuard simGuard;
+
         auto s = BuildFddNtnLink(600000.0, false, false, false, true);
         Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
-
-        using SlotRntiKey = std::tuple<uint16_t, uint8_t, uint16_t, uint16_t>;
-        std::set<SlotRntiKey> dlSlots;
-        std::set<SlotRntiKey> ulSlots;
-
-        gnbDev->GetMac(0)->TraceConnectWithoutContext(
-            "DlScheduling",
-            MakeBoundCallback(
-                +[](std::set<SlotRntiKey>* setPtr, NrSchedulingCallbackInfo info) {
-                    setPtr->emplace(info.m_frameNum, info.m_subframeNum, info.m_slotNum, info.m_rnti);
-                },
-                &dlSlots));
-        gnbDev->GetMac(1)->TraceConnectWithoutContext(
-            "UlScheduling",
-            MakeBoundCallback(
-                +[](std::set<SlotRntiKey>* setPtr, NrSchedulingCallbackInfo info) {
-                    setPtr->emplace(info.m_frameNum, info.m_subframeNum, info.m_slotNum, info.m_rnti);
-                },
-                &ulSlots));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+        collector.Connect(gnbDev, ueDev, s.ueTa);
 
         // Simultaneous DL and UL traffic
         uint16_t dlPort = 8000;
@@ -817,23 +1160,48 @@ class NrNtnHalfDuplexFddTestCase : public TestCase
         Simulator::Stop(Seconds(0.8));
         Simulator::Run();
 
-        uint32_t overlapCount = 0;
-        for (const auto& k : dlSlots)
-        {
-            if (ulSlots.contains(k))
-            {
-                ++overlapCount;
-            }
-        }
-
-        uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
-        uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
         NS_TEST_ASSERT_MSG_GT(dlRx, 0, "HD-FDD UE must receive DL traffic");
         NS_TEST_ASSERT_MSG_GT(ulRx, 0, "HD-FDD UE must transmit UL traffic");
-        NS_TEST_ASSERT_MSG_EQ(overlapCount,
-                              0,
-                              "HD-FDD UE must NEVER be co-scheduled in DL and UL on the same slot");
-        Simulator::Destroy();
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(collector.dlDataIntervals.size(),
+                                    10u,
+                                    "HD-FDD UE must record sufficient DL DATA receptions");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(collector.ulDataIntervals.size(),
+                                    10u,
+                                    "HD-FDD UE must record sufficient UL DATA transmissions");
+        NS_TEST_ASSERT_MSG_GT(collector.dlCtrlIntervals.size(),
+                              0u,
+                              "HD-FDD UE must record UE-addressed DL CTRL receptions");
+        NS_TEST_ASSERT_MSG_GT(collector.ulHarqIntervals.size(),
+                              0u,
+                              "HD-FDD UE must record UL CTRL (DL_HARQ) transmissions");
+
+        uint32_t floorConflicts = 0;
+        uint32_t ceilConflicts = 0;
+        CountTaShiftedGnbSlotConflicts(collector.dlGnbSlots,
+                                       collector.ulGnbSlots,
+                                       gnbDev->GetPhy(0)->GetSlotPeriod(),
+                                       floorConflicts,
+                                       ceilConflicts);
+        NS_TEST_ASSERT_MSG_EQ(
+            floorConflicts + ceilConflicts,
+            0u,
+            "HD-FDD UE must never be scheduled in TA-shifted conflicting DL/UL slots "
+            "(TS 38.213 Sec. 11.1, TR 38.821 Sec. 7.3.1.2)");
+
+        const auto audit = AuditHdFddUeIntervals(collector.GetAllRxIntervals(),
+                                                 collector.GetAllTxIntervals(),
+                                                 MicroSeconds(10));
+        NS_TEST_ASSERT_MSG_EQ(audit.overlapCount,
+                              0u,
+                              "HD-FDD UE must never overlap DL RX (DATA/CTRL) and UL TX "
+                              "(DATA/CTRL) in UE wall-clock time");
+        NS_TEST_ASSERT_MSG_EQ(audit.guardViolationCount,
+                              0u,
+                              "HD-FDD UE must observe >= 10 us Rx<->Tx switching guard "
+                              "(min observed gap="
+                                  << audit.minGap.As(Time::US) << ")");
     }
 };
 
@@ -1442,6 +1810,913 @@ class NrNtnRlcAmStatusAndPollRetxTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Minimal CSCHED SAP user mock for deterministic HD-FDD scheduler unit tests.
+ */
+class HdFddTestCschedSapUser : public NrMacCschedSapUser
+{
+  public:
+    void CschedCellConfigCnf(const CschedCellConfigCnfParameters&) override
+    {
+    }
+
+    void CschedUeConfigCnf(const CschedUeConfigCnfParameters&) override
+    {
+    }
+
+    void CschedLcConfigCnf(const CschedLcConfigCnfParameters&) override
+    {
+    }
+
+    void CschedLcReleaseCnf(const CschedLcReleaseCnfParameters&) override
+    {
+    }
+
+    void CschedUeReleaseCnf(const CschedUeReleaseCnfParameters&) override
+    {
+    }
+
+    void CschedUeConfigUpdateInd(const CschedUeConfigUpdateIndParameters&) override
+    {
+    }
+
+    void CschedCellConfigUpdateInd(const CschedCellConfigUpdateIndParameters&) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal SCHED SAP user mock capturing scheduling allocations per slot.
+ */
+class HdFddTestSchedSapUser : public NrMacSchedSapUser
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param bwpId Bandwidth part index (0 for DL, 1 for UL).
+     * @param cb Callback invoked on each SchedConfigInd.
+     */
+    HdFddTestSchedSapUser(uint16_t bwpId,
+                          std::function<void(const SchedConfigIndParameters&)> cb)
+        : m_bwpId(bwpId),
+          m_cb(std::move(cb))
+    {
+    }
+
+    void SchedConfigInd(const SchedConfigIndParameters& params) override
+    {
+        if (m_cb)
+        {
+            m_cb(params);
+        }
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() const override
+    {
+        return nullptr;
+    }
+
+    uint32_t GetNumRbPerRbg() const override
+    {
+        return 1;
+    }
+
+    uint8_t GetNumHarqProcess() const override
+    {
+        return 16;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return m_bwpId;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    void BuildRarList(SlotAllocInfo&) override
+    {
+    }
+
+  private:
+    uint16_t m_bwpId{0};                                          ///< BWP index
+    std::function<void(const SchedConfigIndParameters&)> m_cb;    ///< Allocation callback
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII cleanup guard disposing paired schedulers before stack SAP mocks unwind.
+ */
+struct HdFddPairedSchedCleanupGuard
+{
+    Ptr<NrMacSchedulerTdmaRR>& dlSched; ///< Paired DL scheduler
+    Ptr<NrMacSchedulerTdmaRR>& ulSched; ///< Paired UL scheduler
+
+    /**
+     * Dispose both schedulers and destroy simulator events cleanly.
+     */
+    ~HdFddPairedSchedCleanupGuard()
+    {
+        if (dlSched)
+        {
+            dlSched->Dispose();
+            dlSched = nullptr;
+        }
+        if (ulSched)
+        {
+            ulSched->Dispose();
+            ulSched = nullptr;
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Comprehensive HD-FDD conformance tests covering TA-shifted fractional/integer slots,
+ *        Rx<->Tx switching guard, SRS, RACH/MSG3, DL/UL CTRL, and HARQ retransmissions.
+ */
+class NrNtnHdFddTaShiftGuardAndChannelsTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnHdFddTaShiftGuardAndChannelsTestCase()
+        : TestCase("HD-FDD TA-shifted integer and fractional slots, switching guard, SRS, RACH "
+                   "MSG3, CTRL, and HARQ retx conformance")
+    {
+    }
+
+  private:
+    /**
+     * Configure a single UE with LCID 0..3 on a scheduler instance.
+     *
+     * @param sched Target scheduler.
+     * @param rnti UE RNTI.
+     */
+    static void AttachUeToScheduler(const Ptr<NrMacSchedulerNs3>& sched, uint16_t rnti)
+    {
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = rnti;
+        ueCfg.m_beamId = BeamId(0, 120.0);
+        sched->DoCschedUeConfigReq(ueCfg);
+
+        NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+        lcCfg.m_rnti = rnti;
+        lcCfg.m_reconfigureFlag = false;
+        nr::LogicalChannelConfigListElement_s lc{};
+        lc.m_direction = nr::LogicalChannelConfigListElement_s::Direction_e::DIR_BOTH;
+        lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QosBearerType_e::QBT_NON_GBR;
+        lc.m_fiveQi = 9;
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            lc.m_logicalChannelGroup = i;
+            lc.m_logicalChannelIdentity = i;
+            lcCfg.m_logicalChannelConfigList.emplace_back(lc);
+        }
+        sched->DoCschedLcConfigReq(lcCfg);
+    }
+
+    /**
+     * Initialize paired FDD DL/UL TDMA RR schedulers sharing an HD-FDD reservation map.
+     *
+     * @param dlUser DL SCHED SAP user.
+     * @param ulUser UL SCHED SAP user.
+     * @param dlCuser DL CSCHED SAP user.
+     * @param ulCuser UL CSCHED SAP user.
+     * @param enableSrs Enable UL SRS scheduling in UL slots.
+     * @param disableDlHarqFb Disable DL HARQ feedback on DL scheduler.
+     * @return Pair of configured (DL, UL) schedulers.
+     */
+    static std::pair<Ptr<NrMacSchedulerTdmaRR>, Ptr<NrMacSchedulerTdmaRR>>
+    CreatePairedHdFddSchedulers(HdFddTestSchedSapUser* dlUser,
+                                HdFddTestSchedSapUser* ulUser,
+                                HdFddTestCschedSapUser* dlCuser,
+                                HdFddTestCschedSapUser* ulCuser,
+                                bool enableSrs,
+                                bool disableDlHarqFb)
+    {
+        Config::Reset();
+        if (enableSrs)
+        {
+            Config::SetDefault("ns3::NrMacSchedulerSrsDefault::StartingPeriodicity",
+                               UintegerValue(4));
+        }
+        auto sharedMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
+
+        auto dlSched = CreateObject<NrMacSchedulerTdmaRR>();
+        auto ulSched = CreateObject<NrMacSchedulerTdmaRR>();
+
+        for (auto& sched : {dlSched, ulSched})
+        {
+            sched->SetAttribute("AllUesHalfDuplexFdd", BooleanValue(true));
+            sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+            sched->SetAttribute("StartingMcsDl", UintegerValue(10));
+            sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+            sched->SetAttribute("StartingMcsUl", UintegerValue(10));
+            sched->SetAttribute("HarqTimeoutSlots", UintegerValue(40));
+            sched->SetAttribute("DisableDlHarqFeedback", BooleanValue(disableDlHarqFb));
+            sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(enableSrs));
+            sched->InstallDlAmc(CreateObject<NrAmc>());
+            sched->InstallUlAmc(CreateObject<NrAmc>());
+            sched->SetDlCtrlSyms(1);
+            sched->SetUlCtrlSyms(1);
+            sched->SetHdFddSlotReservationMap(sharedMap);
+        }
+
+        dlSched->SetMacSchedSapUser(dlUser);
+        dlSched->SetMacCschedSapUser(dlCuser);
+        ulSched->SetMacSchedSapUser(ulUser);
+        ulSched->SetMacCschedSapUser(ulCuser);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cellCfg{};
+        cellCfg.m_dlBandwidth = 10;
+        cellCfg.m_ulBandwidth = 10;
+        dlSched->DoCschedCellConfigReq(cellCfg);
+        ulSched->DoCschedCellConfigReq(cellCfg);
+
+        AttachUeToScheduler(dlSched, 1);
+        AttachUeToScheduler(ulSched, 1);
+        return {dlSched, ulSched};
+    }
+
+    /**
+     * Enqueue DL RLC buffer bytes for a UE on the DL scheduler.
+     *
+     * @param dlSched DL scheduler.
+     * @param rnti UE RNTI.
+     * @param bytes Queue size in bytes.
+     */
+    static void EnqueueDlBuffer(const Ptr<NrMacSchedulerNs3>& dlSched,
+                                uint16_t rnti,
+                                uint32_t bytes)
+    {
+        NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+        buf.m_rnti = rnti;
+        buf.m_logicalChannelIdentity = 3;
+        buf.m_rlcTransmissionQueueSize = bytes;
+        dlSched->DoSchedDlRlcBufferReq(buf);
+    }
+
+    /**
+     * Report UL BSR buffer level for a UE on the UL scheduler.
+     *
+     * @param ulSched UL scheduler.
+     * @param rnti UE RNTI.
+     * @param bsrLevel BSR index (0..63) applied to LCG 0.
+     */
+    static void ReportUlBsr(const Ptr<NrMacSchedulerNs3>& ulSched,
+                            uint16_t rnti,
+                            uint8_t bsrLevel)
+    {
+        NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters bsrParams{};
+        MacCeElement bsr{};
+        bsr.m_rnti = rnti;
+        bsr.m_macCeType = MacCeElement::BSR;
+        bsr.m_macCeValue.m_bufferStatus = {bsrLevel, 0, 0, 0};
+        bsrParams.m_macCeList.push_back(bsr);
+        ulSched->DoSchedUlMacCtrlInfoReq(bsrParams);
+    }
+
+    /**
+     * Verify live NTN HD-FDD at exact ~4.000 ms integer TA with UL SRS enabled.
+     */
+    void RunIntegerTaWithSrsAndGuard()
+    {
+        HdFddTraceCollector collector;
+        HdFddSimDestroyGuard simGuard;
+
+        // 606.713 km spherical orbit vs WGS84 equator yields ~599.585 km nadir distance -> ~4.000
+        // ms RTT (4.000 slots at mu=0), exposing zero-gap Rx<->Tx switching without guard.
+        auto s = BuildFddNtnLink(606713.0, false, false, false, true);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+        DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+        collector.Connect(gnbDev, ueDev, s.ueTa);
+
+        uint16_t dlPort = 8100;
+        uint16_t ulPort = 8101;
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSink.Install(s.ueNodes.Get(0));
+        auto ulSinkApps = ulSink.Install(s.remoteHost);
+        dlSinkApps.Start(Seconds(0.1));
+        dlSinkApps.Stop(Seconds(0.8));
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(0.8));
+
+        UdpClientHelper dlClient(s.ueIpIface.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(500));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(1000));
+        auto dlClientApps = dlClient.Install(s.remoteHost);
+        dlClientApps.Start(Seconds(0.2));
+        dlClientApps.Stop(Seconds(0.7));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(500));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(1000));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.2));
+        ulClientApps.Stop(Seconds(0.7));
+
+        Simulator::Stop(Seconds(0.8));
+        Simulator::Run();
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_ASSERT_MSG_GT(dlRx, 0, "Integer-TA HD-FDD+SRS link must deliver DL traffic");
+        NS_TEST_ASSERT_MSG_GT(ulRx, 0, "Integer-TA HD-FDD+SRS link must deliver UL traffic");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(collector.ulSrsIntervals.size(),
+                                    4u,
+                                    "EnableSrsInUlSlots=true must generate UL SRS transmissions");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(collector.ulHarqIntervals.size(),
+                                    10u,
+                                    "DL traffic with HARQ enabled must generate UL HARQ-ACK CTRL");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(collector.dlCtrlIntervals.size(),
+                                    10u,
+                                    "Traffic must generate UE-addressed DL CTRL (DL/UL DCI)");
+
+        const auto audit = AuditHdFddUeIntervals(collector.GetAllRxIntervals(),
+                                                 collector.GetAllTxIntervals(),
+                                                 MicroSeconds(10));
+        NS_TEST_ASSERT_MSG_EQ(audit.overlapCount,
+                              0u,
+                              "HD-FDD UE must have zero overlap across DL DATA/CTRL and "
+                              "UL DATA/SRS/HARQ-ACK at integer TA");
+        NS_TEST_ASSERT_MSG_EQ(audit.guardViolationCount,
+                              0u,
+                              "HD-FDD UE must maintain >= 10 us Rx<->Tx switching guard at "
+                              "integer TA (min gap="
+                                  << audit.minGap.As(Time::US) << ")");
+    }
+
+    /**
+     * Verify live NTN HD-FDD at fractional ~4.50 ms TA (overlaps both floor and ceil UL slots).
+     */
+    void RunFractionalTaBothSlotsExcluded()
+    {
+        HdFddTraceCollector collector;
+        HdFddSimDestroyGuard simGuard;
+
+        // 682 km spherical orbit vs WGS84 equator yields ~674.9 km nadir distance -> ~4.50 ms
+        // RTT (4.50 slots at mu=0), so DL slot n overlaps both UL slot n+4 and UL slot n+5.
+        auto s = BuildFddNtnLink(682000.0, false, false, false, true);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+        collector.Connect(gnbDev, ueDev, s.ueTa);
+
+        const double initTaSlots = s.ueTa->GetTotalTa(Seconds(0.0)).GetSeconds() /
+                                   gnbDev->GetPhy(0)->GetSlotPeriod().GetSeconds();
+        const double initFrac = initTaSlots - std::floor(initTaSlots);
+        NS_TEST_ASSERT_MSG_GT(initFrac,
+                              0.25,
+                              "Fractional-TA test geometry must have mid-slot fractional TA");
+        NS_TEST_ASSERT_MSG_LT(initFrac,
+                              0.75,
+                              "Fractional-TA test geometry must have mid-slot fractional TA");
+
+        uint16_t dlPort = 8200;
+        uint16_t ulPort = 8201;
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSink.Install(s.ueNodes.Get(0));
+        auto ulSinkApps = ulSink.Install(s.remoteHost);
+        dlSinkApps.Start(Seconds(0.1));
+        dlSinkApps.Stop(Seconds(0.8));
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(0.8));
+
+        UdpClientHelper dlClient(s.ueIpIface.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(500));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(500));
+        auto dlClientApps = dlClient.Install(s.remoteHost);
+        dlClientApps.Start(Seconds(0.2));
+        dlClientApps.Stop(Seconds(0.7));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(500));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(500));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.2));
+        ulClientApps.Stop(Seconds(0.7));
+
+        Simulator::Stop(Seconds(0.8));
+        Simulator::Run();
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_ASSERT_MSG_GT(dlRx, 0, "Fractional-TA HD-FDD link must deliver DL traffic");
+        NS_TEST_ASSERT_MSG_GT(ulRx, 0, "Fractional-TA HD-FDD link must deliver UL traffic");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(collector.dlDataIntervals.size(),
+                                    10u,
+                                    "Fractional-TA HD-FDD link must schedule >= 10 DL slots");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(collector.ulDataIntervals.size(),
+                                    10u,
+                                    "Fractional-TA HD-FDD link must schedule >= 10 UL slots");
+
+        uint32_t floorConflicts = 0;
+        uint32_t ceilConflicts = 0;
+        CountTaShiftedGnbSlotConflicts(collector.dlGnbSlots,
+                                       collector.ulGnbSlots,
+                                       gnbDev->GetPhy(0)->GetSlotPeriod(),
+                                       floorConflicts,
+                                       ceilConflicts);
+        NS_TEST_ASSERT_MSG_EQ(floorConflicts,
+                              0u,
+                              "Fractional-TA HD-FDD must exclude UL slot n + floor(T_TA/T_slot)");
+        NS_TEST_ASSERT_MSG_EQ(
+            ceilConflicts,
+            0u,
+            "Fractional-TA HD-FDD must also exclude UL slot n + ceil(T_TA/T_slot)");
+
+        const auto audit = AuditHdFddUeIntervals(collector.GetAllRxIntervals(),
+                                                 collector.GetAllTxIntervals(),
+                                                 MicroSeconds(10));
+        NS_TEST_ASSERT_MSG_EQ(audit.overlapCount,
+                              0u,
+                              "Fractional-TA HD-FDD must have zero UE wall-clock RX/TX overlap");
+        NS_TEST_ASSERT_MSG_EQ(audit.guardViolationCount,
+                              0u,
+                              "Fractional-TA HD-FDD must enforce >= 10 us switching guard "
+                              "(min gap="
+                                  << audit.minGap.As(Time::US) << ")");
+    }
+
+    /**
+     * Deterministic unit check: SRS reservation blocks opposite-direction DL, and DL blocks SRS.
+     */
+    void RunUnitSrsExclusion()
+    {
+        SlotAllocInfo lastDlAlloc(SfnSf{});
+        SlotAllocInfo lastUlAlloc(SfnSf{});
+        HdFddTestSchedSapUser dlUser(
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastDlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestSchedSapUser ulUser(
+            1,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastUlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestCschedSapUser dlCuser;
+        HdFddTestCschedSapUser ulCuser;
+
+        auto [dlSched, ulSched] =
+            CreatePairedHdFddSchedulers(&dlUser, &ulUser, &dlCuser, &ulCuser, true, true);
+        HdFddPairedSchedCleanupGuard guard{dlSched, ulSched};
+
+        auto hasDci = [](const SlotAllocInfo& info,
+                         DciInfoElementTdma::DciFormat fmt,
+                         DciInfoElementTdma::VarTtiType type,
+                         uint16_t rnti) {
+            for (const auto& alloc : info.m_varTtiAllocInfo)
+            {
+                if (alloc.m_dci && alloc.m_dci->m_format == fmt && alloc.m_dci->m_type == type &&
+                    alloc.m_dci->m_rnti == rnti)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // 1. Find the UL slot where UE 1 is allocated SRS (periodicity = 4).
+        SfnSf sfn(1, 0, 0, 0);
+        bool foundSrs = false;
+        for (uint32_t i = 0; i < 4; ++i)
+        {
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters ulReq{};
+            ulReq.m_snfSf = sfn;
+            ulReq.m_slotType = LteNrTddSlotType::UL;
+            ulSched->DoSchedUlTriggerReq(ulReq);
+            if (hasDci(lastUlAlloc, DciInfoElementTdma::UL, DciInfoElementTdma::SRS, 1))
+            {
+                foundSrs = true;
+                break;
+            }
+            sfn.Add(1);
+        }
+        NS_TEST_ASSERT_MSG_EQ(foundSrs, true, "UL scheduler must allocate SRS within periodicity");
+
+        // 2. DL data in that exact same slot must be blocked by the UL SRS reservation.
+        EnqueueDlBuffer(dlSched, 1, 1000);
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters dlReq{};
+        dlReq.m_snfSf = sfn;
+        dlReq.m_slotType = LteNrTddSlotType::DL;
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            hasDci(lastDlAlloc, DciInfoElementTdma::DL, DciInfoElementTdma::DATA, 1),
+            false,
+            "HD-FDD DL scheduler must not schedule DL DATA in a slot reserved by UL SRS");
+
+        // 3. Advance 3 non-SRS UL slots, reserve DL on the 4th (next SRS slot), then trigger UL:
+        //    SRS must be suppressed on the DL-reserved slot.
+        for (uint32_t i = 0; i < 3; ++i)
+        {
+            sfn.Add(1);
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters ulReq{};
+            ulReq.m_snfSf = sfn;
+            ulReq.m_slotType = LteNrTddSlotType::UL;
+            ulSched->DoSchedUlTriggerReq(ulReq);
+        }
+        sfn.Add(1);
+        EnqueueDlBuffer(dlSched, 1, 1000);
+        dlReq.m_snfSf = sfn;
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            hasDci(lastDlAlloc, DciInfoElementTdma::DL, DciInfoElementTdma::DATA, 1),
+            true,
+            "DL DATA must be scheduled in clear slot before UL SRS check");
+
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters ulSrsConflictReq{};
+        ulSrsConflictReq.m_snfSf = sfn;
+        ulSrsConflictReq.m_slotType = LteNrTddSlotType::UL;
+        ulSched->DoSchedUlTriggerReq(ulSrsConflictReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            hasDci(lastUlAlloc, DciInfoElementTdma::UL, DciInfoElementTdma::SRS, 1),
+            false,
+            "HD-FDD UL scheduler must suppress SRS in a slot already reserved by DL DATA");
+    }
+
+    /**
+     * Deterministic unit check: RACH MSG3 respects DL HD-FDD reservation and defers cleanly.
+     */
+    void RunUnitRachMsg3Exclusion()
+    {
+        SlotAllocInfo lastDlAlloc(SfnSf{});
+        SlotAllocInfo lastUlAlloc(SfnSf{});
+        HdFddTestSchedSapUser dlUser(
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastDlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestSchedSapUser ulUser(
+            1,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastUlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestCschedSapUser dlCuser;
+        HdFddTestCschedSapUser ulCuser;
+
+        auto [dlSched, ulSched] =
+            CreatePairedHdFddSchedulers(&dlUser, &ulUser, &dlCuser, &ulCuser, false, true);
+        HdFddPairedSchedCleanupGuard guard{dlSched, ulSched};
+
+        auto hasDci = [](const SlotAllocInfo& info,
+                         DciInfoElementTdma::DciFormat fmt,
+                         DciInfoElementTdma::VarTtiType type,
+                         uint16_t rnti) {
+            for (const auto& alloc : info.m_varTtiAllocInfo)
+            {
+                if (alloc.m_dci && alloc.m_dci->m_format == fmt && alloc.m_dci->m_type == type &&
+                    alloc.m_dci->m_rnti == rnti)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // 1. Reserve DL DATA for UE 1 in slot 50.
+        SfnSf sMsg3(5, 0, 0, 0);
+        EnqueueDlBuffer(dlSched, 1, 1000);
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters dlReq{};
+        dlReq.m_snfSf = sMsg3;
+        dlReq.m_slotType = LteNrTddSlotType::DL;
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            hasDci(lastDlAlloc, DciInfoElementTdma::DL, DciInfoElementTdma::DATA, 1),
+            true,
+            "DL DATA must be scheduled in slot 50 before RACH MSG3 conflict test");
+
+        // 2. Submit RACH MSG3 request for UE 1 and trigger UL in conflicting slot 50.
+        NrMacSchedSapProvider::SchedDlRachInfoReqParameters rachParams{};
+        nr::RachListElement_s rach{};
+        rach.m_rnti = 1;
+        rach.m_estimatedSize = 56;
+        rachParams.m_rachList.push_back(rach);
+        ulSched->DoSchedDlRachInfoReq(rachParams);
+
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters ulReq{};
+        ulReq.m_snfSf = sMsg3;
+        ulReq.m_slotType = LteNrTddSlotType::UL;
+        ulSched->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            hasDci(lastUlAlloc, DciInfoElementTdma::UL, DciInfoElementTdma::MSG3, 1),
+            false,
+            "HD-FDD UL scheduler must not allocate RACH MSG3 in a DL-reserved slot");
+
+        // 3. Deferred MSG3 must be allocated once a subsequent slot clears the conflict + guard.
+        bool deferredScheduled = false;
+        SfnSf probe = sMsg3;
+        for (uint32_t d = 1; d <= 6 && !deferredScheduled; ++d)
+        {
+            probe.Add(1);
+            ulReq.m_snfSf = probe;
+            ulSched->DoSchedUlTriggerReq(ulReq);
+            if (hasDci(lastUlAlloc, DciInfoElementTdma::UL, DciInfoElementTdma::MSG3, 1))
+            {
+                deferredScheduled = true;
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(deferredScheduled,
+                              true,
+                              "Deferred HD-FDD RACH MSG3 must be scheduled once conflict clears");
+
+        // 4. Reverse direction: UL MSG3 allocated in slot 80 must block DL DATA in slot 80.
+        SfnSf sRev(8, 0, 0, 0);
+        ulSched->DoSchedDlRachInfoReq(rachParams);
+        ulReq.m_snfSf = sRev;
+        ulSched->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            hasDci(lastUlAlloc, DciInfoElementTdma::UL, DciInfoElementTdma::MSG3, 1),
+            true,
+            "RACH MSG3 must be allocated in clear slot 80");
+
+        EnqueueDlBuffer(dlSched, 1, 1000);
+        dlReq.m_snfSf = sRev;
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            hasDci(lastDlAlloc, DciInfoElementTdma::DL, DciInfoElementTdma::DATA, 1),
+            false,
+            "HD-FDD DL scheduler must not allocate DL DATA in a slot reserved by UL MSG3");
+    }
+
+    /**
+     * Deterministic unit check: DL and UL HARQ retransmissions respect HD-FDD exclusions.
+     */
+    void RunUnitHarqRetxExclusion()
+    {
+        SlotAllocInfo lastDlAlloc(SfnSf{});
+        SlotAllocInfo lastUlAlloc(SfnSf{});
+        HdFddTestSchedSapUser dlUser(
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastDlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestSchedSapUser ulUser(
+            1,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastUlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestCschedSapUser dlCuser;
+        HdFddTestCschedSapUser ulCuser;
+
+        auto [dlSched, ulSched] =
+            CreatePairedHdFddSchedulers(&dlUser, &ulUser, &dlCuser, &ulCuser, false, false);
+        HdFddPairedSchedCleanupGuard guard{dlSched, ulSched};
+
+        auto findDataDci = [](const SlotAllocInfo& info,
+                              DciInfoElementTdma::DciFormat fmt,
+                              uint16_t rnti) -> std::shared_ptr<DciInfoElementTdma> {
+            for (const auto& alloc : info.m_varTtiAllocInfo)
+            {
+                if (alloc.m_dci && alloc.m_dci->m_format == fmt &&
+                    alloc.m_dci->m_type == DciInfoElementTdma::DATA &&
+                    alloc.m_dci->m_rnti == rnti)
+                {
+                    return alloc.m_dci;
+                }
+            }
+            return nullptr;
+        };
+
+        // 1. Schedule initial DL TB at slot 20 to obtain a DL HARQ process ID.
+        SfnSf sDlInit(2, 0, 0, 0);
+        EnqueueDlBuffer(dlSched, 1, 500);
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters dlReq{};
+        dlReq.m_snfSf = sDlInit;
+        dlReq.m_slotType = LteNrTddSlotType::DL;
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        auto dlInitDci = findDataDci(lastDlAlloc, DciInfoElementTdma::DL, 1);
+        NS_TEST_ASSERT_MSG_NE(dlInitDci, nullptr, "Initial DL TB must be scheduled at slot 20");
+        const uint8_t dlHarqId = dlInitDci->m_harqProcess;
+
+        // 2. Reserve UL DATA for UE 1 in slot 40, then deliver DL HARQ NACK on slot 40.
+        SfnSf sConflict(4, 0, 0, 0);
+        ReportUlBsr(ulSched, 1, 40);
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters ulReq{};
+        ulReq.m_snfSf = sConflict;
+        ulReq.m_slotType = LteNrTddSlotType::UL;
+        ulSched->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_ASSERT_MSG_NE(findDataDci(lastUlAlloc, DciInfoElementTdma::UL, 1),
+                              nullptr,
+                              "UL DATA must be scheduled at slot 40");
+
+        DlHarqInfo dlNack{};
+        dlNack.m_rnti = 1;
+        dlNack.m_harqProcessId = dlHarqId;
+        dlNack.m_bwpIndex = 0;
+        dlNack.m_harqStatus = DlHarqInfo::NACK;
+        dlNack.m_numRetx = 0;
+
+        dlReq.m_snfSf = sConflict;
+        dlReq.m_dlHarqInfoList = {dlNack};
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            findDataDci(lastDlAlloc, DciInfoElementTdma::DL, 1),
+            nullptr,
+            "HD-FDD DL scheduler must not schedule DL HARQ retx in a UL-reserved slot");
+
+        // 3. Deferred DL HARQ retx must be scheduled on a later clear slot.
+        bool dlRetxScheduled = false;
+        SfnSf probe = sConflict;
+        dlReq.m_dlHarqInfoList.clear();
+        for (uint32_t d = 1; d <= 8 && !dlRetxScheduled; ++d)
+        {
+            probe.Add(1);
+            dlReq.m_snfSf = probe;
+            dlSched->DoSchedDlTriggerReq(dlReq);
+            auto dci = findDataDci(lastDlAlloc, DciInfoElementTdma::DL, 1);
+            if (dci && dci->m_ndi == 0)
+            {
+                dlRetxScheduled = true;
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(dlRetxScheduled,
+                              true,
+                              "Deferred HD-FDD DL HARQ retx must be transmitted once slot clears");
+
+        // 4. Schedule initial UL TB at slot 70, reserve DL at slot 90, feed UL HARQ NACK at 90.
+        SfnSf sUlInit(7, 0, 0, 0);
+        ReportUlBsr(ulSched, 1, 40);
+        ulReq.m_snfSf = sUlInit;
+        ulReq.m_ulHarqInfoList.clear();
+        ulSched->DoSchedUlTriggerReq(ulReq);
+        auto ulInitDci = findDataDci(lastUlAlloc, DciInfoElementTdma::UL, 1);
+        NS_TEST_ASSERT_MSG_NE(ulInitDci, nullptr, "Initial UL TB must be scheduled at slot 70");
+        const uint8_t ulHarqId = ulInitDci->m_harqProcess;
+
+        SfnSf sUlConflict(9, 0, 0, 0);
+        EnqueueDlBuffer(dlSched, 1, 500);
+        dlReq.m_snfSf = sUlConflict;
+        dlReq.m_dlHarqInfoList.clear();
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_ASSERT_MSG_NE(findDataDci(lastDlAlloc, DciInfoElementTdma::DL, 1),
+                              nullptr,
+                              "DL DATA must be scheduled at slot 90");
+
+        UlHarqInfo ulNack{};
+        ulNack.m_rnti = 1;
+        ulNack.m_harqProcessId = ulHarqId;
+        ulNack.m_bwpIndex = 1;
+        ulNack.m_receptionStatus = UlHarqInfo::NotOk;
+        ulNack.m_numRetx = 0;
+
+        ulReq.m_snfSf = sUlConflict;
+        ulReq.m_ulHarqInfoList = {ulNack};
+        ulSched->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_ASSERT_MSG_EQ(
+            findDataDci(lastUlAlloc, DciInfoElementTdma::UL, 1),
+            nullptr,
+            "HD-FDD UL scheduler must not schedule UL HARQ retx in a DL-reserved slot");
+
+        bool ulRetxScheduled = false;
+        probe = sUlConflict;
+        ulReq.m_ulHarqInfoList.clear();
+        for (uint32_t d = 1; d <= 8 && !ulRetxScheduled; ++d)
+        {
+            probe.Add(1);
+            ulReq.m_snfSf = probe;
+            ulSched->DoSchedUlTriggerReq(ulReq);
+            auto dci = findDataDci(lastUlAlloc, DciInfoElementTdma::UL, 1);
+            if (dci && dci->m_ndi == 0)
+            {
+                ulRetxScheduled = true;
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(ulRetxScheduled,
+                              true,
+                              "Deferred HD-FDD UL HARQ retx must be transmitted once slot clears");
+    }
+
+    /**
+     * Deterministic unit check: Rx-to-Tx switching guard between full-slot DL (s) and UL (s+1).
+     */
+    void RunUnitRxToTxSwitchingGuard()
+    {
+        SlotAllocInfo lastDlAlloc(SfnSf{});
+        SlotAllocInfo lastUlAlloc(SfnSf{});
+        HdFddTestSchedSapUser dlUser(
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastDlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestSchedSapUser ulUser(
+            1,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastUlAlloc = p.m_slotAllocInfo;
+            });
+        HdFddTestCschedSapUser dlCuser;
+        HdFddTestCschedSapUser ulCuser;
+
+        auto [dlSched, ulSched] =
+            CreatePairedHdFddSchedulers(&dlUser, &ulUser, &dlCuser, &ulCuser, false, true);
+        HdFddPairedSchedCleanupGuard guard{dlSched, ulSched};
+
+        auto findDataDci = [](const SlotAllocInfo& info,
+                              DciInfoElementTdma::DciFormat fmt,
+                              uint16_t rnti) -> std::shared_ptr<DciInfoElementTdma> {
+            for (const auto& alloc : info.m_varTtiAllocInfo)
+            {
+                if (alloc.m_dci && alloc.m_dci->m_format == fmt &&
+                    alloc.m_dci->m_type == DciInfoElementTdma::DATA &&
+                    alloc.m_dci->m_rnti == rnti)
+                {
+                    return alloc.m_dci;
+                }
+            }
+            return nullptr;
+        };
+
+        // Schedule full-slot DL DATA in slot 100 (ending at symbol 13, i.e., symStart+numSym==14).
+        SfnSf sDl(10, 0, 0, 0);
+        EnqueueDlBuffer(dlSched, 1, 20000);
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters dlReq{};
+        dlReq.m_snfSf = sDl;
+        dlReq.m_slotType = LteNrTddSlotType::DL;
+        dlSched->DoSchedDlTriggerReq(dlReq);
+        auto dlDci = findDataDci(lastDlAlloc, DciInfoElementTdma::DL, 1);
+        NS_TEST_ASSERT_MSG_NE(dlDci, nullptr, "Full-slot DL DATA must be scheduled in slot 100");
+        NS_TEST_ASSERT_MSG_EQ(static_cast<uint32_t>(dlDci->m_symStart + dlDci->m_numSym),
+                              14u,
+                              "DL DATA must reach end of slot 100 (symbol 13)");
+
+        // Trigger heavy UL buffer on immediately adjacent slot 101 (at TA=0, boundary gap is 0 us).
+        SfnSf sUlAdj = sDl;
+        sUlAdj.Add(1);
+        ReportUlBsr(ulSched, 1, 55);
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters ulReq{};
+        ulReq.m_snfSf = sUlAdj;
+        ulReq.m_slotType = LteNrTddSlotType::UL;
+        ulSched->DoSchedUlTriggerReq(ulReq);
+        auto adjUlDci = findDataDci(lastUlAlloc, DciInfoElementTdma::UL, 1);
+        if (adjUlDci)
+        {
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(
+                static_cast<uint32_t>(adjUlDci->m_symStart),
+                1u,
+                "UL DATA in adjacent slot s+1 after full-slot DL s must leave >= 1 guard symbol "
+                "(Rx-to-Tx switching guard, TS 38.213 Sec. 11.1)");
+        }
+        else
+        {
+            // Slot-level guard deferred slot 101; verify UL schedules once clear.
+            bool ulCleared = false;
+            SfnSf probe = sUlAdj;
+            for (uint32_t d = 1; d <= 4 && !ulCleared; ++d)
+            {
+                probe.Add(1);
+                ulReq.m_snfSf = probe;
+                ulSched->DoSchedUlTriggerReq(ulReq);
+                if (findDataDci(lastUlAlloc, DciInfoElementTdma::UL, 1))
+                {
+                    ulCleared = true;
+                }
+            }
+            NS_TEST_ASSERT_MSG_EQ(ulCleared,
+                                  true,
+                                  "UL DATA deferred by Rx-to-Tx guard must schedule on clear slot");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunUnitSrsExclusion();
+        RunUnitRachMsg3Exclusion();
+        RunUnitHarqRetxExclusion();
+        RunUnitRxToTxSwitchingGuard();
+        RunIntegerTaWithSrsAndGuard();
+        RunFractionalTaBothSlotsExcluded();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -1452,8 +2727,9 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnSib19AndClosedLoopTaTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnDopplerIciAndFeederSnrTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmAndPdcpTestCase(), Duration::QUICK);
-        AddTestCase(new NrNtnHalfDuplexFddTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmStatusAndPollRetxTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHdFddTaShiftGuardAndChannelsTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHalfDuplexFddTestCase(), Duration::QUICK);
     }
 };
 
