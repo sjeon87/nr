@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -351,12 +352,16 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     {
         /**
          * @brief Per-UE reserved RX and TX intervals in UE-local time.
+         *
+         * Intervals are stored as disjoint, merged [start, end] entries sorted by start time
+         * so conflict queries run in O(log N) and stale-history pruning is O(1) amortized.
          */
         struct UeReservations
         {
-            std::vector<HdFddInterval> rxIntervals; ///< Reserved DL RX intervals (DATA and CTRL)
-            std::vector<HdFddInterval>
+            std::map<Time, Time> rxIntervals; ///< Reserved DL RX intervals (DATA and CTRL)
+            std::map<Time, Time>
                 txIntervals; ///< Reserved UL TX intervals (DATA, MSG3, SRS, and CTRL)
+            Time maxPruneRef{Time::Min()}; ///< High-water reference time for monotonic pruning
         };
 
         std::unordered_map<uint16_t, UeReservations> perUe; ///< Reservations keyed by RNTI
@@ -1254,15 +1259,63 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     bool IsUeHalfDuplexFdd(uint16_t rnti) const;
 
     /**
+     * @brief Check whether two UE-local intervals overlap or violate the HD-FDD switching guard.
+     *
+     * @param a First interval.
+     * @param b Second interval.
+     * @return True if the intervals overlap or have gap strictly less than m_hdFddSwitchGuard.
+     */
+    bool IntervalsConflictWithGuard(const HdFddInterval& a, const HdFddInterval& b) const;
+
+    /**
+     * @brief Check whether a candidate UL TX interval conflicts with primary cell broadcast
+     *        DL CTRL (MIB, SIB1, SIB19) within the HD-FDD switching guard.
+     *
+     * @param candidateTx Candidate UE-local UL TX interval.
+     * @param slotPeriod Slot duration.
+     * @param symPeriod OFDM symbol duration.
+     * @param mu Numerology index.
+     * @return True if any broadcast DL CTRL window overlaps or violates guard with candidateTx.
+     */
+    bool HasBroadcastDlCtrlConflict(const HdFddInterval& candidateTx,
+                                    Time slotPeriod,
+                                    Time symPeriod,
+                                    uint8_t mu) const;
+
+    /**
+     * @brief Compute predictable UE-local UL CTRL TX interval(s) for DL CQI triggered by DL DATA.
+     *
+     * @param dlSfn Target DL slot carrying DL DATA.
+     * @param ta UE total timing advance.
+     * @param slotPeriod Slot duration.
+     * @param symPeriod OFDM symbol duration.
+     * @param symPerSlot Number of OFDM symbols per slot.
+     * @return Vector of 0, 1, or 2 predicted UL CTRL TX intervals for DL CQI.
+     */
+    std::vector<HdFddInterval> ComputeDlCqiTxIntervals(const SfnSf& dlSfn,
+                                                       Time ta,
+                                                       Time slotPeriod,
+                                                       Time symPeriod,
+                                                       uint32_t symPerSlot) const;
+
+    /**
      * @brief Check whether a candidate UE-local interval conflicts with opposite-direction
-     *        reservations (including the HD-FDD switching guard).
+     *        reservations or cell broadcast DL CTRL (including the HD-FDD switching guard).
      *
      * @param rnti UE RNTI.
      * @param candidate Candidate UE-local interval.
      * @param isCandidateRx True if candidate is a UE DL RX interval, false for UL TX.
-     * @return True if any opposite-direction reservation overlaps or violates the guard.
+     * @param slotPeriod Slot duration.
+     * @param symPeriod OFDM symbol duration.
+     * @param mu Numerology index.
+     * @return True if any opposite-direction reservation or broadcast DL CTRL conflicts.
      */
-    bool HasHdFddConflict(uint16_t rnti, const HdFddInterval& candidate, bool isCandidateRx) const;
+    bool HasHdFddConflict(uint16_t rnti,
+                          const HdFddInterval& candidate,
+                          bool isCandidateRx,
+                          Time slotPeriod,
+                          Time symPeriod,
+                          uint8_t mu) const;
 
     /**
      * @brief Check whether scheduling DL DATA (and its DL CTRL / UL HARQ-ACK) for a UE in dlSfn
@@ -1308,12 +1361,14 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
      * @param isRx True for DL RX interval, false for UL TX interval.
      * @param pruneRef Current reference time used for safe history pruning.
      * @param slotPeriod Slot duration for computing the pruning horizon.
+     * @param ta UE total timing advance for sizing the safe NTN pruning horizon.
      */
     void AddHdFddReservation(uint16_t rnti,
                              const HdFddInterval& interval,
                              bool isRx,
                              Time pruneRef,
-                             Time slotPeriod);
+                             Time slotPeriod,
+                             Time ta);
 
     /**
      * @brief Record TA-shifted UE-local HD-FDD reservations for all scheduled DATA, MSG3, SRS,
@@ -1338,6 +1393,8 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     std::list<uint16_t> m_srList; //!< List of RNTI of UEs that asked for a SR
 
     std::vector<struct nr::RachListElement_s> m_rachList; //!< rach list
+    std::unordered_map<uint16_t, uint32_t>
+        m_rachDeferCount; ///< UL slot deferral count per queued RACH TC-RNTI
 
     /**
      * @brief Bookkeeping for an in-flight msg3 (RRC Connection Request) awaiting

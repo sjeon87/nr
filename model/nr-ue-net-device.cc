@@ -18,6 +18,8 @@
 #include "ns3/object-map.h"
 #include "ns3/pointer.h"
 
+#include <memory>
+
 namespace ns3
 {
 
@@ -208,6 +210,14 @@ NrUeNetDevice::SetCcMap(std::map<uint8_t, Ptr<BandwidthPartUe>> ccm)
     NS_LOG_FUNCTION(this);
     NS_ABORT_IF(!m_ccMap.empty());
     m_ccMap = ccm;
+    auto hdFddRfState = std::make_shared<NrUePhy::HdFddUeRfState>();
+    for (const auto& [bwpId, cc] : m_ccMap)
+    {
+        if (cc && cc->GetPhy())
+        {
+            cc->GetPhy()->SetHdFddRfState(hdFddRfState);
+        }
+    }
 }
 
 uint32_t

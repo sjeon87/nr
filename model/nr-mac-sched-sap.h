@@ -309,6 +309,40 @@ class NR_EXPORT NrMacSchedSapUser
     {
         return 0;
     }
+
+    /**
+     * @brief Check whether a DL slot carries primary cell broadcast DL CTRL (MIB/SIB1/SIB19).
+     *
+     * @param dlSfn Candidate DL slot.
+     * @return True if broadcast DL CTRL is transmitted in dlSfn (false for mock SAP users).
+     */
+    virtual bool IsBroadcastDlCtrlSlot([[maybe_unused]] const SfnSf& dlSfn) const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Retrieve the DL slot latency before UE-generated DL CQI reaches UL CTRL.
+     *
+     * @return DL CQI control latency in slots (0 for mock SAP users).
+     */
+    virtual uint32_t GetDlCqiCtrlLatency() const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Retrieve the configured RACH random access response (RAR) window size in slots.
+     *
+     * Used to bound deferral of queued Msg3/RAR requests to the UE's ra-ResponseWindow
+     * (TS 38.321 Sec. 5.1.4).
+     *
+     * @return RAR response window size in slots (defaults to 10 for mock SAP users).
+     */
+    virtual uint8_t GetRaResponseWindowSize() const
+    {
+        return 10;
+    }
 };
 
 inline std::ostream&

@@ -337,6 +337,10 @@ NrMacSchedulerNs3::DoSchedDlRachInfoReq(
 {
     NS_LOG_FUNCTION(this);
 
+    for (const auto& req : params.m_rachList)
+    {
+        m_rachDeferCount[req.m_rnti] = 0;
+    }
     m_rachList.insert(m_rachList.end(), params.m_rachList.begin(), params.m_rachList.end());
 }
 
@@ -749,6 +753,7 @@ NrMacSchedulerNs3::DoCschedUeReleaseReq(
     std::erase(m_msg3RetxList, params.m_rnti);
     std::erase_if(m_rachList,
                   [rnti = params.m_rnti](const auto& req) { return req.m_rnti == rnti; });
+    m_rachDeferCount.erase(params.m_rnti);
     if (m_hdFddReservationMap)
     {
         m_hdFddReservationMap->perUe.erase(params.m_rnti);
@@ -1588,28 +1593,29 @@ NrMacSchedulerNs3::ComputeActiveUe(ActiveUeMap* activeUe,
 
         const auto& harqV = GetHarqVector(ue);
 
-        // Half-Duplex FDD (HD-FDD): enforce TA-shifted UE-local mutual exclusion and guard
-        if (IsUeHalfDuplexFdd(ue->m_rnti))
+        if (totBuffer > 0 && harqV.CanInsert())
         {
-            if (isDl)
+            // Half-Duplex FDD (HD-FDD): enforce TA-shifted UE-local mutual exclusion and guard
+            if (IsUeHalfDuplexFdd(ue->m_rnti))
             {
-                const uint8_t nextHarqId = harqV.FirstAvailableId();
-                const bool harqFbDisabled =
-                    m_disableDlHarqFeedback ||
-                    (nextHarqId < 32 && ((ue->m_dlHarqFeedbackDisabledMask >> nextHarqId) & 1u));
-                if (IsHdFddDlBlocked(ue->m_rnti, m_currentSchedSlot, !harqFbDisabled))
+                if (isDl)
+                {
+                    const uint8_t nextHarqId = harqV.FirstAvailableId();
+                    const bool harqFbDisabled =
+                        m_disableDlHarqFeedback ||
+                        (nextHarqId < 32 &&
+                         ((ue->m_dlHarqFeedbackDisabledMask >> nextHarqId) & 1u));
+                    if (IsHdFddDlBlocked(ue->m_rnti, m_currentSchedSlot, !harqFbDisabled))
+                    {
+                        continue;
+                    }
+                }
+                else if (IsHdFddUlDataBlocked(ue->m_rnti, m_currentSchedSlot))
                 {
                     continue;
                 }
             }
-            else if (IsHdFddUlDataBlocked(ue->m_rnti, m_currentSchedSlot))
-            {
-                continue;
-            }
-        }
 
-        if (totBuffer > 0 && harqV.CanInsert())
-        {
             auto it = activeUe->find(ue->m_beamId);
             if (it == activeUe->end())
             {
@@ -3268,23 +3274,50 @@ NrMacSchedulerNs3::DoScheduleUlMsg3(PointInFTPlane* sPoint,
     auto rbgBitmask = GetUlBitmask();
     uint16_t usableRbgs = std::count(rbgBitmask.begin(), rbgBitmask.end(), true);
 
+    // 3GPP TS 38.321 Sec. 5.1.4: a UE only monitors for RAR within ra-ResponseWindow.
+    // Bound Msg3/RAR deferral to the cell's RAR window so expired TC-RNTIs do not accumulate
+    // across retry waves and starve UL slots under heavy simultaneous RACH load.
+    const uint32_t maxDeferSlots =
+        m_macSchedSapUser ? static_cast<uint32_t>(m_macSchedSapUser->GetRaResponseWindowSize())
+                          : 10u;
     std::vector<nr::RachListElement_s> deferredRach;
-    for (const auto& rachReq : m_rachList)
+    auto keepDeferred = [&](const nr::RachListElement_s& req) {
+        uint32_t& age = m_rachDeferCount[req.m_rnti];
+        ++age;
+        if (age <= maxDeferSlots)
+        {
+            deferredRach.push_back(req);
+        }
+        else
+        {
+            m_rachDeferCount.erase(req.m_rnti);
+        }
+    };
+
+    for (auto it = m_rachList.begin(); it != m_rachList.end(); ++it)
     {
+        const auto& rachReq = *it;
         if (IsHdFddUlDataBlocked(rachReq.m_rnti, slotAlloc->m_sfnSf))
         {
-            deferredRach.push_back(rachReq);
+            keepDeferred(rachReq);
             continue;
         }
 
         const auto [allocSymbols, tbSizeBits] =
             FitMsg3Grant(rachReq.m_estimatedSize, symAvail, usableRbgs);
 
-        if (tbSizeBits < rachReq.m_estimatedSize)
+        if (tbSizeBits < rachReq.m_estimatedSize || allocSymbols == 0)
         {
-            // no more allocation space: finish allocation
+            // No more allocation space in this slot: keep current and remaining requests
+            // within ra-ResponseWindow for subsequent UL slots rather than dropping them.
+            for (auto remIt = it; remIt != m_rachList.end(); ++remIt)
+            {
+                keepDeferred(*remIt);
+            }
             break;
         }
+
+        m_rachDeferCount.erase(rachReq.m_rnti);
 
         sPoint->m_sym -= allocSymbols;
 
@@ -3358,8 +3391,9 @@ NrMacSchedulerNs3::DoScheduleUlMsg3Retx(PointInFTPlane* sPoint,
     uint16_t usableRbgs = std::count(rbgBitmask.begin(), rbgBitmask.end(), true);
 
     std::vector<uint16_t> deferredRetx;
-    for (const auto& rnti : m_msg3RetxList)
+    for (auto it = m_msg3RetxList.begin(); it != m_msg3RetxList.end(); ++it)
     {
+        const uint16_t rnti = *it;
         if (IsHdFddUlDataBlocked(rnti, slotAlloc->m_sfnSf))
         {
             deferredRetx.push_back(rnti);
@@ -3385,9 +3419,10 @@ NrMacSchedulerNs3::DoScheduleUlMsg3Retx(PointInFTPlane* sPoint,
 
         if (tbSizeBits < estimatedSize || allocSymbols == 0)
         {
-            // No room left in this slot for this retx; keep it pending and try the
-            // next UL slot (the entry stays in m_msg3Pending and we re-queue below).
+            // No room left in this slot for this retx: preserve current and remaining entries
+            // for subsequent UL slots rather than dropping them.
             NS_LOG_INFO("Not enough UL symbols for msg3 retx of TC-RNTI " << rnti << " this slot");
+            deferredRetx.insert(deferredRetx.end(), it, m_msg3RetxList.end());
             break;
         }
 
@@ -3935,25 +3970,123 @@ NrMacSchedulerNs3::IsUeHalfDuplexFdd(uint16_t rnti) const
 }
 
 bool
+NrMacSchedulerNs3::IntervalsConflictWithGuard(const HdFddInterval& a, const HdFddInterval& b) const
+{
+    return a.start - m_hdFddSwitchGuard < b.end && b.start - m_hdFddSwitchGuard < a.end;
+}
+
+bool
+NrMacSchedulerNs3::HasBroadcastDlCtrlConflict(const HdFddInterval& candidateTx,
+                                              Time slotPeriod,
+                                              Time symPeriod,
+                                              uint8_t mu) const
+{
+    if (!m_macSchedSapUser || m_dlCtrlSymbols == 0 || slotPeriod.IsZero())
+    {
+        return false;
+    }
+    const Time dlCtrlDur = symPeriod * m_dlCtrlSymbols;
+    const Time maxDlTime = candidateTx.end + m_hdFddSwitchGuard;
+    if (maxDlTime <= Time(0))
+    {
+        return false;
+    }
+    const Time minDlTime = candidateTx.start - m_hdFddSwitchGuard - dlCtrlDur;
+    const uint64_t dMin = (minDlTime <= Time(0))
+                              ? 0
+                              : static_cast<uint64_t>(minDlTime.GetTimeStep() /
+                                                      slotPeriod.GetTimeStep());
+    const uint64_t dMax =
+        static_cast<uint64_t>(maxDlTime.GetTimeStep() / slotPeriod.GetTimeStep());
+    for (uint64_t d = dMin; d <= dMax; ++d)
+    {
+        SfnSf dSfn(0, 0, 0, mu);
+        dSfn.Add(static_cast<uint32_t>(d));
+        if (m_macSchedSapUser->IsBroadcastDlCtrlSlot(dSfn))
+        {
+            const HdFddInterval bcastRx{slotPeriod * d, slotPeriod * d + dlCtrlDur};
+            if (IntervalsConflictWithGuard(candidateTx, bcastRx))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<NrMacSchedulerNs3::HdFddInterval>
+NrMacSchedulerNs3::ComputeDlCqiTxIntervals(const SfnSf& dlSfn,
+                                           Time ta,
+                                           Time slotPeriod,
+                                           Time symPeriod,
+                                           uint32_t symPerSlot) const
+{
+    std::vector<HdFddInterval> out;
+    if (!m_macSchedSapUser || m_ulCtrlSymbols == 0 || slotPeriod.IsZero() || symPerSlot == 0)
+    {
+        return out;
+    }
+    const uint32_t cqiLatency = m_macSchedSapUser->GetDlCqiCtrlLatency();
+    if (cqiLatency == 0)
+    {
+        return out;
+    }
+    const uint64_t dlIdx = dlSfn.Normalize();
+    const uint32_t ulCtrlStartSym =
+        (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : 0;
+    const Time tPop = slotPeriod * (dlIdx + cqiLatency);
+    const Time needed = tPop + ta - symPeriod * ulCtrlStartSym;
+    const uint64_t mCqi =
+        (needed <= Time(0))
+            ? 0
+            : static_cast<uint64_t>((needed.GetTimeStep() + slotPeriod.GetTimeStep() - 1) /
+                                    slotPeriod.GetTimeStep());
+    const Time ulSlotStart = slotPeriod * mCqi - ta;
+    const HdFddInterval cqiTx{ulSlotStart + symPeriod * ulCtrlStartSym,
+                              ulSlotStart + symPeriod * symPerSlot};
+    out.push_back(cqiTx);
+    // If tPop falls near the UL CTRL start boundary, minor TA drift could push the CQI report
+    // to the immediately following UL slot; conservatively reserve both boundary candidates.
+    if (cqiTx.start - tPop < MicroSeconds(15))
+    {
+        out.push_back({cqiTx.start + slotPeriod, cqiTx.end + slotPeriod});
+    }
+    return out;
+}
+
+bool
 NrMacSchedulerNs3::HasHdFddConflict(uint16_t rnti,
                                     const HdFddInterval& candidate,
-                                    bool isCandidateRx) const
+                                    bool isCandidateRx,
+                                    Time slotPeriod,
+                                    Time symPeriod,
+                                    uint8_t mu) const
 {
     if (!m_hdFddReservationMap)
     {
         return false;
+    }
+    if (!isCandidateRx && HasBroadcastDlCtrlConflict(candidate, slotPeriod, symPeriod, mu))
+    {
+        return true;
     }
     auto ueIt = m_hdFddReservationMap->perUe.find(rnti);
     if (ueIt == m_hdFddReservationMap->perUe.end())
     {
         return false;
     }
-    const auto& opposite =
-        isCandidateRx ? ueIt->second.txIntervals : ueIt->second.rxIntervals;
-    for (const auto& res : opposite)
+    const auto& opposite = isCandidateRx ? ueIt->second.txIntervals : ueIt->second.rxIntervals;
+    if (opposite.empty())
     {
-        if (candidate.start - m_hdFddSwitchGuard < res.end &&
-            res.start - m_hdFddSwitchGuard < candidate.end)
+        return false;
+    }
+    const Time qStart = candidate.start - m_hdFddSwitchGuard;
+    const Time qEnd = candidate.end + m_hdFddSwitchGuard;
+    auto it = opposite.lower_bound(qEnd);
+    if (it != opposite.begin())
+    {
+        --it;
+        if (qStart < it->second)
         {
             return true;
         }
@@ -3977,43 +4110,66 @@ NrMacSchedulerNs3::IsHdFddDlBlocked(uint16_t rnti,
         return false;
     }
     const Time symPeriod = slotPeriod / symPerSlot;
+    const uint8_t mu = dlSfn.GetNumerology();
     const uint64_t dlIdx = dlSfn.Normalize();
     const Time dlStart = slotPeriod * dlIdx;
+    const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
 
-    // 1. DL slot reception window [n * T_slot, (n + 1) * T_slot] covers DL CTRL (K0 = 0)
-    //    and PDSCH symbols, and enforces fractional-TA slot exclusion on both floor and ceil.
-    if (HasHdFddConflict(rnti, {dlStart, dlStart + slotPeriod}, true))
-    {
-        return true;
-    }
+    // Candidate UE DL RX intervals: full DL slot [n*T_slot, (n+1)*T_slot] plus K0>0 DL DCI.
+    std::vector<HdFddInterval> rxCandidates;
+    rxCandidates.push_back({dlStart, dlStart + slotPeriod});
 
-    // 2. When K0 > 0, DL DCI is transmitted in an earlier DL slot n - K0.
     const uint32_t k0 = m_macSchedSapUser->GetDlK0Delay(dlSfn);
     if (k0 > 0 && dlIdx >= k0 && m_dlCtrlSymbols > 0)
     {
         const Time dciStart = slotPeriod * (dlIdx - k0);
-        if (HasHdFddConflict(rnti, {dciStart, dciStart + symPeriod * m_dlCtrlSymbols}, true))
-        {
-            return true;
-        }
+        rxCandidates.push_back({dciStart, dciStart + symPeriod * m_dlCtrlSymbols});
     }
 
-    // 3. When DL HARQ feedback is enabled, UE transmits UL CTRL HARQ-ACK at UL slot n + K1.
+    // Candidate UE UL TX intervals triggered by this DL TB: HARQ-ACK at n+K1 and DL_CQI.
+    std::vector<HdFddInterval> txCandidates;
     if (willTriggerUlHarqAck && m_ulCtrlSymbols > 0)
     {
         const uint32_t k1 = m_macSchedSapUser->GetDlK1Delay(dlSfn);
         if (k1 > 0)
         {
-            const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
             const Time ulSlotStart = slotPeriod * (dlIdx + k1) - ta;
             const uint32_t ulCtrlStartSym =
                 (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : 0;
-            const HdFddInterval harqTx{ulSlotStart + symPeriod * ulCtrlStartSym,
-                                       ulSlotStart + symPeriod * symPerSlot};
-            if (HasHdFddConflict(rnti, harqTx, false))
+            txCandidates.push_back({ulSlotStart + symPeriod * ulCtrlStartSym,
+                                    ulSlotStart + symPeriod * symPerSlot});
+        }
+    }
+    auto cqiIntervals = ComputeDlCqiTxIntervals(dlSfn, ta, slotPeriod, symPeriod, symPerSlot);
+    txCandidates.insert(txCandidates.end(), cqiIntervals.begin(), cqiIntervals.end());
+
+    // 1. Check candidate self-conflict (e.g., DL slot n vs its own n+K1 HARQ-ACK or DL_CQI).
+    for (const auto& rxIv : rxCandidates)
+    {
+        for (const auto& txIv : txCandidates)
+        {
+            if (IntervalsConflictWithGuard(rxIv, txIv))
             {
                 return true;
             }
+        }
+    }
+
+    // 2. Check candidate RX intervals against existing TX reservations.
+    for (const auto& rxIv : rxCandidates)
+    {
+        if (HasHdFddConflict(rnti, rxIv, true, slotPeriod, symPeriod, mu))
+        {
+            return true;
+        }
+    }
+
+    // 3. Check candidate TX intervals against existing RX reservations and broadcast DL CTRL.
+    for (const auto& txIv : txCandidates)
+    {
+        if (HasHdFddConflict(rnti, txIv, false, slotPeriod, symPeriod, mu))
+        {
+            return true;
         }
     }
 
@@ -4034,24 +4190,29 @@ NrMacSchedulerNs3::IsHdFddUlDataBlocked(uint16_t rnti, const SfnSf& ulSfn) const
         return false;
     }
     const Time symPeriod = slotPeriod / symPerSlot;
+    const uint8_t mu = ulSfn.GetNumerology();
     const uint64_t ulIdx = ulSfn.Normalize();
     const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
     const Time ulSlotStart = slotPeriod * ulIdx - ta;
     const uint32_t ulDataEndSym =
         (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : symPerSlot;
 
+    const HdFddInterval txData{ulSlotStart, ulSlotStart + symPeriod * ulDataEndSym};
+
     // 1. TA-shifted UE TX window for UL PUSCH/MSG3 in UL slot m.
-    if (HasHdFddConflict(rnti, {ulSlotStart, ulSlotStart + symPeriod * ulDataEndSym}, false))
+    if (HasHdFddConflict(rnti, txData, false, slotPeriod, symPeriod, mu))
     {
         return true;
     }
 
-    // 2. Associated DL CTRL reception (UL DCI or RAR) at DL slot m - K2.
+    // 2. Associated DL CTRL reception (UL DCI or RAR) at DL slot m - K2 and self-conflict.
     const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(ulSfn);
     if (k2 > 0 && ulIdx >= k2 && m_dlCtrlSymbols > 0)
     {
         const Time dciStart = slotPeriod * (ulIdx - k2);
-        if (HasHdFddConflict(rnti, {dciStart, dciStart + symPeriod * m_dlCtrlSymbols}, true))
+        const HdFddInterval rxDci{dciStart, dciStart + symPeriod * m_dlCtrlSymbols};
+        if (IntervalsConflictWithGuard(rxDci, txData) ||
+            HasHdFddConflict(rnti, rxDci, true, slotPeriod, symPeriod, mu))
         {
             return true;
         }
@@ -4077,6 +4238,7 @@ NrMacSchedulerNs3::IsHdFddUlSrsBlocked(uint16_t rnti,
         return false;
     }
     const Time symPeriod = slotPeriod / symPerSlot;
+    const uint8_t mu = ulSfn.GetNumerology();
     const uint64_t ulIdx = ulSfn.Normalize();
     const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
     const Time ulSlotStart = slotPeriod * ulIdx - ta;
@@ -4084,17 +4246,19 @@ NrMacSchedulerNs3::IsHdFddUlSrsBlocked(uint16_t rnti,
     // 1. TA-shifted UE TX window for UL SRS symbols.
     const HdFddInterval srsTx{ulSlotStart + symPeriod * symStart,
                               ulSlotStart + symPeriod * symEnd};
-    if (HasHdFddConflict(rnti, srsTx, false))
+    if (HasHdFddConflict(rnti, srsTx, false, slotPeriod, symPeriod, mu))
     {
         return true;
     }
 
-    // 2. Associated DL CTRL reception (SRS UL DCI) at DL slot m - K2.
+    // 2. Associated DL CTRL reception (SRS UL DCI) at DL slot m - K2 and self-conflict.
     const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(ulSfn);
     if (k2 > 0 && ulIdx >= k2 && m_dlCtrlSymbols > 0)
     {
         const Time dciStart = slotPeriod * (ulIdx - k2);
-        if (HasHdFddConflict(rnti, {dciStart, dciStart + symPeriod * m_dlCtrlSymbols}, true))
+        const HdFddInterval rxDci{dciStart, dciStart + symPeriod * m_dlCtrlSymbols};
+        if (IntervalsConflictWithGuard(rxDci, srsTx) ||
+            HasHdFddConflict(rnti, rxDci, true, slotPeriod, symPeriod, mu))
         {
             return true;
         }
@@ -4108,28 +4272,51 @@ NrMacSchedulerNs3::AddHdFddReservation(uint16_t rnti,
                                        const HdFddInterval& interval,
                                        bool isRx,
                                        Time pruneRef,
-                                       Time slotPeriod)
+                                       Time slotPeriod,
+                                       Time ta)
 {
     if (!m_hdFddReservationMap || interval.end <= interval.start)
     {
         return;
     }
     auto& ueRes = m_hdFddReservationMap->perUe[rnti];
-    auto& vec = isRx ? ueRes.rxIntervals : ueRes.txIntervals;
-    for (const auto& existing : vec)
+    auto& intervals = isRx ? ueRes.rxIntervals : ueRes.txIntervals;
+
+    Time mergedStart = interval.start;
+    Time mergedEnd = interval.end;
+    auto it = intervals.upper_bound(mergedEnd);
+    if (it != intervals.begin())
     {
-        if (existing.start == interval.start && existing.end == interval.end)
+        auto prev = std::prev(it);
+        if (prev->first <= mergedStart && prev->second >= mergedEnd)
         {
+            // Already fully covered by an existing merged reservation.
             return;
         }
     }
-    vec.push_back(interval);
-
-    if (vec.size() > 1024)
+    while (it != intervals.begin())
     {
-        const Time horizon = std::max(Seconds(4), slotPeriod * 4096);
-        const Time cutoff = pruneRef - horizon;
-        std::erase_if(vec, [cutoff](const HdFddInterval& iv) { return iv.end < cutoff; });
+        auto prev = std::prev(it);
+        if (prev->second < mergedStart)
+        {
+            break;
+        }
+        mergedStart = std::min(mergedStart, prev->first);
+        mergedEnd = std::max(mergedEnd, prev->second);
+        it = intervals.erase(prev);
+    }
+    intervals.emplace_hint(it, mergedStart, mergedEnd);
+
+    if (ueRes.maxPruneRef == Time::Min() || pruneRef > ueRes.maxPruneRef)
+    {
+        ueRes.maxPruneRef = pruneRef;
+    }
+    const Time horizon =
+        std::max({MilliSeconds(100), ta * 2 + slotPeriod * 64, slotPeriod * 256});
+    const Time cutoff = ueRes.maxPruneRef - horizon;
+    while (!intervals.empty() && intervals.begin()->second < cutoff)
+    {
+        intervals.erase(intervals.begin());
     }
 }
 
@@ -4170,8 +4357,12 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
 
         if (dci->m_format == DciInfoElementTdma::DL && dci->m_type == DciInfoElementTdma::DATA)
         {
-            AddHdFddReservation(rnti, {slotStart, slotStart + slotPeriod}, true, slotStart,
-                                slotPeriod);
+            AddHdFddReservation(rnti,
+                                {slotStart, slotStart + slotPeriod},
+                                true,
+                                slotStart,
+                                slotPeriod,
+                                ta);
 
             const uint32_t k0 = m_macSchedSapUser->GetDlK0Delay(sfnSf);
             if (k0 > 0 && slotIdx >= k0 && m_dlCtrlSymbols > 0)
@@ -4181,7 +4372,8 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
                                     {dciStart, dciStart + symPeriod * m_dlCtrlSymbols},
                                     true,
                                     slotStart,
-                                    slotPeriod);
+                                    slotPeriod,
+                                    ta);
             }
 
             bool harqFbDisabled = dci->m_harqFeedbackDisabled || m_disableDlHarqFeedback;
@@ -4205,8 +4397,15 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
                                          harqSlotStart + symPeriod * symPerSlot},
                                         false,
                                         slotStart,
-                                        slotPeriod);
+                                        slotPeriod,
+                                        ta);
                 }
+            }
+
+            for (const auto& cqiIv :
+                 ComputeDlCqiTxIntervals(sfnSf, ta, slotPeriod, symPeriod, symPerSlot))
+            {
+                AddHdFddReservation(rnti, cqiIv, false, slotStart, slotPeriod, ta);
             }
         }
         else if (dci->m_format == DciInfoElementTdma::UL &&
@@ -4218,7 +4417,8 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
                                 {ulSlotStart, ulSlotStart + symPeriod * ulDataEndSym},
                                 false,
                                 ulSlotStart,
-                                slotPeriod);
+                                slotPeriod,
+                                ta);
 
             const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(sfnSf);
             if (k2 > 0 && slotIdx >= k2 && m_dlCtrlSymbols > 0)
@@ -4228,7 +4428,8 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
                                     {dciStart, dciStart + symPeriod * m_dlCtrlSymbols},
                                     true,
                                     ulSlotStart,
-                                    slotPeriod);
+                                    slotPeriod,
+                                    ta);
             }
         }
         else if (dci->m_format == DciInfoElementTdma::UL && dci->m_type == DciInfoElementTdma::SRS)
@@ -4239,7 +4440,8 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
                                  ulSlotStart + symPeriod * (dci->m_symStart + dci->m_numSym)},
                                 false,
                                 ulSlotStart,
-                                slotPeriod);
+                                slotPeriod,
+                                ta);
 
             const uint32_t k2 = m_macSchedSapUser->GetUlK2Delay(sfnSf);
             if (k2 > 0 && slotIdx >= k2 && m_dlCtrlSymbols > 0)
@@ -4249,7 +4451,8 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
                                     {dciStart, dciStart + symPeriod * m_dlCtrlSymbols},
                                     true,
                                     ulSlotStart,
-                                    slotPeriod);
+                                    slotPeriod,
+                                    ta);
             }
         }
     }

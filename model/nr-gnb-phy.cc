@@ -17,11 +17,11 @@
 #include "nr-ue-net-device.h"
 #include "nr-ue-phy.h"
 #include "ntn/nr-ntn-common.h"
-#include "ntn/nr-ntn-timing-advance.h"
 
 #include "ns3/boolean.h"
 #include "ns3/double.h"
 #include "ns3/enum.h"
+#include "ns3/geographic-positions.h"
 #include "ns3/log.h"
 #include "ns3/node-list.h"
 #include "ns3/node.h"
@@ -653,53 +653,148 @@ NrGnbPhy::GetKmac() const
     return m_kMac;
 }
 
-Time
-NrGnbPhy::GetUeTimingAdvance(uint16_t rnti) const
+Ptr<const NrGnbPhy>
+NrGnbPhy::GetPrimaryGnbPhy() const
 {
-    auto extractTa = [this](const Ptr<NrUeNetDevice>& ueDev) -> Time {
-        if (!ueDev)
+    if (m_isPrimary || !m_netDevice)
+    {
+        return this;
+    }
+    if (auto gnbDev = DynamicCast<NrGnbNetDevice>(m_netDevice))
+    {
+        for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
         {
-            return Time(0);
-        }
-        Ptr<NrUePhy> uePhy = GetUePhy(ueDev);
-        if (uePhy && uePhy->GetNtnTimingAdvance())
-        {
-            return uePhy->GetNtnTimingAdvance()->GetTotalTa(Simulator::Now());
-        }
-        for (uint32_t cc = 0; cc < ueDev->GetCcMapSize(); ++cc)
-        {
-            Ptr<NrUePhy> altPhy = ueDev->GetPhy(cc);
-            if (altPhy && altPhy->GetNtnTimingAdvance())
+            Ptr<NrGnbPhy> phy = gnbDev->GetPhy(cc);
+            if (phy && phy->m_isPrimary)
             {
-                return altPhy->GetNtnTimingAdvance()->GetTotalTa(Simulator::Now());
+                return phy;
             }
         }
+        if (gnbDev->GetCcMapSize() > 0)
+        {
+            return gnbDev->GetPhy(0);
+        }
+    }
+    return this;
+}
+
+Time
+NrGnbPhy::GetCellCommonTa() const
+{
+    Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+    if (!primary || !primary->m_hasSib19)
+    {
         return Time(0);
-    };
+    }
+    NrNtnTaCommonInfo info;
+    info.taCommonSec = primary->m_sib19.taCommonSec;
+    info.taCommonDriftSecPerSec = primary->m_sib19.taCommonDriftSecPerSec;
+    info.taCommonDriftVariant = primary->m_sib19.taCommonDriftVariantSecPerSec2;
+    info.epochTime = primary->m_sib19.epochTime;
+    return Seconds(info.Evaluate(Simulator::Now()));
+}
 
-    for (const auto& ueDev : m_deviceMap)
+Time
+NrGnbPhy::GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const
+{
+    // Pure gNB-side cell reference TA fallback used only before a UE's first
+    // over-the-air NTN_TA_REPORT arrives (TS 38.321 Sec. 5.4.8 / 6.1.3.52).
+    Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+    const bool isNtnCell = (m_cellSpecificKoffset > 0) ||
+                           (primary && (primary->m_hasSib19 || primary->m_cellSpecificKoffset > 0));
+    if (!isNtnCell)
     {
-        Ptr<NrUePhy> uePhy = GetUePhy(ueDev);
-        if (uePhy && uePhy->GetRnti() == rnti)
-        {
-            return extractTa(ueDev);
-        }
+        return Time(0);
     }
 
-    // Fallback for initial RACH TC-RNTI before UE PHY adopts the assigned RNTI from RAR.
-    for (const auto& ueDev : m_deviceMap)
+    double taSec = GetCellCommonTa().GetSeconds();
+
+    Vector satPos(0.0, 0.0, 0.0);
+    if (m_spectrumPhy && m_spectrumPhy->GetMobility())
     {
-        Ptr<NrUePhy> uePhy = GetUePhy(ueDev);
-        if (uePhy && uePhy->GetRnti() == 0)
+        satPos = nr_ntn::GetEcefPosition(m_spectrumPhy->GetMobility());
+    }
+    else if (primary && primary->m_hasSib19)
+    {
+        satPos = primary->m_sib19.satPositionEcef;
+    }
+
+    double altM = 0.0;
+    if (satPos.GetLength() > 6.0e6)
+    {
+        altM = std::max(
+            0.0,
+            GeographicPositions::CartesianToGeographicCoordinates(satPos,
+                                                                  GeographicPositions::WGS84)
+                .z);
+    }
+    else if (satPos.z > 0.0)
+    {
+        altM = satPos.z;
+    }
+
+    taSec += (2.0 * altM) / nr_ntn::SPEED_OF_LIGHT_MPS;
+    return Seconds(std::max(0.0, taSec));
+}
+
+bool
+NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
+{
+    Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+    if (!primary || !primary->m_isPrimary)
+    {
+        return false;
+    }
+    if (dlSfn.GetSlot() != 0)
+    {
+        return false;
+    }
+    if (!primary->m_tddPattern.empty())
+    {
+        const uint64_t pos = dlSfn.Normalize() % primary->m_tddPattern.size();
+        if (!primary->IsDlCapableSlot(primary->m_tddPattern[pos]))
         {
-            const Time ta = extractTa(ueDev);
-            if (ta > Time(0))
-            {
-                return ta;
-            }
+            return false;
         }
     }
-    return Time(0);
+    // Primary DL PHY transmits MIB at subframe 0 slot 0 and SIB1 at subframe 5 slot 0.
+    if (dlSfn.GetSubframe() == 0 || dlSfn.GetSubframe() == 5)
+    {
+        return true;
+    }
+    if (primary->m_hasSib19)
+    {
+        const Time slotPeriod = primary->GetSlotPeriod();
+        if (slotPeriod.IsZero())
+        {
+            return false;
+        }
+        if (primary->m_sib19Periodicity <= MilliSeconds(1))
+        {
+            return true;
+        }
+        const int64_t sfNs = MilliSeconds(1).GetNanoSeconds();
+        const int64_t perNs = primary->m_sib19Periodicity.GetNanoSeconds();
+        const int64_t effPeriodNs = ((perNs + sfNs - 1) / sfNs) * sfNs;
+        const int64_t cycleNs = MilliSeconds(10240).GetNanoSeconds();
+        const int64_t wrapOffsetNs = (Simulator::Now().GetNanoSeconds() / cycleNs) * cycleNs;
+        const int64_t dlTimeNs = wrapOffsetNs + (slotPeriod * dlSfn.Normalize()).GetNanoSeconds();
+        const int64_t anchorNs = (primary->m_lastSib19TxTime == Time::Min())
+                                     ? 0
+                                     : primary->m_lastSib19TxTime.GetNanoSeconds();
+        const int64_t deltaNs = dlTimeNs - anchorNs;
+        if (deltaNs >= 0 && (deltaNs % effPeriodNs) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t
+NrGnbPhy::GetDlCqiCtrlLatency() const
+{
+    return GetL1L2CtrlLatency() + 1;
 }
 
 uint32_t

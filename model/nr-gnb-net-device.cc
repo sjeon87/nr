@@ -79,6 +79,14 @@ NrGnbNetDevice::SetCcMap(const std::map<uint8_t, Ptr<BandwidthPartGnb>>& ccm)
 {
     NS_ABORT_IF(!m_ccMap.empty());
     m_ccMap = ccm;
+    auto sharedUeTaMap = std::make_shared<NrGnbMac::UeTaMap>();
+    for (const auto& [bwpId, cc] : m_ccMap)
+    {
+        if (cc && cc->GetMac())
+        {
+            cc->GetMac()->SetSharedUeTaMap(sharedUeTaMap);
+        }
+    }
 }
 
 uint32_t

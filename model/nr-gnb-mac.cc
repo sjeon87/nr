@@ -21,6 +21,7 @@
 #include "nr-mac-short-bsr-ce.h"
 #include "nr-phy-mac-common.h"
 #include "nr-radio-bearer-tag.h"
+#include "ntn/nr-ntn-timing-advance.h"
 
 #include "ns3/log.h"
 #include "ns3/spectrum-model.h"
@@ -263,6 +264,9 @@ class NrMacMemberMacSchedSapUser : public NrMacSchedSapUser
     uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
     uint32_t GetDlK1Delay(const SfnSf& dlSfn) const override;
     uint32_t GetUlK2Delay(const SfnSf& ulSfn) const override;
+    bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
+    uint32_t GetDlCqiCtrlLatency() const override;
+    uint8_t GetRaResponseWindowSize() const override;
 
   private:
     NrGnbMac* m_mac;
@@ -333,12 +337,7 @@ NrMacMemberMacSchedSapUser::BuildRarList(ns3::SlotAllocInfo& slotAllocInfo)
 Time
 NrMacMemberMacSchedSapUser::GetUeTimingAdvance(uint16_t rnti) const
 {
-    Time ta = m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetUeTimingAdvance(rnti) : Time(0);
-    if (ta.IsZero() && m_mac->HasUeReportedTa(rnti))
-    {
-        ta = m_mac->GetUeReportedTa(rnti);
-    }
-    return ta;
+    return m_mac->GetEffectiveUeTimingAdvance(rnti);
 }
 
 uint32_t
@@ -357,6 +356,24 @@ uint32_t
 NrMacMemberMacSchedSapUser::GetUlK2Delay(const SfnSf& ulSfn) const
 {
     return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetUlK2Delay(ulSfn) : 0;
+}
+
+bool
+NrMacMemberMacSchedSapUser::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
+{
+    return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->IsBroadcastDlCtrlSlot(dlSfn) : false;
+}
+
+uint32_t
+NrMacMemberMacSchedSapUser::GetDlCqiCtrlLatency() const
+{
+    return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetDlCqiCtrlLatency() : 0;
+}
+
+uint8_t
+NrMacMemberMacSchedSapUser::GetRaResponseWindowSize() const
+{
+    return m_mac->GetRaResponseWindowSize();
 }
 
 class NrMacMemberMacCschedSapUser : public NrMacCschedSapUser
@@ -499,6 +516,7 @@ NrGnbMac::NrGnbMac()
     : Object()
 {
     NS_LOG_FUNCTION(this);
+    m_sharedUeTaMap = std::make_shared<UeTaMap>();
     m_cmacSapProvider = new NrGnbMacMemberGnbCmacSapProvider(this);
     m_macSapProvider = new GnbMacMemberNrMacSapProvider<NrGnbMac>(this);
     m_phySapUser = new NrMacGnbMemberPhySapUser(this);
@@ -544,6 +562,12 @@ NrGnbMac::SetRaResponseWindowSize(uint8_t raResponseWindowSize)
     m_raResponseWindowSize = raResponseWindowSize;
 }
 
+uint8_t
+NrGnbMac::GetRaResponseWindowSize() const
+{
+    return m_raResponseWindowSize;
+}
+
 void
 NrGnbMac::SetConnEstFailCount(uint8_t connEstFailCount)
 {
@@ -555,6 +579,14 @@ NrGnbMac::SendTimingAdvanceCommand(uint16_t rnti, uint8_t taCommand6Bit)
 {
     NS_LOG_FUNCTION(this << rnti << +taCommand6Bit);
     NS_ABORT_MSG_IF(!m_phySapProvider, "PHY SAP provider not set on NrGnbMac");
+    const uint16_t mu = m_phySapProvider->GetNumerology();
+    if (mu <= 6 && m_sharedUeTaMap)
+    {
+        const double stepSec =
+            16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS / static_cast<double>(1U << mu);
+        const int32_t signedDelta = static_cast<int32_t>(taCommand6Bit & 0x3Fu) - 31;
+        (*m_sharedUeTaMap)[rnti].closedLoopDeltaSec += static_cast<double>(signedDelta) * stepSec;
+    }
     Ptr<NrTaCommandMessage> msg = Create<NrTaCommandMessage>();
     msg->SetRnti(rnti);
     msg->SetTaCommand(taCommand6Bit);
@@ -576,17 +608,87 @@ NrGnbMac::SetFixedRarTaCommand(uint16_t ta12Bit, bool enable)
     m_hasFixedRarTaCommand = enable;
 }
 
+void
+NrGnbMac::SetSharedUeTaMap(std::shared_ptr<UeTaMap> taMap)
+{
+    if (!taMap)
+    {
+        return;
+    }
+    if (m_sharedUeTaMap && m_sharedUeTaMap != taMap)
+    {
+        for (const auto& [rnti, entry] : *m_sharedUeTaMap)
+        {
+            taMap->try_emplace(rnti, entry);
+        }
+    }
+    m_sharedUeTaMap = std::move(taMap);
+}
+
+std::shared_ptr<NrGnbMac::UeTaMap>
+NrGnbMac::GetSharedUeTaMap() const
+{
+    return m_sharedUeTaMap;
+}
+
 Time
 NrGnbMac::GetUeReportedTa(uint16_t rnti) const
 {
-    auto it = m_ueReportedTaMap.find(rnti);
-    return (it != m_ueReportedTaMap.end()) ? it->second : Seconds(0);
+    if (!m_sharedUeTaMap)
+    {
+        return Seconds(0);
+    }
+    auto it = m_sharedUeTaMap->find(rnti);
+    if (it == m_sharedUeTaMap->end() || !it->second.hasReport)
+    {
+        return Seconds(0);
+    }
+    const auto& entry = it->second;
+    const double curCommonSec =
+        m_phySapProvider ? m_phySapProvider->GetCellCommonTa().GetSeconds()
+                         : entry.taCommonAtReportSec;
+    const double effSec = entry.reportedTa.GetSeconds() +
+                          (curCommonSec - entry.taCommonAtReportSec) + entry.closedLoopDeltaSec;
+    return Seconds(std::max(0.0, effSec));
 }
 
 bool
 NrGnbMac::HasUeReportedTa(uint16_t rnti) const
 {
-    return m_ueReportedTaMap.contains(rnti);
+    if (!m_sharedUeTaMap)
+    {
+        return false;
+    }
+    auto it = m_sharedUeTaMap->find(rnti);
+    return it != m_sharedUeTaMap->end() && it->second.hasReport;
+}
+
+Time
+NrGnbMac::GetEffectiveUeTimingAdvance(uint16_t rnti) const
+{
+    // Prefer over-the-air UE-reported TA (TS 38.321 Sec. 5.4.8 / 6.1.3.52) adjusted for
+    // subsequent SIB19 common TA drift and gNB closed-loop RAR/MAC-CE commands.
+    if (HasUeReportedTa(rnti))
+    {
+        return GetUeReportedTa(rnti);
+    }
+
+    // Prior to the UE's first NTN_TA_REPORT (initial RACH / Msg3), use gNB-local cell
+    // reference TA plus any gNB-issued RAR/MAC-CE TA command for this RNTI.
+    double totalSec =
+        m_phySapProvider ? m_phySapProvider->GetUeTimingAdvance(rnti).GetSeconds() : 0.0;
+    if (m_sharedUeTaMap)
+    {
+        if (auto it = m_sharedUeTaMap->find(rnti); it != m_sharedUeTaMap->end())
+        {
+            if (it->second.hasRarTa)
+            {
+                totalSec += it->second.rarTaSec;
+            }
+            totalSec += it->second.closedLoopDeltaSec;
+        }
+    }
+    return Seconds(std::max(0.0, totalSec));
 }
 
 void
@@ -1121,7 +1223,15 @@ NrGnbMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
     }
     case (NrControlMessage::NTN_TA_REPORT): {
         Ptr<NrNtnTaReportMessage> taReport = DynamicCast<NrNtnTaReportMessage>(msg);
-        m_ueReportedTaMap[taReport->GetRnti()] = taReport->GetReportedTa();
+        if (m_sharedUeTaMap)
+        {
+            auto& entry = (*m_sharedUeTaMap)[taReport->GetRnti()];
+            entry.hasReport = true;
+            entry.reportedTa = taReport->GetReportedTa();
+            entry.taCommonAtReportSec =
+                m_phySapProvider ? m_phySapProvider->GetCellCommonTa().GetSeconds() : 0.0;
+            entry.closedLoopDeltaSec = 0.0;
+        }
         NS_LOG_INFO("Received NTN TA Report from RNTI "
                     << taReport->GetRnti() << " TA=" << taReport->GetReportedTa().As(Time::MS));
         break;
@@ -1263,6 +1373,27 @@ NrGnbMac::DoBuildRarList(SlotAllocInfo& slotAllocInfo)
             {
                 rarElement.timingAdvanceCommand = m_fixedRarTaCommand;
                 rarElement.hasTimingAdvanceCommand = true;
+            }
+            if (rarElement.hasTimingAdvanceCommand && m_sharedUeTaMap)
+            {
+                const uint16_t mu = m_phySapProvider ? m_phySapProvider->GetNumerology() : 0;
+                if (mu <= 6)
+                {
+                    const uint16_t taIndex = std::min<uint16_t>(
+                        rarElement.timingAdvanceCommand,
+                        NrNtnTimingAdvance::MAX_RAR_TA_COMMAND);
+                    const double stepSec = 16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS /
+                                           static_cast<double>(1U << mu);
+                    const double rarTaSec = static_cast<double>(taIndex) * stepSec;
+                    auto& entry = (*m_sharedUeTaMap)[rarElement.ulMsg3Dci->m_rnti];
+                    const double prevRarTaSec = entry.hasRarTa ? entry.rarTaSec : 0.0;
+                    entry.hasRarTa = true;
+                    entry.rarTaSec = rarTaSec;
+                    if (entry.hasReport)
+                    {
+                        entry.closedLoopDeltaSec = rarTaSec - prevRarTaSec;
+                    }
+                }
             }
             // K2 will be set by phy
             slotAllocInfo.m_buildRarList.push_back(rarElement);
@@ -1590,6 +1721,10 @@ NrGnbMac::DoRemoveUe(uint16_t rnti)
     m_macCschedSapProvider->CschedUeReleaseReq(params);
     m_miDlHarqProcessesPackets.erase(rnti);
     m_rlcAttached.erase(rnti);
+    if (m_sharedUeTaMap)
+    {
+        m_sharedUeTaMap->erase(rnti);
+    }
     std::erase(m_srRntiList, rnti);
     std::erase_if(m_ulCeReceived,
                   [rnti](auto& macCeElement) { return macCeElement.m_rnti == rnti; });

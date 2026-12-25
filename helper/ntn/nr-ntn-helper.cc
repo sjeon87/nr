@@ -610,6 +610,20 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         }
     }
 
+    Time hdFddSwitchGuard = MicroSeconds(25);
+    if (hdFdd && res.gnbDevs.GetN() > 0)
+    {
+        if (auto gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0)))
+        {
+            if (auto sched0 = DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(0)))
+            {
+                TimeValue guardVal;
+                sched0->GetAttribute("HdFddSwitchGuard", guardVal);
+                hdFddSwitchGuard = guardVal.Get();
+            }
+        }
+    }
+
     for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
     {
         Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
@@ -617,6 +631,17 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         ue->GetPhy(0)->SetNoiseFigure(m_terminalPreset.ueNoiseFigureDb);
         ue->GetPhy(1)->SetTxPower(m_terminalPreset.ueTxPowerDbm);
         ue->GetPhy(1)->SetNoiseFigure(m_terminalPreset.ueNoiseFigureDb);
+        if (hdFdd)
+        {
+            for (uint32_t cc = 0; cc < ue->GetCcMapSize(); ++cc)
+            {
+                if (ue->GetPhy(cc))
+                {
+                    ue->GetPhy(cc)->SetHalfDuplexFdd(true);
+                    ue->GetPhy(cc)->SetHdFddSwitchGuard(hdFddSwitchGuard);
+                }
+            }
+        }
     }
 
     // 9. Point directional satellite & UE arrays along true ECEF LOS

@@ -221,6 +221,9 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     uint32_t GetKmac() const;
 
     Time GetUeTimingAdvance(uint16_t rnti) const override;
+    Time GetCellCommonTa() const override;
+    bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
+    uint32_t GetDlCqiCtrlLatency() const override;
     uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
     uint32_t GetDlK1Delay(const SfnSf& dlSfn) const override;
     uint32_t GetUlK2Delay(const SfnSf& ulSfn) const override;
@@ -770,6 +773,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      * @return true for DL/S/F, false for UL
      */
     bool IsDlCapableSlot(LteNrTddSlotType slotType) const;
+
+    /**
+     * @brief Return the primary DL PHY belonging to this gNB device (or this PHY if standalone).
+     *
+     * @return Primary gNB PHY pointer.
+     */
+    Ptr<const NrGnbPhy> GetPrimaryGnbPhy() const;
 
     /**
      * @brief Effectively start the slot, as we have the channel.

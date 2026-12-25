@@ -1288,6 +1288,20 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
         // Synchronize UE MAC HARQ process count with the gNB MAC (e.g., 32 processes for NTN)
         ueNetDev->GetMac(ueBwpId)->SetNumHarqProcess(gnbNetDev->GetMac(i)->GetNumHarqProcess());
 
+        // Propagate cell-wide HD-FDD scheduling policy and switching guard to attaching UE PHY.
+        if (auto nrSched = DynamicCast<NrMacSchedulerNs3>(gnbSched))
+        {
+            BooleanValue allHdFdd(false);
+            nrSched->GetAttribute("AllUesHalfDuplexFdd", allHdFdd);
+            if (allHdFdd.Get())
+            {
+                TimeValue guardVal;
+                nrSched->GetAttribute("HdFddSwitchGuard", guardVal);
+                ueNetDev->GetPhy(ueBwpId)->SetHalfDuplexFdd(true);
+                ueNetDev->GetPhy(ueBwpId)->SetHdFddSwitchGuard(guardVal.Get());
+            }
+        }
+
         ueNetDev->GetRrc()->ReconfigureFromSib1(ueBwpId,
                                                 gnbNetDev->GetCellId(),
                                                 gnbSched->GetDlCtrlSyms(),
