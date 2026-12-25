@@ -1119,6 +1119,873 @@ class NrNtnSib19EcefEphemerisTestCase : public TestCase
 
 /**
  * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 6.3.1 (SIB19, TA-Info-r17, EphemerisInfo-r17) and
+ *        TS 38.213 Sec. 4.2 epochTime handling in NrGnbPhy::QueueSib19():
+ *        (1) auto-update propagates taCommonSec and taCommonDriftSecPerSec via quadratic
+ *            Taylor re-centering when advancing epochTime = Now(),
+ *        (2) SetAutoUpdateSib19Ephemeris(false) preserves manual epochTime, ephemeris,
+ *            TA-Info, continuous TA evaluation, and ntnUlSyncValidityDuration expiration,
+ *        (3) toggling auto-update ON -> OFF -> ON preserves continuity across multi-period
+ *            gaps using (Now() - sib19.epochTime), and
+ *        (4) auto-update without a mobility model preserves epochTime and TA-Info.
+ */
+class NrNtnSib19EpochTimeAndTaDriftTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnSib19EpochTimeAndTaDriftTestCase()
+        : TestCase("Verify SIB19 epochTime preservation and quadratic TA-Info drift propagation "
+                   "per TS 38.331 Sec. 6.3.1 and TS 38.213 Sec. 4.2")
+    {
+    }
+
+  private:
+    /**
+     * Captured transmitted SIB19 control message and satellite state at TX time.
+     */
+    struct TxSib19Record
+    {
+        Time txTime;                                    ///< Simulation time of SIB19 TX
+        NrRrcSap::SystemInformationBlockType19 sib19;   ///< Broadcast SIB19 payload
+        Vector liveSatEcef;                             ///< Live satellite ECEF position at TX
+        Vector liveSatVel;                              ///< Live satellite ECEF velocity at TX
+    };
+
+    /**
+     * Trace sink recording transmitted SIB19 messages and live mobility snapshot at TX time.
+     *
+     * @param out Destination vector for captured SIB19 records.
+     * @param satMob Satellite mobility model (may be nullptr).
+     * @param sfnSf Slot index.
+     * @param nodeId Transmitting cell/node ID.
+     * @param rnti Control RNTI.
+     * @param bwpId Bandwidth part ID.
+     * @param msg Transmitted control message.
+     */
+    static void RecordTxSib19(std::vector<TxSib19Record>* out,
+                              Ptr<const MobilityModel> satMob,
+                              SfnSf sfnSf,
+                              uint16_t nodeId,
+                              uint16_t rnti,
+                              uint8_t bwpId,
+                              Ptr<const NrControlMessage> msg)
+    {
+        (void)sfnSf;
+        (void)nodeId;
+        (void)rnti;
+        (void)bwpId;
+        if (msg && msg->GetMessageType() == NrControlMessage::SIB19)
+        {
+            Ptr<const NrSib19Message> sib19Msg = DynamicCast<const NrSib19Message>(msg);
+            if (sib19Msg)
+            {
+                TxSib19Record rec;
+                rec.txTime = Simulator::Now();
+                rec.sib19 = sib19Msg->GetSib19();
+                rec.liveSatEcef = satMob ? nr_ntn::GetEcefPosition(satMob) : Vector(0.0, 0.0, 0.0);
+                rec.liveSatVel = satMob ? satMob->GetVelocity() : Vector(0.0, 0.0, 0.0);
+                out->push_back(rec);
+            }
+        }
+    }
+
+    /**
+     * Evaluate quadratic common TA polynomial at elapsed seconds dt from epoch.
+     *
+     * @param ta0 Common TA at epoch [s].
+     * @param drift0 First derivative of common TA at epoch [s/s].
+     * @param driftVar Second derivative of common TA [s/s^2].
+     * @param dt Elapsed time since epoch [s].
+     * @return Common TA [s].
+     */
+    static double EvalTaCommon(double ta0, double drift0, double driftVar, double dt)
+    {
+        return std::max(0.0, ta0 + drift0 * dt + 0.5 * driftVar * dt * dt);
+    }
+
+    /**
+     * Compare two 3D vectors component-by-component within a tolerance.
+     *
+     * @param actual Observed vector.
+     * @param expected Expected vector.
+     * @param tol Per-axis tolerance.
+     * @param label Context label for failure messages.
+     */
+    void ExpectVectorEqTol(const Vector& actual,
+                           const Vector& expected,
+                           double tol,
+                           const std::string& label)
+    {
+        NS_TEST_EXPECT_MSG_EQ_TOL(actual.x, expected.x, tol, label << " (X)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(actual.y, expected.y, tol, label << " (Y)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(actual.z, expected.z, tol, label << " (Z)");
+    }
+
+    /**
+     * Verify quadratic TA-Info drift propagation when auto-update advances epochTime = Now(),
+     * including sign-changing 1st derivative via taCommonDriftVariantSecPerSec2, continuous
+     * gNB and UE common TA evaluation between broadcasts, and a mid-period SetSib19() update.
+     */
+    void RunAutoUpdateQuadraticTaDriftPropagationCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        std::vector<TxSib19Record> txSib19s;
+        std::map<Time, Time> gnbCommonTaSamples;
+        std::map<Time, Time> ueCommonTaSamples;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(600.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        satNodes.Get(0)->AggregateObject(satMob);
+        satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        const Vector satGeo = satMob->GetGeographicPosition();
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetTxPower(46.0);
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+
+        gnbDlPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordTxSib19, &txSib19s, Ptr<const MobilityModel>(satMob)));
+
+        const double ta0 = 0.010;
+        const double drift0 = 2.0e-4;
+        const double driftVar0 = -4.0e-3;
+        NrRrcSap::SystemInformationBlockType19 initSib19;
+        initSib19.epochTime = Seconds(0);
+        initSib19.taCommonSec = ta0;
+        initSib19.taCommonDriftSecPerSec = drift0;
+        initSib19.taCommonDriftVariantSecPerSec2 = driftVar0;
+        initSib19.ntnUlSyncValidityDuration = Seconds(60.0);
+        gnbDlPhy->SetSib19(initSib19);
+        gnbDlPhy->SetSib19Periodicity(MilliSeconds(20));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetAttribute("UseIdealOpenLoopTa", BooleanValue(false));
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(satMob);
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ueTa);
+
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        // Sample gNB and UE common TA mid-period between SIB19 broadcasts
+        for (uint32_t ms : {10u, 30u, 50u, 70u, 110u})
+        {
+            Simulator::Schedule(MilliSeconds(ms),
+                                [gnbDlPhy, ueTa, &gnbCommonTaSamples, &ueCommonTaSamples]() {
+                                    const Time now = Simulator::Now();
+                                    gnbCommonTaSamples[now] = gnbDlPhy->GetCellCommonTa();
+                                    ueCommonTaSamples[now] = ueTa->GetCommonTa(now);
+                                });
+        }
+
+        // Mid-period SetSib19 update at t = 85 ms (dt = 15 ms to next broadcast at 100 ms)
+        const Time updateEpoch = MilliSeconds(85);
+        const double ta1 = 0.015;
+        const double drift1 = -1.5e-4;
+        const double driftVar1 = 2.0e-3;
+        Simulator::Schedule(updateEpoch,
+                            [gnbDlPhy, updateEpoch, ta1, drift1, driftVar1]() {
+                                NrRrcSap::SystemInformationBlockType19 updated =
+                                    gnbDlPhy->GetSib19();
+                                updated.epochTime = updateEpoch;
+                                updated.taCommonSec = ta1;
+                                updated.taCommonDriftSecPerSec = drift1;
+                                updated.taCommonDriftVariantSecPerSec2 = driftVar1;
+                                gnbDlPhy->SetSib19(updated);
+                            });
+
+        Simulator::Stop(MilliSeconds(115));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(txSib19s.size(),
+                              6u,
+                              "Expected 6 periodic SIB19 broadcasts at 0, 20, 40, 60, 80, 100 ms");
+
+        // Broadcasts 0..4 (t = 0, 20, 40, 60, 80 ms) propagate from t = 0
+        for (size_t i = 0; i < 5; ++i)
+        {
+            const auto& rec = txSib19s[i];
+            const Time expectedTime = MilliSeconds(static_cast<uint64_t>(i * 20));
+            const double dt = expectedTime.GetSeconds();
+            NS_TEST_EXPECT_MSG_EQ(rec.txTime, expectedTime, "Unexpected SIB19 TX timestamp");
+            NS_TEST_EXPECT_MSG_EQ(rec.sib19.epochTime,
+                                  expectedTime,
+                                  "Auto-updated SIB19 epochTime must match TX time");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonSec,
+                                      EvalTaCommon(ta0, drift0, driftVar0, dt),
+                                      1e-12,
+                                      "Auto-updated SIB19 taCommonSec must propagate quadratic "
+                                      "drift to new epochTime");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonDriftSecPerSec,
+                                      drift0 + driftVar0 * dt,
+                                      1e-12,
+                                      "Auto-updated SIB19 taCommonDriftSecPerSec must propagate "
+                                      "2nd-derivative driftVariant to new epochTime");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonDriftVariantSecPerSec2,
+                                      driftVar0,
+                                      1e-12,
+                                      "SIB19 taCommonDriftVariantSecPerSec2 must remain constant");
+            ExpectVectorEqTol(rec.sib19.satPositionEcef,
+                              rec.liveSatEcef,
+                              1e-3,
+                              "Auto-updated SIB19 satPositionEcef must match live mobility");
+            ExpectVectorEqTol(rec.sib19.satVelocityEcef,
+                              rec.liveSatVel,
+                              1e-6,
+                              "Auto-updated SIB19 satVelocityEcef must match live mobility");
+        }
+
+        // Broadcast 5 (t = 100 ms) propagates across dt = 15 ms from the t = 85 ms SetSib19 update
+        {
+            const auto& rec = txSib19s[5];
+            const double dtFromUpdate = (MilliSeconds(100) - updateEpoch).GetSeconds();
+            NS_TEST_EXPECT_MSG_EQ(rec.txTime, MilliSeconds(100), "Sixth SIB19 TX at 100 ms");
+            NS_TEST_EXPECT_MSG_EQ(rec.sib19.epochTime,
+                                  MilliSeconds(100),
+                                  "Sixth SIB19 epochTime must match 100 ms");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonSec,
+                                      EvalTaCommon(ta1, drift1, driftVar1, dtFromUpdate),
+                                      1e-12,
+                                      "Mid-period SetSib19 taCommonSec must propagate by "
+                                      "(Now() - sib19.epochTime) = 15 ms, not 20 ms periodicity");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonDriftSecPerSec,
+                                      drift1 + driftVar1 * dtFromUpdate,
+                                      1e-12,
+                                      "Mid-period SetSib19 taCommonDriftSecPerSec must propagate "
+                                      "by 15 ms");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonDriftVariantSecPerSec2,
+                                      driftVar1,
+                                      1e-12,
+                                      "Updated taCommonDriftVariantSecPerSec2 must be preserved");
+        }
+
+        // Stored gNB and last UE SIB19 payloads must match the 100 ms broadcast
+        const auto storedGnbSib19 = gnbDlPhy->GetSib19();
+        NS_TEST_EXPECT_MSG_EQ(storedGnbSib19.epochTime,
+                              MilliSeconds(100),
+                              "NrGnbPhy::GetSib19() epochTime must match latest auto-update");
+        NS_TEST_EXPECT_MSG_EQ_TOL(storedGnbSib19.taCommonSec,
+                                  txSib19s[5].sib19.taCommonSec,
+                                  1e-12,
+                                  "NrGnbPhy::GetSib19() taCommonSec must match broadcast");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(ueDlPhy->GetSib19RxCount(),
+                                    6u,
+                                    "UE must receive all 6 SIB19 broadcasts");
+        const auto lastUeSib19 = ueDlPhy->GetLastSib19();
+        NS_TEST_EXPECT_MSG_EQ(lastUeSib19.epochTime,
+                              MilliSeconds(100),
+                              "UE last received SIB19 epochTime must be 100 ms");
+        NS_TEST_EXPECT_MSG_EQ_TOL(lastUeSib19.taCommonSec,
+                                  txSib19s[5].sib19.taCommonSec,
+                                  1e-12,
+                                  "UE last received SIB19 taCommonSec must match broadcast");
+        NS_TEST_EXPECT_MSG_EQ_TOL(lastUeSib19.taCommonDriftSecPerSec,
+                                  txSib19s[5].sib19.taCommonDriftSecPerSec,
+                                  1e-12,
+                                  "UE last received SIB19 drift must match broadcast");
+
+        // Mid-period continuous TA evaluation at gNB and UE
+        for (uint32_t ms : {10u, 30u, 50u, 70u})
+        {
+            const Time sampleTime = MilliSeconds(ms);
+            const double expectedTa = EvalTaCommon(ta0, drift0, driftVar0, sampleTime.GetSeconds());
+            NS_TEST_EXPECT_MSG_EQ_TOL(gnbCommonTaSamples[sampleTime].GetSeconds(),
+                                      expectedTa,
+                                      2e-9,
+                                      "gNB GetCellCommonTa() must stay continuous at " << ms
+                                                                                       << " ms");
+            NS_TEST_EXPECT_MSG_EQ_TOL(ueCommonTaSamples[sampleTime].GetSeconds(),
+                                      expectedTa,
+                                      2e-9,
+                                      "UE GetCommonTa() must stay continuous at " << ms << " ms");
+        }
+        const double expectedAt110Ms =
+            EvalTaCommon(ta1, drift1, driftVar1, (MilliSeconds(110) - updateEpoch).GetSeconds());
+        NS_TEST_EXPECT_MSG_EQ_TOL(gnbCommonTaSamples[MilliSeconds(110)].GetSeconds(),
+                                  expectedAt110Ms,
+                                  2e-9,
+                                  "gNB GetCellCommonTa() at 110 ms must track post-update curve");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ueCommonTaSamples[MilliSeconds(110)].GetSeconds(),
+                                  expectedAt110Ms,
+                                  2e-9,
+                                  "UE GetCommonTa() at 110 ms must track post-update curve");
+    }
+
+    /**
+     * Verify SetAutoUpdateSib19Ephemeris(false) preserves manually configured epochTime,
+     * ephemeris, and TA-Info across repeated SIB19 broadcasts, keeps gNB/UE common TA and
+     * ephemeris prediction continuous, and allows ntnUlSyncValidityDuration to expire.
+     */
+    void RunManualModePreservesEpochAndValidityCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        std::vector<TxSib19Record> txSib19s;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        const Vector refPoint(37.5665, 126.9780, 0.0);
+        const Vector satGeo1(37.5665, 126.9780, 600000.0);
+        const Vector satGeo2(38.2, 127.6, 600000.0);
+        const Vector ueGeo(38.5, 127.8, 0.0);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricConstantPositionMobilityModel> satMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        satMob->SetCoordinateTranslationReferencePoint(refPoint);
+        satMob->SetGeographicPosition(satGeo1);
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricConstantPositionMobilityModel> ueMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        ueMob->SetCoordinateTranslationReferencePoint(refPoint);
+        ueMob->SetGeographicPosition(ueGeo);
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        const Vector manualPos = satMob->GetGeocentricPosition();
+        const Vector manualVel(-4000.0, 5000.0, 4000.0);
+        const Vector ueEcef = ueMob->GetGeocentricPosition();
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetTxPower(46.0);
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+
+        gnbDlPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordTxSib19, &txSib19s, Ptr<const MobilityModel>(satMob)));
+
+        const Time manualEpoch = MilliSeconds(5);
+        const Time validityDuration = MilliSeconds(50);
+        const double manualTa0 = 0.008;
+        const double manualDrift0 = 3.0e-4;
+        const double manualDriftVar = 2.0e-3;
+
+        NrRrcSap::SystemInformationBlockType19 manualSib19;
+        manualSib19.epochTime = manualEpoch;
+        manualSib19.satPositionEcef = manualPos;
+        manualSib19.satVelocityEcef = manualVel;
+        manualSib19.taCommonSec = manualTa0;
+        manualSib19.taCommonDriftSecPerSec = manualDrift0;
+        manualSib19.taCommonDriftVariantSecPerSec2 = manualDriftVar;
+        manualSib19.ntnUlSyncValidityDuration = validityDuration;
+
+        gnbDlPhy->SetAutoUpdateSib19Ephemeris(false);
+        gnbDlPhy->SetSib19(manualSib19);
+        gnbDlPhy->SetSib19Periodicity(MilliSeconds(20));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetAttribute("UseIdealOpenLoopTa", BooleanValue(false));
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(satMob);
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ueTa);
+
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        // Move underlying mobility to ensure it does not leak into manual SIB19
+        Simulator::Schedule(MilliSeconds(15),
+                            [satMob, satGeo2]() { satMob->SetGeographicPosition(satGeo2); });
+
+        bool validAt30Ms = false;
+        bool validAt50Ms = false;
+        bool validAt70Ms = true;
+        uint32_t rxCountAt70Ms = 0;
+        Time gnbCommonAt50Ms;
+        Time ueCommonAt50Ms;
+        Time ueSpecificAt50Ms;
+
+        Simulator::Schedule(MilliSeconds(30), [ueTa, &validAt30Ms]() {
+            validAt30Ms = ueTa->IsUlSyncValid(Simulator::Now());
+        });
+        Simulator::Schedule(
+            MilliSeconds(50),
+            [gnbDlPhy, ueTa, &validAt50Ms, &gnbCommonAt50Ms, &ueCommonAt50Ms, &ueSpecificAt50Ms]() {
+                const Time now = Simulator::Now();
+                validAt50Ms = ueTa->IsUlSyncValid(now);
+                gnbCommonAt50Ms = gnbDlPhy->GetCellCommonTa();
+                ueCommonAt50Ms = ueTa->GetCommonTa(now);
+                ueSpecificAt50Ms = ueTa->GetUeSpecificTa(now);
+            });
+        Simulator::Schedule(MilliSeconds(70), [ueTa, ueDlPhy, &validAt70Ms, &rxCountAt70Ms]() {
+            validAt70Ms = ueTa->IsUlSyncValid(Simulator::Now());
+            rxCountAt70Ms = ueDlPhy->GetSib19RxCount();
+        });
+
+        Simulator::Stop(MilliSeconds(85));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(txSib19s.size(),
+                              5u,
+                              "Expected 5 manual SIB19 broadcasts at 0, 20, 40, 60, 80 ms");
+        for (size_t i = 0; i < txSib19s.size(); ++i)
+        {
+            const auto& rec = txSib19s[i];
+            NS_TEST_EXPECT_MSG_EQ(rec.sib19.epochTime,
+                                  manualEpoch,
+                                  "Manual SIB19 epochTime must not be overwritten on broadcast "
+                                      << i);
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonSec,
+                                      manualTa0,
+                                      1e-12,
+                                      "Manual SIB19 taCommonSec must be preserved verbatim");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonDriftSecPerSec,
+                                      manualDrift0,
+                                      1e-12,
+                                      "Manual SIB19 taCommonDriftSecPerSec must be preserved");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rec.sib19.taCommonDriftVariantSecPerSec2,
+                                      manualDriftVar,
+                                      1e-12,
+                                      "Manual SIB19 taCommonDriftVariantSecPerSec2 must be "
+                                      "preserved");
+            ExpectVectorEqTol(rec.sib19.satPositionEcef,
+                              manualPos,
+                              1e-3,
+                              "Manual SIB19 satPositionEcef must remain frozen");
+            ExpectVectorEqTol(rec.sib19.satVelocityEcef,
+                              manualVel,
+                              1e-6,
+                              "Manual SIB19 satVelocityEcef must remain frozen");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(gnbDlPhy->GetSib19().epochTime,
+                              manualEpoch,
+                              "NrGnbPhy::GetSib19() must preserve manual epochTime");
+        NS_TEST_EXPECT_MSG_EQ(ueDlPhy->GetLastSib19().epochTime,
+                              manualEpoch,
+                              "UE last received SIB19 must preserve manual epochTime");
+
+        // At t = 50 ms (dt = 45 ms since manualEpoch = 5 ms), after the 40 ms broadcast arrived
+        const double dt50 = (MilliSeconds(50) - manualEpoch).GetSeconds();
+        const double expectedCommon50 = EvalTaCommon(manualTa0, manualDrift0, manualDriftVar, dt50);
+        NS_TEST_EXPECT_MSG_EQ_TOL(gnbCommonAt50Ms.GetSeconds(),
+                                  expectedCommon50,
+                                  2e-9,
+                                  "gNB GetCellCommonTa() at 50 ms must accumulate full 45 ms "
+                                  "drift from manual epochTime without sawtooth reset");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ueCommonAt50Ms.GetSeconds(),
+                                  expectedCommon50,
+                                  2e-9,
+                                  "UE GetCommonTa() at 50 ms must accumulate full 45 ms drift "
+                                  "from manual epochTime");
+
+        const Vector expectedPredSat50(manualPos.x + manualVel.x * dt50,
+                                       manualPos.y + manualVel.y * dt50,
+                                       manualPos.z + manualVel.z * dt50);
+        const double expectedUeSpecific50 =
+            2.0 * CalculateDistance(ueEcef, expectedPredSat50) / nr_ntn::SPEED_OF_LIGHT_MPS;
+        NS_TEST_EXPECT_MSG_EQ_TOL(ueSpecificAt50Ms.GetSeconds(),
+                                  expectedUeSpecific50,
+                                  2e-9,
+                                  "UE open-loop ephemeris prediction at 50 ms must use manual "
+                                  "epochTime (dt = 45 ms), not broadcast time (dt = 10 ms)");
+
+        // Validity window is [5 ms, 55 ms]: valid at 30 ms and 50 ms, expired at 70 ms
+        NS_TEST_EXPECT_MSG_EQ(validAt30Ms, true, "UL sync must be valid at 30 ms");
+        NS_TEST_EXPECT_MSG_EQ(validAt50Ms, true, "UL sync must be valid at 50 ms");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(rxCountAt70Ms,
+                                    4u,
+                                    "UE must have received the 60 ms SIB19 broadcast before 70 ms");
+        NS_TEST_EXPECT_MSG_EQ(validAt70Ms,
+                              false,
+                              "UL sync must expire after manual epochTime + validityDuration even "
+                              "when periodic SIB19 broadcasts continue");
+    }
+
+    /**
+     * Verify toggling SetAutoUpdateSib19Ephemeris ON -> OFF -> ON freezes epochTime during OFF
+     * without requiring a new SetSib19() call and propagates across the full multi-period gap
+     * (Now() - sib19.epochTime) when re-enabled.
+     */
+    void RunAutoUpdateToggleContinuityCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        std::vector<TxSib19Record> txSib19s;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        const Vector initPos(6971000.0, 0.0, 0.0);
+        const Vector vel(0.0, 7558.0, 0.0);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<ConstantVelocityMobilityModel> satMob = CreateObject<ConstantVelocityMobilityModel>();
+        satMob->SetPosition(initPos);
+        satMob->SetVelocity(vel);
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("RMa", "LOS", "ThreeGpp");
+        channelHelper->AssignChannelsToBands({bandDl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl});
+
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        Ptr<NrGnbPhy> gnbPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        gnbPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordTxSib19, &txSib19s, Ptr<const MobilityModel>(satMob)));
+
+        const double ta0 = 0.012;
+        const double drift0 = 1.5e-4;
+        const double driftVar = -2.0e-3;
+        NrRrcSap::SystemInformationBlockType19 initSib19;
+        initSib19.epochTime = Seconds(0);
+        initSib19.taCommonSec = ta0;
+        initSib19.taCommonDriftSecPerSec = drift0;
+        initSib19.taCommonDriftVariantSecPerSec2 = driftVar;
+        gnbPhy->SetSib19(initSib19);
+        gnbPhy->SetSib19Periodicity(MilliSeconds(20));
+
+        Time gnbCommonAt50Ms;
+        Time gnbCommonAt90Ms;
+        Simulator::Schedule(MilliSeconds(25),
+                            [gnbPhy]() { gnbPhy->SetAutoUpdateSib19Ephemeris(false); });
+        Simulator::Schedule(MilliSeconds(50),
+                            [gnbPhy, &gnbCommonAt50Ms]() { gnbCommonAt50Ms = gnbPhy->GetCellCommonTa(); });
+        Simulator::Schedule(MilliSeconds(65),
+                            [gnbPhy]() { gnbPhy->SetAutoUpdateSib19Ephemeris(true); });
+        Simulator::Schedule(MilliSeconds(90),
+                            [gnbPhy, &gnbCommonAt90Ms]() { gnbCommonAt90Ms = gnbPhy->GetCellCommonTa(); });
+
+        Simulator::Stop(MilliSeconds(95));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(txSib19s.size(),
+                              5u,
+                              "Expected 5 broadcasts at 0, 20, 40, 60, 80 ms");
+
+        const Vector expectedPosAt20(initPos.x + vel.x * 0.020,
+                                     initPos.y + vel.y * 0.020,
+                                     initPos.z + vel.z * 0.020);
+        const Vector expectedPosAt80(initPos.x + vel.x * 0.080,
+                                     initPos.y + vel.y * 0.080,
+                                     initPos.z + vel.z * 0.080);
+
+        // Broadcast 0 (0 ms) and 1 (20 ms): auto-update ON
+        NS_TEST_EXPECT_MSG_EQ(txSib19s[0].sib19.epochTime, Seconds(0), "0 ms broadcast epoch");
+        NS_TEST_EXPECT_MSG_EQ(txSib19s[1].sib19.epochTime,
+                              MilliSeconds(20),
+                              "20 ms broadcast epoch");
+        NS_TEST_EXPECT_MSG_EQ_TOL(txSib19s[1].sib19.taCommonSec,
+                                  EvalTaCommon(ta0, drift0, driftVar, 0.020),
+                                  1e-12,
+                                  "20 ms broadcast taCommonSec");
+
+        // Broadcasts 2 (40 ms) and 3 (60 ms): auto-update OFF -> frozen at 20 ms snapshot
+        for (size_t idx : {size_t(2), size_t(3)})
+        {
+            NS_TEST_EXPECT_MSG_EQ(txSib19s[idx].sib19.epochTime,
+                                  MilliSeconds(20),
+                                  "Frozen SIB19 broadcast must keep 20 ms epochTime");
+            NS_TEST_EXPECT_MSG_EQ_TOL(txSib19s[idx].sib19.taCommonSec,
+                                      EvalTaCommon(ta0, drift0, driftVar, 0.020),
+                                      1e-12,
+                                      "Frozen SIB19 broadcast must keep 20 ms taCommonSec");
+            NS_TEST_EXPECT_MSG_EQ_TOL(txSib19s[idx].sib19.taCommonDriftSecPerSec,
+                                      drift0 + driftVar * 0.020,
+                                      1e-12,
+                                      "Frozen SIB19 broadcast must keep 20 ms drift");
+            ExpectVectorEqTol(txSib19s[idx].sib19.satPositionEcef,
+                              expectedPosAt20,
+                              1e-3,
+                              "Frozen SIB19 broadcast must keep 20 ms satPositionEcef");
+        }
+
+        // Broadcast 4 (80 ms): auto-update re-enabled -> full 60 ms jump from 20 ms to 80 ms
+        NS_TEST_EXPECT_MSG_EQ(txSib19s[4].sib19.epochTime,
+                              MilliSeconds(80),
+                              "Re-enabled auto-update must advance epochTime to 80 ms");
+        NS_TEST_EXPECT_MSG_EQ_TOL(txSib19s[4].sib19.taCommonSec,
+                                  EvalTaCommon(ta0, drift0, driftVar, 0.080),
+                                  1e-12,
+                                  "Re-enabled auto-update must propagate taCommonSec across full "
+                                  "60 ms gap (20 ms -> 80 ms)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(txSib19s[4].sib19.taCommonDriftSecPerSec,
+                                  drift0 + driftVar * 0.080,
+                                  1e-12,
+                                  "Re-enabled auto-update must propagate drift across full 60 ms "
+                                  "gap");
+        ExpectVectorEqTol(txSib19s[4].sib19.satPositionEcef,
+                          expectedPosAt80,
+                          1e-3,
+                          "Re-enabled auto-update must refresh satPositionEcef at 80 ms");
+
+        // Continuous gNB GetCellCommonTa() across OFF and resumed ON intervals
+        NS_TEST_EXPECT_MSG_EQ_TOL(gnbCommonAt50Ms.GetSeconds(),
+                                  EvalTaCommon(ta0, drift0, driftVar, 0.050),
+                                  2e-9,
+                                  "gNB GetCellCommonTa() at 50 ms must remain continuous while "
+                                  "auto-update is disabled");
+        NS_TEST_EXPECT_MSG_EQ_TOL(gnbCommonAt90Ms.GetSeconds(),
+                                  EvalTaCommon(ta0, drift0, driftVar, 0.090),
+                                  2e-9,
+                                  "gNB GetCellCommonTa() at 90 ms must remain continuous after "
+                                  "auto-update is re-enabled");
+    }
+
+    /**
+     * Verify that when auto-update is enabled but the gNB spectrum PHY has no mobility model
+     * (so ephemeris cannot be refreshed), QueueSib19() preserves epochTime and TA-Info rather
+     * than stamping epochTime = Now() onto stale coordinates.
+     */
+    void RunMissingMobilityPreservesEpochCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        std::vector<TxSib19Record> txSib19s;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<ConstantPositionMobilityModel> satMob = CreateObject<ConstantPositionMobilityModel>();
+        satMob->SetPosition(Vector(6971000.0, 0.0, 0.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("RMa", "LOS", "ThreeGpp");
+        channelHelper->AssignChannelsToBands({bandDl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl});
+
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        Ptr<NrGnbPhy> gnbPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        gnbPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbPhy->GetSpectrumPhy()->SetMobility(nullptr);
+        gnbPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordTxSib19, &txSib19s, Ptr<const MobilityModel>(nullptr)));
+
+        const Time fixedEpoch = MilliSeconds(7);
+        const Vector fixedPos(6971000.0, 1000.0, 2000.0);
+        const Vector fixedVel(0.0, 7558.0, 0.0);
+        const double fixedTa0 = 0.006;
+        const double fixedDrift0 = 5.0e-5;
+        const double fixedDriftVar = 1.0e-3;
+
+        NrRrcSap::SystemInformationBlockType19 sib19;
+        sib19.epochTime = fixedEpoch;
+        sib19.satPositionEcef = fixedPos;
+        sib19.satVelocityEcef = fixedVel;
+        sib19.taCommonSec = fixedTa0;
+        sib19.taCommonDriftSecPerSec = fixedDrift0;
+        sib19.taCommonDriftVariantSecPerSec2 = fixedDriftVar;
+        gnbPhy->SetAutoUpdateSib19Ephemeris(true);
+        gnbPhy->SetSib19(sib19);
+        gnbPhy->SetSib19Periodicity(MilliSeconds(20));
+
+        Time gnbCommonAt35Ms;
+        Simulator::Schedule(MilliSeconds(35), [gnbPhy, &gnbCommonAt35Ms]() {
+            gnbCommonAt35Ms = gnbPhy->GetCellCommonTa();
+        });
+
+        Simulator::Stop(MilliSeconds(45));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(txSib19s.size(),
+                              3u,
+                              "Expected 3 broadcasts at 0, 20, 40 ms without mobility");
+        for (size_t i = 0; i < txSib19s.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(txSib19s[i].sib19.epochTime,
+                                  fixedEpoch,
+                                  "Missing mobility must preserve SIB19 epochTime on broadcast "
+                                      << i);
+            NS_TEST_EXPECT_MSG_EQ_TOL(txSib19s[i].sib19.taCommonSec,
+                                      fixedTa0,
+                                      1e-12,
+                                      "Missing mobility must preserve taCommonSec");
+            NS_TEST_EXPECT_MSG_EQ_TOL(txSib19s[i].sib19.taCommonDriftSecPerSec,
+                                      fixedDrift0,
+                                      1e-12,
+                                      "Missing mobility must preserve taCommonDriftSecPerSec");
+            ExpectVectorEqTol(txSib19s[i].sib19.satPositionEcef,
+                              fixedPos,
+                              1e-3,
+                              "Missing mobility must preserve satPositionEcef");
+            ExpectVectorEqTol(txSib19s[i].sib19.satVelocityEcef,
+                              fixedVel,
+                              1e-6,
+                              "Missing mobility must preserve satVelocityEcef");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            gnbCommonAt35Ms.GetSeconds(),
+            EvalTaCommon(fixedTa0, fixedDrift0, fixedDriftVar, (MilliSeconds(35) - fixedEpoch).GetSeconds()),
+            2e-9,
+            "gNB GetCellCommonTa() at 35 ms must evaluate from preserved epochTime = 7 ms");
+    }
+
+    void DoRun() override
+    {
+        RunAutoUpdateQuadraticTaDriftPropagationCheck();
+        RunManualModePreservesEpochAndValidityCheck();
+        RunAutoUpdateToggleContinuityCheck();
+        RunMissingMobilityPreservesEpochCheck();
+    }
+};
+
+/**
+ * @ingroup tests
  * @brief Local two-hop transparent NTN propagation delay model (feeder + service link)
  *        with no dependency on contrib/aerospace, modeling 3GPP TR 38.821 Sec. 5.1
  *        bent-pipe delay contraction when an approaching LEO satellite closes on both
@@ -4796,6 +5663,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnRarTaCommandTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTaOffsetTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSib19EcefEphemerisTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSib19EpochTimeAndTaDriftTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbPhyEmptySlotUlCtrlDispatchTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnEarlyStartupRachAttachTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUePhyNumerologyRestartTestCase(), Duration::QUICK);
