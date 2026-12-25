@@ -1391,6 +1391,8 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
         m_ulHarqToRetransmit; //!< List of UL HARQ that could not have been retransmitted
 
     std::list<uint16_t> m_srList; //!< List of RNTI of UEs that asked for a SR
+    std::vector<MacCeElement>
+        m_pendingUlBsr; ///< Deferred UL BSR CEs applied after same-TTI UL HARQ feedback
 
     std::vector<struct nr::RachListElement_s> m_rachList; //!< rach list
     std::unordered_map<uint16_t, uint32_t>
