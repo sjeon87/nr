@@ -98,9 +98,37 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
     };
 
     /**
+     * @brief Buffered unacknowledged TX PDCP PDU with its original PDCP sequence number.
+     */
+    struct NR_EXPORT BufferedTxPdu
+    {
+        uint32_t sn;         ///< Original assigned PDCP sequence number
+        Ptr<Packet> pdcpPdu; ///< Encapsulated PDCP DATA PDU with original SN and timestamp tag
+    };
+
+    /**
      * @brief Retrieve buffered unacknowledged TX SDUs (for lossless handover forwarding).
+     *
+     * @return Vector of non-expired buffered TX SDUs.
      */
     std::vector<Ptr<Packet>> GetBufferedTxSdus() const;
+
+    /**
+     * @brief Retrieve non-expired buffered unacknowledged TX SDUs encapsulated as PDCP DATA PDUs
+     *        with their original PDCP SNs in ascending transmission order.
+     *
+     * Does not modify @c m_txSequenceNumber or the retained TX SDU buffer.
+     *
+     * @return Vector of buffered PDCP DATA PDUs ordered oldest-first.
+     */
+    std::vector<BufferedTxPdu> GetBufferedTxPdus() const;
+
+    /**
+     * @brief Get the configured PDCP SN field length in bits (12 or 18).
+     *
+     * @return SN field length in bits.
+     */
+    uint8_t GetSnFieldLength() const;
 
     /**
      * @brief Clear buffered TX SDUs after confirmed delivery or handover completion.
