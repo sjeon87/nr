@@ -1172,6 +1172,21 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
         }
     }
 
+    if (!m_ctrlMsgs.empty() && IsDlCapableSlot(GetCurrentSlotType()) &&
+        m_currSlotAllocInfo.m_varTtiAllocInfo.empty())
+    {
+        VarTtiAllocInfo dlCtrlSlot(m_phySapUser->GetDlCtrlDci());
+        m_currSlotAllocInfo.m_varTtiAllocInfo.push_front(dlCtrlSlot);
+        m_currSlotAllocInfo.m_numSymAlloc += m_phySapUser->GetDlCtrlSymbols();
+        if (m_currSlotAllocInfo.m_type == SlotAllocInfo::NONE)
+        {
+            m_currSlotAllocInfo.m_type = SlotAllocInfo::DL;
+        }
+        NS_ASSERT_MSG(m_currSlotAllocInfo.m_numSymAlloc <= 14,
+                      "Invalid number of symbols: " << m_currSlotAllocInfo.m_numSymAlloc
+                                                    << " symbols. ");
+    }
+
     if (m_channelStatus == GRANTED)
     {
         NS_LOG_INFO("Channel granted");
@@ -1180,24 +1195,51 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
     }
     else
     {
-        bool hasUlDci = false;
+        bool hasFutureDci = false;
         const uint64_t currentSlotN = m_currentSlot.Normalize() % m_tddPattern.size();
-        for (const auto& k2delay : m_toSendUl[currentSlotN])
+        if (auto dlIt = m_toSendDl.find(currentSlotN); dlIt != m_toSendDl.end())
         {
-            if (k2delay == 0)
+            for (const auto& k0delay : dlIt->second)
             {
-                continue;
-            }
-            SfnSf ulSfn = m_currentSlot;
-            ulSfn.Add(k2delay);
-            if (SlotAllocInfoExists(ulSfn))
-            {
-                SlotAllocInfo& ulSlot = PeekSlotAllocInfo(ulSfn);
-                if (ulSlot.ContainsDataAllocation() || ulSlot.ContainsUlCtrlAllocation() ||
-                    ulSlot.ContainsUlMsg3Allocation() || !ulSlot.m_buildRarList.empty())
+                if (k0delay == 0)
                 {
-                    hasUlDci = true;
-                    break;
+                    continue;
+                }
+                SfnSf dlSfn = m_currentSlot;
+                dlSfn.Add(k0delay);
+                if (SlotAllocInfoExists(dlSfn))
+                {
+                    const SlotAllocInfo& dlSlot = PeekSlotAllocInfo(dlSfn);
+                    if (dlSlot.ContainsDataAllocation())
+                    {
+                        hasFutureDci = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!hasFutureDci)
+        {
+            if (auto ulIt = m_toSendUl.find(currentSlotN); ulIt != m_toSendUl.end())
+            {
+                for (const auto& k2delay : ulIt->second)
+                {
+                    if (k2delay == 0)
+                    {
+                        continue;
+                    }
+                    SfnSf ulSfn = m_currentSlot;
+                    ulSfn.Add(k2delay);
+                    if (SlotAllocInfoExists(ulSfn))
+                    {
+                        SlotAllocInfo& ulSlot = PeekSlotAllocInfo(ulSfn);
+                        if (ulSlot.ContainsDataAllocation() || ulSlot.ContainsUlCtrlAllocation() ||
+                            ulSlot.ContainsUlMsg3Allocation() || !ulSlot.m_buildRarList.empty())
+                        {
+                            hasFutureDci = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1206,7 +1248,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
         // will come from another BWP.
         if (m_currSlotAllocInfo.ContainsDataAllocation() ||
             m_currSlotAllocInfo.ContainsDlCtrlAllocation() ||
-            m_currSlotAllocInfo.ContainsUlMsg3Allocation() || hasUlDci)
+            m_currSlotAllocInfo.ContainsUlMsg3Allocation() || hasFutureDci)
         {
             // Request the channel access
             if (m_channelStatus == NONE)
@@ -1422,6 +1464,28 @@ NrGnbPhy::DoStartSlot()
                   "Invalid number of symbols: " << m_currSlotAllocInfo.m_numSymAlloc
                                                 << " symbols. ");
 
+    // Check channel release and dispatch control messages (e.g., RAR, UL DCI,
+    // SRS DCI targeting future slots at currentSlot + K2) even when the
+    // current slot has no VarTTI allocations of its own.
+    DoCheckOrReleaseChannel();
+
+    RetrievePrepareEncodeCtrlMsgs();
+
+    if (m_currSlotAllocInfo.m_varTtiAllocInfo.empty() && !m_ctrlMsgs.empty() &&
+        IsDlCapableSlot(GetCurrentSlotType()))
+    {
+        VarTtiAllocInfo dlCtrlSlot(m_phySapUser->GetDlCtrlDci());
+        m_currSlotAllocInfo.m_varTtiAllocInfo.push_front(dlCtrlSlot);
+        m_currSlotAllocInfo.m_numSymAlloc += m_phySapUser->GetDlCtrlSymbols();
+        if (m_currSlotAllocInfo.m_type == SlotAllocInfo::NONE)
+        {
+            m_currSlotAllocInfo.m_type = SlotAllocInfo::DL;
+        }
+        NS_ASSERT_MSG(m_currSlotAllocInfo.m_numSymAlloc <= 14,
+                      "Invalid number of symbols: " << m_currSlotAllocInfo.m_numSymAlloc
+                                                    << " symbols. ");
+    }
+
     GenerateAllocationStatistics(m_currSlotAllocInfo);
 
     if (m_currSlotAllocInfo.m_varTtiAllocInfo.empty())
@@ -1430,10 +1494,6 @@ NrGnbPhy::DoStartSlot()
     }
 
     NS_LOG_DEBUG("Allocations of the current slot: " << std::endl << m_currSlotAllocInfo);
-
-    DoCheckOrReleaseChannel();
-
-    RetrievePrepareEncodeCtrlMsgs();
 
     PrepareRbgAllocationMap(m_currSlotAllocInfo.m_varTtiAllocInfo);
 
