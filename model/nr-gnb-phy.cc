@@ -16,6 +16,7 @@
 #include "nr-net-device.h"
 #include "nr-ue-net-device.h"
 #include "nr-ue-phy.h"
+#include "ntn/nr-ntn-common.h"
 
 #include "ns3/boolean.h"
 #include "ns3/double.h"
@@ -820,7 +821,7 @@ NrGnbPhy::QueueSib19()
     else if (m_autoUpdateSib19Ephemeris && m_spectrumPhy && m_spectrumPhy->GetMobility())
     {
         Ptr<MobilityModel> mob = m_spectrumPhy->GetMobility();
-        sib19.satPositionEcef = mob->GetPosition();
+        sib19.satPositionEcef = nr_ntn::GetEcefPosition(mob);
         sib19.satVelocityEcef = mob->GetVelocity();
     }
     m_sib19 = sib19;
