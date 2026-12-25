@@ -837,6 +837,611 @@ class NrNtnHalfDuplexFddTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Captured RLC AM DATA PDU metadata recorded by RlcAmInspectMac.
+ */
+struct RlcAmTxDataRecord
+{
+    Time time;      ///< Transmission timestamp
+    uint32_t sn{0}; ///< Data PDU sequence number
+    bool poll{false}; ///< Polling bit (P) value
+};
+
+/**
+ * @ingroup tests
+ * @brief Captured RLC AM STATUS PDU metadata recorded by RlcAmInspectMac.
+ */
+struct RlcAmTxStatusRecord
+{
+    Time time;                   ///< Transmission timestamp
+    uint32_t ackSn{0};           ///< STATUS PDU ACK_SN field
+    std::vector<uint32_t> nacks; ///< STATUS PDU NACK_SN list
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal deterministic MAC SAP provider that inspects RLC AM headers and injects losses.
+ */
+class RlcAmInspectMac : public NrMacSapProvider
+{
+  public:
+    /**
+     * Record and forward (or drop) a transmitted RLC PDU.
+     *
+     * @param params MAC transmit parameters containing the serialized RLC PDU.
+     */
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        Ptr<Packet> inspect = params.pdu->Copy();
+        NrNtnRlcAmHeader hdr;
+        inspect->RemoveHeader(hdr);
+
+        if (hdr.IsDataPdu())
+        {
+            const uint32_t sn = hdr.GetSequenceNumber();
+            txDatas.push_back({Simulator::Now(), sn, hdr.GetPollingBit()});
+            if (dropOnceDataSns.count(sn) > 0)
+            {
+                dropOnceDataSns.erase(sn);
+                return;
+            }
+        }
+        else
+        {
+            txStatuses.push_back({Simulator::Now(), hdr.GetAckSn(), hdr.GetNacks()});
+            if (dropStatusCount > 0)
+            {
+                --dropStatusCount;
+                ++droppedStatusCount;
+                return;
+            }
+            ++deliveredStatusCount;
+        }
+
+        if (peer != nullptr)
+        {
+            NrMacSapUser::ReceivePduParameters rx{};
+            rx.p = params.pdu;
+            rx.rnti = params.rnti;
+            rx.lcid = params.lcid;
+            Simulator::Schedule(delay, &NrMacSapUser::ReceivePdu, peer, rx);
+        }
+    }
+
+    /**
+     * Record the latest buffer status report and peak retransmission queue size.
+     *
+     * @param params Buffer status report parameters from RLC.
+     */
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        lastBsr = params;
+        if (params.retxQueueSize > maxRetxBsrBytes)
+        {
+            maxRetxBsrBytes = params.retxQueueSize;
+        }
+    }
+
+    NrMacSapUser* peer{nullptr};                ///< Peer RLC MAC SAP user
+    Time delay{MilliSeconds(5)};                ///< One-way propagation delay
+    std::set<uint32_t> dropOnceDataSns;         ///< Data SNs to drop once on first transmission
+    uint32_t dropStatusCount{0};                ///< Number of upcoming STATUS PDUs to drop
+    uint32_t droppedStatusCount{0};             ///< Total STATUS PDUs dropped
+    uint32_t deliveredStatusCount{0};           ///< Total STATUS PDUs delivered
+    uint32_t maxRetxBsrBytes{0};                ///< Peak retxQueueSize advertised in BSR
+    BufferStatusReportParameters lastBsr{};     ///< Most recent BSR parameters
+    std::vector<RlcAmTxDataRecord> txDatas;     ///< Captured transmitted DATA PDUs
+    std::vector<RlcAmTxStatusRecord> txStatuses; ///< Captured transmitted STATUS PDUs
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal RLC SAP user that counts delivered SDUs and bytes.
+ */
+class RlcAmCountUser : public NrRlcSapUser
+{
+  public:
+    /**
+     * Count a reassembled SDU delivered to PDCP.
+     *
+     * @param p Reassembled SDU packet.
+     */
+    void ReceivePdcpPdu(Ptr<Packet> p) override
+    {
+        ++rxCount;
+        rxBytes += p->GetSize();
+    }
+
+    uint32_t rxCount{0};  ///< Number of delivered SDUs
+    uint64_t rxBytes{0};  ///< Total delivered SDU payload bytes
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII guard ensuring NrNtnRlcAm objects and Simulator are torn down before stack mocks.
+ */
+struct RlcAmCleanupGuard
+{
+    Ptr<NrNtnRlcAm>& txRlc;   ///< Transmitting RLC AM entity reference
+    Ptr<NrNtnRlcAm>& rxRlc;   ///< Receiving RLC AM entity reference
+    RlcAmInspectMac& txMac;   ///< TX-side mock MAC reference
+    RlcAmInspectMac& rxMac;   ///< RX-side mock MAC reference
+
+    /**
+     * Dispose RLC entities, clear raw SAP pointers, and destroy Simulator state.
+     */
+    ~RlcAmCleanupGuard()
+    {
+        txMac.peer = nullptr;
+        rxMac.peer = nullptr;
+        if (txRlc)
+        {
+            txRlc->SetNrMacSapProvider(nullptr);
+            txRlc->SetNrRlcSapUser(nullptr);
+            txRlc->Dispose();
+            txRlc = nullptr;
+        }
+        if (rxRlc)
+        {
+            rxRlc->SetNrMacSapProvider(nullptr);
+            rxRlc->SetNrRlcSapUser(nullptr);
+            rxRlc->Dispose();
+            rxRlc = nullptr;
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.322 STATUS PDU ACK_SN (Sec. 5.3.4, 6.2.3.14) and t-PollRetransmit
+ *        window-stall recovery (Sec. 5.3.3.4) in NrNtnRlcAm.
+ */
+class NrNtnRlcAmStatusAndPollRetxTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnRlcAmStatusAndPollRetxTestCase()
+        : TestCase("NrNtnRlcAm STATUS PDU ACK_SN and t-PollRetransmit window-stall recovery "
+                   "(TS 38.322 Sec. 5.3.4, 5.3.3.4, 6.2.3.14)")
+    {
+    }
+
+  private:
+    /**
+     * Verify untruncated STATUS PDU sets ACK_SN past out-of-order received SDUs and triggers
+     * immediate NACK retransmission without waiting for t-PollRetransmit.
+     */
+    void RunUntruncatedStatusAckSn()
+    {
+        Config::Reset();
+
+        RlcAmInspectMac txMac;
+        RlcAmInspectMac rxMac;
+        RlcAmCountUser txUser;
+        RlcAmCountUser rxUser;
+
+        Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+        RlcAmCleanupGuard cleanup{txRlc, rxRlc, txMac, rxMac};
+
+        txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(10)));
+        txRlc->SetAttribute("PollPdu", UintegerValue(64));
+        txRlc->SetAttribute("PollByte", UintegerValue(100000));
+        rxRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+        rxRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+
+        txMac.peer = rxRlc->GetNrMacSapUser();
+        rxMac.peer = txRlc->GetNrMacSapUser();
+        txMac.delay = MilliSeconds(5);
+        rxMac.delay = MilliSeconds(5);
+        txMac.dropOnceDataSns = {2};
+
+        txRlc->SetNrMacSapProvider(&txMac);
+        rxRlc->SetNrMacSapProvider(&rxMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+        rxRlc->SetNrRlcSapUser(&rxUser);
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(3);
+        rxRlc->SetRnti(1);
+        rxRlc->SetLcId(3);
+
+        const uint32_t sduBytes = 100;
+        const uint32_t numSdus = 6;
+        for (uint32_t i = 0; i < numSdus; ++i)
+        {
+            NrRlcSapProvider::TransmitPdcpPduParameters tp{};
+            tp.pdcpPdu = Create<Packet>(sduBytes);
+            tp.rnti = 1;
+            tp.lcid = 3;
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(tp);
+        }
+
+        for (uint32_t i = 0; i < numSdus; ++i)
+        {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 128;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        }
+
+        // Wait past t-Reassembly (20 ms + 5 ms delay) before granting STATUS PDU #1.
+        Simulator::Schedule(MilliSeconds(40), [rxRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 64;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            rxRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // Grant TX opportunity for NACK-triggered retransmission of SN 2.
+        Simulator::Schedule(MilliSeconds(55), [txRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 128;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // Grant RX opportunity for final STATUS PDU after SN 2 recovery.
+        Simulator::Schedule(MilliSeconds(70), [rxRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 64;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            rxRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        Simulator::Stop(MilliSeconds(120));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(rxMac.txStatuses.size(),
+                                    1u,
+                                    "RX must transmit at least one STATUS PDU");
+        if (!rxMac.txStatuses.empty())
+        {
+            NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[0].nacks.size(),
+                                  1u,
+                                  "First STATUS PDU must report exactly one missing SN");
+            if (!rxMac.txStatuses[0].nacks.empty())
+            {
+                NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[0].nacks[0],
+                                      2u,
+                                      "First STATUS PDU must NACK missing SN 2");
+            }
+            NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[0].ackSn,
+                                  6u,
+                                  "STATUS PDU ACK_SN must advance past received SN 3..5 to 6, "
+                                  "not stay at RX_Next=2 (TS 38.322 Sec. 5.3.4, 6.2.3.14)");
+        }
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(txMac.maxRetxBsrBytes,
+                                    sduBytes,
+                                    "NACK(2) in STATUS PDU must enqueue SN 2 for retransmission "
+                                    "before t-PollRetransmit expires");
+        NS_TEST_ASSERT_MSG_EQ(rxUser.rxCount,
+                              numSdus,
+                              "All 6 SDUs must be delivered in order via STATUS NACK recovery");
+        NS_TEST_ASSERT_MSG_EQ(rxUser.rxBytes,
+                              numSdus * sduBytes,
+                              "Delivered payload bytes must equal all 6 SDUs");
+        NS_TEST_ASSERT_MSG_EQ(txRlc->GetTxNextAck(),
+                              numSdus,
+                              "TX_Next_Ack must reach 6 after recovery STATUS PDU");
+    }
+
+    /**
+     * Verify size-truncated STATUS PDU sets ACK_SN to the next not-received SN not reported as
+     * missing, avoiding both under-reporting (RX_Next) and false ACK (RX_Next_Highest).
+     */
+    void RunTruncatedStatusAckSn()
+    {
+        Config::Reset();
+
+        RlcAmInspectMac txMac;
+        RlcAmInspectMac rxMac;
+        RlcAmCountUser txUser;
+        RlcAmCountUser rxUser;
+
+        Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+        RlcAmCleanupGuard cleanup{txRlc, rxRlc, txMac, rxMac};
+
+        txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(10)));
+        txRlc->SetAttribute("PollPdu", UintegerValue(64));
+        txRlc->SetAttribute("PollByte", UintegerValue(100000));
+        rxRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+        rxRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+
+        txMac.peer = rxRlc->GetNrMacSapUser();
+        rxMac.peer = txRlc->GetNrMacSapUser();
+        txMac.delay = MilliSeconds(5);
+        rxMac.delay = MilliSeconds(5);
+        txMac.dropOnceDataSns = {1, 3, 5};
+
+        txRlc->SetNrMacSapProvider(&txMac);
+        rxRlc->SetNrMacSapProvider(&rxMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+        rxRlc->SetNrRlcSapUser(&rxUser);
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(3);
+        rxRlc->SetRnti(1);
+        rxRlc->SetLcId(3);
+
+        // Compute the exact STATUS PDU grant that fits 2 NACKs (SN 1 and 3) but not SN 5.
+        NrNtnRlcAmHeader probeHdr;
+        probeHdr.SetControlPdu(true);
+        probeHdr.SetAckSn(0);
+        probeHdr.PushNack(1);
+        probeHdr.PushNack(3);
+        const uint32_t twoNackGrantBytes = probeHdr.GetSerializedSize();
+
+        const uint32_t sduBytes = 100;
+        const uint32_t numSdus = 8;
+        for (uint32_t i = 0; i < numSdus; ++i)
+        {
+            NrRlcSapProvider::TransmitPdcpPduParameters tp{};
+            tp.pdcpPdu = Create<Packet>(sduBytes);
+            tp.rnti = 1;
+            tp.lcid = 3;
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(tp);
+        }
+
+        for (uint32_t i = 0; i < numSdus; ++i)
+        {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 128;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        }
+
+        // Wait past two t-Reassembly intervals so RX_Highest_Status reaches 8.
+        Simulator::Schedule(MilliSeconds(80), [rxRlc, twoNackGrantBytes]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = twoNackGrantBytes;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            rxRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // Retransmit NACKed SN 1 and SN 3.
+        for (uint32_t k = 0; k < 2; ++k)
+        {
+            Simulator::Schedule(MilliSeconds(95 + k * 5), [txRlc]() {
+                NrMacSapUser::TxOpportunityParameters opp{};
+                opp.bytes = 128;
+                opp.rnti = 1;
+                opp.lcid = 3;
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+            });
+        }
+
+        // Full STATUS PDU #2 should report remaining missing SN 5 with ACK_SN = 8.
+        Simulator::Schedule(MilliSeconds(115), [rxRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 64;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            rxRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // Retransmit SN 5 (proves SN 5 was NOT falsely acknowledged by STATUS PDU #1).
+        Simulator::Schedule(MilliSeconds(130), [txRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 128;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // Final STATUS PDU #3 acknowledging all 8 SDUs.
+        Simulator::Schedule(MilliSeconds(145), [rxRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 64;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            rxRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(rxMac.txStatuses.size(),
+                                    2u,
+                                    "RX must transmit truncated and follow-up STATUS PDUs");
+        if (rxMac.txStatuses.size() >= 1)
+        {
+            NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[0].nacks.size(),
+                                  2u,
+                                  "Truncated STATUS PDU must include exactly 2 NACKs");
+            if (rxMac.txStatuses[0].nacks.size() >= 2)
+            {
+                NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[0].nacks[0], 1u, "First NACK must be SN 1");
+                NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[0].nacks[1],
+                                      3u,
+                                      "Second NACK must be SN 3");
+            }
+            NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[0].ackSn,
+                                  5u,
+                                  "Truncated STATUS PDU ACK_SN must equal next unreported missing "
+                                  "SN 5 (TS 38.322 Sec. 5.3.4, 6.2.3.14)");
+        }
+        if (rxMac.txStatuses.size() >= 2)
+        {
+            NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[1].nacks.size(),
+                                  1u,
+                                  "Second STATUS PDU must report remaining missing SN 5");
+            if (!rxMac.txStatuses[1].nacks.empty())
+            {
+                NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[1].nacks[0],
+                                      5u,
+                                      "Remaining NACK must be SN 5");
+            }
+            NS_TEST_ASSERT_MSG_EQ(rxMac.txStatuses[1].ackSn,
+                                  8u,
+                                  "Second STATUS PDU ACK_SN must advance to 8");
+        }
+        NS_TEST_ASSERT_MSG_EQ(rxUser.rxCount,
+                              numSdus,
+                              "Unreported missing SN 5 must remain buffered at TX and recover");
+        NS_TEST_ASSERT_MSG_EQ(rxUser.rxBytes,
+                              numSdus * sduBytes,
+                              "Delivered payload bytes must equal all 8 SDUs");
+        NS_TEST_ASSERT_MSG_EQ(txRlc->GetTxNextAck(),
+                              numSdus,
+                              "TX_Next_Ack must reach 8 after all missing SDUs recover");
+    }
+
+    /**
+     * Verify t-PollRetransmit expiry while the TX window is stalled with queued SDUs retransmits
+     * an unacknowledged PDU with P=1, restarts t-PollRetransmit, and breaks the deadlock.
+     */
+    void RunWindowStallPollRetransmit()
+    {
+        Config::Reset();
+
+        RlcAmInspectMac txMac;
+        RlcAmInspectMac rxMac;
+        RlcAmCountUser txUser;
+        RlcAmCountUser rxUser;
+
+        Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+        RlcAmCleanupGuard cleanup{txRlc, rxRlc, txMac, rxMac};
+
+        txRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+        rxRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+        txRlc->SetAttribute("MaxTxBufferSize", UintegerValue(4 * 1024 * 1024));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(100)));
+        txRlc->SetAttribute("PollPdu", UintegerValue(4096));
+        txRlc->SetAttribute("PollByte", UintegerValue(10000000));
+        txRlc->SetAttribute("MaxRetxThreshold", UintegerValue(8));
+        rxRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(50)));
+        rxRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+
+        txMac.peer = rxRlc->GetNrMacSapUser();
+        rxMac.peer = txRlc->GetNrMacSapUser();
+        txMac.delay = MilliSeconds(10);
+        rxMac.delay = MilliSeconds(10);
+        // Drop the first two STATUS PDUs to verify both window-stall poll retx and timer restart.
+        rxMac.dropStatusCount = 2;
+
+        txRlc->SetNrMacSapProvider(&txMac);
+        rxRlc->SetNrMacSapProvider(&rxMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+        rxRlc->SetNrRlcSapUser(&rxUser);
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(3);
+        rxRlc->SetRnti(1);
+        rxRlc->SetLcId(3);
+
+        const uint32_t windowSize = txRlc->GetWindowSize();
+        NS_TEST_ASSERT_MSG_EQ(windowSize, 2048u, "12-bit NR RLC AM window size must be 2048");
+
+        const uint32_t sduBytes = 10;
+        const uint32_t extraSdus = 2;
+        const uint32_t totalSdus = windowSize + extraSdus;
+        for (uint32_t i = 0; i < totalSdus; ++i)
+        {
+            NrRlcSapProvider::TransmitPdcpPduParameters tp{};
+            tp.pdcpPdu = Create<Packet>(sduBytes);
+            tp.rnti = 1;
+            tp.lcid = 3;
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(tp);
+        }
+
+        // Fill the entire 12-bit TX window while leaving 2 SDUs queued in m_txQueue.
+        for (uint32_t i = 0; i < windowSize + 1; ++i)
+        {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 32;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(txRlc->GetTxNext(),
+                              windowSize,
+                              "TX must stall once 2048 unacknowledged SDUs fill the 12-bit window");
+        NS_TEST_ASSERT_MSG_EQ(txRlc->GetTxNextAck(),
+                              0u,
+                              "TX_Next_Ack must remain 0 before any STATUS PDU arrives");
+        NS_TEST_ASSERT_MSG_EQ(txMac.lastBsr.txQueueSize,
+                              extraSdus * sduBytes,
+                              "TX buffer must remain non-empty while TX window is stalled");
+        NS_TEST_ASSERT_MSG_EQ(txMac.txDatas.size(),
+                              windowSize,
+                              "Exactly one window of DATA PDUs must be sent before stalling");
+        if (!txMac.txDatas.empty())
+        {
+            NS_TEST_ASSERT_MSG_EQ(txMac.txDatas.back().poll,
+                                  true,
+                                  "Window-filling PDU must set P=1 and start t-PollRetransmit");
+        }
+
+        // Provide periodic TX opportunities on both peers across two t-PollRetransmit intervals.
+        for (uint32_t tMs = 25; tMs <= 495; tMs += 10)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), [txRlc, rxRlc]() {
+                NrMacSapUser::TxOpportunityParameters opp{};
+                opp.bytes = 64;
+                opp.rnti = 1;
+                opp.lcid = 3;
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+                rxRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+            });
+        }
+
+        Simulator::Stop(MilliSeconds(500));
+        Simulator::Run();
+
+        uint32_t polledRetxAfterExpiry = 0;
+        for (const auto& rec : txMac.txDatas)
+        {
+            if (rec.time >= MilliSeconds(100) && rec.sn < windowSize && rec.poll)
+            {
+                ++polledRetxAfterExpiry;
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(polledRetxAfterExpiry,
+                                    2u,
+                                    "t-PollRetransmit expiry while window-stalled with queued "
+                                    "SDUs must retransmit an unacked PDU with P=1 and restart "
+                                    "t-PollRetransmit (TS 38.322 Sec. 5.3.3.4)");
+        NS_TEST_ASSERT_MSG_EQ(rxMac.droppedStatusCount,
+                              2u,
+                              "Both initial STATUS PDUs must be generated and dropped");
+        NS_TEST_ASSERT_MSG_EQ(rxUser.rxCount,
+                              totalSdus,
+                              "TX must recover from window stall and deliver all 2050 SDUs");
+        NS_TEST_ASSERT_MSG_EQ(rxUser.rxBytes,
+                              totalSdus * sduBytes,
+                              "Total delivered bytes must match all 2050 SDUs");
+        NS_TEST_ASSERT_MSG_EQ(txRlc->GetTxNext(),
+                              totalSdus,
+                              "TX_Next must advance past window stall to 2050");
+        NS_TEST_ASSERT_MSG_EQ(txRlc->GetTxNextAck(),
+                              totalSdus,
+                              "TX_Next_Ack must reach 2050 after final STATUS PDU");
+    }
+
+    void DoRun() override
+    {
+        RunUntruncatedStatusAckSn();
+        RunTruncatedStatusAckSn();
+        RunWindowStallPollRetransmit();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -848,6 +1453,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnDopplerIciAndFeederSnrTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmAndPdcpTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHalfDuplexFddTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnRlcAmStatusAndPollRetxTestCase(), Duration::QUICK);
     }
 };
 
