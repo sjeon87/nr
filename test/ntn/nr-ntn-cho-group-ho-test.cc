@@ -124,6 +124,7 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
         else
         {
             ++nonHoReconfigCount;
+            ++nonHoReconfigCountByRnti[rnti];
             lastNonHoReconfigTime = Simulator::Now();
         }
         if (dropAllReconfigs)
@@ -180,6 +181,8 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
     uint32_t reactiveHoCmdCount{0};   ///< Count of RRC Reconfigs with haveMobilityControlInfo=true
     uint32_t droppedReconfigCount{0}; ///< Count of dropped source RRC Reconfigs after cut
     Time lastNonHoReconfigTime{Seconds(0)}; ///< Timestamp of latest non-HO RRC Reconfig
+    std::map<uint16_t, uint32_t>
+        nonHoReconfigCountByRnti; ///< Count of non-HO RRC Reconfigs per source RNTI
 
   private:
     Ptr<NrGnbRrc> m_gnbRrc;             ///< Observed source gNB RRC
@@ -235,27 +238,38 @@ struct NtnChoScenario
     Ptr<NrUeNetDevice> ueDev;                ///< Ground UE net device
     Ptr<NrNtnTimingAdvance> ueTa;            ///< UE NTN timing advance manager
     Ptr<NrNtnChoAlgorithm> srcChoAlg;        ///< Source gNB CHO algorithm instance
-    std::vector<uint16_t> cellIds;           ///< Cell ID per satellite index
+    std::vector<uint16_t> cellIds;                         ///< Cell ID per satellite index
     std::vector<Ptr<GeocentricEcefMobilityModel>> satMobs; ///< Satellite ECEF mobility models
+    std::vector<Ptr<GeocentricEcefMobilityModel>> ueMobs;  ///< Ground UE ECEF mobility models
+    std::vector<Ptr<NrNtnTimingAdvance>> ueTas;            ///< Per-UE NTN timing advance managers
 };
 
 /**
  * @ingroup tests
- * @brief Build a deterministic multi-satellite NTN scenario configured with NrNtnChoAlgorithm.
+ * @brief Build a deterministic multi-satellite, multi-UE NTN scenario configured with
+ *        NrNtnChoAlgorithm and configurable RACH parameters.
  *
  * @param satGeoPositions Geographic positions (lat [deg], lon [deg], alt [m]) for each satellite.
- * @param ueGeoPos Initial geographic position (lat [deg], lon [deg], alt [m]) of the UE.
+ * @param ueGeoPositions Initial geographic positions (lat [deg], lon [deg], alt [m]) for each UE.
+ * @param ueAttachSatIndices Serving satellite index for initial attachment of each UE.
  * @param triggerModeName 3GPP TriggerMode enum string ("CondEventT1", "CondEventD1", "HybridA3Ntn").
  * @param isotropic1x1 If true, use 1x1 isotropic arrays so equidistant cells have zero angular bias.
  * @param measFilterPeriod UE PHY L1 measurement report interval.
- * @return Populated NtnChoScenario with UE attached to satellite 0 and X2 enabled between all sats.
+ * @param numberOfRaPreambles Number of contention-based RACH preambles (NC-RACH pool is 64 - N).
+ * @param preambleTransMax Maximum number of RACH preamble transmissions before failure.
+ * @param raResponseWindowSize Random access response window size in slots.
+ * @return Populated NtnChoScenario with UEs attached to their assigned satellites and full X2 mesh.
  */
 NtnChoScenario
-BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
-                    const Vector& ueGeoPos,
-                    const std::string& triggerModeName,
-                    bool isotropic1x1 = false,
-                    Time measFilterPeriod = MilliSeconds(200))
+BuildNtnChoMultiUeScenario(const std::vector<Vector>& satGeoPositions,
+                           const std::vector<Vector>& ueGeoPositions,
+                           const std::vector<uint32_t>& ueAttachSatIndices,
+                           const std::string& triggerModeName,
+                           bool isotropic1x1 = false,
+                           Time measFilterPeriod = MilliSeconds(200),
+                           uint8_t numberOfRaPreambles = 52,
+                           uint8_t preambleTransMax = 50,
+                           uint8_t raResponseWindowSize = 40)
 {
     Config::Reset();
     RngSeedManager::SetSeed(1);
@@ -279,10 +293,15 @@ BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
         s.satMobs.push_back(mob);
     }
 
-    s.ueNodes.Create(1);
-    s.ueMob = CreateObject<GeocentricEcefMobilityModel>();
-    s.ueMob->SetGeographicPosition(ueGeoPos);
-    s.ueNodes.Get(0)->AggregateObject(s.ueMob);
+    s.ueNodes.Create(ueGeoPositions.size());
+    for (uint32_t u = 0; u < ueGeoPositions.size(); ++u)
+    {
+        Ptr<GeocentricEcefMobilityModel> mob = CreateObject<GeocentricEcefMobilityModel>();
+        mob->SetGeographicPosition(ueGeoPositions[u]);
+        s.ueNodes.Get(u)->AggregateObject(mob);
+        s.ueMobs.push_back(mob);
+    }
+    s.ueMob = s.ueMobs[0];
 
     CcBwpCreator ccBwpCreator;
     OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
@@ -310,7 +329,9 @@ BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
     s.nrHelper->SetEpcHelper(s.epcHelper);
     s.nrHelper->SetBeamformingHelper(s.bfHelper);
     s.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
-    s.nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+    s.nrHelper->SetGnbMacAttribute("NumberOfRaPreambles", UintegerValue(numberOfRaPreambles));
+    s.nrHelper->SetGnbMacAttribute("PreambleTransMax", UintegerValue(preambleTransMax));
+    s.nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(raResponseWindowSize));
     s.nrHelper->SetHandoverAlgorithmType("ns3::NrNtnChoAlgorithm");
     s.nrHelper->SetHandoverAlgorithmAttribute("TriggerMode", StringValue(triggerModeName));
 
@@ -363,18 +384,27 @@ BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
     }
     s.nrHelper->AddX2Interface(s.satNodes);
 
+    for (uint32_t u = 0; u < ueGeoPositions.size(); ++u)
+    {
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(u));
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(s.ueMobs[u]);
+        ueTa->SetSatelliteMobility(s.satMobs[ueAttachSatIndices[u]]);
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+        s.ueTas.push_back(ueTa);
+    }
     s.ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
-    s.ueTa = CreateObject<NrNtnTimingAdvance>();
-    s.ueTa->SetUeMobility(s.ueMob);
-    s.ueTa->SetSatelliteMobility(s.satMobs[0]);
-    s.ueTa->SetPropagationDelayModel(delayModel);
-    s.ueDev->GetPhy(0)->SetNtnTimingAdvance(s.ueTa);
-    s.ueDev->GetPhy(1)->SetNtnTimingAdvance(s.ueTa);
+    s.ueTa = s.ueTas[0];
 
     InternetStackHelper internet;
     internet.Install(s.ueNodes);
     s.epcHelper->AssignUeIpv4Address(s.ueDevs);
-    s.nrHelper->AttachToGnb(s.ueDevs.Get(0), s.gnbDevs.Get(0));
+    for (uint32_t u = 0; u < ueGeoPositions.size(); ++u)
+    {
+        s.nrHelper->AttachToGnb(s.ueDevs.Get(u), s.gnbDevs.Get(ueAttachSatIndices[u]));
+    }
 
     for (uint32_t i = 0; i < s.gnbDevs.GetN(); ++i)
     {
@@ -385,6 +415,41 @@ BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
     s.gnbDevs.Get(0)->GetAttribute("NrHandoverAlgorithm", pv);
     s.srcChoAlg = pv.Get<NrNtnChoAlgorithm>();
     return s;
+}
+
+/**
+ * @ingroup tests
+ * @brief Build a deterministic multi-satellite NTN scenario configured with NrNtnChoAlgorithm.
+ *
+ * @param satGeoPositions Geographic positions (lat [deg], lon [deg], alt [m]) for each satellite.
+ * @param ueGeoPos Initial geographic position (lat [deg], lon [deg], alt [m]) of the UE.
+ * @param triggerModeName 3GPP TriggerMode enum string ("CondEventT1", "CondEventD1", "HybridA3Ntn").
+ * @param isotropic1x1 If true, use 1x1 isotropic arrays so equidistant cells have zero angular bias.
+ * @param measFilterPeriod UE PHY L1 measurement report interval.
+ * @param numberOfRaPreambles Number of contention-based RACH preambles (NC-RACH pool is 64 - N).
+ * @param preambleTransMax Maximum number of RACH preamble transmissions before failure.
+ * @param raResponseWindowSize Random access response window size in slots.
+ * @return Populated NtnChoScenario with UE attached to satellite 0 and X2 enabled between all sats.
+ */
+NtnChoScenario
+BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
+                    const Vector& ueGeoPos,
+                    const std::string& triggerModeName,
+                    bool isotropic1x1 = false,
+                    Time measFilterPeriod = MilliSeconds(200),
+                    uint8_t numberOfRaPreambles = 52,
+                    uint8_t preambleTransMax = 50,
+                    uint8_t raResponseWindowSize = 40)
+{
+    return BuildNtnChoMultiUeScenario(satGeoPositions,
+                                      {ueGeoPos},
+                                      {0},
+                                      triggerModeName,
+                                      isotropic1x1,
+                                      measFilterPeriod,
+                                      numberOfRaPreambles,
+                                      preambleTransMax,
+                                      raResponseWindowSize);
 }
 
 // -----------------------------------------------------------------------------
@@ -1634,6 +1699,625 @@ class NrNtn50UeRachLessGroupHoTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 7: CHO Target Execution Failure Source Cleanup & Sibling Cancellation
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.300 Sec. 9.2.3.4, TS 38.331 Sec. 5.3.5.8.3, and Sec. 5.3.5.13.5
+ *        when UE-autonomous CHO execution fails at the chosen target cell:
+ *        (A) Multi-candidate CHO target RACH failure: source gNB must not send a follow-up
+ *            RrcConnectionReconfiguration or deadlock the departed UE context in
+ *            CONNECTION_RECONFIGURATION, must release the departed source context so periodic
+ *            CHO evaluation does not re-prepare ghost candidates, must cancel unused sibling
+ *            CHO candidates over X2 HANDOVER CANCEL, and must reclaim sibling NC-RACH preambles
+ *            so a subsequent handover to the sibling succeeds without HandoverFailureNoPreamble;
+ *        (B) Single-candidate CHO target RACH failure: even with zero sibling candidates, source
+ *            gNB must not deadlock the departed UE context in CONNECTION_RECONFIGURATION, and
+ *            the UE must cleanly re-attach to the source cell with zero leaked zombie contexts;
+ *        (C) CHO preparation rejection (isChoPrep == true): rejecting one candidate during
+ *            preparation must keep the UE connected on source, preserve the sibling candidate,
+ *            and allow autonomous CHO execution to the sibling.
+ */
+class NrNtnChoTargetExecutionFailureCleanupTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnChoTargetExecutionFailureCleanupTestCase()
+        : TestCase("CHO target execution failure avoids source deadlock and cancels sibling "
+                   "contexts and NC-RACH preambles")
+    {
+    }
+
+  private:
+    void VerifyMultiCandidateTargetFailureAndPreambleReclamation()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell2 = 0;
+        uint16_t cell3 = 0;
+        uint16_t ue0SrcRnti = 0;
+        uint16_t ue0Sat2Rnti = 0;
+        bool sat0HasUeAtPrep = false;
+        NrUeManager::State sat0StateAtPrep = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t sat1UeCountAtPrep = 0;
+        uint32_t sat2UeCountAtPrep = 0;
+        uint32_t nonHoReconfigsAtPrep = 0;
+        NrUeRrc::State ue1StateAtPrep = NrUeRrc::IDLE_START;
+        uint16_t ue1CellAtPrep = 0;
+
+        uint32_t ue0HoStartCount = 0;
+        uint32_t ue0HoEndOkCount = 0;
+        uint32_t ue0HoEndErrorCount = 0;
+        uint32_t sat1MaxRachFailCount = 0;
+        uint32_t sat2NoPreambleFailCount = 0;
+        uint32_t ue1HoEndOkCount = 0;
+        bool srcEnteredReconfigAfterPrep = false;
+
+        bool sat0HasUeAfterFail = true;
+        NrUeManager::State sat0StateAfterFail = NrUeManager::CONNECTION_RECONFIGURATION;
+        uint32_t sat1UeCountAfterFail = 999;
+        uint32_t sat2UeCountAfterFail = 999;
+        bool sat2HasOldUeAfterFail = true;
+        uint32_t nonHoReconfigsAfterFail = 999;
+        uint32_t sat2UeCountAfterReeval = 999;
+        uint16_t ue1FinalCell = 0;
+        NrUeRrc::State ue1FinalState = NrUeRrc::IDLE_START;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            // Sat 0: source for UE 0; Sat 1 (West): chosen CHO target that drops RACH preambles;
+            // Sat 2 (East): unused sibling CHO candidate with NumberOfRaPreambles=63 (1 NC-RACH
+            // preamble); Sat 3 (far East): independent source for UE 1 to test preamble reuse.
+            NtnChoScenario s = BuildNtnChoMultiUeScenario({Vector(0.0, 0.0, 600000.0),
+                                                           Vector(0.0, -2.6, 600000.0),
+                                                           Vector(0.0, 2.6, 600000.0),
+                                                           Vector(0.0, 6.0, 600000.0)},
+                                                          {Vector(0.0, 0.0, 0.0),
+                                                           Vector(0.0, 6.0, 0.0)},
+                                                          {0, 3},
+                                                          "CondEventD1",
+                                                          false,
+                                                          MilliSeconds(200),
+                                                          63,
+                                                          3,
+                                                          20);
+
+            const uint16_t cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+            cell3 = s.cellIds[3];
+
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbNetDevice> sat2Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = sat2Dev->GetRrc();
+            Ptr<NrUeRrc> ue0Rrc = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0))->GetRrc();
+            Ptr<NrUeRrc> ue1Rrc = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(1))->GetRrc();
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+            neigh1Ctx.cellId = cell1;
+            neigh1Ctx.satMob = s.satMobs[1];
+            neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, -2.6, 0.0);
+            s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh2Ctx;
+            neigh2Ctx.cellId = cell2;
+            neigh2Ctx.satMob = s.satMobs[2];
+            neigh2Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+            s.srcChoAlg->RegisterNeighborCell(neigh2Ctx);
+
+            ue0Rrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue0HoStartCount));
+            ue0Rrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue0HoEndOkCount));
+            ue0Rrc->TraceConnectWithoutContext(
+                "HandoverEndError",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue0HoEndErrorCount));
+            sat1Rrc->TraceConnectWithoutContext(
+                "HandoverFailureMaxRach",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &sat1MaxRachFailCount));
+            sat2Rrc->TraceConnectWithoutContext(
+                "HandoverFailureNoPreamble",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &sat2NoPreambleFailCount));
+            ue1Rrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue1HoEndOkCount));
+
+            Simulator::Schedule(MilliSeconds(200), [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            // At t = 350ms: confirm both CHO candidates are pre-prepared and arm RACH preamble
+            // drop on Sat 1 so UE 0's autonomous CHO execution to Sat 1 fails at max RACH.
+            Simulator::Schedule(MilliSeconds(350), [&]() {
+                ue0SrcRnti = ue0Rrc->GetRnti();
+                sat0HasUeAtPrep = sat0Rrc->HasUeManager(ue0SrcRnti);
+                if (sat0HasUeAtPrep)
+                {
+                    Ptr<NrUeManager> srcMgr = sat0Rrc->GetUeManager(ue0SrcRnti);
+                    sat0StateAtPrep = srcMgr->GetState();
+                    srcMgr->TraceConnectWithoutContext(
+                        "StateTransition",
+                        MakeBoundCallback(
+                            +[](bool* enteredReconfig,
+                                uint64_t,
+                                uint16_t,
+                                uint16_t,
+                                NrUeManager::State,
+                                NrUeManager::State newState) {
+                                if (newState == NrUeManager::CONNECTION_RECONFIGURATION)
+                                {
+                                    *enteredReconfig = true;
+                                }
+                            },
+                            &srcEnteredReconfigAfterPrep));
+                }
+                sat1UeCountAtPrep = sat1Rrc->GetUeMap().size();
+                sat2UeCountAtPrep = sat2Rrc->GetUeMap().size();
+                if (!sat2Rrc->GetUeMap().empty())
+                {
+                    ue0Sat2Rnti = sat2Rrc->GetUeMap().begin()->first;
+                }
+                nonHoReconfigsAtPrep = spy.nonHoReconfigCountByRnti[ue0SrcRnti];
+                ue1StateAtPrep = ue1Rrc->GetState();
+                ue1CellAtPrep = ue1Rrc->GetCellId();
+
+                sat1Dev->GetPhy(0)->SetAttribute("TestDropRachPreambles", BooleanValue(true));
+                sat1Dev->GetPhy(1)->SetAttribute("TestDropRachPreambles", BooleanValue(true));
+            });
+
+            // At t = 400ms: move UE 0 West toward Sat 1 to satisfy CondEventD1 for Sat 1.
+            Simulator::Schedule(MilliSeconds(400), [mob = s.ueMobs[0]]() {
+                mob->SetGeographicPosition(Vector(0.0, -2.10, 0.0));
+            });
+
+            // At t = 820ms: capture source and sibling state after max-RACH failure and X2 cleanup.
+            Simulator::Schedule(MilliSeconds(820), [&]() {
+                sat0HasUeAfterFail = sat0Rrc->HasUeManager(ue0SrcRnti);
+                if (sat0HasUeAfterFail)
+                {
+                    sat0StateAfterFail = sat0Rrc->GetUeManager(ue0SrcRnti)->GetState();
+                }
+                sat1UeCountAfterFail = sat1Rrc->GetUeMap().size();
+                sat2UeCountAfterFail = sat2Rrc->GetUeMap().size();
+                sat2HasOldUeAfterFail =
+                    (ue0Sat2Rnti != 0) && sat2Rrc->HasUeManager(ue0Sat2Rnti);
+                nonHoReconfigsAfterFail = spy.nonHoReconfigCountByRnti[ue0SrcRnti];
+            });
+
+            // At t = 850ms: periodic CHO refresh on Sat 0 must not re-prepare a ghost context.
+            Simulator::Schedule(MilliSeconds(850), [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            // At t = 880ms: move UE 1 under Sat 2 and snapshot Sat 2 before handing UE 1 over.
+            Simulator::Schedule(MilliSeconds(880), [&]() {
+                sat2UeCountAfterReeval = sat2Rrc->GetUeMap().size();
+                s.ueMobs[1]->SetGeographicPosition(Vector(0.0, 2.6, 0.0));
+            });
+
+            // At t = 900ms: hand UE 1 from Sat 3 to Sat 2. Because Sat 2 has NumberOfRaPreambles=63
+            // (1 NC-RACH preamble), this succeeds only if UE 0's sibling preamble was reclaimed.
+            Simulator::Schedule(MilliSeconds(900), [&]() {
+                s.nrHelper->HandoverRequest(Seconds(0),
+                                            s.ueDevs.Get(1),
+                                            s.gnbDevs.Get(3),
+                                            s.gnbDevs.Get(2));
+            });
+
+            Simulator::Stop(MilliSeconds(1200));
+            Simulator::Run();
+
+            ue1FinalCell = ue1Rrc->GetCellId();
+            ue1FinalState = ue1Rrc->GetState();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat0HasUeAtPrep,
+                              true,
+                              "Source Sat 0 must hold UE 0 context after CHO preparation");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAtPrep,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Source Sat 0 must be in CONNECTED_NORMALLY after CHO delivery");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAtPrep,
+                              1u,
+                              "Candidate Sat 1 must hold pre-prepared UE 0 context");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeCountAtPrep,
+                              1u,
+                              "Sibling Sat 2 must hold pre-prepared UE 0 context");
+        NS_TEST_EXPECT_MSG_EQ(ue1StateAtPrep,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE 1 must be connected on Sat 3 prior to preamble reuse check");
+        NS_TEST_EXPECT_MSG_EQ(ue1CellAtPrep, cell3, "UE 1 must initially be served by Sat 3");
+
+        NS_TEST_EXPECT_MSG_EQ(ue0HoStartCount,
+                              1u,
+                              "UE 0 must autonomously initiate CHO execution to Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ue0HoEndOkCount,
+                              0u,
+                              "CHO execution to Sat 1 must fail when Sat 1 drops RACH preambles");
+        NS_TEST_EXPECT_MSG_EQ(ue0HoEndErrorCount,
+                              1u,
+                              "UE 0 must report HandoverEndError after max RACH failure on Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(sat1MaxRachFailCount,
+                              1u,
+                              "Target Sat 1 must fire HandoverFailureMaxRach and notify source");
+
+        // Sub-bug 1: no follow-up RRCReconfiguration or deadlock in CONNECTION_RECONFIGURATION.
+        NS_TEST_EXPECT_MSG_EQ(nonHoReconfigsAfterFail,
+                              nonHoReconfigsAtPrep,
+                              "Source Sat 0 must not send condReconfigToRemoveList "
+                              "RrcConnectionReconfiguration to departed UE after CHO execution "
+                              "failure (TS 38.331 Sec. 5.3.5.8.3 / Sec. 5.3.5.13.5)");
+        NS_TEST_EXPECT_MSG_EQ(srcEnteredReconfigAfterPrep,
+                              false,
+                              "Source Sat 0 must not transition departed UE context into "
+                              "CONNECTION_RECONFIGURATION upon CHO target execution failure");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasUeAfterFail,
+                              false,
+                              "Source Sat 0 must release departed UE context upon CHO target "
+                              "execution failure (observed state: "
+                                  << ToString(sat0StateAfterFail) << ")");
+
+        // Sub-bug 2: sibling CHO candidate context cancelled over X2 HANDOVER CANCEL.
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAfterFail,
+                              0u,
+                              "Failed target Sat 1 must remove UE 0 context after max RACH");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeCountAfterFail,
+                              0u,
+                              "Unused sibling candidate Sat 2 must be cancelled via X2 HANDOVER "
+                              "CANCEL upon CHO target execution failure (TS 38.300 Sec. 9.2.3.4)");
+        NS_TEST_EXPECT_MSG_EQ(sat2HasOldUeAfterFail,
+                              false,
+                              "Sibling Sat 2 must not retain leaked HANDOVER_JOINING context");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeCountAfterReeval,
+                              0u,
+                              "Subsequent CHO evaluation on source Sat 0 must not re-prepare a "
+                              "ghost candidate context on Sat 2");
+
+        // Sub-bug 3: sibling NC-RACH preamble reclaimed for subsequent handovers.
+        NS_TEST_EXPECT_MSG_EQ(sat2NoPreambleFailCount,
+                              0u,
+                              "Sibling Sat 2 must reclaim its NC-RACH preamble so subsequent "
+                              "handovers do not fail with HandoverFailureNoPreamble");
+        NS_TEST_EXPECT_MSG_EQ(ue1HoEndOkCount,
+                              1u,
+                              "UE 1 must complete handover to Sat 2 using the reclaimed NC-RACH "
+                              "preamble");
+        NS_TEST_EXPECT_MSG_EQ(ue1FinalCell, cell2, "UE 1 must be served by Sat 2 after handover");
+        NS_TEST_EXPECT_MSG_EQ(ue1FinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE 1 must reach CONNECTED_NORMALLY on Sat 2");
+    }
+
+    void VerifySingleCandidateTargetFailureNoDeadlockAndReattach()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t origRnti = 0;
+        uint16_t origSat1Rnti = 0;
+        uint32_t nonHoReconfigsAtPrep = 0;
+        uint32_t nonHoReconfigsForOrigRntiAtEnd = 999;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint32_t hoEndErrorCount = 0;
+        uint32_t sat1MaxRachFailCount = 0;
+        bool origEnteredReconfigAfterPrep = false;
+        bool sat0HasOrigRntiAtEnd = true;
+        NrUeManager::State sat0OrigStateAtEnd = NrUeManager::CONNECTION_RECONFIGURATION;
+        bool sat1HasOrigRntiAtEnd = true;
+        uint32_t sat0UeCountAtEnd = 999;
+        uint16_t ueFinalCell = 0;
+        uint16_t ueFinalRnti = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            // Equidistant satellites with isotropic 1x1 arrays and Sat 0 +5 dB TxPower so
+            // Sat 0 has strictly highest RSRP (deterministic re-selection after Sat 1 RACH fail)
+            // and identical slant range (zero TA residual upon re-attach).
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -1.0, 600000.0), Vector(0.0, 1.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                true,
+                MilliSeconds(50),
+                52,
+                3,
+                20);
+            cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            sat0Dev->GetPhy(0)->SetTxPower(50.0);
+            sat1Dev->GetPhy(0)->SetTxPower(45.0);
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            spy.Attach(sat0Rrc);
+
+            // Active T1 window [400ms, 550ms]; expired before UE re-attaches to Sat 0.
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -1.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(600);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 1.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoEndOkCount));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndError",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoEndErrorCount));
+            sat1Rrc->TraceConnectWithoutContext(
+                "HandoverFailureMaxRach",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &sat1MaxRachFailCount));
+
+            Simulator::Schedule(MilliSeconds(200), [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            Simulator::Schedule(MilliSeconds(350), [&]() {
+                origRnti = ueRrc->GetRnti();
+                nonHoReconfigsAtPrep = spy.nonHoReconfigCountByRnti[origRnti];
+                if (sat0Rrc->HasUeManager(origRnti))
+                {
+                    sat0Rrc->GetUeManager(origRnti)->TraceConnectWithoutContext(
+                        "StateTransition",
+                        MakeBoundCallback(
+                            +[](bool* enteredReconfig,
+                                uint64_t,
+                                uint16_t,
+                                uint16_t,
+                                NrUeManager::State,
+                                NrUeManager::State newState) {
+                                if (newState == NrUeManager::CONNECTION_RECONFIGURATION)
+                                {
+                                    *enteredReconfig = true;
+                                }
+                            },
+                            &origEnteredReconfigAfterPrep));
+                }
+                if (!sat1Rrc->GetUeMap().empty())
+                {
+                    origSat1Rnti = sat1Rrc->GetUeMap().begin()->first;
+                }
+                sat1Dev->GetPhy(0)->SetAttribute("TestDropRachPreambles", BooleanValue(true));
+                sat1Dev->GetPhy(1)->SetAttribute("TestDropRachPreambles", BooleanValue(true));
+            });
+
+            Simulator::Stop(MilliSeconds(1100));
+            Simulator::Run();
+
+            nonHoReconfigsForOrigRntiAtEnd = spy.nonHoReconfigCountByRnti[origRnti];
+            sat0HasOrigRntiAtEnd = sat0Rrc->HasUeManager(origRnti);
+            if (sat0HasOrigRntiAtEnd)
+            {
+                sat0OrigStateAtEnd = sat0Rrc->GetUeManager(origRnti)->GetState();
+            }
+            sat1HasOrigRntiAtEnd = (origSat1Rnti != 0) && sat1Rrc->HasUeManager(origSat1Rnti);
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalRnti = ueRrc->GetRnti();
+            ueFinalState = ueRrc->GetState();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              "Single-candidate CondEventT1 CHO must execute once");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 0u, "CHO to Sat 1 must fail when RACH is dropped");
+        NS_TEST_EXPECT_MSG_EQ(hoEndErrorCount, 1u, "UE must report HandoverEndError on Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(sat1MaxRachFailCount,
+                              1u,
+                              "Sat 1 must report HandoverFailureMaxRach");
+        NS_TEST_EXPECT_MSG_EQ(nonHoReconfigsForOrigRntiAtEnd,
+                              nonHoReconfigsAtPrep,
+                              "Even with zero sibling candidates, source Sat 0 must not send "
+                              "condReconfigToRemoveList RrcConnectionReconfiguration to departed "
+                              "origRnti");
+        NS_TEST_EXPECT_MSG_EQ(origEnteredReconfigAfterPrep,
+                              false,
+                              "Source Sat 0 must not deadlock origRnti in "
+                              "CONNECTION_RECONFIGURATION on single-candidate CHO failure");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasOrigRntiAtEnd,
+                              false,
+                              "Source Sat 0 must release stale origRnti (observed state: "
+                                  << ToString(sat0OrigStateAtEnd) << ")");
+        NS_TEST_EXPECT_MSG_EQ(sat1HasOrigRntiAtEnd,
+                              false,
+                              "Failed target Sat 1 must release origSat1Rnti");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell,
+                              cell0,
+                              "UE must cleanly re-attach to strongest source Sat 0 after CHO "
+                              "execution failure");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "Re-attached UE must reach CONNECTED_NORMALLY on Sat 0");
+        NS_TEST_EXPECT_MSG_NE(ueFinalRnti,
+                              origRnti,
+                              "Re-attached UE must allocate a fresh C-RNTI on Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              1u,
+                              "Source Sat 0 must hold only the re-attached UE context (zero "
+                              "deadlocked zombie contexts)");
+    }
+
+    void VerifyChoPreparationRejectionPreservesSiblingCandidate()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell2 = 0;
+        bool sat0HasUeAtPrep = false;
+        NrUeManager::State sat0StateAtPrep = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t sat1UeCountAtPrep = 999;
+        uint32_t sat2UeCountAtPrep = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sat0UeCountAtEnd = 999;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, -2.6, 600000.0),
+                                                    Vector(0.0, 2.6, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventD1");
+            const uint16_t cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            // Reject CHO preparation (isChoPrep == true) at Sat 1 while admitting at Sat 2.
+            sat1Rrc->SetAttribute("AdmitHandoverRequest", BooleanValue(false));
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+            neigh1Ctx.cellId = cell1;
+            neigh1Ctx.satMob = s.satMobs[1];
+            neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, -2.6, 0.0);
+            s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh2Ctx;
+            neigh2Ctx.cellId = cell2;
+            neigh2Ctx.satMob = s.satMobs[2];
+            neigh2Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+            s.srcChoAlg->RegisterNeighborCell(neigh2Ctx);
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            Simulator::Schedule(MilliSeconds(200), [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            Simulator::Schedule(MilliSeconds(350), [&]() {
+                const uint16_t ueRnti = s.ueDev->GetRrc()->GetRnti();
+                sat0HasUeAtPrep = sat0Rrc->HasUeManager(ueRnti);
+                if (sat0HasUeAtPrep)
+                {
+                    sat0StateAtPrep = sat0Rrc->GetUeManager(ueRnti)->GetState();
+                }
+                sat1UeCountAtPrep = sat1Rrc->GetUeMap().size();
+                sat2UeCountAtPrep = sat2Rrc->GetUeMap().size();
+                spy.dropAllReconfigs = true;
+            });
+
+            Simulator::Schedule(MilliSeconds(400), [mob = s.ueMob]() {
+                mob->SetGeographicPosition(Vector(0.0, 2.10, 0.0));
+            });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat0HasUeAtPrep,
+                              true,
+                              "CHO preparation rejection at Sat 1 must keep UE connected on Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAtPrep,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Source Sat 0 must return to CONNECTED_NORMALLY after delivering "
+                              "surviving sibling Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAtPrep,
+                              0u,
+                              "Rejecting candidate Sat 1 must hold zero UE contexts");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeCountAtPrep,
+                              1u,
+                              "CHO preparation rejection at Sat 1 must NOT cancel admitted "
+                              "sibling candidate Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              "UE must autonomously execute CHO to surviving sibling Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "CHO to surviving sibling Sat 2 must complete");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell2, "UE must complete CHO to sibling Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell2, "UE serving cellId must be sibling Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              0u,
+                              "Source Sat 0 must release UE context after CHO completion to Sat 2");
+    }
+
+    void DoRun() override
+    {
+        VerifyMultiCandidateTargetFailureAndPreambleReclamation();
+        VerifySingleCandidateTargetFailureNoDeadlockAndReattach();
+        VerifyChoPreparationRejectionPreservesSiblingCandidate();
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -1653,6 +2337,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnChoHybridA3NtnAndLogicTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnChoMultiCandidatePreparationTestCase(), Duration::QUICK);
         AddTestCase(new NrNtn50UeRachLessGroupHoTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnChoTargetExecutionFailureCleanupTestCase(), Duration::QUICK);
     }
 };
 
