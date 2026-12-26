@@ -682,39 +682,6 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
     Ptr<NrSpectrumSignalParametersDataFrame> nrDataRxParams =
         DynamicCast<NrSpectrumSignalParametersDataFrame>(params);
 
-    if (nrDataRxParams)
-    {
-        Ptr<NrSpectrumPhy> txSpecPhy = DynamicCast<NrSpectrumPhy>(nrDataRxParams->txPhy);
-        Ptr<const MobilityModel> txMob =
-            nrDataRxParams->txPhy ? nrDataRxParams->txPhy->GetMobility() : nullptr;
-        Ptr<const MobilityModel> rxMob = GetMobility();
-
-        // Populate NTN residual Doppler CFO & subcarrier spacing if a Doppler model is attached
-        Ptr<NrNtnDopplerModel> dopplerModel =
-            m_ntnDopplerModel ? m_ntnDopplerModel
-                              : (txSpecPhy ? txSpecPhy->GetNtnDopplerModel() : nullptr);
-        if (dopplerModel && nrDataRxParams->residualCfoHz == 0.0 && txMob && rxMob)
-        {
-            nrDataRxParams->residualCfoHz = dopplerModel->ComputeResidualCfoHz(txMob, rxMob);
-        }
-        if (nrDataRxParams->subcarrierSpacingHz <= 0.0 && m_phy)
-        {
-            nrDataRxParams->subcarrierSpacingHz =
-                static_cast<double>(m_phy->GetSubcarrierSpacing());
-        }
-
-        // Populate transparent-payload feeder SNR cascade (if configured on RX or TX)
-        if (nrDataRxParams->feederSnrLinear <= 0.0)
-        {
-            double snrF = GetFeederSnrLinear(txMob, rxMob);
-            if (snrF <= 0.0 && txSpecPhy)
-            {
-                snrF = txSpecPhy->GetFeederSnrLinear(txMob, rxMob);
-            }
-            nrDataRxParams->feederSnrLinear = snrF;
-        }
-    }
-
     Ptr<NrSpectrumSignalParametersDlCtrlFrame> dlCtrlRxParams =
         DynamicCast<NrSpectrumSignalParametersDlCtrlFrame>(params);
 
@@ -723,6 +690,54 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
 
     Ptr<NrSpectrumSignalParametersCsiRs> csiRsRxParams =
         DynamicCast<NrSpectrumSignalParametersCsiRs>(params);
+
+    auto populateNtnSignalParams = [this](Ptr<SpectrumPhy> txPhy,
+                                          double& residualCfoHz,
+                                          double& subcarrierSpacingHz,
+                                          double& feederSnrLinear) {
+        Ptr<NrSpectrumPhy> txSpecPhy = DynamicCast<NrSpectrumPhy>(txPhy);
+        Ptr<const MobilityModel> txMob = txPhy ? txPhy->GetMobility() : nullptr;
+        Ptr<const MobilityModel> rxMob = GetMobility();
+
+        // Populate NTN residual Doppler CFO & subcarrier spacing if a Doppler model is attached
+        Ptr<NrNtnDopplerModel> dopplerModel =
+            m_ntnDopplerModel ? m_ntnDopplerModel
+                              : (txSpecPhy ? txSpecPhy->GetNtnDopplerModel() : nullptr);
+        if (dopplerModel && residualCfoHz == 0.0 && txMob && rxMob)
+        {
+            residualCfoHz = dopplerModel->ComputeResidualCfoHz(txMob, rxMob);
+        }
+        if (subcarrierSpacingHz <= 0.0 && m_phy)
+        {
+            subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
+        }
+
+        // Populate transparent-payload feeder SNR cascade (if configured on RX or TX)
+        if (feederSnrLinear <= 0.0)
+        {
+            double snrF = GetFeederSnrLinear(txMob, rxMob);
+            if (snrF <= 0.0 && txSpecPhy)
+            {
+                snrF = txSpecPhy->GetFeederSnrLinear(txMob, rxMob);
+            }
+            feederSnrLinear = snrF;
+        }
+    };
+
+    if (nrDataRxParams)
+    {
+        populateNtnSignalParams(nrDataRxParams->txPhy,
+                                nrDataRxParams->residualCfoHz,
+                                nrDataRxParams->subcarrierSpacingHz,
+                                nrDataRxParams->feederSnrLinear);
+    }
+    else if (csiRsRxParams)
+    {
+        populateNtnSignalParams(csiRsRxParams->txPhy,
+                                csiRsRxParams->residualCfoHz,
+                                csiRsRxParams->subcarrierSpacingHz,
+                                csiRsRxParams->feederSnrLinear);
+    }
 
     // If an approaching satellite (single-hop or two-hop bent-pipe) contracts propagation delay
     // so that a consecutive burst arrives before the uncompressed end of the previous burst,
@@ -1045,6 +1060,10 @@ NrSpectrumPhy::StartTxCsiRs(uint16_t rnti, uint16_t beamId)
         csiRs->cellId = GetCellId();
         csiRs->rnti = rnti;
         csiRs->beamId = beamId;
+        if (m_phy)
+        {
+            csiRs->subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
+        }
 
         if (m_channel)
         {

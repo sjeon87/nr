@@ -2655,6 +2655,9 @@ NrUePhy::CsiImEnded(const std::vector<MimoSignalChunk>& csiImSignalChunks)
         csiFeedbackSignal.m_covMat = m_avgIntCovMat;
     }
     csiFeedbackSignal.m_chanMat = m_csiRsMimoSignal.m_chanMat;
+    csiFeedbackSignal.m_feederSnrLinear = m_csiRsMimoSignal.m_feederSnrLinear;
+    csiFeedbackSignal.m_residualCfoHz = m_csiRsMimoSignal.m_residualCfoHz;
+    csiFeedbackSignal.m_subcarrierSpacingHz = m_csiRsMimoSignal.m_subcarrierSpacingHz;
     TriggerDlCqiGeneration(csiFeedbackSignal, NrPmSearch::PmiUpdate(true, true));
 }
 
@@ -2703,8 +2706,7 @@ NrUePhy::TriggerDlCqiGeneration(const NrMimoSignal& csiFeedbackSignal,
     {
         // Interference whitening: normalize the signal such that interference + noise covariance
         // matrix is the identity matrix
-        auto intfNormChanMat =
-            csiFeedbackSignal.m_covMat.CalcIntfNormChannel(csiFeedbackSignal.m_chanMat);
+        auto intfNormChanMat = csiFeedbackSignal.CalcIntfNormChannel();
         // Create a dummy precoding matrix
         ComplexMatrixArray precMat = ComplexMatrixArray(
             csiFeedbackSignal.m_chanMat.GetNumCols(),
@@ -2712,7 +2714,6 @@ NrUePhy::TriggerDlCqiGeneration(const NrMimoSignal& csiFeedbackSignal,
             csiFeedbackSignal.m_chanMat.GetNumPages(),
             std::valarray<std::complex<double>>(std::complex<double>(1.0, 0.0),
                                                 csiFeedbackSignal.m_chanMat.GetSize()));
-        ;
 
         NrSinrMatrix sinrMatrix = intfNormChanMat.ComputeSinrForPrecoding(precMat);
         GenerateDlCqiReport(sinrMatrix.GetVectorizedSpecVal());

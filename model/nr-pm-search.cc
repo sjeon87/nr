@@ -174,7 +174,9 @@ NrPmSearch::SubbandDownsampling(const NrIntfNormChanMat& channelMatrix)
     default:
         NS_ABORT_MSG("Unknown downsampling algorithm");
     }
-    return subbandChannelMatrix;
+    NrIntfNormChanMat res{subbandChannelMatrix};
+    res.CopyNtnSinrPenaltiesFrom(channelMatrix);
+    return res;
 }
 
 size_t

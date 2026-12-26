@@ -109,7 +109,7 @@ NrPmSearchSasaoka::CreateCqiFeedbackMimo(const NrMimoSignal& rxSignalRb, PmiUpda
     NS_ASSERT_MSG(nCols == m_nGnbPorts, "Channel mat has {} cols but gNB has {} ports");
 
     // Compute the interference-normalized channel matrix
-    auto rbNormChanMat = rxSignalRb.m_covMat.CalcIntfNormChannel(rxSignalRb.m_chanMat);
+    auto rbNormChanMat = rxSignalRb.CalcIntfNormChannel();
     // Compute downsampled channel per subband
     auto sbNormChanMat = SubbandDownsampling(rbNormChanMat);
 

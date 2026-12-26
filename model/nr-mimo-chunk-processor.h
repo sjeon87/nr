@@ -37,6 +37,9 @@ struct NR_EXPORT MimoSignalChunk
     uint16_t rnti{0};            ///< RNTI, required in OFDMA UL to filter received signals by UEs
     uint16_t cellId{0};          ///< Cell that this signal belongs to, see MimoSinrChunk::cellId
     Time dur;                    ///< Duration of the signal
+    double residualCfoHz{0.0};       ///< Residual NTN Doppler CFO [Hz] (0 = none)
+    double subcarrierSpacingHz{0.0}; ///< Subcarrier spacing [Hz] for OFDM ICI
+    double feederSnrLinear{0.0};     ///< Transparent payload feeder SNR (linear, 0 = inf)
 };
 
 using MimoSinrChunksCb = Callback<void, const std::vector<MimoSinrChunk>&>;
