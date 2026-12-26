@@ -47,6 +47,7 @@ NrInterference::DoDispose()
     m_mimoChunkProcessors.clear();
     m_rxSignalsMimo.clear();
     m_allSignalsMimo.clear();
+    m_usingMimoRx = false;
 
     NrInterferenceBase::DoDispose();
 }
@@ -92,6 +93,15 @@ NrInterference::AddSignal(Ptr<const SpectrumValue> spd, Time duration)
 }
 
 void
+NrInterference::SetNoisePowerSpectralDensity(Ptr<const SpectrumValue> noisePsd)
+{
+    NS_LOG_FUNCTION(this << *noisePsd);
+    NrInterferenceBase::SetNoisePowerSpectralDensity(noisePsd);
+    m_usingMimoRx = false;
+    m_rxSignalsMimo.clear();
+}
+
+void
 NrInterference::EndRx()
 {
     NS_LOG_FUNCTION(this);
@@ -108,6 +118,8 @@ NrInterference::EndRx()
         NrInterference::ConditionallyEvaluateChunk();
 
         m_receiving = false;
+        m_usingMimoRx = false;
+        m_rxSignalsMimo.clear();
         for (auto& it : m_rsPowerChunkProcessorList)
         {
             it->End();
@@ -143,10 +155,30 @@ NrInterference::ConditionallyEvaluateChunk()
         // running sum can carry a permanent negative bias (absorption by a
         // saturating signal) or NaN (an infinite signal) from expired signals.
         RebuildAllSignals();
-        NS_LOG_LOGIC(this << " signal = " << *m_rxSignal << " allSignals = " << *m_allSignals
+
+        // When receiving via StartRxMimo, build the active desired-signal PSD from signals still
+        // live in m_rxSignalsMimo so that staggered multi-UE signal expirations neither yield
+        // negative SISO interference nor erase m_rxSignal before EndRx()'s SNR trace.
+        Ptr<const SpectrumValue> activeRxSignal = m_rxSignal;
+        if (m_usingMimoRx)
+        {
+            if (m_rxSignalsMimo.empty())
+            {
+                m_lastChangeTime = Now();
+                return;
+            }
+            Ptr<SpectrumValue> liveRx = Create<SpectrumValue>(m_noise->GetSpectrumModel());
+            for (const auto& rxSig : m_rxSignalsMimo)
+            {
+                (*liveRx) += *(rxSig->psd);
+            }
+            activeRxSignal = liveRx;
+        }
+
+        NS_LOG_LOGIC(this << " signal = " << *activeRxSignal << " allSignals = " << *m_allSignals
                           << " noise = " << *m_noise);
-        SpectrumValue interf = (*m_allSignals) - (*m_rxSignal) + (*m_noise);
-        SpectrumValue sinr = (*m_rxSignal) / interf;
+        SpectrumValue interf = (*m_allSignals) - (*activeRxSignal) + (*m_noise);
+        SpectrumValue sinr = (*activeRxSignal) / interf;
 
         // Apply NTN residual Doppler ICI & transparent feeder-link SNR cascade on SISO SINR
         if (!m_rxSignalsMimo.empty())
@@ -168,79 +200,85 @@ NrInterference::ConditionallyEvaluateChunk()
             }
         }
 
-        double rbWidth = (*m_rxSignal).GetSpectrumModel()->Begin()->fh -
-                         (*m_rxSignal).GetSpectrumModel()->Begin()->fl;
+        double rbWidth = (*activeRxSignal).GetSpectrumModel()->Begin()->fh -
+                         (*activeRxSignal).GetSpectrumModel()->Begin()->fl;
         double rssidBm = 10 * log10(Sum((*m_noise + *m_allSignals) * rbWidth) * 1000);
         m_rssiPerProcessedChunk(rssidBm);
 
-        NS_LOG_DEBUG("All signals: " << (*m_allSignals)[0] << ", rxSignal:" << (*m_rxSignal)[0]
+        NS_LOG_DEBUG("All signals: " << (*m_allSignals)[0] << ", rxSignal:" << (*activeRxSignal)[0]
                                      << " , noise:" << (*m_noise)[0]);
 
         Time duration = Now() - m_lastChangeTime;
         for (auto& it : m_rsPowerChunkProcessorList)
         {
-            it->EvaluateChunk(*m_rxSignal, duration);
+            it->EvaluateChunk(*activeRxSignal, duration);
         }
         for (auto& it : m_sinrChunkProcessorList)
         {
             it->EvaluateChunk(sinr, duration);
         }
 
-        for (auto& cp : m_mimoChunkProcessors)
+        if (!m_rxSignalsMimo.empty())
         {
-            // Covariance matrix of noise plus out-of-cell interference
-            auto outOfCellInterfCov = CalcOutOfCellInterfCov();
-
-            // Compute the MIMO SINR separately for each received signal.
-            for (auto& rxSignal : m_rxSignalsMimo)
+            for (auto& cp : m_mimoChunkProcessors)
             {
-                // Use the UE's RNTI and the cell it belongs to in order to distinguish multiple
-                // received signals. The cell is needed because RNTIs are per-cell values that
-                // are reused, so the RNTI on its own does not identify the signal.
-                auto nrRxSignal = DynamicCast<const NrSpectrumSignalParametersDataFrame>(rxSignal);
-                auto csiRsSignal = DynamicCast<const NrSpectrumSignalParametersCsiRs>(rxSignal);
-                uint16_t rnti = nrRxSignal ? nrRxSignal->rnti : 0;
-                uint16_t cellId = nrRxSignal ? nrRxSignal->cellId : 0;
-                const double residualCfoHz =
-                    nrRxSignal ? nrRxSignal->residualCfoHz
-                               : (csiRsSignal ? csiRsSignal->residualCfoHz : 0.0);
-                const double subcarrierSpacingHz =
-                    nrRxSignal ? nrRxSignal->subcarrierSpacingHz
-                               : (csiRsSignal ? csiRsSignal->subcarrierSpacingHz : 0.0);
-                const double feederSnrLinear =
-                    nrRxSignal ? nrRxSignal->feederSnrLinear
-                               : (csiRsSignal ? csiRsSignal->feederSnrLinear : 0.0);
+                // Covariance matrix of noise plus out-of-cell interference
+                auto outOfCellInterfCov = CalcOutOfCellInterfCov();
 
-                // MimoSinrChunk is used to store SINR and compute TBLER of the data transmission
-                auto sinrMatrix = ComputeSinr(outOfCellInterfCov, rxSignal);
-                if ((residualCfoHz != 0.0 && subcarrierSpacingHz > 0.0) || feederSnrLinear > 0.0)
+                // Compute the MIMO SINR separately for each received signal.
+                for (auto& rxSignal : m_rxSignalsMimo)
                 {
-                    for (size_t r = 0; r < sinrMatrix.GetNumRows(); ++r)
+                    // Use the UE's RNTI and the cell it belongs to in order to distinguish multiple
+                    // received signals. The cell is needed because RNTIs are per-cell values that
+                    // are reused, so the RNTI on its own does not identify the signal.
+                    auto nrRxSignal =
+                        DynamicCast<const NrSpectrumSignalParametersDataFrame>(rxSignal);
+                    auto csiRsSignal = DynamicCast<const NrSpectrumSignalParametersCsiRs>(rxSignal);
+                    uint16_t rnti = nrRxSignal ? nrRxSignal->rnti : 0;
+                    uint16_t cellId = nrRxSignal ? nrRxSignal->cellId : 0;
+                    const double residualCfoHz =
+                        nrRxSignal ? nrRxSignal->residualCfoHz
+                                   : (csiRsSignal ? csiRsSignal->residualCfoHz : 0.0);
+                    const double subcarrierSpacingHz =
+                        nrRxSignal ? nrRxSignal->subcarrierSpacingHz
+                                   : (csiRsSignal ? csiRsSignal->subcarrierSpacingHz : 0.0);
+                    const double feederSnrLinear =
+                        nrRxSignal ? nrRxSignal->feederSnrLinear
+                                   : (csiRsSignal ? csiRsSignal->feederSnrLinear : 0.0);
+
+                    // MimoSinrChunk is used to store SINR and compute TBLER of the data
+                    // transmission
+                    auto sinrMatrix = ComputeSinr(outOfCellInterfCov, rxSignal);
+                    if ((residualCfoHz != 0.0 && subcarrierSpacingHz > 0.0) ||
+                        feederSnrLinear > 0.0)
                     {
-                        for (size_t c = 0; c < sinrMatrix.GetNumCols(); ++c)
+                        for (size_t r = 0; r < sinrMatrix.GetNumRows(); ++r)
                         {
-                            sinrMatrix(r, c) =
-                                NrIntfNormChanMat::ApplyNtnSinrPenalties(sinrMatrix(r, c),
-                                                                         residualCfoHz,
-                                                                         subcarrierSpacingHz,
-                                                                         feederSnrLinear);
+                            for (size_t c = 0; c < sinrMatrix.GetNumCols(); ++c)
+                            {
+                                sinrMatrix(r, c) = NrIntfNormChanMat::ApplyNtnSinrPenalties(
+                                    sinrMatrix(r, c),
+                                    residualCfoHz,
+                                    subcarrierSpacingHz,
+                                    feederSnrLinear);
+                            }
                         }
                     }
-                }
-                MimoSinrChunk mimoSinr{sinrMatrix, rnti, cellId, duration};
-                cp->EvaluateChunk(mimoSinr);
+                    MimoSinrChunk mimoSinr{sinrMatrix, rnti, cellId, duration};
+                    cp->EvaluateChunk(mimoSinr);
 
-                // MimoSignalChunk is used to compute PMI feedback.
-                auto& chanSpct = *(rxSignal->spectrumChannelMatrix);
-                MimoSignalChunk mimoSignal{chanSpct,
-                                           outOfCellInterfCov,
-                                           rnti,
-                                           cellId,
-                                           duration,
-                                           residualCfoHz,
-                                           subcarrierSpacingHz,
-                                           feederSnrLinear};
-                cp->EvaluateChunk(mimoSignal);
+                    // MimoSignalChunk is used to compute PMI feedback.
+                    auto& chanSpct = *(rxSignal->spectrumChannelMatrix);
+                    MimoSignalChunk mimoSignal{chanSpct,
+                                               outOfCellInterfCov,
+                                               rnti,
+                                               cellId,
+                                               duration,
+                                               residualCfoHz,
+                                               subcarrierSpacingHz,
+                                               feederSnrLinear};
+                    cp->EvaluateChunk(mimoSignal);
+                }
             }
         }
         m_lastChangeTime = Now();
@@ -424,18 +462,34 @@ void
 NrInterference::StartRxMimo(Ptr<const SpectrumSignalParameters> params)
 {
     auto rxPsd = params->psd;
+    if (std::find(m_allSignalsMimo.begin(), m_allSignalsMimo.end(), params) ==
+        m_allSignalsMimo.end())
+    {
+        NS_LOG_WARN("Ignoring StartRxMimo for signal already absent from m_allSignalsMimo");
+        return;
+    }
+
     if (!m_receiving)
     {
         // This must be the first receive signal, clear any lingering previous signals
+        // and reset MIMO chunk processors only at the start of a new reception window.
         m_rxSignalsMimo.clear();
+        for (auto& cp : m_mimoChunkProcessors)
+        {
+            // Clear the list of stored chunks
+            cp->Start();
+        }
     }
-    for (auto& cp : m_mimoChunkProcessors)
+    else
     {
-        // Clear the list of stored chunks
-        cp->Start();
+        // A deferred simultaneous signal may join RX without a fresh DoAddSignal at Now();
+        // evaluate any pending chunk up to Now() before extending m_rxSignal.
+        ConditionallyEvaluateChunk();
     }
+
     if (NrInterferenceBase::StartRx(rxPsd))
     {
+        m_usingMimoRx = true;
         m_rxSignalsMimo.push_back(params);
     }
     else
@@ -479,6 +533,9 @@ NrInterference::DoSubtractSignalMimo(Ptr<const SpectrumSignalParameters> params,
     }
     NS_ASSERT_MSG(m_allSignalsMimo.size() == (numSignals - 1),
                   "MIMO signal was not found for removal");
+
+    m_rxSignalsMimo.erase(std::remove(m_rxSignalsMimo.begin(), m_rxSignalsMimo.end(), params),
+                          m_rxSignalsMimo.end());
 }
 
 void

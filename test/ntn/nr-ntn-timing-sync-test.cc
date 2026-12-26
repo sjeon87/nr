@@ -25,6 +25,8 @@
 #include "ns3/nr-helper.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-mac-short-bsr-ce.h"
+#include "ns3/nr-mimo-chunk-processor.h"
+#include "ns3/nr-mimo-matrices.h"
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
@@ -6524,6 +6526,1288 @@ class NrNtnInflightBsrAccountingTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief NrChunkProcessor subclass that records every evaluated SINR chunk
+ *        before forwarding to the base time-averaging accumulator.
+ */
+class RecordingSinrChunkProcessor : public NrChunkProcessor
+{
+  public:
+    /**
+     * Single evaluated SINR chunk snapshot.
+     */
+    struct ChunkRecord
+    {
+        Time time;                 ///< Simulation time when EvaluateChunk was invoked
+        Ptr<SpectrumValue> sinr;   ///< Copy of per-RB linear SINR evaluated for this chunk
+        Time duration;             ///< Duration of this chunk
+    };
+
+    /**
+     * Record a single evaluated SINR chunk and forward to NrChunkProcessor.
+     *
+     * @param sinr Per-RB linear SINR for the chunk.
+     * @param duration Duration of the chunk.
+     */
+    void EvaluateChunk(const SpectrumValue& sinr, Time duration) override
+    {
+        m_chunks.push_back(ChunkRecord{Simulator::Now(), sinr.Copy(), duration});
+        NrChunkProcessor::EvaluateChunk(sinr, duration);
+    }
+
+    /**
+     * Get all recorded chunk evaluations.
+     *
+     * @return Const reference to recorded chunks.
+     */
+    const std::vector<ChunkRecord>& GetChunks() const
+    {
+        return m_chunks;
+    }
+
+  private:
+    std::vector<ChunkRecord> m_chunks; ///< Recorded per-chunk SINR snapshots
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig driving a gNB UL NrSpectrumPhy directly through StartRx
+ *        for deterministic TA-tolerance deferral and multi-UE MIMO SINR testing
+ *        (3GPP TS 38.211 Sec. 4.3.1, TS 38.213 Sec. 4.2).
+ */
+struct GnbUlTaDeferralRig
+{
+    static constexpr uint16_t CELL_ID = 1;       ///< Serving gNB cell ID
+    static constexpr uint8_t LCID = 3;           ///< Radio bearer LCID
+    static constexpr uint32_t NUM_RBS = 10;      ///< Number of resource blocks
+    static constexpr uint32_t TB_SIZE = 50;      ///< Transport block size in bytes
+    static constexpr uint8_t MCS = 5;            ///< Conservative QPSK MCS for clean decoding
+    static constexpr double NOISE_PSD = 1.0;     ///< Unit noise PSD for exact analytical SINR
+    static constexpr double HIGH_SNR_PSD = 100.0; ///< +20 dB linear SNR when NOISE_PSD == 1.0
+
+    /**
+     * Timestamped averaged SISO SINR report emitted on NrChunkProcessor::End.
+     */
+    struct SinrReport
+    {
+        Time time;               ///< Simulation time when End() fired
+        Ptr<SpectrumValue> sinr; ///< Time-averaged per-RB SINR
+    };
+
+    /**
+     * Timestamped MIMO SINR chunk batch emitted on NrMimoChunkProcessor::End.
+     */
+    struct MimoReport
+    {
+        Time time;                         ///< Simulation time when End() fired
+        std::vector<MimoSinrChunk> chunks; ///< MIMO SINR chunks delivered at End()
+    };
+
+    /**
+     * Timestamped SRS SINR callback invocation from NrSpectrumPhy.
+     */
+    struct SrsSinrReport
+    {
+        Time time;       ///< Simulation time when callback fired
+        uint16_t cellId; ///< Serving cell ID
+        uint16_t rnti;   ///< Expected SRS RNTI
+        double avgSinr;  ///< Band-averaged linear SRS SINR
+    };
+
+    /**
+     * Timestamped UL HARQ feedback entry.
+     */
+    struct UlHarqRecord
+    {
+        Time time;       ///< Simulation time when UL HARQ feedback fired
+        UlHarqInfo info; ///< UL HARQ info reported by NrSpectrumPhy
+    };
+
+    uint8_t numerology{2};                             ///< NR numerology mu
+    Ptr<const SpectrumModel> spectrumModel;            ///< UL spectrum model
+    Ptr<ConstantPositionMobilityModel> gnbMob;         ///< Stationary gNB mobility
+    Ptr<ConstantPositionMobilityModel> ueMob;          ///< Stationary UE mobility
+    Ptr<MultiModelSpectrumChannel> channel;            ///< Spectrum channel attached to gNB
+    Ptr<NrGnbPhy> gnbStubPhy;                          ///< Minimal gNB NrPhy (cellId, bwpId, mu)
+    Ptr<NrSpectrumPhy> gnbRxPhy;                       ///< gNB UL receiver NrSpectrumPhy
+    Ptr<NrSpectrumPhy> ueTxStubPhy;                    ///< Minimal UE TX NrSpectrumPhy handle
+    Ptr<RecordingSinrChunkProcessor> dataSinrProc;     ///< Data SISO SINR chunk processor
+    Ptr<RecordingSinrChunkProcessor> srsSinrProc;      ///< SRS SISO SINR chunk processor
+    Ptr<NrMimoChunkProcessor> dataMimoProc;            ///< Optional Data MIMO chunk processor
+
+    std::vector<SinrReport> dataSinrReports;           ///< Averaged data SISO SINR reports
+    std::vector<SinrReport> srsSinrSpectrumReports;    ///< Averaged SRS SISO SINR spectra
+    std::vector<MimoReport> mimoSinrReports;           ///< Data MIMO SINR chunk batches
+    std::vector<SrsSinrReport> srsSinrReports;         ///< SRS SINR report callback records
+    std::vector<UlHarqRecord> ulHarqRecords;           ///< UL HARQ feedback records
+    std::map<uint16_t, uint32_t> decodedByRnti;        ///< Decoded UL packet count per RNTI
+    uint32_t deliveredPackets{0};                      ///< Total decoded UL data packets
+    uint32_t rxCtrlCount{0};                           ///< Total non-SRS UL CTRL messages received
+    uint32_t rxSrsCtrlCount{0};                        ///< Total SRS UL CTRL messages received
+    std::function<void()> onNonSrsCtrlRx;              ///< Optional hook invoked on EndRxCtrl
+
+    /**
+     * Construct a gNB UL NrSpectrumPhy test rig with configurable numerology,
+     * TA residual tolerance, and optional MIMO chunk processor.
+     *
+     * @param mu NR numerology (e.g., 0 or 2).
+     * @param maxTaTol MaxTaResidualTolerance attribute value on gnbRxPhy.
+     * @param enableMimo Whether to attach an NrMimoChunkProcessor to DATA interference.
+     */
+    GnbUlTaDeferralRig(uint8_t mu, Time maxTaTol, bool enableMimo)
+        : numerology(mu)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        const double scsHz = 15000.0 * static_cast<double>(1U << mu);
+        const double centerFreqHz = (mu >= 2) ? 30.0e9 : 1.995e9;
+        spectrumModel = NrSpectrumValueHelper::GetSpectrumModel(NUM_RBS, centerFreqHz, scsHz);
+
+        gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(0.0, 0.0, 600000.0));
+        ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        channel = CreateObject<MultiModelSpectrumChannel>();
+
+        gnbStubPhy = CreateObject<NrGnbPhy>();
+        gnbStubPhy->DoSetCellId(CELL_ID);
+        gnbStubPhy->SetBwpId(0);
+        gnbStubPhy->SetAttribute("Numerology", UintegerValue(mu));
+
+        ueTxStubPhy = CreateObject<NrSpectrumPhy>();
+        ueTxStubPhy->SetIsGnb(false);
+        ueTxStubPhy->SetMobility(ueMob);
+        ueTxStubPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+        gnbRxPhy = CreateObject<NrSpectrumPhy>();
+        gnbRxPhy->SetIsGnb(true);
+        gnbRxPhy->InstallPhy(gnbStubPhy);
+        // SetDevice after SetIsGnb(true) initializes m_interferenceSrs at the gNB.
+        gnbRxPhy->SetDevice(nullptr);
+        gnbRxPhy->SetMobility(gnbMob);
+        gnbRxPhy->SetChannel(channel);
+        gnbRxPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        gnbRxPhy->SetAttribute("MaxTaResidualTolerance", TimeValue(maxTaTol));
+        gnbRxPhy->SetDataErrorModelEnabled(true);
+        gnbRxPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        gnbRxPhy->AssignStreams(1);
+
+        Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(spectrumModel);
+        *noisePsd = NOISE_PSD;
+        gnbRxPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        dataSinrProc = Create<RecordingSinrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, gnbRxPhy));
+        dataSinrProc->AddCallback(MakeBoundCallback(
+            +[](GnbUlTaDeferralRig* rig, const SpectrumValue& sinr) {
+                rig->dataSinrReports.push_back(SinrReport{Simulator::Now(), sinr.Copy()});
+            },
+            this));
+        gnbRxPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        if (enableMimo)
+        {
+            dataMimoProc = Create<NrMimoChunkProcessor>();
+            dataMimoProc->AddCallback(
+                MakeCallback(&NrSpectrumPhy::UpdateMimoSinrPerceived, gnbRxPhy));
+            dataMimoProc->AddCallback(MakeBoundCallback(
+                +[](GnbUlTaDeferralRig* rig, const std::vector<MimoSinrChunk>& chunks) {
+                    rig->mimoSinrReports.push_back(MimoReport{Simulator::Now(), chunks});
+                },
+                this));
+            gnbRxPhy->AddDataMimoChunkProcessor(dataMimoProc);
+        }
+
+        srsSinrProc = Create<RecordingSinrChunkProcessor>();
+        srsSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSrsSinrPerceived, gnbRxPhy));
+        srsSinrProc->AddCallback(MakeBoundCallback(
+            +[](GnbUlTaDeferralRig* rig, const SpectrumValue& sinr) {
+                rig->srsSinrSpectrumReports.push_back(SinrReport{Simulator::Now(), sinr.Copy()});
+            },
+            this));
+        gnbRxPhy->AddSrsSinrChunkProcessor(srsSinrProc);
+
+        gnbRxPhy->AddSrsSinrReportCallback(MakeBoundCallback(
+            +[](GnbUlTaDeferralRig* rig, uint16_t cellId, uint16_t rnti, double avgSinr) {
+                rig->srsSinrReports.push_back(
+                    SrsSinrReport{Simulator::Now(), cellId, rnti, avgSinr});
+            },
+            this));
+
+        gnbRxPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](GnbUlTaDeferralRig* rig, const Ptr<Packet>& pkt) {
+                ++rig->deliveredPackets;
+                NrRadioBearerTag tag;
+                if (pkt && pkt->PeekPacketTag(tag))
+                {
+                    ++rig->decodedByRnti[tag.GetRnti()];
+                }
+            },
+            this));
+
+        gnbRxPhy->SetPhyRxCtrlEndOkCallback(
+            [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                bool sawNonSrs = false;
+                for (const auto& msg : msgs)
+                {
+                    if (msg && msg->GetMessageType() == NrControlMessage::SRS)
+                    {
+                        ++rxSrsCtrlCount;
+                    }
+                    else
+                    {
+                        ++rxCtrlCount;
+                        sawNonSrs = true;
+                    }
+                }
+                if (sawNonSrs && onNonSrsCtrlRx)
+                {
+                    onNonSrsCtrlRx();
+                }
+            });
+
+        gnbRxPhy->SetPhyUlHarqFeedbackCallback(MakeBoundCallback(
+            +[](GnbUlTaDeferralRig* rig, const UlHarqInfo& info) {
+                rig->ulHarqRecords.push_back(UlHarqRecord{Simulator::Now(), info});
+            },
+            this));
+    }
+
+    /**
+     * RAII destructor: disposes ns-3 objects and destroys the simulator before stack
+     * members go out of scope so assertion failures exit cleanly without SIGSEGV.
+     */
+    ~GnbUlTaDeferralRig()
+    {
+        onNonSrsCtrlRx = nullptr;
+        if (gnbRxPhy)
+        {
+            gnbRxPhy->Dispose();
+            gnbRxPhy = nullptr;
+        }
+        if (ueTxStubPhy)
+        {
+            ueTxStubPhy->Dispose();
+            ueTxStubPhy = nullptr;
+        }
+        if (gnbStubPhy)
+        {
+            gnbStubPhy->Dispose();
+            gnbStubPhy = nullptr;
+        }
+        dataSinrProc = nullptr;
+        srsSinrProc = nullptr;
+        dataMimoProc = nullptr;
+        channel = nullptr;
+        gnbMob = nullptr;
+        ueMob = nullptr;
+        Simulator::Destroy();
+    }
+
+    GnbUlTaDeferralRig(const GnbUlTaDeferralRig&) = delete;
+    GnbUlTaDeferralRig& operator=(const GnbUlTaDeferralRig&) = delete;
+
+    /**
+     * Build a SpectrumValue carrying @p psdVal on the RBs in @p rbs and 0 elsewhere.
+     *
+     * @param rbs Active RB indices.
+     * @param psdVal Power spectral density value on each active RB.
+     * @return Allocated SpectrumValue.
+     */
+    Ptr<SpectrumValue> MakePsd(const std::vector<int>& rbs, double psdVal) const
+    {
+        Ptr<SpectrumValue> psd = Create<SpectrumValue>(spectrumModel);
+        *psd = 0.0;
+        for (int rb : rbs)
+        {
+            (*psd)[rb] = psdVal;
+        }
+        return psd;
+    }
+
+    /**
+     * Build a 1x1xNUM_RBS channel matrix matching @p psd so both Eigen and non-Eigen
+     * builds run the full NrInterference MIMO covariance and SINR path.
+     *
+     * @param psd Received power spectral density across RBs.
+     * @return Allocated Complex3DVector channel matrix.
+     */
+    Ptr<MatrixBasedChannelModel::Complex3DVector> MakeChannelMatrix(
+        const Ptr<const SpectrumValue>& psd) const
+    {
+        auto chanMat = Create<MatrixBasedChannelModel::Complex3DVector>(1, 1, NUM_RBS);
+        for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+        {
+            const double val = psd->ValuesAt(rb);
+            if (val > 0.0)
+            {
+                chanMat->Elem(0, 0, rb) = std::complex<double>(std::sqrt(val), 0.0);
+            }
+        }
+        return chanMat;
+    }
+
+    /**
+     * Build a vector of all RB indices {0 .. NUM_RBS - 1}.
+     *
+     * @return Vector of all RB indices.
+     */
+    static std::vector<int> AllRbs()
+    {
+        std::vector<int> rbs;
+        rbs.reserve(NUM_RBS);
+        for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+        {
+            rbs.push_back(static_cast<int>(rb));
+        }
+        return rbs;
+    }
+
+    /**
+     * Arm an expected UL transport block on gnbRxPhy.
+     *
+     * @param rnti UE RNTI.
+     * @param rbs Assigned RB bitmap.
+     * @param harqId HARQ process ID.
+     * @param symStart Starting OFDM symbol index.
+     * @param numSym Number of OFDM symbols.
+     * @param slotIdx Monotonic slot index for SfnSf tagging.
+     */
+    void ArmUlExpectedTb(uint16_t rnti,
+                         const std::vector<int>& rbs,
+                         uint8_t harqId,
+                         uint8_t symStart,
+                         uint8_t numSym,
+                         uint32_t slotIdx)
+    {
+        ExpectedTb tb(1,
+                      TB_SIZE,
+                      MCS,
+                      1,
+                      rnti,
+                      rbs,
+                      harqId,
+                      0,
+                      false,
+                      symStart,
+                      numSym,
+                      SfnSf(slotIdx / 10, static_cast<uint8_t>(slotIdx % 10), 0, numerology),
+                      false);
+        gnbRxPhy->AddExpectedTb(tb);
+    }
+
+    /**
+     * Create UL DATA signal parameters for a single UE.
+     *
+     * @param rnti UE RNTI.
+     * @param rbs Active RB indices.
+     * @param psdVal Received PSD on active RBs.
+     * @param duration Signal duration.
+     * @param cellId Cell ID carried by the signal (defaults to serving CELL_ID).
+     * @return Allocated NrSpectrumSignalParametersDataFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDataFrame> MakeUlDataParams(uint16_t rnti,
+                                                              const std::vector<int>& rbs,
+                                                              double psdVal,
+                                                              Time duration,
+                                                              uint16_t cellId = CELL_ID) const
+    {
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = duration;
+        params->txPhy = ueTxStubPhy;
+        params->psd = MakePsd(rbs, psdVal);
+        params->spectrumChannelMatrix = MakeChannelMatrix(params->psd);
+        params->cellId = cellId;
+        params->rnti = rnti;
+        params->subcarrierSpacingHz = 15000.0 * static_cast<double>(1U << numerology);
+
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(TB_SIZE);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, TB_SIZE));
+        pb->AddPacket(pkt);
+        params->packetBurst = pb;
+        return params;
+    }
+
+    /**
+     * Create non-SRS UL CTRL (Scheduling Request) signal parameters.
+     *
+     * @param rnti UE RNTI.
+     * @param rbs Active RB indices.
+     * @param psdVal Received PSD on active RBs.
+     * @param duration Signal duration.
+     * @return Allocated NrSpectrumSignalParametersUlCtrlFrame.
+     */
+    Ptr<NrSpectrumSignalParametersUlCtrlFrame> MakeUlCtrlParams(uint16_t rnti,
+                                                                const std::vector<int>& rbs,
+                                                                double psdVal,
+                                                                Time duration) const
+    {
+        auto params = Create<NrSpectrumSignalParametersUlCtrlFrame>();
+        params->duration = duration;
+        params->txPhy = ueTxStubPhy;
+        params->psd = MakePsd(rbs, psdVal);
+        params->spectrumChannelMatrix = MakeChannelMatrix(params->psd);
+        params->cellId = CELL_ID;
+
+        Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+        sr->SetRNTI(rnti);
+        params->ctrlMsgList.push_back(sr);
+        return params;
+    }
+
+    /**
+     * Create UL SRS signal parameters.
+     *
+     * @param rbs Active RB indices.
+     * @param psdVal Received PSD on active RBs.
+     * @param duration Signal duration.
+     * @return Allocated NrSpectrumSignalParametersUlCtrlFrame containing only an SRS message.
+     */
+    Ptr<NrSpectrumSignalParametersUlCtrlFrame> MakeUlSrsParams(const std::vector<int>& rbs,
+                                                               double psdVal,
+                                                               Time duration) const
+    {
+        auto params = Create<NrSpectrumSignalParametersUlCtrlFrame>();
+        params->duration = duration;
+        params->txPhy = ueTxStubPhy;
+        params->psd = MakePsd(rbs, psdVal);
+        params->spectrumChannelMatrix = MakeChannelMatrix(params->psd);
+        params->cellId = CELL_ID;
+
+        Ptr<NrSrsMessage> srs = Create<NrSrsMessage>();
+        params->ctrlMsgList.push_back(srs);
+        return params;
+    }
+
+    /**
+     * Schedule an arrival on gnbRxPhy via StartRx.
+     *
+     * @param arrivalTime Simulation time of signal arrival.
+     * @param params Signal parameters to deliver.
+     */
+    void ScheduleRx(Time arrivalTime, Ptr<SpectrumSignalParameters> params)
+    {
+        Simulator::Schedule(arrivalTime, &NrSpectrumPhy::StartRx, gnbRxPhy, params);
+    }
+
+    /**
+     * Count UL HARQ ACK or NACK entries across recorded feedback.
+     *
+     * @param ok If true count UlHarqInfo::Ok, otherwise count UlHarqInfo::NotOk.
+     * @return Number of matching UL HARQ feedback entries.
+     */
+    uint32_t CountUlHarq(bool ok) const
+    {
+        uint32_t count = 0;
+        for (const auto& rec : ulHarqRecords)
+        {
+            if ((ok && rec.info.m_receptionStatus == UlHarqInfo::Ok) ||
+                (!ok && rec.info.m_receptionStatus == UlHarqInfo::NotOk))
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify that NrSpectrumPhy::StartRxData and StartRxSrs TA-tolerance deferral
+ *        never overruns NrInterference::DoSubtractSignalMimo and never corrupts SISO
+ *        or MIMO SINR with negative post-subtraction tail chunks
+ *        (3GPP TS 38.211 Sec. 4.3.1, TS 38.213 Sec. 4.2).
+ */
+class NrNtnSpectrumPhyTaDeferralSinrTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnSpectrumPhyTaDeferralSinrTestCase()
+        : TestCase("Verify StartRxData and StartRxSrs TA-tolerance deferral aligns with "
+                   "DoSubtractSignalMimo without SINR corruption (TS 38.211 Sec. 4.3.1, "
+                   "TS 38.213 Sec. 4.2)")
+    {
+    }
+
+  private:
+    static constexpr int64_t SYM_NS_MU2 = 17857; ///< OFDM symbol duration at mu = 2 (250 us / 14)
+
+    /**
+     * Sub-test 1: Single-UE UL DATA deferred behind 1-symbol UL CTRL at t0 (mu = 2,
+     * MaxTaResidualTolerance = 50 us, +20 dB SNR). Verifies EndRxData does not overrun
+     * DoSubtractSignalMimo (t0 + D_data), no chunk has negative SINR, SISO and MIMO SINR
+     * match exact +20 dB (100.0), and the TB decodes with UL HARQ ACK.
+     */
+    void RunDataDeferredAfterUlCtrlCheck()
+    {
+        GnbUlTaDeferralRig rig(2, MicroSeconds(50), true);
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const Time t0 = MilliSeconds(1);
+        const Time ctrlDur = NanoSeconds(SYM_NS_MU2);
+        const Time dataDur = NanoSeconds(12 * SYM_NS_MU2);
+
+        rig.ArmUlExpectedTb(2, allRbs, 0, 1, 12, 1);
+        rig.ScheduleRx(t0, rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, ctrlDur));
+        rig.ScheduleRx(t0, rig.MakeUlDataParams(2, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.rxCtrlCount, 1u, "Preceding UL CTRL must be received");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 1u, "Deferred UL DATA TB must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true), 1u, "Deferred UL DATA TB must emit HARQ ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false), 0u, "Deferred UL DATA TB must not NACK");
+        NS_TEST_ASSERT_MSG_EQ(rig.ulHarqRecords.size(), 1u, "Expected 1 UL HARQ feedback entry");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            rig.ulHarqRecords[0].time,
+            t0 + dataDur,
+            "Deferred EndRxData must not overrun DoSubtractSignalMimo at t0 + dataDur");
+
+        NS_TEST_ASSERT_MSG_GT(rig.dataSinrProc->GetChunks().size(),
+                              0u,
+                              "Expected at least one evaluated data SINR chunk");
+        for (const auto& chunk : rig.dataSinrProc->GetChunks())
+        {
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                const double v = chunk.sinr->ValuesAt(rb);
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                      true,
+                                      "Data SINR chunk at " << chunk.time.As(Time::NS) << " RB "
+                                                            << rb << " must be finite and > 0 (got "
+                                                            << v << ")");
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(rig.dataSinrReports.size(), 1u, "Expected 1 averaged data SINR");
+        for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.dataSinrReports[0].sinr->ValuesAt(rb),
+                GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                1e-2,
+                "Deferred UL DATA averaged SISO SINR must equal exact 100.0 on RB " << rb);
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrReports.size(), 1u, "Expected 1 MIMO SINR batch");
+        NS_TEST_ASSERT_MSG_GT(rig.mimoSinrReports[0].chunks.size(),
+                              0u,
+                              "Expected non-empty MIMO SINR chunks for deferred UL DATA");
+        for (const auto& mc : rig.mimoSinrReports[0].chunks)
+        {
+            NS_TEST_EXPECT_MSG_EQ(mc.rnti, 2u, "MIMO SINR chunk RNTI must match deferred UE");
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    mc.mimoSinr(0, rb),
+                    GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                    1e-2,
+                    "Deferred UL DATA MIMO SINR must equal exact 100.0 on RB " << rb);
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2: 2-symbol UL DATA at low SNR (1.5 linear) deferred behind 1-symbol UL SRS
+     * at t0 (SISO path). Without the fix, the post-subtraction tail chunk evaluates
+     * interf = 0 - 1.5 + 1.0 = -0.5 (SINR = -3.0), driving the time-averaged perceived SINR
+     * negative (-0.75 instead of +1.5).
+     */
+    void RunDataDeferredAfterSrsLowSnrCheck()
+    {
+        GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const Time t0 = MilliSeconds(1);
+        const Time srsDur = NanoSeconds(SYM_NS_MU2);
+        const Time dataDur = NanoSeconds(2 * SYM_NS_MU2);
+        constexpr double LOW_SNR_PSD = 1.5;
+
+        rig.gnbRxPhy->AddExpectedSrsRnti(1);
+        rig.ArmUlExpectedTb(2, allRbs, 0, 1, 2, 1);
+        rig.ScheduleRx(t0, rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, srsDur));
+        rig.ScheduleRx(t0, rig.MakeUlDataParams(2, allRbs, LOW_SNR_PSD, dataDur));
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.rxSrsCtrlCount, 1u, "Preceding UL SRS must be received");
+        NS_TEST_EXPECT_MSG_EQ(rig.srsSinrReports.size(), 1u, "Preceding UL SRS must report SINR");
+        NS_TEST_ASSERT_MSG_EQ(rig.dataSinrReports.size(), 1u, "Deferred UL DATA must report SINR");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            rig.dataSinrReports[0].time,
+            t0 + dataDur,
+            "Deferred UL DATA EndRx must not overrun DoSubtractSignalMimo");
+
+        for (const auto& chunk : rig.dataSinrProc->GetChunks())
+        {
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                const double v = chunk.sinr->ValuesAt(rb);
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                      true,
+                                      "Low-SNR deferred DATA chunk on RB "
+                                          << rb << " must be finite and > 0 (got " << v << ")");
+            }
+        }
+        for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.dataSinrReports[0].sinr->ValuesAt(rb),
+                LOW_SNR_PSD,
+                1e-3,
+                "Low-SNR deferred UL DATA averaged SINR must equal +1.5, not negative, on RB "
+                    << rb);
+        }
+    }
+
+    /**
+     * Sub-test 3: Short 1-symbol UL DATA (17857 ns) deferred behind a longer 2-symbol UL CTRL
+     * (35714 ns) at t0, so DoSubtractSignalMimo fires BEFORE the deferred callback runs.
+     * Verifies zero negative/NaN/infinite SINR chunks are produced and a follow-up slot
+     * decodes cleanly at +20 dB SNR.
+     */
+    void RunDataExpiredDuringDeferralCheck()
+    {
+        GnbUlTaDeferralRig rig(2, MicroSeconds(50), true);
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const Time t0 = MilliSeconds(1);
+        const Time ctrlDur = NanoSeconds(2 * SYM_NS_MU2);
+        const Time shortDataDur = NanoSeconds(SYM_NS_MU2);
+        const Time tNext = MilliSeconds(2);
+        const Time nextDataDur = NanoSeconds(12 * SYM_NS_MU2);
+
+        rig.ArmUlExpectedTb(2, allRbs, 0, 0, 1, 1);
+        rig.ScheduleRx(t0, rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, ctrlDur));
+        rig.ScheduleRx(t0,
+                       rig.MakeUlDataParams(2, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, shortDataDur));
+
+        Simulator::Schedule(tNext - MicroSeconds(10),
+                            [&rig, &allRbs]() { rig.ArmUlExpectedTb(3, allRbs, 1, 1, 12, 2); });
+        rig.ScheduleRx(tNext,
+                       rig.MakeUlDataParams(3, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, nextDataDur));
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.rxCtrlCount, 1u, "2-symbol UL CTRL must be received");
+        for (const auto& chunk : rig.dataSinrProc->GetChunks())
+        {
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                const double v = chunk.sinr->ValuesAt(rb);
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v >= 0.0,
+                                      true,
+                                      "Expired deferred UL DATA must never produce negative/NaN "
+                                      "SINR chunk (got "
+                                          << v << " at " << chunk.time.As(Time::NS) << ")");
+            }
+        }
+        for (const auto& rep : rig.dataSinrReports)
+        {
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                const double v = rep.sinr->ValuesAt(rb);
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                      true,
+                                      "Every reported UL DATA SINR must be finite and > 0 (got "
+                                          << v << ")");
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[3],
+                              1u,
+                              "Follow-up UL DATA burst must decode cleanly after expired deferral");
+        NS_TEST_ASSERT_MSG_GT(rig.dataSinrReports.size(),
+                              0u,
+                              "Follow-up UL DATA burst must emit a SINR report");
+        for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.dataSinrReports.back().sinr->ValuesAt(rb),
+                GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                1e-2,
+                "Follow-up UL DATA SINR must be exact 100.0 on RB " << rb);
+        }
+    }
+
+    /**
+     * Sub-test 4: Chained 2-hop StartRxData deferral (UL CTRL -> back-to-back UL SRS ->
+     * deferred UL DATA). Verifies original signal end time is tracked across re-deferral
+     * so EndRxData still aligns with DoSubtractSignalMimo at t0 + dataDur.
+     */
+    void RunDataChainedTwoHopDeferralCheck()
+    {
+        GnbUlTaDeferralRig rig(2, MicroSeconds(50), true);
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const Time t0 = MilliSeconds(1);
+        const Time ctrlDur = NanoSeconds(SYM_NS_MU2);
+        const Time srsDur = NanoSeconds(SYM_NS_MU2);
+        const Time dataDur = NanoSeconds(12 * SYM_NS_MU2);
+
+        auto srsParams = rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, srsDur);
+        bool srsScheduled = false;
+        rig.onNonSrsCtrlRx = [&rig, srsParams, &srsScheduled]() {
+            if (!srsScheduled)
+            {
+                srsScheduled = true;
+                rig.gnbRxPhy->AddExpectedSrsRnti(2);
+                // ScheduleNow fires at t0 + ctrlDur right after EndRxCtrl transitions to IDLE
+                // and 1 ns BEFORE the deferred StartRxData wakes at t0 + ctrlDur + 1 ns.
+                Simulator::ScheduleNow(&NrSpectrumPhy::StartRx, rig.gnbRxPhy, srsParams);
+            }
+        };
+
+        rig.ArmUlExpectedTb(3, allRbs, 0, 2, 12, 1);
+        rig.ScheduleRx(t0, rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, ctrlDur));
+        rig.ScheduleRx(t0, rig.MakeUlDataParams(3, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.rxCtrlCount, 1u, "Hop-1 UL CTRL must complete");
+        NS_TEST_EXPECT_MSG_EQ(rig.rxSrsCtrlCount, 1u, "Hop-2 UL SRS must complete");
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[3],
+                              1u,
+                              "2-hop deferred UL DATA must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true), 1u, "2-hop deferred UL DATA must HARQ ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false), 0u, "2-hop deferred UL DATA must not NACK");
+        NS_TEST_ASSERT_MSG_EQ(rig.ulHarqRecords.size(), 1u, "Expected 1 UL HARQ record");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            rig.ulHarqRecords[0].time,
+            t0 + dataDur,
+            "2-hop deferred EndRxData must not overrun DoSubtractSignalMimo at t0 + dataDur");
+
+        for (const auto& chunk : rig.dataSinrProc->GetChunks())
+        {
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                const double v = chunk.sinr->ValuesAt(rb);
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                      true,
+                                      "2-hop deferred DATA SINR chunk must be finite and > 0 (got "
+                                          << v << ")");
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(rig.dataSinrReports.size(), 1u, "Expected 1 averaged data SINR");
+        for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.dataSinrReports[0].sinr->ValuesAt(rb),
+                GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                1e-2,
+                "2-hop deferred UL DATA SISO SINR must equal 100.0 on RB " << rb);
+        }
+    }
+
+    /**
+     * Sub-test 5: StartRxSrs TA-tolerance deferral across all three active RX states
+     * (RX_UL_SRS, RX_UL_CTRL, RX_DATA), plus the fully-expired equal-duration SRS-behind-SRS
+     * edge case where DoSubtractSignalMimo fires before the deferred StartRxSrs wakes.
+     */
+    void RunSrsDeferredAcrossAllStatesCheck()
+    {
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const Time t0 = MilliSeconds(1);
+        const Time oneSym = NanoSeconds(SYM_NS_MU2);
+        const Time twoSym = NanoSeconds(2 * SYM_NS_MU2);
+
+        // 5a: RX_UL_SRS -> deferred 2-sym StartRxSrs (+20 dB)
+        {
+            GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+            rig.gnbRxPhy->AddExpectedSrsRnti(1);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSym));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.srsSinrReports.size(),
+                                  2u,
+                                  "5a (RX_UL_SRS->SRS): both SRS bursts must report SINR");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                rig.srsSinrReports[1].time,
+                t0 + twoSym,
+                "5a (RX_UL_SRS->SRS): deferred EndRxSrs must not overrun DoSubtractSignalMimo");
+            for (const auto& chunk : rig.srsSinrProc->GetChunks())
+            {
+                for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+                {
+                    const double v = chunk.sinr->ValuesAt(rb);
+                    NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                          true,
+                                          "5a (RX_UL_SRS->SRS): SRS SINR chunk must be finite "
+                                          "and > 0 (got "
+                                              << v << ")");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.srsSinrReports[1].avgSinr,
+                GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                1e-2,
+                "5a (RX_UL_SRS->SRS): deferred 2-sym SRS SINR must equal exact 100.0");
+        }
+
+        // 5b: RX_UL_CTRL -> deferred 2-sym StartRxSrs (low SNR = 1.5, turns negative on Red)
+        {
+            GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+            constexpr double LOW_SNR_PSD = 1.5;
+            rig.gnbRxPhy->AddExpectedSrsRnti(2);
+            rig.ScheduleRx(
+                t0,
+                rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+            rig.ScheduleRx(t0, rig.MakeUlSrsParams(allRbs, LOW_SNR_PSD, twoSym));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.rxCtrlCount,
+                                  1u,
+                                  "5b (RX_UL_CTRL->SRS): preceding UL CTRL must complete");
+            NS_TEST_ASSERT_MSG_EQ(rig.srsSinrReports.size(),
+                                  1u,
+                                  "5b (RX_UL_CTRL->SRS): deferred SRS must report SINR");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                rig.srsSinrReports[0].time,
+                t0 + twoSym,
+                "5b (RX_UL_CTRL->SRS): deferred EndRxSrs must not overrun DoSubtractSignalMimo");
+            for (const auto& chunk : rig.srsSinrProc->GetChunks())
+            {
+                for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+                {
+                    const double v = chunk.sinr->ValuesAt(rb);
+                    NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                          true,
+                                          "5b (RX_UL_CTRL->SRS): SRS SINR chunk must be finite "
+                                          "and > 0 (got "
+                                              << v << ")");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.srsSinrReports[0].avgSinr,
+                LOW_SNR_PSD,
+                1e-3,
+                "5b (RX_UL_CTRL->SRS): deferred low-SNR SRS SINR must equal +1.5, not negative");
+        }
+
+        // 5c: RX_DATA -> deferred 2-sym StartRxSrs (+20 dB)
+        {
+            GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+            rig.ArmUlExpectedTb(1, allRbs, 0, 0, 1, 1);
+            rig.gnbRxPhy->AddExpectedSrsRnti(2);
+            rig.ScheduleRx(
+                t0,
+                rig.MakeUlDataParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSym));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.srsSinrReports.size(),
+                                  1u,
+                                  "5c (RX_DATA->SRS): deferred SRS must report SINR");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                rig.srsSinrReports[0].time,
+                t0 + twoSym,
+                "5c (RX_DATA->SRS): deferred EndRxSrs must not overrun DoSubtractSignalMimo");
+            for (const auto& chunk : rig.srsSinrProc->GetChunks())
+            {
+                for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+                {
+                    const double v = chunk.sinr->ValuesAt(rb);
+                    NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                          true,
+                                          "5c (RX_DATA->SRS): SRS SINR chunk must be finite and "
+                                          "> 0 (got "
+                                              << v << ")");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.srsSinrReports[0].avgSinr,
+                GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                1e-2,
+                "5c (RX_DATA->SRS): deferred 2-sym SRS SINR must equal exact 100.0");
+        }
+
+        // 5d: RX_UL_SRS -> equal-duration 1-sym StartRxSrs (expired before deferred wake)
+        {
+            GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+            const Time tNext = MilliSeconds(2);
+            rig.gnbRxPhy->AddExpectedSrsRnti(1);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+            Simulator::Schedule(tNext - MicroSeconds(10),
+                                [&rig]() { rig.gnbRxPhy->AddExpectedSrsRnti(3); });
+            rig.ScheduleRx(tNext,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(rig.srsSinrReports.size(),
+                                        2u,
+                                        "5d (expired SRS->SRS): first and follow-up SRS must "
+                                        "report SINR");
+            for (const auto& chunk : rig.srsSinrProc->GetChunks())
+            {
+                for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+                {
+                    const double v = chunk.sinr->ValuesAt(rb);
+                    NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                          true,
+                                          "5d (expired SRS->SRS): SRS SINR chunk must never be "
+                                          "negative or NaN (got "
+                                              << v << ")");
+                }
+            }
+            for (const auto& rep : rig.srsSinrReports)
+            {
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(rep.avgSinr) && rep.avgSinr > 0.0,
+                                      true,
+                                      "5d (expired SRS->SRS): reported SRS SINR must never be "
+                                      "negative or NaN (got "
+                                          << rep.avgSinr << ")");
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.srsSinrReports.back().avgSinr,
+                GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                1e-2,
+                "5d (expired SRS->SRS): follow-up SRS SINR must equal exact 100.0");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunDataDeferredAfterUlCtrlCheck();
+        RunDataDeferredAfterSrsLowSnrCheck();
+        RunDataExpiredDuringDeferralCheck();
+        RunDataChainedTwoHopDeferralCheck();
+        RunSrsDeferredAcrossAllStatesCheck();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify multi-UE MIMO UL DATA reception under NrSpectrumPhy TA-tolerance
+ *        deferral and within-CP arrival skew does not crash
+ *        NrInterference::CalcCurrInterfCov ("RX signal already deleted from
+ *        m_allSignalsMimo") and preserves per-UE MIMO SINR chunks and TB decoding
+ *        (3GPP TS 38.211 Sec. 4.3.1, TS 38.213 Sec. 4.2).
+ */
+class NrNtnSpectrumPhyTaDeferralMultiUeMimoTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnSpectrumPhyTaDeferralMultiUeMimoTestCase()
+        : TestCase("Verify multi-UE MIMO UL DATA under TA-tolerance deferral and CP skew does "
+                   "not crash NrInterference or lose MIMO SINR chunks (TS 38.211 Sec. 4.3.1, "
+                   "TS 38.213 Sec. 4.2)")
+    {
+    }
+
+  private:
+    static constexpr int64_t SYM_NS_MU2 = 17857; ///< OFDM symbol duration at mu = 2
+
+    /**
+     * Sub-test 1: Two OFDMA UEs (disjoint RBs 0..4 and 5..9) with NrMimoChunkProcessor
+     * attached are both deferred behind 1-symbol UL CTRL at t0. Without the fix, both
+     * signals are subtracted from m_allSignalsMimo at t0 + dataDur before EndRxData fires,
+     * triggering NS_ASSERT_MSG("RX signal already deleted from m_allSignalsMimo") in
+     * NrInterference::CalcCurrInterfCov.
+     */
+    void RunMultiUeBothDeferredMimoCheck()
+    {
+        GnbUlTaDeferralRig rig(2, MicroSeconds(50), true);
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const std::vector<int> ue1Rbs{0, 1, 2, 3, 4};
+        const std::vector<int> ue2Rbs{5, 6, 7, 8, 9};
+        const Time t0 = MilliSeconds(1);
+        const Time ctrlDur = NanoSeconds(SYM_NS_MU2);
+        const Time dataDur = NanoSeconds(12 * SYM_NS_MU2);
+
+        rig.ArmUlExpectedTb(1, ue1Rbs, 0, 1, 12, 1);
+        rig.ArmUlExpectedTb(2, ue2Rbs, 0, 1, 12, 1);
+        rig.ScheduleRx(t0, rig.MakeUlCtrlParams(10, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, ctrlDur));
+        rig.ScheduleRx(t0, rig.MakeUlDataParams(1, ue1Rbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+        rig.ScheduleRx(t0, rig.MakeUlDataParams(2, ue2Rbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.rxCtrlCount, 1u, "Preceding UL CTRL must complete");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 2u, "Both deferred UEs must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1], 1u, "UE 1 TB must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2], 1u, "UE 2 TB must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true), 2u, "Both deferred UEs must HARQ ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false), 0u, "Neither deferred UE may HARQ NACK");
+        for (const auto& rec : rig.ulHarqRecords)
+        {
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                rec.time,
+                t0 + dataDur,
+                "Multi-UE deferred EndRxData must not overrun DoSubtractSignalMimo");
+        }
+
+        for (const auto& chunk : rig.dataSinrProc->GetChunks())
+        {
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                const double v = chunk.sinr->ValuesAt(rb);
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v > 0.0,
+                                      true,
+                                      "Multi-UE deferred SISO chunk must be finite and > 0 (got "
+                                          << v << ")");
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(rig.dataSinrReports.size(), 1u, "Expected 1 SISO SINR report");
+        for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                rig.dataSinrReports[0].sinr->ValuesAt(rb),
+                GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                1e-2,
+                "Multi-UE deferred SISO SINR must equal 100.0 on RB " << rb);
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrReports.size(), 1u, "Expected 1 MIMO SINR batch");
+        bool sawUe1 = false;
+        bool sawUe2 = false;
+        for (const auto& mc : rig.mimoSinrReports[0].chunks)
+        {
+            if (mc.rnti == 1)
+            {
+                sawUe1 = true;
+                for (int rb : ue1Rbs)
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(mc.mimoSinr(0, rb),
+                                              GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                                              1e-2,
+                                              "UE 1 MIMO SINR must equal 100.0 on RB " << rb);
+                }
+            }
+            else if (mc.rnti == 2)
+            {
+                sawUe2 = true;
+                for (int rb : ue2Rbs)
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(mc.mimoSinr(0, rb),
+                                              GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                                              1e-2,
+                                              "UE 2 MIMO SINR must equal 100.0 on RB " << rb);
+                }
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(sawUe1, true, "MIMO SINR chunks must include deferred UE 1");
+        NS_TEST_EXPECT_MSG_EQ(sawUe2, true, "MIMO SINR chunks must include deferred UE 2");
+    }
+
+    /**
+     * Sub-test 2: Mixed multi-UE MIMO where UE 1 is deferred behind 1-symbol UL SRS at t0
+     * (DoSubtractSignalMimo at t0 + dataDur) while UE 2 arrives on time at t_def or
+     * t_def + 1 us (DoSubtractSignalMimo strictly later than UE 1). Exercises staggered
+     * signal subtraction in both arrival orderings at t_def.
+     *
+     * @param ue2OffsetAfterDeferral Delay of UE 2 arrival relative to t_def (0 ns runs UE 2
+     *        first at t_def via FIFO scheduling; 1 us runs UE 1 first and tests nominal
+     *        duration matching against a TA-skewed simultaneous UE 2).
+     */
+    void RunMultiUeMixedDeferredAndOnTimeMimoCheck(Time ue2OffsetAfterDeferral)
+    {
+        GnbUlTaDeferralRig rig(2, MicroSeconds(50), true);
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const std::vector<int> ue1Rbs{0, 1, 2, 3, 4};
+        const std::vector<int> ue2Rbs{5, 6, 7, 8, 9};
+        const Time t0 = MilliSeconds(1);
+        const Time srsDur = NanoSeconds(SYM_NS_MU2);
+        const Time dataDur = NanoSeconds(12 * SYM_NS_MU2);
+        const Time tDef = t0 + srsDur + NanoSeconds(1);
+
+        rig.gnbRxPhy->AddExpectedSrsRnti(10);
+        rig.ArmUlExpectedTb(1, ue1Rbs, 0, 1, 12, 1);
+        rig.ArmUlExpectedTb(2, ue2Rbs, 0, 1, 12, 1);
+        rig.ScheduleRx(t0, rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, srsDur));
+        rig.ScheduleRx(t0, rig.MakeUlDataParams(1, ue1Rbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+        rig.ScheduleRx(tDef + ue2OffsetAfterDeferral,
+                       rig.MakeUlDataParams(2, ue2Rbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.rxSrsCtrlCount, 1u, "Preceding UL SRS must complete");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              "Both deferred UE 1 and on-time UE 2 must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1], 1u, "Deferred UE 1 TB must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2], 1u, "On-time UE 2 TB must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true), 2u, "Both UEs must emit UL HARQ ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false), 0u, "Neither UE may emit UL HARQ NACK");
+
+        for (const auto& chunk : rig.dataSinrProc->GetChunks())
+        {
+            for (uint32_t rb = 0; rb < GnbUlTaDeferralRig::NUM_RBS; ++rb)
+            {
+                const double v = chunk.sinr->ValuesAt(rb);
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(v) && v >= 0.0,
+                                      true,
+                                      "Mixed deferred/on-time SISO chunk must be finite and >= 0 "
+                                      "(got "
+                                          << v << ")");
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrReports.size(), 1u, "Expected 1 MIMO SINR batch");
+        bool sawUe1 = false;
+        bool sawUe2 = false;
+        for (const auto& mc : rig.mimoSinrReports[0].chunks)
+        {
+            if (mc.rnti == 1)
+            {
+                sawUe1 = true;
+                for (int rb : ue1Rbs)
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(mc.mimoSinr(0, rb),
+                                              GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                                              1e-2,
+                                              "Deferred UE 1 MIMO SINR must equal 100.0 on RB "
+                                                  << rb);
+                }
+            }
+            else if (mc.rnti == 2)
+            {
+                sawUe2 = true;
+                for (int rb : ue2Rbs)
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(mc.mimoSinr(0, rb),
+                                              GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                                              1e-2,
+                                              "On-time UE 2 MIMO SINR must equal 100.0 on RB "
+                                                  << rb);
+                }
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(sawUe1, true, "MIMO SINR chunks must include deferred UE 1");
+        NS_TEST_EXPECT_MSG_EQ(sawUe2, true, "MIMO SINR chunks must include on-time UE 2");
+    }
+
+    /**
+     * Sub-test 3: Two simultaneous OFDMA UEs with a 4 us arrival skew inside the mu = 0
+     * normal cyclic prefix (4700 ns per TS 38.211 Sec. 4.3.1), plus a 2 us out-of-cell
+     * interferer during [t1, t1 + 2 us]. Verifies NrInterference::StartRxMimo does not
+     * call cp->Start() when m_receiving is already true and thus preserves UE 1's earlier
+     * MIMO SINR chunks across the full 100 us window.
+     */
+    void RunMultiUeSkewedWithinCpMimoChunkPreservationCheck()
+    {
+        GnbUlTaDeferralRig rig(0, NanoSeconds(4700), true);
+        const std::vector<int> ue1Rbs{0, 1, 2, 3, 4};
+        const std::vector<int> ue2Rbs{5, 6, 7, 8, 9};
+        const Time t1 = MilliSeconds(1);
+        const Time dataDur = MicroSeconds(100);
+        const Time interfDur = MicroSeconds(2);
+        const Time skew = MicroSeconds(4);
+
+        rig.ArmUlExpectedTb(1, ue1Rbs, 0, 0, 2, 1);
+        rig.ArmUlExpectedTb(2, ue2Rbs, 0, 0, 2, 1);
+
+        // UE 1 and a brief 2 us out-of-cell interferer (cellId = 99) arrive at t1;
+        // UE 2 arrives 4 us later (inside 4700 ns CP tolerance).
+        rig.ScheduleRx(t1, rig.MakeUlDataParams(1, ue1Rbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+        rig.ScheduleRx(
+            t1,
+            rig.MakeUlDataParams(99, ue1Rbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, interfDur, 99));
+        rig.ScheduleRx(
+            t1 + skew,
+            rig.MakeUlDataParams(2, ue2Rbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 2u, "Both skewed UEs must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1], 1u, "UE 1 TB must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2], 1u, "UE 2 TB must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true), 2u, "Both skewed UEs must HARQ ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false), 0u, "Neither skewed UE may HARQ NACK");
+
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrReports.size(), 1u, "Expected 1 MIMO SINR batch");
+        Time ue1TotalDur = Seconds(0);
+        Time ue2TotalDur = Seconds(0);
+        uint32_t ue1Chunks = 0;
+        bool sawInterferedUe1Chunk = false;
+        const double expectedInterfSinr =
+            GnbUlTaDeferralRig::HIGH_SNR_PSD /
+            (GnbUlTaDeferralRig::HIGH_SNR_PSD + GnbUlTaDeferralRig::NOISE_PSD);
+        for (const auto& mc : rig.mimoSinrReports[0].chunks)
+        {
+            if (mc.rnti == 1)
+            {
+                ++ue1Chunks;
+                ue1TotalDur += mc.dur;
+                if (ue1Chunks == 1 && mc.dur == interfDur)
+                {
+                    sawInterferedUe1Chunk = true;
+                    for (int rb : ue1Rbs)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ_TOL(
+                            mc.mimoSinr(0, rb),
+                            expectedInterfSinr,
+                            1e-3,
+                            "UE 1 initial 2 us MIMO chunk must reflect out-of-cell interference");
+                    }
+                }
+            }
+            else if (mc.rnti == 2)
+            {
+                ue2TotalDur += mc.dur;
+                for (int rb : ue2Rbs)
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(mc.mimoSinr(0, rb),
+                                              GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                                              1e-2,
+                                              "UE 2 MIMO SINR must equal 100.0 on RB " << rb);
+                }
+            }
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ue1Chunks,
+            2u,
+            "UE 1 must retain earlier MIMO chunks when second TA-skewed UE arrives");
+        NS_TEST_EXPECT_MSG_EQ(
+            ue1TotalDur,
+            dataDur,
+            "UE 1 total MIMO chunk duration must cover full 100 us reception (StartRxMimo must "
+            "not clear earlier MIMO chunks when second TA-skewed UE arrives)");
+        NS_TEST_EXPECT_MSG_EQ(
+            sawInterferedUe1Chunk,
+            true,
+            "UE 1 must retain the initial 2 us interfered MIMO chunk before UE 2 arrived");
+        NS_TEST_EXPECT_MSG_EQ(ue2TotalDur,
+                              dataDur - skew,
+                              "UE 2 MIMO chunk duration must cover the 96 us overlap window");
+    }
+
+    void DoRun() override
+    {
+        RunMultiUeBothDeferredMimoCheck();
+        RunMultiUeMixedDeferredAndOnTimeMimoCheck(NanoSeconds(0));
+        RunMultiUeMixedDeferredAndOnTimeMimoCheck(MicroSeconds(1));
+        RunMultiUeSkewedWithinCpMimoChunkPreservationCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -6541,6 +7825,8 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnUePhyNumerologyRestartE2eTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnApproachingLeoSpectrumRxTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnInflightBsrAccountingTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSpectrumPhyTaDeferralSinrTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSpectrumPhyTaDeferralMultiUeMimoTestCase(), Duration::QUICK);
         // Approaching LEO 600 km, S-band FDD (n256), mu = 0, 1-sym DL CTRL, Real RRC
         AddTestCase(new NrNtnApproachingLeoEndToEndTestCase(
                         "Approaching-LEO-600km-Sband-mu0-1SymCtrl-RealRrc",

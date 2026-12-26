@@ -19,6 +19,7 @@
 #include "ns3/node.h"
 #include "ns3/trace-source-accessor.h"
 
+#include <algorithm>
 #include <numeric>
 
 namespace ns3
@@ -90,6 +91,14 @@ NrSpectrumPhy::DoDispose()
     {
         Simulator::Cancel(m_endRxSrsEvent);
     }
+    for (auto& ev : m_deferredRxEvents)
+    {
+        if (ev.IsPending())
+        {
+            Simulator::Cancel(ev);
+        }
+    }
+    m_deferredRxEvents.clear();
     m_activeRxDataSignals.clear();
     m_activeRxCtrlSignals.clear();
     m_activeRxSrsSignals.clear();
@@ -277,6 +286,7 @@ void
 NrSpectrumPhy::SetFirstRxDuration(Time duration)
 {
     m_firstRxDuration = duration;
+    m_firstRxNominalDuration = duration;
 }
 
 void
@@ -1442,7 +1452,8 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
     if (sameChannelType)
     {
         const Time startSkew = now - m_firstRxStart;
-        if (startSkew <= m_maxTaResidualTolerance && m_firstRxDuration == duration && rem > cpTol)
+        if (startSkew <= m_maxTaResidualTolerance && m_firstRxNominalDuration == duration &&
+            rem > cpTol)
         {
             // Simultaneous multi-UE UL reception within TA residual tolerance; do not flush.
             return;
@@ -1493,15 +1504,35 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
 }
 
 void
+NrSpectrumPhy::TrackDeferredRxEvent(EventId event)
+{
+    m_deferredRxEvents.erase(std::remove_if(m_deferredRxEvents.begin(),
+                                            m_deferredRxEvents.end(),
+                                            [](const EventId& ev) { return !ev.IsPending(); }),
+                             m_deferredRxEvents.end());
+    m_deferredRxEvents.push_back(event);
+}
+
+void
 NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& params)
 {
-    NS_LOG_FUNCTION(this);
+    StartRxDataInternal(params, Simulator::Now() + params->duration, false);
+}
+
+void
+NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame>& params,
+                                   Time signalEnd,
+                                   bool isDeferred)
+{
+    NS_LOG_FUNCTION(this << signalEnd << isDeferred);
+
+    const Time now = Simulator::Now();
 
     if (!m_isGnb)
     {
         if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
         {
-            const Time rxStart = Simulator::Now();
+            const Time rxStart = now;
             const Time rxEnd = rxStart + params->duration;
             if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
             {
@@ -1523,11 +1554,24 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
         }
     }
 
-    m_rxDataTrace(m_phy->GetCurrentSfnSf(),
-                  params->psd,
-                  params->duration,
-                  m_phy->GetBwpId(),
-                  m_phy->GetCellId());
+    if (!isDeferred)
+    {
+        m_rxDataTrace(m_phy->GetCurrentSfnSf(),
+                      params->psd,
+                      params->duration,
+                      m_phy->GetBwpId(),
+                      m_phy->GetCellId());
+    }
+
+    if (isDeferred && signalEnd <= now)
+    {
+        NS_LOG_WARN("NrSpectrumPhy::StartRxData: dropping UL DATA already ended during "
+                    "TA-tolerance deferral (signalEnd="
+                    << signalEnd.As(Time::US) << " now=" << now.As(Time::US) << ")");
+        return;
+    }
+
+    const Time remainingDuration = isDeferred ? (signalEnd - now) : params->duration;
 
     switch (m_state)
     {
@@ -1564,13 +1608,24 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
         if (m_isGnb && m_maxTaResidualTolerance > Time(0))
         {
             const Time rxEnd = m_firstRxStart + m_firstRxDuration;
-            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
+            const Time rem = (rxEnd >= now) ? (rxEnd - now) : Time(0);
             if (rem <= m_maxTaResidualTolerance)
             {
-                Simulator::Schedule(rem + NanoSeconds(1),
-                                    &NrSpectrumPhy::StartRxData,
-                                    this,
-                                    params);
+                const Time wakeTime = now + rem + NanoSeconds(1);
+                if (wakeTime >= signalEnd)
+                {
+                    NS_LOG_WARN("NrSpectrumPhy::StartRxData: dropping UL DATA that expires before "
+                                "active CTRL/SRS finishes (signalEnd="
+                                << signalEnd.As(Time::US) << " wakeTime=" << wakeTime.As(Time::US)
+                                << ")");
+                    return;
+                }
+                TrackDeferredRxEvent(Simulator::Schedule(rem + NanoSeconds(1),
+                                                         &NrSpectrumPhy::StartRxDataInternal,
+                                                         this,
+                                                         params,
+                                                         signalEnd,
+                                                         true));
                 return;
             }
             NS_LOG_WARN("NrSpectrumPhy::StartRxData: dropping UL DATA overlapping CTRL/SRS "
@@ -1607,16 +1662,17 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
         // AddSignalMimo() has already registered it as interference in StartRx().
         if (!m_rxPacketBurstList.empty())
         {
-            const Time startSkew = (Simulator::Now() >= m_firstRxStart)
-                                       ? (Simulator::Now() - m_firstRxStart)
-                                       : (m_firstRxStart - Simulator::Now());
-            if ((startSkew > m_maxTaResidualTolerance) || (m_firstRxDuration != params->duration))
+            const Time startSkew =
+                (now >= m_firstRxStart) ? (now - m_firstRxStart) : (m_firstRxStart - now);
+            if ((startSkew > m_maxTaResidualTolerance) ||
+                (m_firstRxNominalDuration != params->duration))
             {
                 NS_LOG_WARN("NrSpectrumPhy::StartRxData: discarding misaligned signal from cellId:"
                             << params->cellId << " rnti:" << params->rnti
                             << " (firstRxStart:" << m_firstRxStart.As(Time::US)
-                            << " now:" << Simulator::Now().As(Time::US)
+                            << " now:" << now.As(Time::US)
                             << " firstRxDuration:" << m_firstRxDuration.As(Time::US)
+                            << " firstRxNominalDuration:" << m_firstRxNominalDuration.As(Time::US)
                             << " duration:" << params->duration.As(Time::US) << ")");
                 return;
             }
@@ -1628,29 +1684,29 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
         {
             NS_ASSERT(m_state == IDLE || m_state == CCA_BUSY);
             // first transmission, i.e., we're IDLE and we start RX
-            m_firstRxStart = Simulator::Now();
-            m_firstRxDuration = params->duration;
+            m_firstRxStart = now;
+            m_firstRxDuration = remainingDuration;
+            m_firstRxNominalDuration = params->duration;
             m_firstRxCellId = params->cellId;
             m_activeRxDataSignals.clear();
-            NS_LOG_LOGIC(this << " scheduling EndRx with delay " << params->duration.GetSeconds()
+            NS_LOG_LOGIC(this << " scheduling EndRx with delay " << remainingDuration.GetSeconds()
                               << "s");
 
             m_endRxDataEvent =
-                Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxData, this);
+                Simulator::Schedule(remainingDuration, &NrSpectrumPhy::EndRxData, this);
         }
         else
         {
             NS_ASSERT(m_state == RX_DATA);
             // sanity check: simultaneous receptions must be aligned within m_maxTaResidualTolerance
-            const Time startSkew = (Simulator::Now() >= m_firstRxStart)
-                                       ? (Simulator::Now() - m_firstRxStart)
-                                       : (m_firstRxStart - Simulator::Now());
+            const Time startSkew =
+                (now >= m_firstRxStart) ? (now - m_firstRxStart) : (m_firstRxStart - now);
             NS_ASSERT((startSkew <= m_maxTaResidualTolerance) &&
-                      (m_firstRxDuration == params->duration));
+                      (m_firstRxNominalDuration == params->duration));
         }
 
         m_activeRxDataSignals.push_back(params);
-        ChangeState(RX_DATA, params->duration);
+        ChangeState(RX_DATA, remainingDuration);
 
         if (params->packetBurst && !params->packetBurst->GetPackets().empty())
         {
@@ -1704,6 +1760,7 @@ NrSpectrumPhy::StartRxDlCtrl(const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& p
                           << "and scheduling EndRx with delay " << params->duration);
         m_firstRxStart = Simulator::Now();
         m_firstRxDuration = params->duration;
+        m_firstRxNominalDuration = params->duration;
         m_firstRxCellId = params->cellId;
         m_activeRxCtrlSignals.clear();
         m_activeRxCtrlSignals.push_back(params);
@@ -1807,6 +1864,7 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
             NS_ASSERT(m_rxControlMessageList.empty());
             m_firstRxStart = Simulator::Now();
             m_firstRxDuration = params->duration;
+            m_firstRxNominalDuration = params->duration;
             m_firstRxCellId = params->cellId;
             m_activeRxCtrlSignals.clear();
             m_activeRxCtrlSignals.push_back(params);
@@ -1822,7 +1880,8 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
             const Time startSkew = (Simulator::Now() >= m_firstRxStart)
                                        ? (Simulator::Now() - m_firstRxStart)
                                        : (m_firstRxStart - Simulator::Now());
-            if (startSkew <= m_maxTaResidualTolerance && m_firstRxDuration == params->duration)
+            if (startSkew <= m_maxTaResidualTolerance &&
+                m_firstRxNominalDuration == params->duration)
             {
                 m_activeRxCtrlSignals.push_back(params);
                 m_rxControlMessageList.insert(m_rxControlMessageList.end(),
@@ -1847,7 +1906,15 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
 void
 NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params)
 {
-    NS_LOG_FUNCTION(this);
+    StartRxSrsInternal(params, Simulator::Now() + params->duration, false);
+}
+
+void
+NrSpectrumPhy::StartRxSrsInternal(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params,
+                                  Time signalEnd,
+                                  bool isDeferred)
+{
+    NS_LOG_FUNCTION(this << signalEnd << isDeferred);
     // The current code of this function assumes:
     // 1) that this function is called only when cellId = m_cellId
     // 2) this function should be only called for gNB, only gNB should enter into reception of
@@ -1857,20 +1924,50 @@ NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& para
     NS_ASSERT(params->cellId == GetCellId() && m_isGnb && params->ctrlMsgList.size() == 1 &&
               (*params->ctrlMsgList.begin())->GetMessageType() == NrControlMessage::SRS);
 
+    const Time now = Simulator::Now();
+    if (isDeferred && signalEnd <= now)
+    {
+        NS_LOG_WARN("NrSpectrumPhy::StartRxSrs: dropping UL SRS already ended during "
+                    "TA-tolerance deferral (signalEnd="
+                    << signalEnd.As(Time::US) << " now=" << now.As(Time::US) << ")");
+        return;
+    }
+
+    const Time remainingDuration = isDeferred ? (signalEnd - now) : params->duration;
+
+    auto tryDeferSrs = [&]() -> bool {
+        if (m_maxTaResidualTolerance <= Time(0))
+        {
+            return false;
+        }
+        const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+        const Time rem = (rxEnd >= now) ? (rxEnd - now) : Time(0);
+        if (rem > m_maxTaResidualTolerance)
+        {
+            return false;
+        }
+        const Time wakeTime = now + rem + NanoSeconds(1);
+        if (wakeTime >= signalEnd)
+        {
+            NS_LOG_WARN("NrSpectrumPhy::StartRxSrs: dropping UL SRS that expires before active "
+                        "reception finishes (signalEnd="
+                        << signalEnd.As(Time::US) << " wakeTime=" << wakeTime.As(Time::US) << ")");
+            return true;
+        }
+        TrackDeferredRxEvent(Simulator::Schedule(rem + NanoSeconds(1),
+                                                 &NrSpectrumPhy::StartRxSrsInternal,
+                                                 this,
+                                                 params,
+                                                 signalEnd,
+                                                 true));
+        return true;
+    };
+
     if (m_state == RX_UL_SRS)
     {
-        if (m_maxTaResidualTolerance > Time(0))
+        if (tryDeferSrs())
         {
-            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
-            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
-            if (rem <= m_maxTaResidualTolerance)
-            {
-                Simulator::Schedule(rem + NanoSeconds(1),
-                                    &NrSpectrumPhy::StartRxSrs,
-                                    this,
-                                    params);
-                return;
-            }
+            return;
         }
         NS_FATAL_ERROR("Cannot start RX SRS while already receiving SRS.");
     }
@@ -1881,18 +1978,9 @@ NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& para
         NS_FATAL_ERROR("Cannot RX SRS while TX.");
         break;
     case RX_DATA:
-        if (m_maxTaResidualTolerance > Time(0))
+        if (tryDeferSrs())
         {
-            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
-            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
-            if (rem <= m_maxTaResidualTolerance)
-            {
-                Simulator::Schedule(rem + NanoSeconds(1),
-                                    &NrSpectrumPhy::StartRxSrs,
-                                    this,
-                                    params);
-                return;
-            }
+            return;
         }
         NS_FATAL_ERROR("Cannot RX SRS while receiving DATA.");
         break;
@@ -1900,18 +1988,9 @@ NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& para
         NS_FATAL_ERROR("gNB should not be in RX_DL_CTRL state.");
         break;
     case RX_UL_CTRL:
-        if (m_maxTaResidualTolerance > Time(0))
+        if (tryDeferSrs())
         {
-            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
-            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
-            if (rem <= m_maxTaResidualTolerance)
-            {
-                Simulator::Schedule(rem + NanoSeconds(1),
-                                    &NrSpectrumPhy::StartRxSrs,
-                                    this,
-                                    params);
-                return;
-            }
+            return;
         }
         NS_FATAL_ERROR(
             "gNB should not receive simultaneously non SRS and SRS uplink control signals");
@@ -1926,17 +2005,18 @@ NrSpectrumPhy::StartRxSrs(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& para
         // first transmission, i.e., we're IDLE and we start RX, CTRL message list should be
         // empty
         NS_ASSERT(m_rxControlMessageList.empty());
-        m_firstRxStart = Simulator::Now();
-        m_firstRxDuration = params->duration;
+        m_firstRxStart = now;
+        m_firstRxDuration = remainingDuration;
+        m_firstRxNominalDuration = params->duration;
         m_firstRxCellId = params->cellId;
         m_activeRxSrsSignals.clear();
         m_activeRxSrsSignals.push_back(params);
         NS_LOG_LOGIC(this << " scheduling EndRx for SRS signal reception with delay "
-                          << params->duration);
+                          << remainingDuration);
         // store the SRS message in the CTRL message list
         m_rxControlMessageList = params->ctrlMsgList;
-        m_endRxSrsEvent = Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxSrs, this);
-        ChangeState(RX_UL_SRS, params->duration);
+        m_endRxSrsEvent = Simulator::Schedule(remainingDuration, &NrSpectrumPhy::EndRxSrs, this);
+        ChangeState(RX_UL_SRS, remainingDuration);
     }
     break;
     default: {

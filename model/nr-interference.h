@@ -96,6 +96,7 @@ class NR_EXPORT NrInterference : public NrInterferenceBase
 
     // inherited from LteInterference
     void EndRx() override;
+    void SetNoisePowerSpectralDensity(Ptr<const SpectrumValue> noisePsd) override;
 
     /// @brief Notify that a new signal is being perceived in the medium.
     /// This method is to be called for all incoming signals, including interference.
@@ -187,6 +188,9 @@ class NR_EXPORT NrInterference : public NrInterferenceBase
 
     /// Stores the params of all incoming signals intended for this receiver
     std::vector<Ptr<const SpectrumSignalParameters>> m_rxSignalsMimo;
+
+    /// Whether the current reception was started via StartRxMimo
+    bool m_usingMimoRx{false};
 
     /// The processor instances that are notified whenever a new interference chunk is calculated
     std::list<Ptr<NrMimoChunkProcessor>> m_mimoChunkProcessors;
