@@ -1892,6 +1892,8 @@ NrUePhy::DoReset()
     m_hasReportedTa = false;
     m_lastReportedTa = Seconds(0);
     m_lastTaReportTime = Time::Min();
+    m_hasSib19 = false;
+    m_lastSib19 = NrRrcSap::SystemInformationBlockType19{};
     m_lastSib19RxTime = Time::Min();
     m_sib19PeriodEst = Seconds(0);
     m_inFlightVarTti.reset();

@@ -660,6 +660,20 @@ class NR_EXPORT NrRrcSap
         uint8_t raPrachMaskIndex; ///< RA PRACH mask index
     };
 
+    /// 3GPP TS 38.331 Sec. 6.3.2 NTN-Config-r17 carried in ReconfigurationWithSync
+    struct NR_EXPORT NtnConfig
+    {
+        Vector satPositionEcef{0, 0, 0}; ///< Target satellite ECEF position [m]
+        Vector satVelocityEcef{0, 0, 0}; ///< Target satellite ECEF velocity [m/s]
+        Time epochTime{Seconds(0)};      ///< Reference epoch time for ephemeris and taInfo
+        Time ntnUlSyncValidityDuration{Seconds(240)}; ///< UL sync validity duration [5..240 s]
+        double taCommonSec{0.0};                      ///< Common TA (feeder/RP delay) [s]
+        double taCommonDriftSecPerSec{0.0};           ///< Common TA 1st derivative [s/s]
+        double taCommonDriftVariantSecPerSec2{0.0};   ///< Common TA 2nd derivative [s/s^2]
+        uint32_t cellSpecificKoffsetSlots{0};         ///< Target cell-specific K_offset [slots]
+        uint32_t kMacSlots{0};                        ///< Target K_mac [slots]
+    };
+
     /// MobilityControlInfo structure
     struct NR_EXPORT MobilityControlInfo
     {
@@ -674,6 +688,8 @@ class NR_EXPORT NrRrcSap
         RachConfigDedicated rachConfigDedicated;             ///< RACH config dedicated
         bool haveServingCellConfigCommon{false}; ///< have target serving cell config common?
         ServingCellConfigCommon servingCellConfigCommon; ///< target cell PHY configuration
+        bool haveNtnConfig{false}; ///< have target cell ntn-Config-r17?
+        NtnConfig ntnConfig;       ///< target cell NTN assistance (TS 38.331 Sec. 5.3.5.5.2)
     };
 
     /// ReestabUeIdentity structure

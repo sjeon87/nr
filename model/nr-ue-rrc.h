@@ -1062,7 +1062,15 @@ class NR_EXPORT NrUeRrc : public Object
     bool m_useRlcSm;
     bool m_useNtnRlcAm{false}; ///< If true, instantiate 12/18-bit NrNtnRlcAm for AM DRBs
     bool m_enableRachLessHandover{false}; ///< 3GPP NTN RACH-less handover execution
-    void RetargetNtnTimingAdvanceToCell(uint16_t targetCellId);
+
+    /**
+     * @brief Retarget per-BWP NTN timing advance managers to the handover/CHO target cell
+     *        using ntn-Config-r17 from ReconfigurationWithSync
+     *        (3GPP TS 38.331 Sec. 5.3.5.5.2, TS 38.213 Sec. 4.2).
+     *
+     * @param mci Target-cell MobilityControlInfo (ReconfigurationWithSync).
+     */
+    void RetargetNtnTimingAdvanceToCell(const NrRrcSap::MobilityControlInfo& mci);
 
     /**
      * @brief Execute target-cell handover reconfiguration (shared by reactive HO and

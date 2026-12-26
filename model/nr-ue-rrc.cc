@@ -1707,7 +1707,7 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
     m_cmacSapProvider.at(GetPrimaryUlIndex())->ConfigureRach(rc);
 
     m_cmacSapProvider.at(GetPrimaryUlIndex())->RegisterToGnb(mci.targetPhysCellId);
-    RetargetNtnTimingAdvanceToCell(mci.targetPhysCellId);
+    RetargetNtnTimingAdvanceToCell(mci);
     if (!m_enableRachLessHandover)
     {
         m_cmacSapProvider.at(GetPrimaryUlIndex())
@@ -4870,27 +4870,30 @@ NrUeRrc::ReconfigureFromSib1(const uint8_t bwpId,
 }
 
 void
-NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
+NrUeRrc::RetargetNtnTimingAdvanceToCell(const NrRrcSap::MobilityControlInfo& mci)
 {
-    NS_LOG_FUNCTION(this << targetCellId);
+    NS_LOG_FUNCTION(this << mci.targetPhysCellId << mci.haveNtnConfig);
+    // Resolve only simulator-internal pointers (myUeDev and ground-truth target
+    // satellite MobilityModel* for GetTrueOneWayDelay()/GetResidualTaError()).
+    // Protocol TA assistance (ephemeris and common TA) comes exclusively from
+    // mci.ntnConfig per 3GPP TS 38.331 Sec. 5.3.5.5.2 (ReconfigurationWithSync).
     Ptr<const MobilityModel> targetSatMob;
-    Ptr<NrGnbNetDevice> targetGnbDev;
     Ptr<NrUeNetDevice> myUeDev;
     for (auto it = NodeList::Begin(); it != NodeList::End(); ++it)
     {
         Ptr<Node> node = *it;
         for (uint32_t d = 0; d < node->GetNDevices(); ++d)
         {
-            if (!targetGnbDev)
+            if (!targetSatMob)
             {
                 if (auto gnbDev = node->GetDevice(d)->GetObject<NrGnbNetDevice>())
                 {
-                    bool matchesTarget = (gnbDev->GetCellId() == targetCellId);
+                    bool matchesTarget = (gnbDev->GetCellId() == mci.targetPhysCellId);
                     if (!matchesTarget)
                     {
-                        for (uint16_t bwpId : gnbDev->GetBwpIds())
+                        for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
                         {
-                            if (gnbDev->GetCellId(static_cast<uint8_t>(bwpId)) == targetCellId)
+                            if (gnbDev->GetCellId(static_cast<uint8_t>(cc)) == mci.targetPhysCellId)
                             {
                                 matchesTarget = true;
                                 break;
@@ -4899,8 +4902,22 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
                     }
                     if (matchesTarget)
                     {
-                        targetGnbDev = gnbDev;
                         targetSatMob = node->GetObject<MobilityModel>();
+                        if (!targetSatMob)
+                        {
+                            for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
+                            {
+                                Ptr<NrGnbPhy> gnbPhy = gnbDev->GetPhy(static_cast<uint8_t>(cc));
+                                if (gnbPhy && gnbPhy->GetSpectrumPhy())
+                                {
+                                    targetSatMob = gnbPhy->GetSpectrumPhy()->GetMobility();
+                                    if (targetSatMob)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4916,60 +4933,24 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
             }
         }
     }
-    if (!targetGnbDev || !myUeDev)
+    if (!myUeDev)
     {
         return;
     }
 
-    // 3GPP TS 38.331 Sec. 5.3.5.5.2 (ReconfigurationWithSync, ntn-Config-r17):
-    // Apply target cell SIB19 / ntn-Config-r17 common TA and satellite ephemeris
-    // when available; otherwise clear stale source-cell NTN TA assistance.
-    bool hasTargetSib19 = false;
-    NrRrcSap::SystemInformationBlockType19 targetSib19{};
-    Ptr<NrGnbPhy> fallbackSib19Phy;
-    for (uint16_t bwpId : targetGnbDev->GetBwpIds())
-    {
-        Ptr<NrGnbPhy> gnbPhy = targetGnbDev->GetPhy(static_cast<uint8_t>(bwpId));
-        if (!gnbPhy)
-        {
-            continue;
-        }
-        if (!targetSatMob && gnbPhy->GetSpectrumPhy())
-        {
-            targetSatMob = gnbPhy->GetSpectrumPhy()->GetMobility();
-        }
-        if (!hasTargetSib19 && gnbPhy->HasSib19())
-        {
-            if (gnbPhy->GetCellId() == targetCellId)
-            {
-                targetSib19 = gnbPhy->GetSib19();
-                hasTargetSib19 = true;
-            }
-            else if (!fallbackSib19Phy)
-            {
-                fallbackSib19Phy = gnbPhy;
-            }
-        }
-    }
-    if (!hasTargetSib19 && fallbackSib19Phy)
-    {
-        targetSib19 = fallbackSib19Phy->GetSib19();
-        hasTargetSib19 = true;
-    }
-
     NrNtnEphemerisState targetEphemeris{};
     NrNtnTaCommonInfo targetTaCommon{};
-    if (hasTargetSib19)
+    if (mci.haveNtnConfig)
     {
-        targetEphemeris.positionEcef = targetSib19.satPositionEcef;
-        targetEphemeris.velocityEcef = targetSib19.satVelocityEcef;
-        targetEphemeris.epochTime = targetSib19.epochTime;
-        targetEphemeris.validityDuration = targetSib19.ntnUlSyncValidityDuration;
+        targetEphemeris.positionEcef = mci.ntnConfig.satPositionEcef;
+        targetEphemeris.velocityEcef = mci.ntnConfig.satVelocityEcef;
+        targetEphemeris.epochTime = mci.ntnConfig.epochTime;
+        targetEphemeris.validityDuration = mci.ntnConfig.ntnUlSyncValidityDuration;
 
-        targetTaCommon.taCommonSec = targetSib19.taCommonSec;
-        targetTaCommon.taCommonDriftSecPerSec = targetSib19.taCommonDriftSecPerSec;
-        targetTaCommon.taCommonDriftVariant = targetSib19.taCommonDriftVariantSecPerSec2;
-        targetTaCommon.epochTime = targetSib19.epochTime;
+        targetTaCommon.taCommonSec = mci.ntnConfig.taCommonSec;
+        targetTaCommon.taCommonDriftSecPerSec = mci.ntnConfig.taCommonDriftSecPerSec;
+        targetTaCommon.taCommonDriftVariant = mci.ntnConfig.taCommonDriftVariantSecPerSec2;
+        targetTaCommon.epochTime = mci.ntnConfig.epochTime;
     }
 
     std::set<NrNtnTimingAdvance*> updated;
@@ -4986,7 +4967,7 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
                     ta->SetSatelliteMobility(targetSatMob);
                 }
                 ta->ResetClosedLoopTa();
-                if (hasTargetSib19)
+                if (mci.haveNtnConfig)
                 {
                     ta->SetEphemeris(targetEphemeris);
                     ta->SetTaCommonInfo(targetTaCommon);
@@ -5127,6 +5108,10 @@ NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfigurat
                     it->second.condRrcReconfig = item.condRrcReconfig;
                 }
                 it->second.condStates.assign(item.condExecutionCond.size(), CondTriggerState{});
+            }
+            else if (item.condRrcReconfig)
+            {
+                it->second.condRrcReconfig = item.condRrcReconfig;
             }
         }
         else
