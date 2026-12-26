@@ -17,7 +17,9 @@
 #include "nr-pdcp.h"
 #include "nr-radio-bearer-info.h"
 #include "nr-gnb-net-device.h"
+#include "nr-gnb-phy.h"
 #include "nr-rlc-am.h"
+#include "nr-spectrum-phy.h"
 #include "nr-ue-net-device.h"
 #include "nr-ue-phy.h"
 #include "ntn/nr-ntn-common.h"
@@ -4872,18 +4874,32 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
 {
     NS_LOG_FUNCTION(this << targetCellId);
     Ptr<const MobilityModel> targetSatMob;
+    Ptr<NrGnbNetDevice> targetGnbDev;
     Ptr<NrUeNetDevice> myUeDev;
     for (auto it = NodeList::Begin(); it != NodeList::End(); ++it)
     {
         Ptr<Node> node = *it;
         for (uint32_t d = 0; d < node->GetNDevices(); ++d)
         {
-            if (!targetSatMob)
+            if (!targetGnbDev)
             {
                 if (auto gnbDev = node->GetDevice(d)->GetObject<NrGnbNetDevice>())
                 {
-                    if (gnbDev->GetCellId() == targetCellId)
+                    bool matchesTarget = (gnbDev->GetCellId() == targetCellId);
+                    if (!matchesTarget)
                     {
+                        for (uint16_t bwpId : gnbDev->GetBwpIds())
+                        {
+                            if (gnbDev->GetCellId(static_cast<uint8_t>(bwpId)) == targetCellId)
+                            {
+                                matchesTarget = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchesTarget)
+                    {
+                        targetGnbDev = gnbDev;
                         targetSatMob = node->GetObject<MobilityModel>();
                     }
                 }
@@ -4900,10 +4916,62 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
             }
         }
     }
-    if (!targetSatMob || !myUeDev)
+    if (!targetGnbDev || !myUeDev)
     {
         return;
     }
+
+    // 3GPP TS 38.331 Sec. 5.3.5.5.2 (ReconfigurationWithSync, ntn-Config-r17):
+    // Apply target cell SIB19 / ntn-Config-r17 common TA and satellite ephemeris
+    // when available; otherwise clear stale source-cell NTN TA assistance.
+    bool hasTargetSib19 = false;
+    NrRrcSap::SystemInformationBlockType19 targetSib19{};
+    Ptr<NrGnbPhy> fallbackSib19Phy;
+    for (uint16_t bwpId : targetGnbDev->GetBwpIds())
+    {
+        Ptr<NrGnbPhy> gnbPhy = targetGnbDev->GetPhy(static_cast<uint8_t>(bwpId));
+        if (!gnbPhy)
+        {
+            continue;
+        }
+        if (!targetSatMob && gnbPhy->GetSpectrumPhy())
+        {
+            targetSatMob = gnbPhy->GetSpectrumPhy()->GetMobility();
+        }
+        if (!hasTargetSib19 && gnbPhy->HasSib19())
+        {
+            if (gnbPhy->GetCellId() == targetCellId)
+            {
+                targetSib19 = gnbPhy->GetSib19();
+                hasTargetSib19 = true;
+            }
+            else if (!fallbackSib19Phy)
+            {
+                fallbackSib19Phy = gnbPhy;
+            }
+        }
+    }
+    if (!hasTargetSib19 && fallbackSib19Phy)
+    {
+        targetSib19 = fallbackSib19Phy->GetSib19();
+        hasTargetSib19 = true;
+    }
+
+    NrNtnEphemerisState targetEphemeris{};
+    NrNtnTaCommonInfo targetTaCommon{};
+    if (hasTargetSib19)
+    {
+        targetEphemeris.positionEcef = targetSib19.satPositionEcef;
+        targetEphemeris.velocityEcef = targetSib19.satVelocityEcef;
+        targetEphemeris.epochTime = targetSib19.epochTime;
+        targetEphemeris.validityDuration = targetSib19.ntnUlSyncValidityDuration;
+
+        targetTaCommon.taCommonSec = targetSib19.taCommonSec;
+        targetTaCommon.taCommonDriftSecPerSec = targetSib19.taCommonDriftSecPerSec;
+        targetTaCommon.taCommonDriftVariant = targetSib19.taCommonDriftVariantSecPerSec2;
+        targetTaCommon.epochTime = targetSib19.epochTime;
+    }
+
     std::set<NrNtnTimingAdvance*> updated;
     for (uint32_t i = 0; i < myUeDev->GetCcMapSize(); ++i)
     {
@@ -4913,8 +4981,21 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(uint16_t targetCellId)
             Ptr<NrNtnTimingAdvance> ta = phy->GetNtnTimingAdvance();
             if (updated.insert(PeekPointer(ta)).second)
             {
-                ta->SetSatelliteMobility(targetSatMob);
+                if (targetSatMob)
+                {
+                    ta->SetSatelliteMobility(targetSatMob);
+                }
                 ta->ResetClosedLoopTa();
+                if (hasTargetSib19)
+                {
+                    ta->SetEphemeris(targetEphemeris);
+                    ta->SetTaCommonInfo(targetTaCommon);
+                }
+                else
+                {
+                    ta->ClearEphemeris();
+                    ta->ClearTaCommonInfo();
+                }
             }
         }
     }

@@ -84,6 +84,13 @@ NrNtnTimingAdvance::GetTaCommonInfo() const
 }
 
 void
+NrNtnTimingAdvance::ClearTaCommonInfo()
+{
+    NS_LOG_FUNCTION(this);
+    m_taCommon = NrNtnTaCommonInfo{};
+}
+
+void
 NrNtnTimingAdvance::SetEphemeris(const NrNtnEphemerisState& ephemeris)
 {
     m_ephemeris = ephemeris;
@@ -97,6 +104,27 @@ NrNtnTimingAdvance::SetEphemeris(const NrNtnEphemerisState& ephemeris)
     {
         m_cachedGnssErrSec = 0.0;
     }
+}
+
+void
+NrNtnTimingAdvance::ClearEphemeris()
+{
+    NS_LOG_FUNCTION(this);
+    m_ephemeris = NrNtnEphemerisState{};
+    m_hasEphemeris = false;
+    m_cachedGnssErrSec = 0.0;
+}
+
+bool
+NrNtnTimingAdvance::HasEphemeris() const
+{
+    return m_hasEphemeris;
+}
+
+NrNtnEphemerisState
+NrNtnTimingAdvance::GetEphemeris() const
+{
+    return m_ephemeris;
 }
 
 bool
