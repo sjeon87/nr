@@ -36,7 +36,9 @@ const Time RRC_REAL_MSG_DELAY = MilliSeconds(0);
 NS_OBJECT_ENSURE_REGISTERED(NrGnbRrcProtocolReal);
 
 NrGnbRrcProtocolReal::NrGnbRrcProtocolReal()
-    : m_gnbRrcSapProvider(nullptr)
+    : m_rnti(0),
+      m_cellId(0),
+      m_gnbRrcSapProvider(nullptr)
 {
     NS_LOG_FUNCTION(this);
     m_gnbRrcSapUser = new MemberNrGnbRrcSapUser<NrGnbRrcProtocolReal>(this);
@@ -52,6 +54,7 @@ NrGnbRrcProtocolReal::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     delete m_gnbRrcSapUser;
+    m_gnbRrcSapUser = nullptr;
     for (auto it = m_completeSetupUeParametersMap.begin();
          it != m_completeSetupUeParametersMap.end();
          ++it)
@@ -60,6 +63,10 @@ NrGnbRrcProtocolReal::DoDispose()
         delete it->second.srb1SapUser;
     }
     m_completeSetupUeParametersMap.clear();
+    m_gnbRrcSapProviderMap.clear();
+    m_ueRrcMap.clear();
+    m_setupUeParametersMap.clear();
+    Object::DoDispose();
 }
 
 TypeId
@@ -111,11 +118,92 @@ NrGnbRrcProtocolReal::SetUeRrcSapProvider(uint16_t rnti, NrUeRrcSapProvider* p)
 {
     NS_LOG_FUNCTION(this << rnti);
     auto it = m_gnbRrcSapProviderMap.find(rnti);
-    // assign UE RRC only if the RNTI is found at gNB
-    if (it != m_gnbRrcSapProviderMap.end())
+    if (it == m_gnbRrcSapProviderMap.end())
     {
-        it->second = p;
+        NS_LOG_WARN("NrGnbRrcProtocolReal::SetUeRrcSapProvider: RNTI "
+                    << rnti
+                    << " not found (UE context already removed, "
+                       "likely due to HandoverJoiningTimeout race). Dropping.");
+        return;
     }
+    if (p == nullptr || (it->second != nullptr && it->second != p))
+    {
+        m_ueRrcMap.erase(rnti);
+    }
+    it->second = p;
+}
+
+void
+NrGnbRrcProtocolReal::SetUeRrc(uint16_t rnti, Ptr<NrUeRrc> ueRrc)
+{
+    NS_LOG_FUNCTION(this << rnti << ueRrc);
+    auto it = m_gnbRrcSapProviderMap.find(rnti);
+    if (it == m_gnbRrcSapProviderMap.end())
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolReal::SetUeRrc: RNTI "
+                    << rnti << " not found (UE context already removed). Dropping.");
+        return;
+    }
+    m_ueRrcMap[rnti] = ueRrc;
+}
+
+Ptr<NrUeRrc>
+NrGnbRrcProtocolReal::FindUeRrcBySap(NrUeRrcSapProvider* ueSap) const
+{
+    if (ueSap == nullptr)
+    {
+        return nullptr;
+    }
+    for (auto i = NodeList::Begin(); i != NodeList::End(); ++i)
+    {
+        Ptr<Node> node = *i;
+        uint32_t nDevs = node->GetNDevices();
+        for (uint32_t j = 0; j < nDevs; ++j)
+        {
+            Ptr<NrUeNetDevice> ueDev = node->GetDevice(j)->GetObject<NrUeNetDevice>();
+            if (ueDev && ueDev->GetRrc() && ueDev->GetRrc()->GetNrUeRrcSapProvider() == ueSap)
+            {
+                return ueDev->GetRrc();
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool
+NrGnbRrcProtocolReal::IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) const
+{
+    if (!ueRrc)
+    {
+        return true;
+    }
+    Ptr<NrGnbRrc> gnbRrc = GetObject<NrGnbRrc>();
+    if (!gnbRrc)
+    {
+        return true;
+    }
+    return gnbRrc->HasCellId(ueRrc->GetCellId()) && ueRrc->GetRnti() == rnti;
+}
+
+void
+NrGnbRrcProtocolReal::DeliverRrcConnectionRelease(uint16_t rnti,
+                                                  NrUeRrcSapProvider* ueSap,
+                                                  Ptr<NrUeRrc> ueRrc,
+                                                  NrRrcSap::RrcConnectionRelease msg)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    if (ueSap == nullptr || m_gnbRrcSapUser == nullptr)
+    {
+        return;
+    }
+    if (!IsUeAttachedToGnb(rnti, ueRrc))
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolReal: dropping stale RrcConnectionRelease for RNTI "
+                    << rnti << " (UE now on cell " << ueRrc->GetCellId() << ", RNTI "
+                    << ueRrc->GetRnti() << ")");
+        return;
+    }
+    ueSap->RecvRrcConnectionRelease(msg);
 }
 
 void
@@ -156,6 +244,7 @@ NrGnbRrcProtocolReal::DoSetupUe(uint16_t rnti, NrGnbRrcSapUser::SetupUeParameter
     // ue upon connection request or connection reconfiguration
     // completed
     m_gnbRrcSapProviderMap[rnti] = nullptr;
+    m_ueRrcMap.erase(rnti);
 
     // Store SetupUeParameters
     m_setupUeParametersMap[rnti] = params;
@@ -189,6 +278,7 @@ NrGnbRrcProtocolReal::DoRemoveUe(uint16_t rnti)
     delete it->second.srb1SapUser;
     m_completeSetupUeParametersMap.erase(it);
     m_gnbRrcSapProviderMap.erase(rnti);
+    m_ueRrcMap.erase(rnti);
     m_setupUeParametersMap.erase(rnti);
 }
 
@@ -374,17 +464,47 @@ NrGnbRrcProtocolReal::DoSendRrcConnectionRelease(uint16_t rnti, NrRrcSap::RrcCon
     m_setupUeParametersMap[rnti].srb1SapProvider->TransmitPdcpSdu (transmitPdcpSduParameters);
     */
     /**
-     * Send RRC connection release in an idle way to ensure UE goes
+     * Send RRC connection release in an ideal way to ensure UE goes
      * to idle mode during handover failure and connection setup timeout.
      * Implemented to avoid unnecessary triggering of assert msgs due to reception of
      * msgs (SRS CQI reports) from UE after UE context is deleted at gNB.
-     * TODO: Detection of handover failure and connection setup timeout at UE,
-     * so that the RRC connection release can be sent through the physical channel again.
+     * Guard against unknown/null UE SAP (e.g., HANDOVER_JOINING) and stale releases
+     * after CHO/HO or same-cell RNTI reuse (3GPP TS 38.331 Sec. 5.3.8.3,
+     * TS 38.300 Sec. 9.2.3.4).
      */
     NS_LOG_FUNCTION(this << rnti);
+    auto sapIt = m_gnbRrcSapProviderMap.find(rnti);
+    if (sapIt == m_gnbRrcSapProviderMap.end() || sapIt->second == nullptr)
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolReal::DoSendRrcConnectionRelease: unknown or null SAP "
+                    "provider for RNTI "
+                    << rnti << "; dropping");
+        return;
+    }
+    Ptr<NrUeRrc> ueRrc;
+    auto ueIt = m_ueRrcMap.find(rnti);
+    if (ueIt != m_ueRrcMap.end())
+    {
+        ueRrc = ueIt->second;
+    }
+    if (!ueRrc)
+    {
+        ueRrc = FindUeRrcBySap(sapIt->second);
+    }
+    if (!IsUeAttachedToGnb(rnti, ueRrc))
+    {
+        NS_LOG_WARN("NrGnbRrcProtocolReal::DoSendRrcConnectionRelease: dropping stale message "
+                    "for RNTI "
+                    << rnti << " (UE now on cell " << ueRrc->GetCellId() << ", RNTI "
+                    << ueRrc->GetRnti() << ")");
+        return;
+    }
     Simulator::Schedule(RRC_REAL_MSG_DELAY,
-                        &NrUeRrcSapProvider::RecvRrcConnectionRelease,
-                        GetUeRrcSapProvider(rnti),
+                        &NrGnbRrcProtocolReal::DeliverRrcConnectionRelease,
+                        this,
+                        rnti,
+                        sapIt->second,
+                        ueRrc,
                         msg);
 }
 
