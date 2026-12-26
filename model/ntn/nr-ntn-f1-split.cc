@@ -581,7 +581,9 @@ NrNtnF1CProxy::CancelAllPendingEvents()
     auto pending = std::move(m_pendingEvents);
     m_pendingEvents.clear();
     m_ueDlState.clear();
+    m_pendingUlEventsByRnti.clear();
     m_lastUlDeliveryTime.clear();
+    m_releasedRntis.clear();
     for (auto& [id, ev] : pending)
     {
         if (ev.IsPending())
@@ -622,10 +624,34 @@ NrNtnF1CProxy::CancelUeAllPendingDlEvents(UeDlContextState& state)
 }
 
 void
-NrNtnF1CProxy::ScheduleUlTransfer(uint16_t rnti, std::function<void(NrGnbRrcSapProvider*)> fn)
+NrNtnF1CProxy::CancelUePendingUlEvents(uint16_t rnti)
+{
+    auto it = m_pendingUlEventsByRnti.find(rnti);
+    if (it != m_pendingUlEventsByRnti.end())
+    {
+        auto ulIds = std::move(it->second);
+        m_pendingUlEventsByRnti.erase(it);
+        for (uint64_t eventId : ulIds)
+        {
+            CancelEvent(eventId);
+        }
+    }
+    m_lastUlDeliveryTime.erase(rnti);
+}
+
+void
+NrNtnF1CProxy::ScheduleUlTransfer(uint16_t rnti,
+                                  bool requiresActiveContext,
+                                  std::function<void(NrGnbRrcSapProvider*)> fn)
 {
     if (m_disposed || !m_realProvider)
     {
+        return;
+    }
+    if (requiresActiveContext && m_releasedRntis.find(rnti) != m_releasedRntis.end())
+    {
+        NS_LOG_WARN("NrNtnF1CProxy: dropping UL RRC message for RNTI "
+                    << rnti << " because CU UE context has already been removed");
         return;
     }
     ++m_ulCount;
@@ -644,15 +670,28 @@ NrNtnF1CProxy::ScheduleUlTransfer(uint16_t rnti, std::function<void(NrGnbRrcSapP
     EventId ev = Simulator::Schedule(scheduleDelay,
                                      &NrNtnF1CProxy::ExecuteUlTransfer,
                                      this,
+                                     rnti,
                                      eventId,
                                      std::move(fn));
     m_pendingEvents.emplace(eventId, ev);
+    m_pendingUlEventsByRnti[rnti].insert(eventId);
 }
 
 void
-NrNtnF1CProxy::ExecuteUlTransfer(uint64_t eventId, std::function<void(NrGnbRrcSapProvider*)> fn)
+NrNtnF1CProxy::ExecuteUlTransfer(uint16_t rnti,
+                                 uint64_t eventId,
+                                 std::function<void(NrGnbRrcSapProvider*)> fn)
 {
     m_pendingEvents.erase(eventId);
+    auto ulIt = m_pendingUlEventsByRnti.find(rnti);
+    if (ulIt != m_pendingUlEventsByRnti.end())
+    {
+        ulIt->second.erase(eventId);
+        if (ulIt->second.empty())
+        {
+            m_pendingUlEventsByRnti.erase(ulIt);
+        }
+    }
     if (m_disposed || !m_realProvider)
     {
         return;
@@ -680,13 +719,13 @@ NrNtnF1CProxy::ScheduleUeDlTransfer(uint16_t rnti,
     {
         return;
     }
-    auto& state = m_ueDlState[rnti];
-    if (state.removePending)
+    if (m_releasedRntis.find(rnti) != m_releasedRntis.end())
     {
         NS_LOG_WARN("NrNtnF1CProxy: dropping DL RRC message for RNTI "
-                    << rnti << " because UE context release is already pending");
+                    << rnti << " because UE context release is already pending or completed");
         return;
     }
+    auto& state = m_ueDlState[rnti];
 
     ++m_dlCount;
     const Time now = Simulator::Now();
@@ -861,7 +900,7 @@ NrNtnF1CProxy::CompleteSetupUe(uint16_t rnti, CompleteSetupUeParameters params)
 void
 NrNtnF1CProxy::RecvRrcConnectionRequest(uint16_t rnti, RrcConnectionRequest msg)
 {
-    ScheduleUlTransfer(rnti, [rnti, msg](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, true, [rnti, msg](NrGnbRrcSapProvider* target) {
         target->RecvRrcConnectionRequest(rnti, msg);
     });
 }
@@ -869,7 +908,7 @@ NrNtnF1CProxy::RecvRrcConnectionRequest(uint16_t rnti, RrcConnectionRequest msg)
 void
 NrNtnF1CProxy::RecvRrcConnectionSetupCompleted(uint16_t rnti, RrcConnectionSetupCompleted msg)
 {
-    ScheduleUlTransfer(rnti, [rnti, msg](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, true, [rnti, msg](NrGnbRrcSapProvider* target) {
         target->RecvRrcConnectionSetupCompleted(rnti, msg);
     });
 }
@@ -879,7 +918,7 @@ NrNtnF1CProxy::RecvRrcConnectionReconfigurationCompleted(
     uint16_t rnti,
     RrcConnectionReconfigurationCompleted msg)
 {
-    ScheduleUlTransfer(rnti, [rnti, msg](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, true, [rnti, msg](NrGnbRrcSapProvider* target) {
         target->RecvRrcConnectionReconfigurationCompleted(rnti, msg);
     });
 }
@@ -888,7 +927,7 @@ void
 NrNtnF1CProxy::RecvRrcConnectionReestablishmentRequest(uint16_t rnti,
                                                        RrcConnectionReestablishmentRequest msg)
 {
-    ScheduleUlTransfer(rnti, [rnti, msg](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, true, [rnti, msg](NrGnbRrcSapProvider* target) {
         target->RecvRrcConnectionReestablishmentRequest(rnti, msg);
     });
 }
@@ -897,7 +936,7 @@ void
 NrNtnF1CProxy::RecvRrcConnectionReestablishmentComplete(uint16_t rnti,
                                                         RrcConnectionReestablishmentComplete msg)
 {
-    ScheduleUlTransfer(rnti, [rnti, msg](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, true, [rnti, msg](NrGnbRrcSapProvider* target) {
         target->RecvRrcConnectionReestablishmentComplete(rnti, msg);
     });
 }
@@ -905,7 +944,7 @@ NrNtnF1CProxy::RecvRrcConnectionReestablishmentComplete(uint16_t rnti,
 void
 NrNtnF1CProxy::RecvMeasurementReport(uint16_t rnti, MeasurementReport msg)
 {
-    ScheduleUlTransfer(rnti, [rnti, msg](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, true, [rnti, msg](NrGnbRrcSapProvider* target) {
         target->RecvMeasurementReport(rnti, msg);
     });
 }
@@ -913,7 +952,7 @@ NrNtnF1CProxy::RecvMeasurementReport(uint16_t rnti, MeasurementReport msg)
 void
 NrNtnF1CProxy::RecvIdealUeContextRemoveRequest(uint16_t rnti)
 {
-    ScheduleUlTransfer(rnti, [rnti](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, false, [rnti](NrGnbRrcSapProvider* target) {
         target->RecvIdealUeContextRemoveRequest(rnti);
     });
 }
@@ -921,7 +960,7 @@ NrNtnF1CProxy::RecvIdealUeContextRemoveRequest(uint16_t rnti)
 void
 NrNtnF1CProxy::RecvIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId)
 {
-    ScheduleUlTransfer(rnti, [rnti, bwpId](NrGnbRrcSapProvider* target) {
+    ScheduleUlTransfer(rnti, true, [rnti, bwpId](NrGnbRrcSapProvider* target) {
         target->RecvIdealBwpSwitchIndication(rnti, bwpId);
     });
 }
@@ -936,6 +975,12 @@ NrNtnF1CProxy::SetupUe(uint16_t rnti, SetupUeParameters params)
         return;
     }
 
+    // Re-open this RNTI for the newly allocated UE context and cancel any stale in-flight UL
+    // transfers (including a previous UE's delayed RecvIdealUeContextRemoveRequest) before
+    // binding the new context (3GPP TS 38.473 Sec. 8.3.3).
+    m_releasedRntis.erase(rnti);
+    CancelUePendingUlEvents(rnti);
+
     bool flushOldRemove = false;
     auto stateIt = m_ueDlState.find(rnti);
     if (stateIt != m_ueDlState.end())
@@ -944,7 +989,6 @@ NrNtnF1CProxy::SetupUe(uint16_t rnti, SetupUeParameters params)
         CancelUeAllPendingDlEvents(stateIt->second);
         m_ueDlState.erase(stateIt);
     }
-    m_lastUlDeliveryTime.erase(rnti);
 
     if (flushOldRemove)
     {
@@ -964,6 +1008,12 @@ NrNtnF1CProxy::RemoveUe(uint16_t rnti)
     {
         return;
     }
+
+    // CU NrGnbRrc::RemoveUe() has already erased m_ueMap[rnti] synchronously; mark this RNTI
+    // released and cancel all in-flight UL F1-C transfers so none fire into a removed
+    // NrUeManager at t + d.
+    m_releasedRntis.insert(rnti);
+    CancelUePendingUlEvents(rnti);
 
     auto& state = m_ueDlState[rnti];
     if (state.removePending)

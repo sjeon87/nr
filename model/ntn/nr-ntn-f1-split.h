@@ -327,20 +327,34 @@ class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, publi
     void CancelUeAllPendingDlEvents(UeDlContextState& state);
 
     /**
-     * Schedule an ordered UL F1-C transfer (DU -> CU) and track its EventId.
+     * Cancel all pending UL F1-C events for a UE context and clear its UL FIFO timestamp.
+     *
+     * @param rnti Target UE C-RNTI.
+     */
+    void CancelUePendingUlEvents(uint16_t rnti);
+
+    /**
+     * Schedule an ordered UL F1-C transfer (DU -> CU) and track its EventId per RNTI.
      *
      * @param rnti UE C-RNTI associated with the UL signaling message.
+     * @param requiresActiveContext True if CU NrGnbRrc requires an active UE context for @p rnti;
+     *        transfers arriving after RemoveUe() and before SetupUe() are dropped when true.
      * @param fn Callback invoking the target NrGnbRrcSapProvider method.
      */
-    void ScheduleUlTransfer(uint16_t rnti, std::function<void(NrGnbRrcSapProvider*)> fn);
+    void ScheduleUlTransfer(uint16_t rnti,
+                            bool requiresActiveContext,
+                            std::function<void(NrGnbRrcSapProvider*)> fn);
 
     /**
      * Execute a scheduled UL F1-C transfer if the proxy has not been disposed.
      *
+     * @param rnti UE C-RNTI associated with the UL signaling message.
      * @param eventId Tracking identifier for this event.
      * @param fn Callback invoking the target NrGnbRrcSapProvider method.
      */
-    void ExecuteUlTransfer(uint64_t eventId, std::function<void(NrGnbRrcSapProvider*)> fn);
+    void ExecuteUlTransfer(uint16_t rnti,
+                           uint64_t eventId,
+                           std::function<void(NrGnbRrcSapProvider*)> fn);
 
     /**
      * Execute a scheduled cell-wide DL F1-C transfer if the proxy has not been disposed.
@@ -394,7 +408,10 @@ class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, publi
     uint64_t m_nextEventId{0};                        ///< Monotonic ID for pending F1-C events
     std::map<uint64_t, EventId> m_pendingEvents;      ///< All pending UL and DL F1-C events
     std::map<uint16_t, UeDlContextState> m_ueDlState; ///< Per-RNTI DL F1-C ordering state
-    std::map<uint16_t, Time> m_lastUlDeliveryTime;    ///< Per-RNTI latest UL delivery timestamp
+    std::map<uint16_t, std::set<uint64_t>>
+        m_pendingUlEventsByRnti;                   ///< Pending UL F1-C event IDs per RNTI
+    std::map<uint16_t, Time> m_lastUlDeliveryTime; ///< Per-RNTI latest UL delivery timestamp
+    std::set<uint16_t> m_releasedRntis;            ///< RNTIs removed at CU awaiting SetupUe()
 };
 
 /**
