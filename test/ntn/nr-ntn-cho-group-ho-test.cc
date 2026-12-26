@@ -20,6 +20,7 @@
 #include "ns3/nr-ntn-cho-algorithm.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
+#include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/nr-rrc-sap.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
@@ -265,6 +266,7 @@ struct NtnChoScenario
  * @param numberOfRaPreambles Number of contention-based RACH preambles (NC-RACH pool is 64 - N).
  * @param preambleTransMax Maximum number of RACH preamble transmissions before failure.
  * @param raResponseWindowSize Random access response window size in slots.
+ * @param useIdealRrc If true, use ideal RRC protocol; if false, use real RRC protocol.
  * @return Populated NtnChoScenario with UEs attached to their assigned satellites and full X2 mesh.
  */
 NtnChoScenario
@@ -276,7 +278,8 @@ BuildNtnChoMultiUeScenario(const std::vector<Vector>& satGeoPositions,
                            Time measFilterPeriod = MilliSeconds(200),
                            uint8_t numberOfRaPreambles = 52,
                            uint8_t preambleTransMax = 50,
-                           uint8_t raResponseWindowSize = 40)
+                           uint8_t raResponseWindowSize = 40,
+                           bool useIdealRrc = true)
 {
     Config::Reset();
     RngSeedManager::SetSeed(1);
@@ -335,7 +338,7 @@ BuildNtnChoMultiUeScenario(const std::vector<Vector>& satGeoPositions,
     s.nrHelper = CreateObject<NrHelper>();
     s.nrHelper->SetEpcHelper(s.epcHelper);
     s.nrHelper->SetBeamformingHelper(s.bfHelper);
-    s.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+    s.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(useIdealRrc));
     s.nrHelper->SetGnbMacAttribute("NumberOfRaPreambles", UintegerValue(numberOfRaPreambles));
     s.nrHelper->SetGnbMacAttribute("PreambleTransMax", UintegerValue(preambleTransMax));
     s.nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(raResponseWindowSize));
@@ -436,6 +439,7 @@ BuildNtnChoMultiUeScenario(const std::vector<Vector>& satGeoPositions,
  * @param numberOfRaPreambles Number of contention-based RACH preambles (NC-RACH pool is 64 - N).
  * @param preambleTransMax Maximum number of RACH preamble transmissions before failure.
  * @param raResponseWindowSize Random access response window size in slots.
+ * @param useIdealRrc If true, use ideal RRC protocol; if false, use real RRC protocol.
  * @return Populated NtnChoScenario with UE attached to satellite 0 and X2 enabled between all sats.
  */
 NtnChoScenario
@@ -446,7 +450,8 @@ BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
                     Time measFilterPeriod = MilliSeconds(200),
                     uint8_t numberOfRaPreambles = 52,
                     uint8_t preambleTransMax = 50,
-                    uint8_t raResponseWindowSize = 40)
+                    uint8_t raResponseWindowSize = 40,
+                    bool useIdealRrc = true)
 {
     return BuildNtnChoMultiUeScenario(satGeoPositions,
                                       {ueGeoPos},
@@ -456,7 +461,8 @@ BuildNtnChoScenario(const std::vector<Vector>& satGeoPositions,
                                       measFilterPeriod,
                                       numberOfRaPreambles,
                                       preambleTransMax,
-                                      raResponseWindowSize);
+                                      raResponseWindowSize,
+                                      useIdealRrc);
 }
 
 // -----------------------------------------------------------------------------
@@ -4856,6 +4862,1148 @@ class NrNtnHoChoTaRetargetingTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 11: Real RRC NrGnbRrcProtocolReal::DoSendRrcConnectionRelease Guards
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Minimal no-op NrGnbRrcSapProvider stub for isolated NrGnbRrcProtocolReal unit tests.
+ */
+class StubGnbRrcSapProvider : public NrGnbRrcSapProvider
+{
+  public:
+    void CompleteSetupUe(uint16_t, CompleteSetupUeParameters) override
+    {
+    }
+
+    void RecvRrcConnectionRequest(uint16_t, RrcConnectionRequest) override
+    {
+    }
+
+    void RecvRrcConnectionSetupCompleted(uint16_t, RrcConnectionSetupCompleted) override
+    {
+    }
+
+    void RecvRrcConnectionReconfigurationCompleted(uint16_t,
+                                                   RrcConnectionReconfigurationCompleted) override
+    {
+    }
+
+    void RecvRrcConnectionReestablishmentRequest(uint16_t,
+                                                 RrcConnectionReestablishmentRequest) override
+    {
+    }
+
+    void RecvRrcConnectionReestablishmentComplete(uint16_t,
+                                                  RrcConnectionReestablishmentComplete) override
+    {
+    }
+
+    void RecvMeasurementReport(uint16_t, MeasurementReport) override
+    {
+    }
+
+    void RecvIdealUeContextRemoveRequest(uint16_t) override
+    {
+    }
+
+    void RecvIdealBwpSwitchIndication(uint16_t, uint8_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII guard disposing a standalone NrGnbRrcProtocolReal and destroying the simulator
+ *        before stack-allocated SAP stubs go out of scope.
+ */
+struct RealRrcProtoCleanupGuard
+{
+    /**
+     * @brief Construct guard owning disposal of @p p.
+     *
+     * @param p NrGnbRrcProtocolReal instance to detach and dispose on scope exit.
+     */
+    explicit RealRrcProtoCleanupGuard(Ptr<nr::NrGnbRrcProtocolReal> p)
+        : proto(std::move(p))
+    {
+    }
+
+    /**
+     * @brief Clear provider pointer, dispose protocol object, and destroy simulator state.
+     */
+    ~RealRrcProtoCleanupGuard()
+    {
+        if (proto)
+        {
+            proto->SetNrGnbRrcSapProvider(nullptr);
+            proto->Dispose();
+            proto = nullptr;
+        }
+        Simulator::Destroy();
+    }
+
+    Ptr<nr::NrGnbRrcProtocolReal> proto; ///< Protocol instance to dispose before unwind
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.8.3 and TS 38.300 Sec. 9.2.3.4 guards in
+ *        NrGnbRrcProtocolReal::DoSendRrcConnectionRelease:
+ *        (A) Post-CHO stale source RrcConnectionRelease (UseIdealRrc = false) must be dropped
+ *            via IsUeAttachedToGnb so it does not tear down the UE's target connection or UL
+ *            user-plane flow on Target Sat 1;
+ *        (B) Late reactive-HO HandoverLeavingTimeout on Source Sat 0 (UseIdealRrc = false) must
+ *            not tear down an already-completed target connection on Target Sat 1;
+ *        (C) Same-tick CHO execution vs source RrcConnectionRelease race must be dropped at
+ *            delivery time (DeliverRrcConnectionRelease re-checks IsUeAttachedToGnb);
+ *        (D) Stale RNTI release on the same gNB after UE re-attaches with a fresh RNTI must be
+ *            dropped by the RNTI-match check in IsUeAttachedToGnb;
+ *        (E) Legitimate RrcConnectionRelease for an actively attached UE must still be delivered;
+ *        (F) Null-SAP (HANDOVER_JOINING), already-removed RNTI, and unknown RNTI must be dropped
+ *            without scheduling a null-pointer call (SIGSEGV) or hitting NS_ASSERT_MSG.
+ */
+class NrNtnRealRrcConnectionReleaseGuardTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnRealRrcConnectionReleaseGuardTestCase()
+        : TestCase("Real RRC NrGnbRrcProtocolReal::DoSendRrcConnectionRelease guards against "
+                   "stale post-CHO release and null-SAP HANDOVER_JOINING")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-test A: Post-CHO stale source RrcConnectionRelease in Real RRC mode must not
+     *        kill the UE's active target connection or post-CHO UL UDP flow on Target Sat 1.
+     */
+    void VerifyPostChoStaleSourceReleasePreservesTargetConnection()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        bool hasRealProto0 = false;
+        bool hasRealProto1 = false;
+        uint16_t srcRnti = 0;
+        uint16_t tgtRntiAt700 = 0;
+        uint16_t ueCellAt700 = 0;
+        NrUeRrc::State ueStateAt700 = NrUeRrc::IDLE_START;
+        bool sat0HasSrcAt700 = false;
+        bool sat1HasTgtAt700 = false;
+        bool sat0HasSrcAtEnd = true;
+        bool sat1HasTgtAtEnd = false;
+        NrUeManager::State sat1TgtStateAtEnd = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint16_t ueFinalCell = 0;
+        uint16_t ueFinalRnti = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalHoCell = 0;
+        uint32_t rlfConnReleaseCount = 0;
+        uint64_t ulRxBeforeRelease = 0;
+        uint64_t ulRxAfterRelease = 0;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                MilliSeconds(200),
+                52,
+                50,
+                40,
+                false);
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            hasRealProto0 = (sat0Rrc->GetObject<nr::NrGnbRrcProtocolReal>() != nullptr);
+            hasRealProto1 = (sat1Rrc->GetObject<nr::NrGnbRrcProtocolReal>() != nullptr);
+
+            // Connect a remote host to PGW to verify post-release UL data continuity on Sat 1.
+            NodeContainer remoteHostContainer;
+            remoteHostContainer.Create(1);
+            Ptr<Node> remoteHost = remoteHostContainer.Get(0);
+            InternetStackHelper internet;
+            internet.Install(remoteHostContainer);
+
+            PointToPointHelper p2ph;
+            p2ph.SetDeviceAttribute("DataRate", DataRateValue(DataRate("100Gb/s")));
+            p2ph.SetDeviceAttribute("Mtu", UintegerValue(2500));
+            p2ph.SetChannelAttribute("Delay", TimeValue(MilliSeconds(1)));
+            NetDeviceContainer internetDevs =
+                p2ph.Install(s.epcHelper->GetPgwNode(), remoteHost);
+            Ipv4AddressHelper ipv4h;
+            ipv4h.SetBase("1.0.0.0", "255.0.0.0");
+            Ipv4InterfaceContainer internetIfaces = ipv4h.Assign(internetDevs);
+            Ipv4Address remoteHostAddr = internetIfaces.GetAddress(1);
+
+            Ipv4StaticRoutingHelper routingHelper;
+            Ptr<Ipv4StaticRouting> remoteRouting =
+                routingHelper.GetStaticRouting(remoteHost->GetObject<Ipv4>());
+            remoteRouting->AddNetworkRouteTo(Ipv4Address("7.0.0.0"), Ipv4Mask("255.0.0.0"), 1);
+            Ptr<Ipv4StaticRouting> ueRouting =
+                routingHelper.GetStaticRouting(s.ueNodes.Get(0)->GetObject<Ipv4>());
+            ueRouting->SetDefaultRoute(s.epcHelper->GetUeDefaultGatewayAddress(), 1);
+
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(750);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalHoCell)));
+            ueRrc->TraceConnectWithoutContext(
+                "RadioLinkFailureCause",
+                MakeBoundCallback(
+                    +[](uint32_t* c,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t,
+                        uint16_t,
+                        std::string cause,
+                        int64_t,
+                        int64_t) {
+                        if (cause == "CONNECTION_RELEASE")
+                        {
+                            ++(*c);
+                        }
+                    },
+                    &rlfConnReleaseCount));
+
+            constexpr uint16_t ulPort = 9021;
+            PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            ApplicationContainer sinkApps = sinkHelper.Install(remoteHost);
+            sinkApps.Start(MilliSeconds(595));
+            sinkApps.Stop(MilliSeconds(830));
+
+            // Pre-release burst [600ms, 670ms] confirms live post-CHO UL UDP delivery on Sat 1;
+            // post-release burst [710ms, 810ms] confirms stale source release at t=700ms does not
+            // interrupt Target Sat 1 user-plane delivery.
+            UdpClientHelper ulPreClient(remoteHostAddr, ulPort);
+            ulPreClient.SetAttribute("MaxPackets", UintegerValue(6));
+            ulPreClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulPreClient.SetAttribute("PacketSize", UintegerValue(300));
+            ApplicationContainer ulPreApps = ulPreClient.Install(s.ueNodes.Get(0));
+            ulPreApps.Start(MilliSeconds(600));
+            ulPreApps.Stop(MilliSeconds(670));
+
+            UdpClientHelper ulPostClient(remoteHostAddr, ulPort);
+            ulPostClient.SetAttribute("MaxPackets", UintegerValue(10));
+            ulPostClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulPostClient.SetAttribute("PacketSize", UintegerValue(300));
+            ApplicationContainer ulPostApps = ulPostClient.Install(s.ueNodes.Get(0));
+            ulPostApps.Start(MilliSeconds(710));
+            ulPostApps.Stop(MilliSeconds(810));
+
+            Simulator::Schedule(MilliSeconds(200), [&, alg = s.srcChoAlg]() {
+                srcRnti = ueRrc->GetRnti();
+                alg->EvaluateAllUes();
+            });
+
+            // t = 380ms: CHO delivered over real RRC; sever source Uu RRC DL and tear down ISL
+            // so Target Sat 1's X2 UE CONTEXT RELEASE does not reach Source Sat 0.
+            Simulator::Schedule(MilliSeconds(380), [&, sat0X2, sat1X2]() {
+                spy.dropAllReconfigs = true;
+                sat0X2->RemoveX2Interface(cell1);
+                sat1X2->RemoveX2Interface(cell0);
+            });
+
+            // t = 700ms: UE has completed CHO on Target Sat 1; Source Sat 0 still holds stale
+            // srcRnti and invokes UeContextReleaseCommand -> DoSendRrcConnectionRelease.
+            Simulator::Schedule(MilliSeconds(700), [&, ueDev = s.ueDev]() {
+                ulRxBeforeRelease = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+                ueCellAt700 = ueRrc->GetCellId();
+                ueStateAt700 = ueRrc->GetState();
+                tgtRntiAt700 = ueRrc->GetRnti();
+                sat0HasSrcAt700 = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+                sat1HasTgtAt700 = (tgtRntiAt700 != 0) && sat1Rrc->HasUeManager(tgtRntiAt700);
+                sat0Rrc->GetS1SapUser()->UeContextReleaseCommand(ueDev->GetImsi(), srcRnti);
+            });
+
+            Simulator::Stop(MilliSeconds(830));
+            Simulator::Run();
+
+            sat0HasSrcAtEnd = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            sat1HasTgtAtEnd = (tgtRntiAt700 != 0) && sat1Rrc->HasUeManager(tgtRntiAt700);
+            if (sat1HasTgtAtEnd)
+            {
+                sat1TgtStateAtEnd = sat1Rrc->GetUeManager(tgtRntiAt700)->GetState();
+            }
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalRnti = ueRrc->GetRnti();
+            ueFinalState = ueRrc->GetState();
+            const uint64_t ulRxTotal = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+            ulRxAfterRelease =
+                (ulRxTotal >= ulRxBeforeRelease) ? (ulRxTotal - ulRxBeforeRelease) : 0;
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(hasRealProto0,
+                              true,
+                              "Source Sat 0 must use NrGnbRrcProtocolReal (UseIdealRrc=false)");
+        NS_TEST_ASSERT_MSG_EQ(hasRealProto1,
+                              true,
+                              "Target Sat 1 must use NrGnbRrcProtocolReal (UseIdealRrc=false)");
+        NS_TEST_ASSERT_MSG_EQ(hoStartCount, 1u, "Real-RRC CondEventT1 CHO must execute once");
+        NS_TEST_ASSERT_MSG_EQ(hoEndOkCount, 1u, "Real-RRC CHO to Target Sat 1 must complete");
+        NS_TEST_ASSERT_MSG_EQ(finalHoCell, cell1, "CHO must complete on Target Sat 1");
+        NS_TEST_ASSERT_MSG_GT(ulRxBeforeRelease,
+                              0u,
+                              "Post-CHO UL UDP traffic over Target Sat 1 must succeed before "
+                              "stale source release at t=700ms");
+        NS_TEST_ASSERT_MSG_EQ(ueCellAt700,
+                              cell1,
+                              "UE must be attached to Target Sat 1 before stale source release");
+        NS_TEST_ASSERT_MSG_EQ(ueStateAt700,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must be CONNECTED_NORMALLY on Target Sat 1 at t=700ms");
+        NS_TEST_ASSERT_MSG_EQ(sat0HasSrcAt700,
+                              true,
+                              "Source Sat 0 must still hold stale srcRnti before release");
+        NS_TEST_ASSERT_MSG_EQ(sat1HasTgtAt700,
+                              true,
+                              "Target Sat 1 must hold active tgtRnti before stale source release");
+
+        NS_TEST_EXPECT_MSG_EQ(sat0HasSrcAtEnd,
+                              false,
+                              "Source Sat 0 must remove its own stale srcRnti context");
+        NS_TEST_EXPECT_MSG_EQ(rlfConnReleaseCount,
+                              0u,
+                              "Stale source NrGnbRrcProtocolReal::DoSendRrcConnectionRelease must "
+                              "be dropped and must not trigger RLF_CONNECTION_RELEASE on UE "
+                              "(3GPP TS 38.331 Sec. 5.3.8.3 / TS 38.300 Sec. 9.2.3.4)");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell,
+                              cell1,
+                              "UE must remain on Target Sat 1 after stale source release");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalRnti,
+                              tgtRntiAt700,
+                              "UE target C-RNTI must remain unchanged after stale source release");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must remain CONNECTED_NORMALLY on Target Sat 1 after stale "
+                              "source release");
+        NS_TEST_EXPECT_MSG_EQ(sat1HasTgtAtEnd,
+                              true,
+                              "Target Sat 1 must retain active tgtRnti context (must not be "
+                              "destroyed by stale source release)");
+        NS_TEST_EXPECT_MSG_EQ(sat1TgtStateAtEnd,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Target Sat 1 UE manager must remain CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_GT(ulRxAfterRelease,
+                              0u,
+                              "Post-CHO UL UDP traffic over Target Sat 1 must continue after "
+                              "stale source release");
+    }
+
+    /**
+     * @brief Sub-test B: Reactive X2 handover in Real RRC mode where Target Sat 1's X2 UE CONTEXT
+     *        RELEASE is lost and Source Sat 0's HandoverLeavingTimeout expires naturally after
+     *        handover completion. Source's SendRrcConnectionRelease must not kill Target Sat 1.
+     */
+    void VerifyReactiveHoLateLeavingTimeoutPreservesTargetConnection()
+    {
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t srcRnti = 0;
+        uint16_t tgtRnti = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalHoCell = 0;
+        uint32_t hoFailLeavingCount = 0;
+        uint32_t rlfConnReleaseCount = 0;
+        bool sat0HasSrcAtEnd = true;
+        bool sat1HasTgtAtEnd = false;
+        NrUeManager::State sat1TgtStateAtEnd = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint16_t ueFinalCell = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+        {
+            NtnChoSimCleanupGuard cleanup;
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                MilliSeconds(200),
+                52,
+                50,
+                40,
+                false);
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+
+            sat0Rrc->SetAttribute("HandoverLeavingTimeoutDuration", TimeValue(MilliSeconds(120)));
+
+            struct HoStartCtx
+            {
+                Ptr<NrEpcX2> sat0X2;
+                Ptr<NrEpcX2> sat1X2;
+                uint16_t cell0;
+                uint16_t cell1;
+                uint16_t* srcRnti;
+            };
+            HoStartCtx hoStartCtx{sat0X2, sat1X2, cell0, cell1, &srcRnti};
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](HoStartCtx* ctx, uint64_t, uint16_t, uint16_t rnti, uint16_t) {
+                        *ctx->srcRnti = rnti;
+                        // Tear down ISL after HO command is received so UE CONTEXT RELEASE is
+                        // lost and Source Sat 0's HandoverLeavingTimeout expires naturally.
+                        ctx->sat0X2->RemoveX2Interface(ctx->cell1);
+                        ctx->sat1X2->RemoveX2Interface(ctx->cell0);
+                    },
+                    &hoStartCtx));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::tuple<uint32_t*, uint16_t*, uint16_t*> out,
+                        uint64_t,
+                        uint16_t cid,
+                        uint16_t rnti) {
+                        ++(*std::get<0>(out));
+                        *std::get<1>(out) = cid;
+                        *std::get<2>(out) = rnti;
+                    },
+                    std::make_tuple(&hoEndOkCount, &finalHoCell, &tgtRnti)));
+            sat0Rrc->TraceConnectWithoutContext(
+                "HandoverFailureLeaving",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoFailLeavingCount));
+            ueRrc->TraceConnectWithoutContext(
+                "RadioLinkFailureCause",
+                MakeBoundCallback(
+                    +[](uint32_t* c,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t,
+                        uint16_t,
+                        std::string cause,
+                        int64_t,
+                        int64_t) {
+                        if (cause == "CONNECTION_RELEASE")
+                        {
+                            ++(*c);
+                        }
+                    },
+                    &rlfConnReleaseCount));
+
+            s.nrHelper->HandoverRequest(MilliSeconds(250), s.ueDev, sat0Dev, sat1Dev);
+
+            Simulator::Stop(MilliSeconds(470));
+            Simulator::Run();
+
+            sat0HasSrcAtEnd = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            sat1HasTgtAtEnd = (tgtRnti != 0) && sat1Rrc->HasUeManager(tgtRnti);
+            if (sat1HasTgtAtEnd)
+            {
+                sat1TgtStateAtEnd = sat1Rrc->GetUeManager(tgtRnti)->GetState();
+            }
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalState = ueRrc->GetState();
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              "Reactive Real-RRC X2 HO to Target Sat 1 must complete");
+        NS_TEST_ASSERT_MSG_EQ(finalHoCell, cell1, "Reactive HO must complete on Target Sat 1");
+        NS_TEST_ASSERT_MSG_EQ(hoFailLeavingCount,
+                              1u,
+                              "Source Sat 0 HandoverLeavingTimeout must fire once naturally");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasSrcAtEnd,
+                              false,
+                              "Source Sat 0 must clean up its own stale srcRnti on timeout");
+        NS_TEST_EXPECT_MSG_EQ(rlfConnReleaseCount,
+                              0u,
+                              "Late HandoverLeavingTimeout RrcConnectionRelease from Source Sat 0 "
+                              "must be dropped and must not release UE on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell,
+                              cell1,
+                              "UE must remain on Target Sat 1 after late HandoverLeavingTimeout");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must remain CONNECTED_NORMALLY on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(sat1HasTgtAtEnd,
+                              true,
+                              "Target Sat 1 must retain active UE context");
+        NS_TEST_EXPECT_MSG_EQ(sat1TgtStateAtEnd,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Target Sat 1 UE manager must remain CONNECTED_NORMALLY");
+    }
+
+    /**
+     * @brief Sub-test C: Same-tick race between Source Sat 0 DoSendRrcConnectionRelease and UE
+     *        autonomous CHO execution at t1Threshold. UE is still attached to Source Sat 0 when
+     *        DoSendRrcConnectionRelease runs (send-time check passes), then switches to Target
+     *        Sat 1 before delivery fires, verifying delivery-time IsUeAttachedToGnb re-check.
+     */
+    void VerifySameTickChoDeliveryRaceDropsStaleRelease()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t srcRnti = 0;
+        bool attachedAtSendTime = false;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalHoCell = 0;
+        uint32_t rlfConnReleaseCount = 0;
+        uint16_t ueFinalCell = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+        bool sat1HasUeAtEnd = false;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                MilliSeconds(200),
+                52,
+                50,
+                40,
+                false);
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(750);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalHoCell)));
+            ueRrc->TraceConnectWithoutContext(
+                "RadioLinkFailureCause",
+                MakeBoundCallback(
+                    +[](uint32_t* c,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t,
+                        uint16_t,
+                        std::string cause,
+                        int64_t,
+                        int64_t) {
+                        if (cause == "CONNECTION_RELEASE")
+                        {
+                            ++(*c);
+                        }
+                    },
+                    &rlfConnReleaseCount));
+
+            Simulator::Schedule(MilliSeconds(200), [&, alg = s.srcChoAlg]() {
+                srcRnti = ueRrc->GetRnti();
+                alg->EvaluateAllUes();
+            });
+
+            // t = 380ms: OnChoT1Start is already scheduled at t = 550ms with an earlier UID.
+            // Scheduling source release here for t = 550ms guarantees FIFO order at t = 550ms:
+            //   1) OnChoT1Start queues ExecutePendingConditionalHandover (UID_exec > UID_rel)
+            //   2) Source release runs while UE is STILL on (cell0, srcRnti), scheduling delivery
+            //      (UID_deliver > UID_exec)
+            //   3) ExecutePendingConditionalHandover switches UE to cell1 synchronously
+            //   4) Delivery callback runs with UE already on cell1 and must drop via re-check.
+            Simulator::Schedule(MilliSeconds(380), [&, sat0X2, sat1X2, ueDev = s.ueDev]() {
+                spy.dropAllReconfigs = true;
+                sat0X2->RemoveX2Interface(cell1);
+                sat1X2->RemoveX2Interface(cell0);
+                Simulator::Schedule(MilliSeconds(170), [&, ueDev]() {
+                    attachedAtSendTime = (ueRrc->GetCellId() == cell0) &&
+                                         (ueRrc->GetRnti() == srcRnti) &&
+                                         (ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+                    sat0Rrc->GetS1SapUser()->UeContextReleaseCommand(ueDev->GetImsi(),
+                                                                             srcRnti);
+                });
+            });
+
+            Simulator::Stop(MilliSeconds(900));
+            Simulator::Run();
+
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalState = ueRrc->GetState();
+            const uint16_t finalRnti = ueRrc->GetRnti();
+            sat1HasUeAtEnd = (finalRnti != 0) && sat1Rrc->HasUeManager(finalRnti);
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(attachedAtSendTime,
+                              true,
+                              "UE must still be attached to (cell0, srcRnti) at send time so "
+                              "delivery-time IsUeAttachedToGnb re-check is strictly exercised");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              "UE must execute CHO despite same-tick source release");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              "Delivery-time IsUeAttachedToGnb guard must drop stale release so "
+                              "CHO completes on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(finalHoCell, cell1, "CHO must complete on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(rlfConnReleaseCount,
+                              0u,
+                              "Same-tick queued release must not fire RLF_CONNECTION_RELEASE");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, "UE must end on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must reach CONNECTED_NORMALLY on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(sat1HasUeAtEnd,
+                              true,
+                              "Target Sat 1 must hold active UE context after CHO completion");
+    }
+
+    /**
+     * @brief Sub-test D: Same-gNB stale-RNTI guard in IsUeAttachedToGnb. After CHO to Sat 1
+     *        (with Sat 0 retaining stale origRnti due to removed ISL), Sat 1 legitimately releases
+     *        the UE and the UE re-attaches to Sat 0 with a fresh newRnti != origRnti. Releasing
+     *        stale origRnti on Sat 0 must not kill the UE's active newRnti connection on cell0.
+     */
+    void VerifySameCellStaleRntiReleasePreservesFreshConnection()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t origRnti = 0;
+        uint16_t sat1Rnti = 0;
+        uint16_t newSat0Rnti = 0;
+        uint16_t ueCellBeforeStaleRelease = 0;
+        NrUeRrc::State ueStateBeforeStaleRelease = NrUeRrc::IDLE_START;
+        bool sat0HasOrigBeforeStaleRelease = false;
+        bool sat0HasNewBeforeStaleRelease = false;
+        uint32_t rlfBeforeStaleRelease = 0;
+        uint32_t rlfConnReleaseCount = 0;
+        bool sat0HasOrigAtEnd = true;
+        bool sat0HasNewAtEnd = false;
+        NrUeManager::State sat0NewStateAtEnd = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint16_t ueFinalCell = 0;
+        uint16_t ueFinalRnti = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            // Equidistant satellites with 4x4/2x2 direct-path beamforming (for high real-RRC
+            // SRB0/SRB1 SINR) and Sat 0 +5 dB TxPower so Sat 0 has strictly highest RSRP
+            // (deterministic re-selection back to Sat 0) and identical slant range (zero TA
+            // residual upon re-attach).
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -5.0, 600000.0), Vector(0.0, 5.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                MilliSeconds(50),
+                52,
+                50,
+                40,
+                false);
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            sat0Dev->GetPhy(0)->SetTxPower(50.0);
+            sat1Dev->GetPhy(0)->SetTxPower(45.0);
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+            spy.Attach(sat0Rrc);
+
+            // Active T1 window [400ms, 520ms] so it has expired before UE re-attaches to Sat 0.
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(120)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -5.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(600);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 5.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            ueRrc->TraceConnectWithoutContext(
+                "RadioLinkFailureCause",
+                MakeBoundCallback(
+                    +[](uint32_t* c,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t,
+                        uint16_t,
+                        std::string cause,
+                        int64_t,
+                        int64_t) {
+                        if (cause == "CONNECTION_RELEASE")
+                        {
+                            ++(*c);
+                        }
+                    },
+                    &rlfConnReleaseCount));
+
+            Simulator::Schedule(MilliSeconds(200), [&, alg = s.srcChoAlg]() {
+                origRnti = ueRrc->GetRnti();
+                alg->EvaluateAllUes();
+            });
+
+            // t = 340ms: tear down ISL so Sat 0 retains stale origRnti after UE executes CHO.
+            Simulator::Schedule(MilliSeconds(340), [&, sat0X2, sat1X2]() {
+                spy.dropAllReconfigs = true;
+                sat0X2->RemoveX2Interface(cell1);
+                sat1X2->RemoveX2Interface(cell0);
+            });
+
+            // t = 540ms: UE is CONNECTED_NORMALLY on Sat 1; Sat 1 legitimately releases UE so UE
+            // re-selects strongest Sat 0 and re-attaches with fresh newSat0Rnti != origRnti.
+            Simulator::Schedule(MilliSeconds(540), [&, ueDev = s.ueDev]() {
+                sat1Rnti = ueRrc->GetRnti();
+                spy.dropAllReconfigs = false;
+                sat1Rrc->GetS1SapUser()->UeContextReleaseCommand(ueDev->GetImsi(),
+                                                                         sat1Rnti);
+            });
+
+            // t = 1050ms: UE has re-attached to Sat 0 (same cell0!) with newSat0Rnti != origRnti.
+            // Now release stale origRnti on Sat 0: must NOT kill active newSat0Rnti on cell0.
+            Simulator::Schedule(MilliSeconds(1050), [&, ueDev = s.ueDev]() {
+                ueCellBeforeStaleRelease = ueRrc->GetCellId();
+                ueStateBeforeStaleRelease = ueRrc->GetState();
+                newSat0Rnti = ueRrc->GetRnti();
+                sat0HasOrigBeforeStaleRelease = (origRnti != 0) && sat0Rrc->HasUeManager(origRnti);
+                sat0HasNewBeforeStaleRelease =
+                    (newSat0Rnti != 0) && sat0Rrc->HasUeManager(newSat0Rnti);
+                rlfBeforeStaleRelease = rlfConnReleaseCount;
+                sat0Rrc->GetS1SapUser()->UeContextReleaseCommand(ueDev->GetImsi(),
+                                                                         origRnti);
+            });
+
+            Simulator::Stop(MilliSeconds(1200));
+            Simulator::Run();
+
+            sat0HasOrigAtEnd = (origRnti != 0) && sat0Rrc->HasUeManager(origRnti);
+            sat0HasNewAtEnd = (newSat0Rnti != 0) && sat0Rrc->HasUeManager(newSat0Rnti);
+            if (sat0HasNewAtEnd)
+            {
+                sat0NewStateAtEnd = sat0Rrc->GetUeManager(newSat0Rnti)->GetState();
+            }
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalRnti = ueRrc->GetRnti();
+            ueFinalState = ueRrc->GetState();
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(rlfBeforeStaleRelease,
+                              1u,
+                              "Legitimate Sat 1 release must trigger RLF_CONNECTION_RELEASE once");
+        NS_TEST_ASSERT_MSG_EQ(ueCellBeforeStaleRelease,
+                              cell0,
+                              "UE must re-select and re-attach to Sat 0 (cell0) before stale "
+                              "origRnti release");
+        NS_TEST_ASSERT_MSG_EQ(ueStateBeforeStaleRelease,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "Re-attached UE must reach CONNECTED_NORMALLY on Sat 0");
+        NS_TEST_ASSERT_MSG_NE(newSat0Rnti,
+                              origRnti,
+                              "Re-attached UE must hold a fresh C-RNTI distinct from stale "
+                              "origRnti on the same cell0");
+        NS_TEST_ASSERT_MSG_EQ(sat0HasOrigBeforeStaleRelease,
+                              true,
+                              "Sat 0 must still hold stale origRnti before releasing it");
+        NS_TEST_ASSERT_MSG_EQ(sat0HasNewBeforeStaleRelease,
+                              true,
+                              "Sat 0 must hold active newSat0Rnti before stale origRnti release");
+
+        NS_TEST_EXPECT_MSG_EQ(sat0HasOrigAtEnd,
+                              false,
+                              "Sat 0 must remove stale origRnti context");
+        NS_TEST_EXPECT_MSG_EQ(rlfConnReleaseCount,
+                              1u,
+                              "Stale origRnti release on same cell0 must be dropped by RNTI check "
+                              "in IsUeAttachedToGnb (no second RLF_CONNECTION_RELEASE)");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell0, "UE must remain on cell0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalRnti,
+                              newSat0Rnti,
+                              "UE must keep its active newSat0Rnti on cell0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must remain CONNECTED_NORMALLY on cell0 with newSat0Rnti");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasNewAtEnd,
+                              true,
+                              "Sat 0 must retain active newSat0Rnti UE manager");
+        NS_TEST_EXPECT_MSG_EQ(sat0NewStateAtEnd,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Sat 0 active newSat0Rnti UE manager must stay CONNECTED_NORMALLY");
+    }
+
+    /**
+     * @brief Sub-test E: Positive control verifying legitimate RrcConnectionRelease in Real RRC
+     *        mode still releases an actively attached UE on its current serving cell and RNTI.
+     */
+    void VerifyLegitimateReleaseStillReleasesAttachedUe()
+    {
+        uint16_t cell0 = 0;
+        uint16_t srcRnti = 0;
+        bool attachedAt250 = false;
+        uint32_t rlfAt260 = 0;
+        bool sat0HasSrcAt260 = true;
+        NrUeRrc::State ueStateAt260 = NrUeRrc::CONNECTED_NORMALLY;
+
+        {
+            NtnChoSimCleanupGuard cleanup;
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventT1",
+                                                   false,
+                                                   MilliSeconds(200),
+                                                   52,
+                                                   50,
+                                                   40,
+                                                   false);
+            cell0 = s.cellIds[0];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            ueRrc->TraceConnectWithoutContext(
+                "RadioLinkFailureCause",
+                MakeBoundCallback(
+                    +[](uint32_t* c,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t,
+                        uint16_t,
+                        std::string cause,
+                        int64_t,
+                        int64_t) {
+                        if (cause == "CONNECTION_RELEASE")
+                        {
+                            ++(*c);
+                        }
+                    },
+                    &rlfAt260));
+
+            Simulator::Schedule(MilliSeconds(250), [&, ueDev = s.ueDev]() {
+                srcRnti = ueRrc->GetRnti();
+                attachedAt250 = (ueRrc->GetCellId() == cell0) && (srcRnti != 0) &&
+                                (ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY) &&
+                                sat0Rrc->HasUeManager(srcRnti);
+                sat0Rrc->GetS1SapUser()->UeContextReleaseCommand(ueDev->GetImsi(), srcRnti);
+            });
+
+            Simulator::Schedule(MilliSeconds(260), [&]() {
+                sat0HasSrcAt260 = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+                ueStateAt260 = ueRrc->GetState();
+            });
+
+            Simulator::Stop(MilliSeconds(270));
+            Simulator::Run();
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(attachedAt250,
+                              true,
+                              "UE must be CONNECTED_NORMALLY on Sat 0 at t=250ms");
+        NS_TEST_EXPECT_MSG_EQ(rlfAt260,
+                              1u,
+                              "Legitimate Real-RRC RrcConnectionRelease for attached UE must "
+                              "still be delivered and trigger RLF_CONNECTION_RELEASE");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasSrcAt260,
+                              false,
+                              "Serving Sat 0 must remove UE context upon legitimate release");
+        NS_TEST_EXPECT_MSG_NE(ueStateAt260,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must leave CONNECTED_NORMALLY upon legitimate release");
+    }
+
+    /**
+     * @brief Sub-test F: Null-SAP (HANDOVER_JOINING), removed-RNTI, unknown-RNTI, and full-stack
+     *        HANDOVER_JOINING UeContextReleaseCommand guards in NrGnbRrcProtocolReal.
+     */
+    void VerifyNullSapUnknownRntiAndHandoverJoiningGuards()
+    {
+        // Part F1: Isolated unit check of null SAP provider (exact HANDOVER_JOINING state right
+        // after DoSetupUe sets m_gnbRrcSapProviderMap[rnti] = nullptr).
+        {
+            Config::Reset();
+            StubGnbRrcSapProvider stubProvider;
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            RealRrcProtoCleanupGuard cleanup(proto);
+            proto->SetNrGnbRrcSapProvider(&stubProvider);
+
+            constexpr uint16_t joinRnti = 7;
+            NrGnbRrcSapUser::SetupUeParameters setupParams{};
+            proto->GetNrGnbRrcSapUser()->SetupUe(joinRnti, setupParams);
+            NS_TEST_ASSERT_MSG_EQ(proto->GetUeRrcSapProvider(joinRnti),
+                                  nullptr,
+                                  "DoSetupUe must initialize HANDOVER_JOINING RNTI SAP to nullptr");
+            NS_TEST_ASSERT_MSG_EQ(Simulator::IsFinished(),
+                                  true,
+                                  "Simulator queue must be empty before "
+                                  "SendRrcConnectionRelease");
+
+            NrRrcSap::RrcConnectionRelease releaseMsg{};
+            releaseMsg.rrcTransactionIdentifier = 1;
+            proto->GetNrGnbRrcSapUser()->SendRrcConnectionRelease(joinRnti, releaseMsg);
+
+            // Check BEFORE Simulator::Run() so unpatched code (which schedules a nullptr
+            // RecvRrcConnectionRelease event) fails cleanly with exit code 1 instead of SIGSEGV.
+            const bool droppedNullSap = Simulator::IsFinished();
+            NS_TEST_EXPECT_MSG_EQ(
+                droppedNullSap,
+                true,
+                "NrGnbRrcProtocolReal::DoSendRrcConnectionRelease must drop null-SAP "
+                "HANDOVER_JOINING RNTI without scheduling a nullptr delivery event");
+            if (!droppedNullSap)
+            {
+                return;
+            }
+            Simulator::Run();
+
+            // Part F2: Already-removed RNTI and unknown RNTI must drop cleanly without hitting
+            // NS_ASSERT_MSG in GetUeRrcSapProvider() or scheduling any event.
+            proto->GetNrGnbRrcSapUser()->RemoveUe(joinRnti);
+            proto->GetNrGnbRrcSapUser()->SendRrcConnectionRelease(joinRnti, releaseMsg);
+            NS_TEST_ASSERT_MSG_EQ(Simulator::IsFinished(),
+                                  true,
+                                  "DoSendRrcConnectionRelease must drop already-removed RNTI "
+                                  "without asserting or scheduling");
+
+            constexpr uint16_t unknownRnti = 999;
+            proto->GetNrGnbRrcSapUser()->SendRrcConnectionRelease(unknownRnti, releaseMsg);
+            NS_TEST_ASSERT_MSG_EQ(Simulator::IsFinished(),
+                                  true,
+                                  "DoSendRrcConnectionRelease must drop unknown RNTI without "
+                                  "asserting or scheduling");
+            Simulator::Run();
+        }
+
+        // Part F3: Full-stack Real-RRC HANDOVER_JOINING UeContextReleaseCommand on a prepared
+        // CHO target cell whose UE SAP provider is still nullptr must not SIGSEGV and must leave
+        // the UE's active source connection unaffected.
+        uint16_t cell0 = 0;
+        uint16_t srcRnti = 0;
+        uint16_t joinRnti = 0;
+        NrUeManager::State joinStateBeforeRelease = NrUeManager::INITIAL_RANDOM_ACCESS;
+        bool joinSapWasNull = false;
+        bool sat1HasJoinAtEnd = true;
+        bool sat0HasSrcAtEnd = false;
+        uint32_t rlfConnReleaseCount = 0;
+        uint16_t ueFinalCell = 0;
+        uint16_t ueFinalRnti = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+        {
+            NtnChoSimCleanupGuard cleanup;
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                MilliSeconds(200),
+                52,
+                50,
+                40,
+                false);
+            cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<nr::NrGnbRrcProtocolReal> sat1Proto =
+                sat1Rrc->GetObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+
+            // Far-future tServiceStop so Sat 1 stays in HANDOVER_JOINING while UE stays on Sat 0.
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(10.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            ueRrc->TraceConnectWithoutContext(
+                "RadioLinkFailureCause",
+                MakeBoundCallback(
+                    +[](uint32_t* c,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t,
+                        uint16_t,
+                        std::string cause,
+                        int64_t,
+                        int64_t) {
+                        if (cause == "CONNECTION_RELEASE")
+                        {
+                            ++(*c);
+                        }
+                    },
+                    &rlfConnReleaseCount));
+
+            Simulator::Schedule(MilliSeconds(200), [&, alg = s.srcChoAlg]() {
+                srcRnti = ueRrc->GetRnti();
+                alg->EvaluateAllUes();
+            });
+
+            // t = 350ms: Sat 1 has admitted HANDOVER_JOINING context with null UE SAP provider.
+            // Tear down ISL so Target Sat 1's local cleanup does not disturb Source Sat 0, then
+            // invoke UeContextReleaseCommand on Target Sat 1's HANDOVER_JOINING RNTI.
+            Simulator::Schedule(
+                MilliSeconds(350),
+                [&, sat0X2, sat1X2, sat1Proto, cell1, ueDev = s.ueDev]() {
+                    sat0X2->RemoveX2Interface(cell1);
+                    sat1X2->RemoveX2Interface(cell0);
+                    if (!sat1Rrc->GetUeMap().empty())
+                    {
+                        joinRnti = sat1Rrc->GetUeMap().begin()->first;
+                        joinStateBeforeRelease = sat1Rrc->GetUeManager(joinRnti)->GetState();
+                        joinSapWasNull =
+                            sat1Proto && (sat1Proto->GetUeRrcSapProvider(joinRnti) == nullptr);
+                        sat1Rrc->GetS1SapUser()->UeContextReleaseCommand(ueDev->GetImsi(),
+                                                                                 joinRnti);
+                    }
+                });
+
+            Simulator::Stop(MilliSeconds(550));
+            Simulator::Run();
+
+            sat1HasJoinAtEnd = (joinRnti != 0) && sat1Rrc->HasUeManager(joinRnti);
+            sat0HasSrcAtEnd = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalRnti = ueRrc->GetRnti();
+            ueFinalState = ueRrc->GetState();
+        }
+
+        NS_TEST_ASSERT_MSG_NE(joinRnti,
+                              0u,
+                              "Target Sat 1 must admit a HANDOVER_JOINING context during CHO prep");
+        NS_TEST_ASSERT_MSG_EQ(joinStateBeforeRelease,
+                              NrUeManager::HANDOVER_JOINING,
+                              "Target Sat 1 UE manager must be in HANDOVER_JOINING state");
+        NS_TEST_ASSERT_MSG_EQ(joinSapWasNull,
+                              true,
+                              "Target Sat 1 HANDOVER_JOINING context must have null UE SAP");
+        NS_TEST_EXPECT_MSG_EQ(sat1HasJoinAtEnd,
+                              false,
+                              "Target Sat 1 must clean up its HANDOVER_JOINING context without "
+                              "SIGSEGV");
+        NS_TEST_EXPECT_MSG_EQ(rlfConnReleaseCount,
+                              0u,
+                              "Releasing HANDOVER_JOINING context on Target Sat 1 must not "
+                              "affect UE attached to Source Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasSrcAtEnd,
+                              true,
+                              "Source Sat 0 must keep UE context intact");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell0, "UE must stay on Source Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalRnti, srcRnti, "UE must keep Source Sat 0 C-RNTI");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must stay CONNECTED_NORMALLY on Source Sat 0");
+    }
+
+    void DoRun() override
+    {
+        VerifyPostChoStaleSourceReleasePreservesTargetConnection();
+        VerifyReactiveHoLateLeavingTimeoutPreservesTargetConnection();
+        VerifySameTickChoDeliveryRaceDropsStaleRelease();
+        VerifySameCellStaleRntiReleasePreservesFreshConnection();
+        VerifyLegitimateReleaseStillReleasesAttachedUe();
+        VerifyNullSapUnknownRntiAndHandoverJoiningGuards();
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -4879,6 +6027,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnChoX2PrepTimeoutHolTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnChoDynamicIslRemoveX2TestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoChoTaRetargetingTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnRealRrcConnectionReleaseGuardTestCase(), Duration::QUICK);
     }
 };
 
