@@ -66,12 +66,30 @@ void
 NrEpcGnbApplication::DoDispose()
 {
     NS_LOG_FUNCTION(this);
-    m_nrSocket = nullptr;
-    m_nrSocket6 = nullptr;
-    m_nrSocketUnstructured = nullptr;
-    m_s1uSocket = nullptr;
+    if (m_nrSocket)
+    {
+        m_nrSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+        m_nrSocket = nullptr;
+    }
+    if (m_nrSocket6)
+    {
+        m_nrSocket6->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+        m_nrSocket6 = nullptr;
+    }
+    if (m_nrSocketUnstructured)
+    {
+        m_nrSocketUnstructured->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+        m_nrSocketUnstructured = nullptr;
+    }
+    if (m_s1uSocket)
+    {
+        m_s1uSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+        m_s1uSocket = nullptr;
+    }
     delete m_s1SapProvider;
+    m_s1SapProvider = nullptr;
     delete m_s1apSapGnb;
+    m_s1apSapGnb = nullptr;
 }
 
 NrEpcGnbApplication::NrEpcGnbApplication(Ptr<Socket> nrSocket,
@@ -103,8 +121,15 @@ NrEpcGnbApplication::AddS1Interface(Ptr<Socket> s1uSocket,
 {
     NS_LOG_FUNCTION(this << s1uSocket << gnbAddress << sgwAddress);
 
+    if (m_s1uSocket && m_s1uSocket != s1uSocket)
+    {
+        m_s1uSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+    }
     m_s1uSocket = s1uSocket;
-    m_s1uSocket->SetRecvCallback(MakeCallback(&NrEpcGnbApplication::RecvFromS1uSocket, this));
+    if (m_s1uSocket)
+    {
+        m_s1uSocket->SetRecvCallback(MakeCallback(&NrEpcGnbApplication::RecvFromS1uSocket, this));
+    }
     m_gnbS1uAddress = gnbAddress;
     m_sgwS1uAddress = sgwAddress;
 }
@@ -117,6 +142,12 @@ NrEpcGnbApplication::UpdateS1uEndpoint(Ptr<Socket> newS1uSocket,
     NS_LOG_FUNCTION(this << newS1uSocket << newGnbAddress << newSgwAddress);
     if (newS1uSocket)
     {
+        if (m_s1uSocket && m_s1uSocket != newS1uSocket)
+        {
+            // Detach the superseded socket so in-flight DL packets on the old
+            // gateway link do not fire RecvFromS1uSocket after switching.
+            m_s1uSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+        }
         m_s1uSocket = newS1uSocket;
         m_s1uSocket->SetRecvCallback(MakeCallback(&NrEpcGnbApplication::RecvFromS1uSocket, this));
     }
