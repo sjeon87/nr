@@ -329,12 +329,14 @@ NrNtnRlcAm::DoDispose()
     m_reassemblyTimer.Cancel();
     m_statusProhibitTimer.Cancel();
     m_bsrTimer.Cancel();
+    m_maxRetxReachedEvent.Cancel();
     m_txQueue.clear();
     m_txedMap.clear();
     m_retxSnQueue.clear();
     m_rxMap.clear();
     m_pollRetransmitPending = false;
     m_statusTriggered = false;
+    m_maxRetxReachedNotified = false;
     NrRlc::DoDispose();
 }
 
@@ -541,6 +543,7 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         entry.retxOffset += segLen;
         m_retxBytes = (m_retxBytes >= segLen) ? (m_retxBytes - segLen) : 0;
 
+        bool scheduleMaxRetxCallback = false;
         if (isLastSeg)
         {
             entry.retxOffset = 0;
@@ -550,9 +553,10 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
             if (entry.retxCount >= m_maxRetxThreshold)
             {
                 NS_LOG_WARN("NrNtnRlcAm reached maxRetxThreshold on SN=" << sn);
-                if (!m_maxRetxReachedCallback.IsNull())
+                if (!m_maxRetxReachedNotified && !m_maxRetxReachedCallback.IsNull())
                 {
-                    m_maxRetxReachedCallback();
+                    m_maxRetxReachedNotified = true;
+                    scheduleMaxRetxCallback = true;
                 }
             }
         }
@@ -591,6 +595,14 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         m_txPdu(m_rnti, m_lcid, seg->GetSize());
         m_macSapProvider->TransmitPdu(macTx);
         SendBufferStatusReport();
+
+        if (scheduleMaxRetxCallback)
+        {
+            // TS 38.331 Sec. 5.3.10.3 / TS 38.322 Sec. 5.3.2: defer the upper-layer
+            // max-retx indication via ScheduleNow so retransmission assembly, MAC
+            // TransmitPdu/BSR, and UE MAC UL-DCI dispatch complete before RLF teardown.
+            m_maxRetxReachedEvent = Simulator::ScheduleNow(&NrNtnRlcAm::NotifyMaxRetxReached, this);
+        }
         return;
     }
 
@@ -942,6 +954,7 @@ NrNtnRlcAm::Reestablish()
 
     m_pollRetransmitTimer.Cancel();
     m_bsrTimer.Cancel();
+    m_maxRetxReachedEvent.Cancel();
 
     m_txQueue.clear();
     m_txQueueBytes = 0;
@@ -955,6 +968,7 @@ NrNtnRlcAm::Reestablish()
     m_pduWithoutPoll = 0;
     m_byteWithoutPoll = 0;
     m_pollRetransmitPending = false;
+    m_maxRetxReachedNotified = false;
 
     ReestablishRxSide();
     ResetEntityEpoch();
@@ -1078,6 +1092,19 @@ NrNtnRlcAm::ExpireBsrTimer()
     {
         SendBufferStatusReport();
         m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+    }
+}
+
+void
+NrNtnRlcAm::NotifyMaxRetxReached()
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_maxRetxReachedCallback.IsNull())
+    {
+        // Copy the callback to the stack before invoking it because the target
+        // (e.g. RLF teardown) may dispose and destroy this RLC entity synchronously.
+        Callback<void> cb = m_maxRetxReachedCallback;
+        cb();
     }
 }
 

@@ -106,6 +106,11 @@ class NR_EXPORT NrRlcAm : public NrRlc
      */
     void DoTransmitBufferStatusReport();
 
+    /**
+     * @brief Invoke the max-retransmission callback outside DoNotifyTxOpportunity().
+     */
+    void NotifyMaxRetxReached();
+
   private:
     /// Grant the STATUS PDU robustness test access to private transmit window state
     friend class NrRlcAmStaleStatusTestCase;
@@ -217,9 +222,10 @@ class NR_EXPORT NrRlcAm : public NrRlc
     uint16_t m_pollPdu;          ///< poll PDU
     uint16_t m_pollByte;         ///< poll byte
 
-    /// Set once the maxRetxThreshold has been reached and the RLF callback fired,
+    /// Set once the maxRetxThreshold has been reached and the RLF callback scheduled,
     /// so the radio-link-failure indication is raised at most once per RLC entity.
     bool m_maxRetxReachedNotified{false};
+    EventId m_maxRetxReachedEvent; ///< Deferred max-retx RLF indication event
 
     bool m_txOpportunityForRetxAlwaysBigEnough; ///< transmit opportunity for retransmit?
     bool m_pollRetransmitTimerJustExpired;      ///< poll retransmit timer just expired?

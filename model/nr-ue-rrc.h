@@ -1252,7 +1252,8 @@ class NR_EXPORT NrUeRrc : public Object
     bool m_useRrcReestablishment; ///< RRC reestablishment enabled flag
     bool m_rlcMaxRetxTriggersRlf; ///< if true, RLC-AM max-retx declares RLF (TS 38.331 5.3.10.3)
     bool m_rlcMaxRetxRlfDeclared{
-        false}; ///< guard: RLC-max-retx RLF already declared this connection
+        false};                   ///< guard: RLC-max-retx RLF already declared this connection
+    EventId m_rlcMaxRetxRlfEvent; ///< deferred RLF execution scheduled on RLC max-retx
     /// TR 36.839 (5.3.2) handover-failure model: fail the handover if the HO
     /// command arrives while the source link is below Qout (T310 running).
     bool m_tr36839HandoverFailure{false};
@@ -1854,10 +1855,15 @@ class NR_EXPORT NrUeRrc : public Object
     /**
      * @brief Callback target invoked when one of this UE's RLC-AM entities reaches
      *        maxRetxThreshold. When RlcMaxRetxTriggersRlf is enabled and the UE is in a
-     *        connected state, this declares a radio link failure (TS 38.331 5.3.10.3);
-     *        otherwise it is ignored (legacy behaviour).
+     *        connected state, this schedules a deferred radio link failure
+     *        (TS 38.331 5.3.10.3); otherwise it is ignored (legacy behaviour).
      */
     void DoNotifyRlcMaxRetx();
+
+    /**
+     * @brief Execute the deferred radio link failure scheduled by DoNotifyRlcMaxRetx().
+     */
+    void ExecuteRlcMaxRetxRlf();
 
     /**
      * @brief Do notify in sync function
