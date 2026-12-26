@@ -13,7 +13,10 @@
 #include "ns3/nr-control-messages.h"
 #include "ns3/nr-eesm-ir-t1.h"
 #include "ns3/nr-epc-gnb-application.h"
+#include "ns3/nr-epc-gnb-s1-sap.h"
+#include "ns3/nr-epc-gtpu-header.h"
 #include "ns3/nr-epc-mme-application.h"
+#include "ns3/nr-epc-s1ap-sap.h"
 #include "ns3/nr-epc-sgw-application.h"
 #include "ns3/nr-epc-x2.h"
 #include "ns3/nr-gnb-mac.h"
@@ -28,6 +31,7 @@
 #include "ns3/nr-ntn-transparent-relay.h"
 #include "ns3/nr-phy-mac-common.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
+#include "ns3/nr-qos-flow-tag.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
@@ -38,11 +42,16 @@
 #include "ns3/aerospace-propagation-loss-model.h"
 #include "ns3/aerospace-sgp4-mobility-model.h"
 #include "ns3/aerospace-two-hop-propagation-delay-model.h"
+#include "ns3/packet-socket-address.h"
+#include "ns3/packet-socket-helper.h"
 #include "ns3/point-to-point-helper.h"
+#include "ns3/point-to-point-net-device.h"
+#include "ns3/simple-net-device-helper.h"
 #include "ns3/test.h"
 
 #include <cmath>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1697,6 +1706,1143 @@ class NrNtnTransparentMimoCsiCascadeTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 5: NrEpcGnbApplication::UpdateS1uEndpoint Gateway Handover Socket Detach
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op NrEpcGnbS1SapUser stub for isolated NrEpcGnbApplication S1-U tests.
+ */
+class GnbS1uHandoverTestS1SapUser : public NrEpcGnbS1SapUser
+{
+  public:
+    void InitialContextSetupRequest(InitialContextSetupRequestParameters params) override
+    {
+    }
+
+    void DataRadioBearerSetupRequest(DataRadioBearerSetupRequestParameters params) override
+    {
+    }
+
+    void PathSwitchRequestAcknowledge(PathSwitchRequestAcknowledgeParameters params) override
+    {
+    }
+
+    void UeContextReleaseCommand(uint64_t imsi, uint16_t rnti) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op NrEpcS1apSapMme stub for isolated NrEpcGnbApplication S1-U tests.
+ */
+class GnbS1uHandoverTestS1apSapMme : public NrEpcS1apSapMme
+{
+  public:
+    void InitialUeMessage(uint64_t mmeUeS1Id,
+                          uint16_t gnbUeS1Id,
+                          uint64_t stmsi,
+                          uint16_t ecgi) override
+    {
+    }
+
+    void ErabReleaseIndication(
+        uint64_t mmeUeS1Id,
+        uint16_t gnbUeS1Id,
+        std::list<ErabToBeReleasedIndication> erabToBeReleaseIndication) override
+    {
+    }
+
+    void InitialContextSetupResponse(uint64_t mmeUeS1Id,
+                                     uint16_t gnbUeS1Id,
+                                     std::list<ErabSetupItem> erabSetupList) override
+    {
+    }
+
+    void PathSwitchRequest(
+        uint64_t gnbUeS1Id,
+        uint64_t mmeUeS1Id,
+        uint16_t gci,
+        std::list<ErabSwitchedInDownlinkItem> erabToBeSwitchedInDownlinkList) override
+    {
+    }
+
+    void UeContextReleaseComplete(uint64_t mmeUeS1Id, uint16_t gnbUeS1Id) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TR 38.821 Sec. 7.3 and TS 38.300 S1-U gateway handover handling in
+ *        NrEpcGnbApplication::UpdateS1uEndpoint:
+ *        (1) Null-socket address-only update, same-socket idempotent update, and initial update
+ *            before AddS1Interface preserve active DL/UL forwarding;
+ *        (2) Switching to a new S1-U socket during gateway handover detaches the old socket's
+ *            RecvCallback so in-flight and late DL GTP-U packets arriving on the old gateway
+ *            do not trigger NS_ASSERT(socket == m_s1uSocket) or leak stale packets to NR;
+ *        (3) Sequential multi-gateway handovers (GW1 -> GW2 -> GW3) detach every superseded
+ *            socket while routing active DL/UL cleanly over the latest gateway;
+ *        (4) End-to-end regenerative LEO gNB + NrPointToPointEpcHelper live DL/UL UDP traffic
+ *            survives mid-flight GW1 -> GW2 handover without crashing on in-flight DL packets.
+ */
+class NrNtnEpcGnbUpdateS1uEndpointTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnEpcGnbUpdateS1uEndpointTestCase()
+        : TestCase("NrEpcGnbApplication::UpdateS1uEndpoint detaches old S1-U socket RecvCallback "
+                   "during NTN gateway handover")
+    {
+    }
+
+  private:
+    static constexpr uint16_t kGtpuPort = 2152;        ///< Standard GTP-U UDP port (TS 29.281)
+    static constexpr uint16_t kIpv4EtherType = 0x0800; ///< IPv4 EtherType for NR PacketSocket
+    static constexpr uint16_t kIpv6EtherType = 0x86DD; ///< IPv6 EtherType for NR PacketSocket
+
+    /**
+     * @brief RAII guard detaching SAP pointers and destroying ns-3 simulator state before
+     *        stack-allocated stubs and trace targets unwind.
+     */
+    struct GnbAppCleanupGuard
+    {
+        /**
+         * @brief Detach raw SAP user pointers, dispose app references, and destroy simulator.
+         */
+        ~GnbAppCleanupGuard()
+        {
+            if (gnbApp)
+            {
+                gnbApp->SetS1SapUser(nullptr);
+                gnbApp->SetS1apSapMme(nullptr);
+                gnbApp = nullptr;
+            }
+            Simulator::Destroy();
+        }
+
+        Ptr<NrEpcGnbApplication> gnbApp; ///< Application to detach before simulator teardown
+    };
+
+    /**
+     * @brief Record of a downlink packet received on the NR side of NrEpcGnbApplication.
+     */
+    struct NrDlRxRecord
+    {
+        uint32_t size{0};    ///< Payload size in bytes
+        uint8_t marker{0};   ///< Test marker byte at payload offset 1
+        bool hasQosTag{false}; ///< True if NrQosFlowTag was present
+        uint16_t rnti{0};    ///< RNTI extracted from NrQosFlowTag
+        uint8_t qfi{0};      ///< QFI extracted from NrQosFlowTag
+    };
+
+    /**
+     * @brief Record of an uplink GTP-U packet received on an SGW gateway socket.
+     */
+    struct SgwUlRxRecord
+    {
+        uint32_t teid{0};  ///< GTP-U TEID
+        uint8_t qfi{0};    ///< QFI from PDU Session Container
+        uint8_t marker{0}; ///< Test marker byte at inner payload offset 1
+        uint32_t size{0};  ///< Inner payload size in bytes
+    };
+
+    /**
+     * @brief Isolated single-gNB / single-SGW harness with configurable P2P gateway feeder links.
+     */
+    struct IsolatedS1uHarness
+    {
+        Ptr<Node> ueNode;                       ///< UE-side stand-in node on NR SimpleNetDevice
+        Ptr<Node> gnbNode;                      ///< gNB node hosting NrEpcGnbApplication
+        Ptr<Node> sgwNode;                      ///< SGW node hosting per-gateway UDP sockets
+        Ptr<Socket> ueNrSocket;                 ///< UE PacketSocket for sending UL / receiving DL
+        Ptr<NrEpcGnbApplication> gnbApp;        ///< Application under test
+        std::vector<Ptr<PointToPointNetDevice>> gnbGwDevs; ///< gNB P2P devices per gateway link
+        std::vector<Ipv4Address> gnbGwIps;      ///< gNB S1-U IPv4 address per gateway link
+        std::vector<Ipv4Address> sgwGwIps;      ///< SGW S1-U IPv4 address per gateway link
+        std::vector<Ptr<Socket>> sgwGwSockets;  ///< SGW UDP sockets bound per gateway IP:2152
+    };
+
+    /**
+     * @brief Build a synthetic IPv4 DL packet encapsulated in a GTP-U header.
+     *
+     * @param teid Downlink GTP-U TEID.
+     * @param qfi QoS flow identifier.
+     * @param payloadSize Inner IPv4 payload size in bytes (>= 2).
+     * @param marker Identifying byte placed at inner payload offset 1.
+     * @return GTP-U encapsulated packet ready to transmit over S1-U.
+     */
+    static Ptr<Packet> CreateDlGtpuPacket(uint32_t teid,
+                                          uint8_t qfi,
+                                          uint32_t payloadSize,
+                                          uint8_t marker)
+    {
+        std::vector<uint8_t> buf(payloadSize, 0);
+        buf[0] = 0x45; // IPv4 version nibble so SendToNrSocket routes to m_nrSocket
+        if (payloadSize > 1)
+        {
+            buf[1] = marker;
+        }
+        Ptr<Packet> packet = Create<Packet>(buf.data(), payloadSize);
+        NrGtpuHeader gtpu;
+        gtpu.SetTeid(teid);
+        gtpu.SetPduSessionContainer(NrGtpuHeader::DL_PDU_SESSION_INFORMATION, qfi);
+        gtpu.SetLength(packet->GetSize() + gtpu.GetSerializedSize() - 8);
+        packet->AddHeader(gtpu);
+        return packet;
+    }
+
+    /**
+     * @brief Build a synthetic IPv4 UL packet tagged with NrQosFlowTag for the NR socket.
+     *
+     * @param rnti UE C-RNTI.
+     * @param qfi QoS flow identifier.
+     * @param payloadSize Inner IPv4 payload size in bytes (>= 2).
+     * @param marker Identifying byte placed at inner payload offset 1.
+     * @return Packet ready to transmit on ueNrSocket.
+     */
+    static Ptr<Packet> CreateUlNrPacket(uint16_t rnti,
+                                        uint8_t qfi,
+                                        uint32_t payloadSize,
+                                        uint8_t marker)
+    {
+        std::vector<uint8_t> buf(payloadSize, 0);
+        buf[0] = 0x45;
+        if (payloadSize > 1)
+        {
+            buf[1] = marker;
+        }
+        Ptr<Packet> packet = Create<Packet>(buf.data(), payloadSize);
+        packet->AddPacketTag(NrQosFlowTag(rnti, qfi));
+        return packet;
+    }
+
+    /**
+     * @brief Create a bound UDP socket on @p node at @p addr : kGtpuPort.
+     *
+     * @param node Node on which to create the UDP socket.
+     * @param addr Local IPv4 bind address (may be Ipv4Address::GetAny()).
+     * @return Bound UDP socket.
+     */
+    Ptr<Socket> CreateBoundGtpuSocket(Ptr<Node> node, Ipv4Address addr)
+    {
+        Ptr<Socket> sock =
+            Socket::CreateSocket(node, TypeId::LookupByName("ns3::UdpSocketFactory"));
+        const int rc = sock->Bind(InetSocketAddress(addr, kGtpuPort));
+        NS_TEST_EXPECT_MSG_EQ(rc, 0, "GTP-U UDP socket bind must succeed for " << addr);
+        return sock;
+    }
+
+    /**
+     * @brief Build an isolated NrEpcGnbApplication harness with @p numGateways P2P feeder links.
+     *
+     * @param numGateways Number of distinct P2P feeder links between SGW and gNB.
+     * @param feederDelay One-way propagation delay of each feeder link.
+     * @param subnetBase Starting second octet for 10.<base+i>.0.0/24 link subnets.
+     * @param s1SapUser Out-of-scope S1 SAP user stub.
+     * @param s1apSapMme Out-of-scope S1-AP SAP MME stub.
+     * @param imsi UE IMSI to register.
+     * @param rnti UE RNTI to register.
+     * @param qfi QoS flow ID to register.
+     * @param teid GTP-U TEID to register.
+     * @param dlRecords Output vector receiving NR-side DL packet records.
+     * @param ulRecordsPerGw Output vector-of-vectors receiving SGW-side UL records per gateway.
+     * @param cleanup Guard that will detach and destroy simulator state on scope exit.
+     * @return Populated IsolatedS1uHarness.
+     */
+    IsolatedS1uHarness BuildIsolatedHarness(uint32_t numGateways,
+                                            Time feederDelay,
+                                            uint32_t subnetBase,
+                                            GnbS1uHandoverTestS1SapUser* s1SapUser,
+                                            GnbS1uHandoverTestS1apSapMme* s1apSapMme,
+                                            uint64_t imsi,
+                                            uint16_t rnti,
+                                            uint8_t qfi,
+                                            uint32_t teid,
+                                            std::vector<NrDlRxRecord>* dlRecords,
+                                            std::vector<std::vector<SgwUlRxRecord>>* ulRecordsPerGw,
+                                            GnbAppCleanupGuard* cleanup)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        IsolatedS1uHarness h;
+        h.ueNode = CreateObject<Node>();
+        h.gnbNode = CreateObject<Node>();
+        h.sgwNode = CreateObject<Node>();
+
+        NodeContainer nrNodes;
+        nrNodes.Add(h.ueNode);
+        nrNodes.Add(h.gnbNode);
+
+        SimpleNetDeviceHelper nrLink;
+        NetDeviceContainer nrDevs = nrLink.Install(nrNodes);
+        Ptr<NetDevice> ueNrDev = nrDevs.Get(0);
+        Ptr<NetDevice> gnbNrDev = nrDevs.Get(1);
+
+        PacketSocketHelper packetSocketHelper;
+        packetSocketHelper.Install(nrNodes);
+
+        InternetStackHelper internet;
+        internet.Install(h.gnbNode);
+        internet.Install(h.sgwNode);
+
+        auto createNrPair = [&](uint16_t proto) {
+            Ptr<Socket> gnbSock =
+                Socket::CreateSocket(h.gnbNode, TypeId::LookupByName("ns3::PacketSocketFactory"));
+            PacketSocketAddress bindAddr;
+            bindAddr.SetSingleDevice(gnbNrDev->GetIfIndex());
+            bindAddr.SetProtocol(proto);
+            NS_TEST_EXPECT_MSG_EQ(gnbSock->Bind(bindAddr), 0, "gNB NR socket bind must succeed");
+            PacketSocketAddress connAddr;
+            connAddr.SetSingleDevice(gnbNrDev->GetIfIndex());
+            connAddr.SetPhysicalAddress(ueNrDev->GetAddress());
+            connAddr.SetProtocol(proto);
+            NS_TEST_EXPECT_MSG_EQ(gnbSock->Connect(connAddr),
+                                  0,
+                                  "gNB NR socket connect must succeed");
+            return gnbSock;
+        };
+
+        Ptr<Socket> gnbNrSocket = createNrPair(kIpv4EtherType);
+        Ptr<Socket> gnbNrSocket6 = createNrPair(kIpv6EtherType);
+        Ptr<Socket> gnbNrSocketUnstructured =
+            createNrPair(NrEpcGnbApplication::UNSTRUCTURED_SOCKET_PROTOCOL);
+
+        h.ueNrSocket =
+            Socket::CreateSocket(h.ueNode, TypeId::LookupByName("ns3::PacketSocketFactory"));
+        PacketSocketAddress ueBindAddr;
+        ueBindAddr.SetSingleDevice(ueNrDev->GetIfIndex());
+        ueBindAddr.SetProtocol(kIpv4EtherType);
+        NS_TEST_EXPECT_MSG_EQ(h.ueNrSocket->Bind(ueBindAddr), 0, "UE NR socket bind must succeed");
+        PacketSocketAddress ueConnAddr;
+        ueConnAddr.SetSingleDevice(ueNrDev->GetIfIndex());
+        ueConnAddr.SetPhysicalAddress(gnbNrDev->GetAddress());
+        ueConnAddr.SetProtocol(kIpv4EtherType);
+        NS_TEST_EXPECT_MSG_EQ(h.ueNrSocket->Connect(ueConnAddr),
+                              0,
+                              "UE NR socket connect must succeed");
+        h.ueNrSocket->SetRecvCallback(MakeBoundCallback(
+            +[](std::vector<NrDlRxRecord>* out, Ptr<Socket> sock) {
+                while (Ptr<Packet> pkt = sock->Recv())
+                {
+                    NrDlRxRecord rec;
+                    rec.size = pkt->GetSize();
+                    if (rec.size >= 2)
+                    {
+                        uint8_t headerBytes[2] = {0, 0};
+                        pkt->CopyData(headerBytes, 2);
+                        rec.marker = headerBytes[1];
+                    }
+                    NrQosFlowTag qosTag;
+                    rec.hasQosTag = pkt->PeekPacketTag(qosTag);
+                    if (rec.hasQosTag)
+                    {
+                        rec.rnti = qosTag.GetRnti();
+                        rec.qfi = qosTag.GetQfi();
+                    }
+                    out->push_back(rec);
+                }
+            },
+            dlRecords));
+
+        h.gnbApp = CreateObject<NrEpcGnbApplication>(gnbNrSocket,
+                                                     gnbNrSocket6,
+                                                     gnbNrSocketUnstructured,
+                                                     1);
+        h.gnbNode->AddApplication(h.gnbApp);
+        cleanup->gnbApp = h.gnbApp;
+        h.gnbApp->SetS1SapUser(s1SapUser);
+        h.gnbApp->SetS1apSapMme(s1apSapMme);
+
+        ulRecordsPerGw->assign(numGateways, {});
+        for (uint32_t gw = 0; gw < numGateways; ++gw)
+        {
+            PointToPointHelper p2p;
+            p2p.SetDeviceAttribute("DataRate", StringValue("10Gbps"));
+            p2p.SetDeviceAttribute("Mtu", UintegerValue(2500));
+            p2p.SetChannelAttribute("Delay", TimeValue(feederDelay));
+            NetDeviceContainer linkDevs = p2p.Install(h.sgwNode, h.gnbNode);
+
+            std::ostringstream base;
+            base << "10." << (subnetBase + gw) << ".0.0";
+            Ipv4AddressHelper ipHelper;
+            ipHelper.SetBase(base.str().c_str(), "255.255.255.0");
+            Ipv4InterfaceContainer ifaces = ipHelper.Assign(linkDevs);
+
+            const Ipv4Address sgwIp = ifaces.GetAddress(0);
+            const Ipv4Address gnbIp = ifaces.GetAddress(1);
+            h.sgwGwIps.push_back(sgwIp);
+            h.gnbGwIps.push_back(gnbIp);
+            h.gnbGwDevs.push_back(DynamicCast<PointToPointNetDevice>(linkDevs.Get(1)));
+
+            Ptr<Socket> sgwSock = CreateBoundGtpuSocket(h.sgwNode, sgwIp);
+            sgwSock->SetRecvCallback(MakeBoundCallback(
+                +[](std::vector<SgwUlRxRecord>* out, Ptr<Socket> sock) {
+                    while (Ptr<Packet> pkt = sock->Recv())
+                    {
+                        NrGtpuHeader gtpu;
+                        pkt->RemoveHeader(gtpu);
+                        SgwUlRxRecord rec;
+                        rec.teid = gtpu.GetTeid();
+                        rec.qfi = gtpu.HasPduSessionContainer() ? gtpu.GetQfi() : 0;
+                        rec.size = pkt->GetSize();
+                        if (rec.size >= 2)
+                        {
+                            uint8_t headerBytes[2] = {0, 0};
+                            pkt->CopyData(headerBytes, 2);
+                            rec.marker = headerBytes[1];
+                        }
+                        out->push_back(rec);
+                    }
+                },
+                &(*ulRecordsPerGw)[gw]));
+            h.sgwGwSockets.push_back(sgwSock);
+        }
+
+        h.gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, rnti);
+        NrEpcS1apSapGnb::ErabToBeSetupItem erab;
+        erab.erabId = qfi;
+        erab.sgwTeid = teid;
+        erab.gnbTeid = teid;
+        erab.transportLayerAddress = h.sgwGwIps[0];
+        h.gnbApp->GetS1apSapGnb()->InitialContextSetupRequest(imsi, rnti, {erab});
+
+        return h;
+    }
+
+    /**
+     * @brief Sub-test 1: Verify UpdateS1uEndpoint with nullptr socket (address-only update),
+     *        same socket pointer (idempotent update), and null initial m_s1uSocket.
+     */
+    void VerifyNullAndSameSocketUpdateS1uEndpointSemantics()
+    {
+        constexpr uint64_t imsi = 1;
+        constexpr uint16_t rnti = 5;
+        constexpr uint8_t qfi = 1;
+        constexpr uint32_t teid = 501;
+
+        // Part A: nullptr address-only update + same-socket idempotent update on wildcard socket
+        GnbS1uHandoverTestS1SapUser s1SapUser;
+        GnbS1uHandoverTestS1apSapMme s1apSapMme;
+        std::vector<NrDlRxRecord> dlRecords;
+        std::vector<std::vector<SgwUlRxRecord>> ulRecordsPerGw;
+        uint32_t rxFromS1uCount = 0;
+        Ipv4Address gnbIpAfterNullUpdate;
+        Ipv4Address sgwIpAfterNullUpdate;
+        Ipv4Address gnbIpAfterSameUpdate;
+        Ipv4Address sgwIpAfterSameUpdate;
+        Ipv4Address expectedGw1GnbIp;
+        Ipv4Address expectedGw1SgwIp;
+        Ipv4Address expectedGw2GnbIp;
+        Ipv4Address expectedGw2SgwIp;
+
+        {
+            GnbAppCleanupGuard cleanup;
+            IsolatedS1uHarness h = BuildIsolatedHarness(2,
+                                                        MilliSeconds(5),
+                                                        31,
+                                                        &s1SapUser,
+                                                        &s1apSapMme,
+                                                        imsi,
+                                                        rnti,
+                                                        qfi,
+                                                        teid,
+                                                        &dlRecords,
+                                                        &ulRecordsPerGw,
+                                                        &cleanup);
+            expectedGw1GnbIp = h.gnbGwIps[0];
+            expectedGw1SgwIp = h.sgwGwIps[0];
+            expectedGw2GnbIp = h.gnbGwIps[1];
+            expectedGw2SgwIp = h.sgwGwIps[1];
+
+            Ptr<Socket> anySocket = CreateBoundGtpuSocket(h.gnbNode, Ipv4Address::GetAny());
+            h.gnbApp->AddS1Interface(anySocket, h.gnbGwIps[0], h.sgwGwIps[0]);
+            h.gnbApp->TraceConnectWithoutContext(
+                "RxFromS1u",
+                MakeBoundCallback(+[](uint32_t* c, Ptr<Packet>) { ++(*c); }, &rxFromS1uCount));
+
+            // t = 1ms: baseline DL and UL via GW1
+            Simulator::Schedule(MilliSeconds(1), [&, h]() {
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 100, 0x11),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+                h.ueNrSocket->Send(CreateUlNrPacket(rnti, qfi, 80, 0x91));
+            });
+
+            // t = 15ms: address-only update with nullptr socket to GW2
+            Simulator::Schedule(MilliSeconds(15), [&, h]() {
+                h.gnbApp->UpdateS1uEndpoint(nullptr, h.gnbGwIps[1], h.sgwGwIps[1]);
+                gnbIpAfterNullUpdate = h.gnbApp->GetGnbS1uAddress();
+                sgwIpAfterNullUpdate = h.gnbApp->GetSgwS1uAddress();
+                h.sgwGwSockets[1]->SendTo(CreateDlGtpuPacket(teid, qfi, 120, 0x12),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[1], kGtpuPort));
+                h.ueNrSocket->Send(CreateUlNrPacket(rnti, qfi, 84, 0x92));
+            });
+
+            // t = 30ms: idempotent update passing the exact same socket back to GW1
+            Simulator::Schedule(MilliSeconds(30), [&, h, anySocket]() {
+                h.gnbApp->UpdateS1uEndpoint(anySocket, h.gnbGwIps[0], h.sgwGwIps[0]);
+                gnbIpAfterSameUpdate = h.gnbApp->GetGnbS1uAddress();
+                sgwIpAfterSameUpdate = h.gnbApp->GetSgwS1uAddress();
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 140, 0x13),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+                h.ueNrSocket->Send(CreateUlNrPacket(rnti, qfi, 88, 0x93));
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(gnbIpAfterNullUpdate,
+                              expectedGw2GnbIp,
+                              "UpdateS1uEndpoint(nullptr, ...) must update gNB S1-U address");
+        NS_TEST_EXPECT_MSG_EQ(sgwIpAfterNullUpdate,
+                              expectedGw2SgwIp,
+                              "UpdateS1uEndpoint(nullptr, ...) must update SGW S1-U address");
+        NS_TEST_EXPECT_MSG_EQ(gnbIpAfterSameUpdate,
+                              expectedGw1GnbIp,
+                              "UpdateS1uEndpoint(sameSocket, ...) must update gNB S1-U address");
+        NS_TEST_EXPECT_MSG_EQ(sgwIpAfterSameUpdate,
+                              expectedGw1SgwIp,
+                              "UpdateS1uEndpoint(sameSocket, ...) must update SGW S1-U address");
+        NS_TEST_EXPECT_MSG_EQ(rxFromS1uCount,
+                              3u,
+                              "Null-socket and same-socket updates must preserve active DL RX");
+        NS_TEST_ASSERT_MSG_EQ(dlRecords.size(),
+                              3u,
+                              "All 3 DL packets must be forwarded to NR socket");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[0].marker, 0x11u, "Pre-update DL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[1].marker, 0x12u, "Post-null-update DL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[2].marker, 0x13u, "Post-same-socket DL marker mismatch");
+        NS_TEST_ASSERT_MSG_EQ(ulRecordsPerGw[0].size(),
+                              2u,
+                              "GW1 SGW socket must receive pre-update and post-same-socket UL");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[0][0].marker, 0x91u, "GW1 first UL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[0][1].marker, 0x93u, "GW1 second UL marker mismatch");
+        NS_TEST_ASSERT_MSG_EQ(ulRecordsPerGw[1].size(),
+                              1u,
+                              "GW2 SGW socket must receive post-null-update UL");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[1][0].marker, 0x92u, "GW2 UL marker mismatch");
+
+        // Part B: UpdateS1uEndpoint invoked before AddS1Interface (initial m_s1uSocket == nullptr)
+        std::vector<NrDlRxRecord> initDlRecords;
+        std::vector<std::vector<SgwUlRxRecord>> initUlRecords;
+        {
+            GnbAppCleanupGuard cleanup;
+            IsolatedS1uHarness h = BuildIsolatedHarness(1,
+                                                        MilliSeconds(5),
+                                                        35,
+                                                        &s1SapUser,
+                                                        &s1apSapMme,
+                                                        imsi,
+                                                        rnti,
+                                                        qfi,
+                                                        teid,
+                                                        &initDlRecords,
+                                                        &initUlRecords,
+                                                        &cleanup);
+            Ptr<Socket> initialSock = CreateBoundGtpuSocket(h.gnbNode, h.gnbGwIps[0]);
+            h.gnbApp->UpdateS1uEndpoint(initialSock, h.gnbGwIps[0], h.sgwGwIps[0]);
+
+            Simulator::Schedule(MilliSeconds(1), [&, h]() {
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 96, 0x2A),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+                h.ueNrSocket->Send(CreateUlNrPacket(rnti, qfi, 64, 0x2B));
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(initDlRecords.size(),
+                              1u,
+                              "UpdateS1uEndpoint from null initial socket must receive DL");
+        NS_TEST_EXPECT_MSG_EQ(initDlRecords[0].marker, 0x2Au, "Initial-update DL marker mismatch");
+        NS_TEST_ASSERT_MSG_EQ(initUlRecords[0].size(),
+                              1u,
+                              "UpdateS1uEndpoint from null initial socket must send UL");
+        NS_TEST_EXPECT_MSG_EQ(initUlRecords[0][0].marker,
+                              0x2Bu,
+                              "Initial-update UL marker mismatch");
+    }
+
+    /**
+     * @brief Sub-test 2: Verify in-flight and late DL GTP-U packets arriving on the superseded
+     *        GW1 S1-U socket after UpdateS1uEndpoint(newS1uSocket, ...) neither trigger
+     *        NS_ASSERT(socket == m_s1uSocket) nor leak through RecvFromS1uSocket.
+     */
+    void VerifyInFlightDlPacketOnOldSocketSurvivesGatewayHandover()
+    {
+        constexpr uint64_t imsi = 1;
+        constexpr uint16_t rnti = 7;
+        constexpr uint8_t qfi = 1;
+        constexpr uint32_t teid = 101;
+
+        GnbS1uHandoverTestS1SapUser s1SapUser;
+        GnbS1uHandoverTestS1apSapMme s1apSapMme;
+        std::vector<NrDlRxRecord> dlRecords;
+        std::vector<std::vector<SgwUlRxRecord>> ulRecordsPerGw;
+        uint32_t rxFromS1uCount = 0;
+        uint32_t gw1GnbPhyRxTotal = 0;
+        uint32_t gw1GnbPhyRxPostHo = 0;
+        Ipv4Address gnbIpAfterHo;
+        Ipv4Address sgwIpAfterHo;
+        Ipv4Address expectedGw2GnbIp;
+        Ipv4Address expectedGw2SgwIp;
+
+        {
+            GnbAppCleanupGuard cleanup;
+            IsolatedS1uHarness h = BuildIsolatedHarness(2,
+                                                        MilliSeconds(10),
+                                                        11,
+                                                        &s1SapUser,
+                                                        &s1apSapMme,
+                                                        imsi,
+                                                        rnti,
+                                                        qfi,
+                                                        teid,
+                                                        &dlRecords,
+                                                        &ulRecordsPerGw,
+                                                        &cleanup);
+            expectedGw2GnbIp = h.gnbGwIps[1];
+            expectedGw2SgwIp = h.sgwGwIps[1];
+
+            Ptr<Socket> gnbGw1Sock = CreateBoundGtpuSocket(h.gnbNode, h.gnbGwIps[0]);
+            Ptr<Socket> gnbGw2Sock = CreateBoundGtpuSocket(h.gnbNode, h.gnbGwIps[1]);
+            h.gnbApp->AddS1Interface(gnbGw1Sock, h.gnbGwIps[0], h.sgwGwIps[0]);
+
+            h.gnbApp->TraceConnectWithoutContext(
+                "RxFromS1u",
+                MakeBoundCallback(+[](uint32_t* c, Ptr<Packet>) { ++(*c); }, &rxFromS1uCount));
+            h.gnbGwDevs[0]->TraceConnectWithoutContext(
+                "PhyRxEnd",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint32_t*> counters, Ptr<const Packet>) {
+                        ++(*counters.first);
+                        if (Simulator::Now() > MilliSeconds(25))
+                        {
+                            ++(*counters.second);
+                        }
+                    },
+                    std::make_pair(&gw1GnbPhyRxTotal, &gw1GnbPhyRxPostHo)));
+
+            // t = 1ms: pre-handover DL (0xA1) and UL (0x11) over GW1 (arrive at t = 11ms).
+            Simulator::Schedule(MilliSeconds(1), [&, h]() {
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 100, 0xA1),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+                h.ueNrSocket->Send(CreateUlNrPacket(rnti, qfi, 90, 0x11));
+            });
+
+            // t = 20ms: launch two DL packets (0xB1, 0xB2) on GW1 (arrive at t = 30ms).
+            Simulator::Schedule(MilliSeconds(20), [&, h]() {
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 111, 0xB1),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 111, 0xB2),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+            });
+
+            // t = 25ms (mid-flight): switch gNB S1-U endpoint from GW1 socket to GW2 socket.
+            Simulator::Schedule(MilliSeconds(25), [&, h, gnbGw2Sock]() {
+                h.gnbApp->UpdateS1uEndpoint(gnbGw2Sock, h.gnbGwIps[1], h.sgwGwIps[1]);
+                gnbIpAfterHo = h.gnbApp->GetGnbS1uAddress();
+                sgwIpAfterHo = h.gnbApp->GetSgwS1uAddress();
+            });
+
+            // t = 35ms: send late straggler on old GW1 (0xB3), valid post-HO DL on GW2 (0xC1),
+            // and valid post-HO UL from UE (0x22).
+            Simulator::Schedule(MilliSeconds(35), [&, h]() {
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 122, 0xB3),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+                h.sgwGwSockets[1]->SendTo(CreateDlGtpuPacket(teid, qfi, 200, 0xC1),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[1], kGtpuPort));
+                h.ueNrSocket->Send(CreateUlNrPacket(rnti, qfi, 92, 0x22));
+            });
+
+            Simulator::Stop(MilliSeconds(70));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(gnbIpAfterHo,
+                              expectedGw2GnbIp,
+                              "gNB S1-U address must update to GW2 on gateway handover");
+        NS_TEST_EXPECT_MSG_EQ(sgwIpAfterHo,
+                              expectedGw2SgwIp,
+                              "SGW S1-U address must update to GW2 on gateway handover");
+        NS_TEST_EXPECT_MSG_EQ(gw1GnbPhyRxTotal,
+                              4u,
+                              "GW1 gNB device must physically receive 1 pre-HO + 2 in-flight + "
+                              "1 late straggler DL packet");
+        NS_TEST_EXPECT_MSG_EQ(gw1GnbPhyRxPostHo,
+                              3u,
+                              "3 DL packets must arrive at GW1 gNB device after handover");
+        NS_TEST_EXPECT_MSG_EQ(rxFromS1uCount,
+                              2u,
+                              "Old GW1 socket must detach RecvCallback so only pre-HO GW1 and "
+                              "post-HO GW2 DL packets fire RxFromS1u");
+        NS_TEST_ASSERT_MSG_EQ(dlRecords.size(),
+                              2u,
+                              "NR socket must receive only pre-HO GW1 (0xA1) and post-HO GW2 "
+                              "(0xC1) DL packets with zero stale old-socket leaks");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[0].marker, 0xA1u, "First DL packet must be pre-HO GW1");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[0].size, 100u, "Pre-HO GW1 DL size mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[0].hasQosTag, true, "Pre-HO DL must carry NrQosFlowTag");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[0].rnti, rnti, "Pre-HO DL RNTI mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[0].qfi, qfi, "Pre-HO DL QFI mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[1].marker, 0xC1u, "Second DL packet must be post-HO GW2");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[1].size, 200u, "Post-HO GW2 DL size mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[1].hasQosTag, true, "Post-HO DL must carry NrQosFlowTag");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[1].rnti, rnti, "Post-HO DL RNTI mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[1].qfi, qfi, "Post-HO DL QFI mismatch");
+        NS_TEST_ASSERT_MSG_EQ(ulRecordsPerGw[0].size(),
+                              1u,
+                              "GW1 SGW must receive only pre-HO UL packet");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[0][0].marker, 0x11u, "Pre-HO UL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[0][0].teid, teid, "Pre-HO UL TEID mismatch");
+        NS_TEST_ASSERT_MSG_EQ(ulRecordsPerGw[1].size(),
+                              1u,
+                              "GW2 SGW must receive post-HO UL packet");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[1][0].marker, 0x22u, "Post-HO UL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[1][0].teid, teid, "Post-HO UL TEID mismatch");
+    }
+
+    /**
+     * @brief Sub-test 3: Verify sequential multi-gateway handovers (GW1 -> GW2 -> GW3) detach
+     *        all superseded sockets so late packets on both GW1 and GW2 neither crash nor leak.
+     */
+    void VerifySequentialMultiGatewayHandoversDetachAllOldSockets()
+    {
+        constexpr uint64_t imsi = 1;
+        constexpr uint16_t rnti = 9;
+        constexpr uint8_t qfi = 1;
+        constexpr uint32_t teid = 202;
+
+        GnbS1uHandoverTestS1SapUser s1SapUser;
+        GnbS1uHandoverTestS1apSapMme s1apSapMme;
+        std::vector<NrDlRxRecord> dlRecords;
+        std::vector<std::vector<SgwUlRxRecord>> ulRecordsPerGw;
+        uint32_t rxFromS1uCount = 0;
+        Ipv4Address finalGnbIp;
+        Ipv4Address finalSgwIp;
+        Ipv4Address expectedGw3GnbIp;
+        Ipv4Address expectedGw3SgwIp;
+
+        {
+            GnbAppCleanupGuard cleanup;
+            IsolatedS1uHarness h = BuildIsolatedHarness(3,
+                                                        MilliSeconds(10),
+                                                        21,
+                                                        &s1SapUser,
+                                                        &s1apSapMme,
+                                                        imsi,
+                                                        rnti,
+                                                        qfi,
+                                                        teid,
+                                                        &dlRecords,
+                                                        &ulRecordsPerGw,
+                                                        &cleanup);
+            expectedGw3GnbIp = h.gnbGwIps[2];
+            expectedGw3SgwIp = h.sgwGwIps[2];
+
+            Ptr<Socket> gnbGw1Sock = CreateBoundGtpuSocket(h.gnbNode, h.gnbGwIps[0]);
+            Ptr<Socket> gnbGw2Sock = CreateBoundGtpuSocket(h.gnbNode, h.gnbGwIps[1]);
+            Ptr<Socket> gnbGw3Sock = CreateBoundGtpuSocket(h.gnbNode, h.gnbGwIps[2]);
+            h.gnbApp->AddS1Interface(gnbGw1Sock, h.gnbGwIps[0], h.sgwGwIps[0]);
+            h.gnbApp->TraceConnectWithoutContext(
+                "RxFromS1u",
+                MakeBoundCallback(+[](uint32_t* c, Ptr<Packet>) { ++(*c); }, &rxFromS1uCount));
+
+            // t = 1ms: valid DL on GW1 (0xD1)
+            Simulator::Schedule(MilliSeconds(1), [&, h]() {
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 100, 0xD1),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+            });
+
+            // t = 20ms: in-flight DL on GW1 (0xE1, arrives t = 30ms)
+            Simulator::Schedule(MilliSeconds(20), [&, h]() {
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 111, 0xE1),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+            });
+
+            // t = 25ms: handover GW1 -> GW2
+            Simulator::Schedule(MilliSeconds(25), [&, h, gnbGw2Sock]() {
+                h.gnbApp->UpdateS1uEndpoint(gnbGw2Sock, h.gnbGwIps[1], h.sgwGwIps[1]);
+            });
+
+            // t = 35ms: valid DL on GW2 (0xD2, arrives t = 45ms)
+            Simulator::Schedule(MilliSeconds(35), [&, h]() {
+                h.sgwGwSockets[1]->SendTo(CreateDlGtpuPacket(teid, qfi, 120, 0xD2),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[1], kGtpuPort));
+            });
+
+            // t = 50ms: in-flight DL on GW2 (0xE2) + late straggler on GW1 (0xE3)
+            Simulator::Schedule(MilliSeconds(50), [&, h]() {
+                h.sgwGwSockets[1]->SendTo(CreateDlGtpuPacket(teid, qfi, 111, 0xE2),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[1], kGtpuPort));
+                h.sgwGwSockets[0]->SendTo(CreateDlGtpuPacket(teid, qfi, 111, 0xE3),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[0], kGtpuPort));
+            });
+
+            // t = 55ms: handover GW2 -> GW3
+            Simulator::Schedule(MilliSeconds(55), [&, h, gnbGw3Sock]() {
+                h.gnbApp->UpdateS1uEndpoint(gnbGw3Sock, h.gnbGwIps[2], h.sgwGwIps[2]);
+                finalGnbIp = h.gnbApp->GetGnbS1uAddress();
+                finalSgwIp = h.gnbApp->GetSgwS1uAddress();
+            });
+
+            // t = 65ms: valid DL on GW3 (0xD3) + UL from UE (0x33)
+            Simulator::Schedule(MilliSeconds(65), [&, h]() {
+                h.sgwGwSockets[2]->SendTo(CreateDlGtpuPacket(teid, qfi, 140, 0xD3),
+                                          0,
+                                          InetSocketAddress(h.gnbGwIps[2], kGtpuPort));
+                h.ueNrSocket->Send(CreateUlNrPacket(rnti, qfi, 84, 0x33));
+            });
+
+            Simulator::Stop(MilliSeconds(95));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(finalGnbIp,
+                              expectedGw3GnbIp,
+                              "Final gNB S1-U address must match GW3");
+        NS_TEST_EXPECT_MSG_EQ(finalSgwIp,
+                              expectedGw3SgwIp,
+                              "Final SGW S1-U address must match GW3");
+        NS_TEST_EXPECT_MSG_EQ(rxFromS1uCount,
+                              3u,
+                              "Only valid GW1, GW2, and GW3 DL packets must fire RxFromS1u");
+        NS_TEST_ASSERT_MSG_EQ(dlRecords.size(),
+                              3u,
+                              "NR socket must receive only active-gateway DL packets (D1, D2, D3)");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[0].marker, 0xD1u, "GW1 active DL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[1].marker, 0xD2u, "GW2 active DL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlRecords[2].marker, 0xD3u, "GW3 active DL marker mismatch");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[0].size(), 0u, "GW1 must receive no post-GW3 UL");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[1].size(), 0u, "GW2 must receive no post-GW3 UL");
+        NS_TEST_ASSERT_MSG_EQ(ulRecordsPerGw[2].size(), 1u, "GW3 must receive post-GW3 UL");
+        NS_TEST_EXPECT_MSG_EQ(ulRecordsPerGw[2][0].marker, 0x33u, "GW3 UL marker mismatch");
+    }
+
+    /**
+     * @brief Sub-test 4: End-to-end regenerative LEO gNB with NrPointToPointEpcHelper and live
+     *        bidirectional UDP traffic surviving mid-flight GW1 -> GW2 gateway handover.
+     */
+    void VerifyEndToEndRegenerativeGatewayHandoverWithLiveTraffic()
+    {
+        const Time hoTime = MilliSeconds(400);
+        const Time simStop = MilliSeconds(750);
+
+        uint32_t gw1GnbPhyRxPostHo = 0;
+        uint32_t gw2GnbPhyRx = 0;
+        uint32_t gw2SgwPhyRx = 0;
+        uint64_t dlRxAtHo = 0;
+        uint64_t dlRxEnd = 0;
+        uint64_t ulRxAtHo = 0;
+        uint64_t ulRxEnd = 0;
+        Ipv4Address gnbIpAfterHo;
+        Ipv4Address sgwIpAfterHo;
+        Ipv4Address expectedGw2GnbIp;
+        Ipv4Address expectedGw2SgwIp;
+
+        {
+            GnbAppCleanupGuard cleanup;
+
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            Ptr<GeocentricConstantPositionMobilityModel> satMob =
+                CreateObject<GeocentricConstantPositionMobilityModel>();
+            satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+            satNodes.Get(0)->AggregateObject(satMob);
+
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<GeocentricConstantPositionMobilityModel> ueMob =
+                CreateObject<GeocentricConstantPositionMobilityModel>();
+            ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            Ptr<ConstantSpeedPropagationDelayModel> uuDelay =
+                CreateObject<ConstantSpeedPropagationDelayModel>();
+            const Time maxOneWay = uuDelay->GetDelay(satMob, ueMob);
+            const uint32_t kOffset =
+                NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxOneWay * 4, MilliSeconds(1), 6);
+
+            CcBwpCreator ccBwpCreator;
+            OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(2.0e9, 10e6, 1));
+            OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(1.9e9, 10e6, 1));
+
+            Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+            chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+            chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+            chHelper->SetPropagationDelayModel(uuDelay);
+            chHelper->AssignChannelsToBands({bandDl, bandUl});
+            auto allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+            Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+            epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(15)));
+            Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+            bfHelper->SetAttribute("BeamformingMethod",
+                                   TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+            Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+            nrHelper->SetEpcHelper(epcHelper);
+            nrHelper->SetBeamformingHelper(bfHelper);
+            nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+            nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+            nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffset + 32));
+            nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+            nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+
+            nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+            nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+            nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+            nrHelper->SetGnbAntennaAttribute(
+                "AntennaElement",
+                PointerValue(
+                    CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+            nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+            nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+            nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+            nrHelper->SetUeAntennaAttribute(
+                "AntennaElement",
+                PointerValue(
+                    CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+            auto gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+            auto ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+            gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(0));
+            gnbDev->GetPhy(0)->SetAttribute("Pattern",
+                                            StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+            gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            gnbDev->GetPhy(0)->SetTxPower(46.0);
+            gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(0));
+            gnbDev->GetPhy(1)->SetAttribute("Pattern",
+                                            StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+            gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            ueDev->GetPhy(0)->SetTxPower(45.0);
+            ueDev->GetPhy(1)->SetTxPower(45.0);
+
+            Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+            ueTa->SetUeMobility(ueMob);
+            ueTa->SetSatelliteMobility(satMob);
+            ueTa->SetPropagationDelayModel(uuDelay);
+            ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+            ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+            Ptr<Node> gnbNode = satNodes.Get(0);
+            Ptr<Node> sgwNode = epcHelper->GetSgwNode();
+
+            Ptr<NrEpcGnbApplication> gnbApp;
+            for (uint32_t i = 0; i < gnbNode->GetNApplications(); ++i)
+            {
+                gnbApp = DynamicCast<NrEpcGnbApplication>(gnbNode->GetApplication(i));
+                if (gnbApp)
+                {
+                    break;
+                }
+            }
+            NS_TEST_ASSERT_MSG_NE(gnbApp, nullptr, "gNB node must host NrEpcGnbApplication");
+
+            Ptr<NrEpcSgwApplication> sgwApp;
+            for (uint32_t i = 0; i < sgwNode->GetNApplications(); ++i)
+            {
+                sgwApp = DynamicCast<NrEpcSgwApplication>(sgwNode->GetApplication(i));
+                if (sgwApp)
+                {
+                    break;
+                }
+            }
+            NS_TEST_ASSERT_MSG_NE(sgwApp, nullptr, "SGW node must host NrEpcSgwApplication");
+
+            // Locate the original GW1 P2P device on gNB matching origGnbIp.
+            const Ipv4Address origGnbIp = gnbApp->GetGnbS1uAddress();
+            Ptr<Ipv4> gnbIpv4 = gnbNode->GetObject<Ipv4>();
+            Ptr<PointToPointNetDevice> gw1GnbDev;
+            for (uint32_t d = 0; d < gnbNode->GetNDevices(); ++d)
+            {
+                Ptr<PointToPointNetDevice> p2pDev =
+                    DynamicCast<PointToPointNetDevice>(gnbNode->GetDevice(d));
+                if (!p2pDev)
+                {
+                    continue;
+                }
+                const int32_t ifIdx = gnbIpv4->GetInterfaceForDevice(p2pDev);
+                if (ifIdx >= 0 && gnbIpv4->GetAddress(ifIdx, 0).GetLocal() == origGnbIp)
+                {
+                    gw1GnbDev = p2pDev;
+                    break;
+                }
+            }
+            NS_TEST_ASSERT_MSG_NE(gw1GnbDev, nullptr, "GW1 P2P NetDevice on gNB must be found");
+
+            // Install a second 15ms P2P feeder link (GW2) between SGW and regenerative gNB.
+            PointToPointHelper gw2P2p;
+            gw2P2p.SetDeviceAttribute("DataRate", StringValue("10Gb/s"));
+            gw2P2p.SetDeviceAttribute("Mtu", UintegerValue(2500));
+            gw2P2p.SetChannelAttribute("Delay", TimeValue(MilliSeconds(15)));
+            NetDeviceContainer gw2Devs = gw2P2p.Install(sgwNode, gnbNode);
+
+            Ipv4AddressHelper gw2IpHelper;
+            gw2IpHelper.SetBase("10.99.0.0", "255.255.255.0");
+            Ipv4InterfaceContainer gw2Ifaces = gw2IpHelper.Assign(gw2Devs);
+            const Ipv4Address gw2SgwIp = gw2Ifaces.GetAddress(0);
+            const Ipv4Address gw2GnbIp = gw2Ifaces.GetAddress(1);
+            expectedGw2SgwIp = gw2SgwIp;
+            expectedGw2GnbIp = gw2GnbIp;
+
+            Ptr<PointToPointNetDevice> gw2SgwDev =
+                DynamicCast<PointToPointNetDevice>(gw2Devs.Get(0));
+            Ptr<PointToPointNetDevice> gw2GnbDev =
+                DynamicCast<PointToPointNetDevice>(gw2Devs.Get(1));
+
+            gw1GnbDev->TraceConnectWithoutContext(
+                "PhyRxEnd",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, Time> ctx, Ptr<const Packet>) {
+                        if (Simulator::Now() > ctx.second)
+                        {
+                            ++(*ctx.first);
+                        }
+                    },
+                    std::make_pair(&gw1GnbPhyRxPostHo, hoTime)));
+            gw2GnbDev->TraceConnectWithoutContext(
+                "PhyRxEnd",
+                MakeBoundCallback(+[](uint32_t* c, Ptr<const Packet>) { ++(*c); }, &gw2GnbPhyRx));
+            gw2SgwDev->TraceConnectWithoutContext(
+                "PhyRxEnd",
+                MakeBoundCallback(+[](uint32_t* c, Ptr<const Packet>) { ++(*c); }, &gw2SgwPhyRx));
+
+            auto [remoteHost, remoteHostAddr] =
+                epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+            InternetStackHelper internet;
+            internet.Install(ueNodes);
+            auto ueIp = epcHelper->AssignUeIpv4Address(ueDevs);
+            Ipv4StaticRoutingHelper routingHelper;
+            Ptr<Ipv4StaticRouting> ueRouting =
+                routingHelper.GetStaticRouting(ueNodes.Get(0)->GetObject<Ipv4>());
+            ueRouting->SetDefaultRoute(epcHelper->GetUeDefaultGatewayAddress(), 1);
+
+            nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+            const uint16_t cellId = gnbDev->GetCellId();
+
+            // Continuous DL stream (4ms interval across 15ms S1-U link => ~3-4 packets in flight)
+            constexpr uint16_t dlPort = 9501;
+            PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+            auto dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+            dlSinkApps.Start(MilliSeconds(100));
+            dlSinkApps.Stop(simStop);
+            Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+            UdpClientHelper dlClient(ueIp.GetAddress(0), dlPort);
+            dlClient.SetAttribute("MaxPackets", UintegerValue(300));
+            dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(4)));
+            dlClient.SetAttribute("PacketSize", UintegerValue(300));
+            auto dlClientApps = dlClient.Install(remoteHost);
+            dlClientApps.Start(MilliSeconds(150));
+            dlClientApps.Stop(MilliSeconds(700));
+
+            // Continuous UL stream verifying post-handover UL switch to GW2
+            constexpr uint16_t ulPort = 9502;
+            PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            auto ulSinkApps = ulSinkHelper.Install(remoteHost);
+            ulSinkApps.Start(MilliSeconds(100));
+            ulSinkApps.Stop(simStop);
+            Ptr<PacketSink> ulSink = DynamicCast<PacketSink>(ulSinkApps.Get(0));
+
+            UdpClientHelper ulClient(remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(120));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(200));
+            auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(150));
+            ulClientApps.Stop(MilliSeconds(700));
+
+            // Mid-flight GW1 -> GW2 S1-U gateway handover while GW1 carries live in-flight DL
+            Simulator::Schedule(
+                hoTime,
+                [&, gnbNode, gnbApp, sgwApp, cellId, gw2GnbIp, gw2SgwIp, dlSink, ulSink]() {
+                    dlRxAtHo = dlSink->GetTotalRx();
+                    ulRxAtHo = ulSink->GetTotalRx();
+                    Ptr<Socket> gw2S1uSocket = CreateBoundGtpuSocket(gnbNode, gw2GnbIp);
+                    gnbApp->UpdateS1uEndpoint(gw2S1uSocket, gw2GnbIp, gw2SgwIp);
+                    sgwApp->UpdateGnbS1uAddress(cellId, gw2GnbIp, gw2SgwIp);
+                    gnbIpAfterHo = gnbApp->GetGnbS1uAddress();
+                    sgwIpAfterHo = gnbApp->GetSgwS1uAddress();
+                });
+
+            Simulator::Stop(simStop);
+            Simulator::Run();
+
+            dlRxEnd = dlSink->GetTotalRx();
+            ulRxEnd = ulSink->GetTotalRx();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(gnbIpAfterHo,
+                              expectedGw2GnbIp,
+                              "End-to-end gNB S1-U IP must switch to GW2");
+        NS_TEST_EXPECT_MSG_EQ(sgwIpAfterHo,
+                              expectedGw2SgwIp,
+                              "End-to-end SGW S1-U IP must switch to GW2");
+        NS_TEST_EXPECT_MSG_GT(gw1GnbPhyRxPostHo,
+                              0u,
+                              "At least one in-flight DL GTP-U packet must arrive on old GW1 "
+                              "after UpdateS1uEndpoint without crashing");
+        NS_TEST_EXPECT_MSG_GT(dlRxAtHo, 0u, "UE must receive DL UDP bytes over GW1 before HO");
+        NS_TEST_EXPECT_MSG_GT(ulRxAtHo,
+                              0u,
+                              "RemoteHost must receive UL UDP bytes over GW1 before HO");
+        NS_TEST_EXPECT_MSG_GT(dlRxEnd,
+                              dlRxAtHo + 3000u,
+                              "UE must continue receiving DL UDP bytes over GW2 after HO");
+        NS_TEST_EXPECT_MSG_GT(ulRxEnd,
+                              ulRxAtHo + 1000u,
+                              "RemoteHost must continue receiving UL UDP bytes over GW2 after HO");
+        NS_TEST_EXPECT_MSG_GT(gw2GnbPhyRx,
+                              0u,
+                              "Post-HO DL GTP-U traffic must physically traverse GW2 link");
+        NS_TEST_EXPECT_MSG_GT(gw2SgwPhyRx,
+                              0u,
+                              "Post-HO UL GTP-U traffic must physically traverse GW2 link");
+    }
+
+    void DoRun() override
+    {
+        VerifyNullAndSameSocketUpdateS1uEndpointSemantics();
+        VerifyInFlightDlPacketOnOldSocketSurvivesGatewayHandover();
+        VerifySequentialMultiGatewayHandoversDetachAllOldSockets();
+        VerifyEndToEndRegenerativeGatewayHandoverWithLiveTraffic();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -1707,6 +2853,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnRegenerativeAndIslTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperHdFddWiringTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTransparentMimoCsiCascadeTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnEpcGnbUpdateS1uEndpointTestCase(), Duration::QUICK);
     }
 };
 
