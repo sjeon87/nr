@@ -199,6 +199,7 @@ NrUeRrc::DoDispose()
     }
     m_ueMobility = nullptr;
     m_bwpInactivityEvent.Cancel();
+    m_rlcMaxRetxRlfEvent.Cancel();
     for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
     {
         delete m_cphySapUser.at(i);
@@ -4432,6 +4433,7 @@ NrUeRrc::LeaveConnectedMode()
     NS_LOG_FUNCTION(this << "IMSI" << m_imsi << ", cellId " << m_cellId << ", primary UL "
                          << GetPrimaryUlIndex() << ", primary DL " << GetPrimaryDlIndex());
     ClearConditionalReconfigurations();
+    m_rlcMaxRetxRlfEvent.Cancel();
     m_leaveConnectedMode = true;
     m_storedMeasValues.clear();
     ResetRlfParams();
@@ -4579,6 +4581,7 @@ NrUeRrc::SwitchToState(State newState)
     case CONNECTED_NORMALLY:
         // A fresh/restored connection clears the RLC-max-retx RLF guard so a later
         // failure on this new connection can be declared again.
+        m_rlcMaxRetxRlfEvent.Cancel();
         m_rlcMaxRetxRlfDeclared = false;
         break;
 
@@ -4622,7 +4625,18 @@ NrUeRrc::DoNotifyRlcMaxRetx()
             m_radioLinkFailureDetected.Cancel();
         }
         NS_LOG_INFO("RLC-AM reached maxRetxThreshold for IMSI "
-                    << m_imsi << "; declaring radio link failure (TS 38.331 5.3.10.3)");
+                    << m_imsi << "; scheduling radio link failure (TS 38.331 5.3.10.3)");
+        m_rlcMaxRetxRlfEvent = Simulator::ScheduleNow(&NrUeRrc::ExecuteRlcMaxRetxRlf, this);
+    }
+}
+
+void
+NrUeRrc::ExecuteRlcMaxRetxRlf()
+{
+    NS_LOG_FUNCTION(this << "IMSI " << m_imsi << " state " << ToString(m_state));
+    if (m_state == CONNECTED_NORMALLY || m_state == CONNECTED_HANDOVER ||
+        m_state == CONNECTED_PHY_PROBLEM)
+    {
         RadioLinkFailureDetected(RLF_RLC_MAX_RETX);
     }
 }

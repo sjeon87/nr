@@ -16,6 +16,7 @@
 #include "ns3/mobility-module.h"
 #include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nr-amc.h"
+#include "ns3/nr-as-sap.h"
 #include "ns3/nr-ch-access-manager.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-chunk-processor.h"
@@ -29,23 +30,31 @@
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
+#include "ns3/nr-mac-header-vs.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-doppler-model.h"
 #include "ns3/nr-ntn-rlc-am.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-pdcp-header.h"
 #include "ns3/nr-pdcp.h"
+#include "ns3/nr-phy-sap.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
+#include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-radio-bearer-tag.h"
+#include "ns3/nr-rlc-am-header.h"
+#include "ns3/nr-rlc-am.h"
+#include "ns3/nr-rlc-tag.h"
+#include "ns3/nr-simple-ue-component-carrier-manager.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-spectrum-signal-parameters.h"
 #include "ns3/nr-spectrum-value-helper.h"
+#include "ns3/nr-ue-cphy-sap.h"
 #include "ns3/nr-ue-mac.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/nr-ntn-common.h"
 #include "ns3/packet-burst.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/propagation-delay-model.h"
@@ -6701,6 +6710,1479 @@ class NrNtnMimoCsiFeederCascadeTestCase : public TestCase
     }
 };
 
+/**
+ * @brief Lightweight MAC SAP provider recording post-reset PDU and BSR calls.
+ */
+class DeferredMaxRetxMockMacSapProvider : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        ++txPduCount;
+        if (isReset)
+        {
+            ++txPduAfterReset;
+        }
+        txPdus.push_back(params.pdu->Copy());
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        ++bsrCount;
+        if (isReset)
+        {
+            ++bsrAfterReset;
+        }
+        lastBsr = params;
+    }
+
+    bool isReset{false};                                  ///< Whether MAC has been reset
+    uint32_t txPduCount{0};                               ///< Total TransmitPdu calls
+    uint32_t txPduAfterReset{0};                          ///< TransmitPdu calls after reset
+    uint32_t bsrCount{0};                                 ///< Total BufferStatusReport calls
+    uint32_t bsrAfterReset{0};                            ///< BufferStatusReport calls after reset
+    BufferStatusReportParameters lastBsr{};               ///< Most recent BSR parameters
+    std::vector<Ptr<Packet>> txPdus;                      ///< Captured transmitted RLC PDUs
+};
+
+/**
+ * @brief Minimal RLC SAP user sink for standalone RLC AM tests.
+ */
+class DeferredMaxRetxMockRlcSapUser : public NrRlcSapUser
+{
+  public:
+    void ReceivePdcpPdu(Ptr<Packet> p) override
+    {
+        ++rxCount;
+        rxPdus.push_back(p->Copy());
+    }
+
+    uint32_t rxCount{0};             ///< Number of received PDCP PDUs
+    std::vector<Ptr<Packet>> rxPdus; ///< Captured PDCP PDUs
+};
+
+/**
+ * @brief Minimal UE PHY SAP provider for deterministic UE MAC/RRC stack tests.
+ */
+class DeferredMaxRetxMockPhySapProvider : public NrPhySapProvider
+{
+  public:
+    void SendMacPdu(const Ptr<Packet>& p,
+                    const SfnSf& sfn,
+                    uint8_t symStart,
+                    uint16_t rnti) override
+    {
+        ++macPduCount;
+        if (connectionReleased)
+        {
+            ++macPduAfterRelease;
+        }
+        (void)p;
+        (void)sfn;
+        (void)symStart;
+        (void)rnti;
+    }
+
+    void SendControlMessage(Ptr<NrControlMessage> msg) override
+    {
+        ++ctrlMsgCount;
+        (void)msg;
+    }
+
+    void SendRachPreamble(uint8_t preambleId, uint8_t rnti) override
+    {
+        lastPreambleId = preambleId;
+        lastRaRnti = rnti;
+    }
+
+    void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override
+    {
+        (void)slotAllocInfo;
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    BeamId GetBeamId(uint8_t rnti) const override
+    {
+        (void)rnti;
+        return BeamId(0, 0);
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() override
+    {
+        return nullptr;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return bwpId;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return cellId;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return symbolsPerSlot;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return slotPeriod;
+    }
+
+    uint32_t GetRbNum() const override
+    {
+        return rbNum;
+    }
+
+    void RegisterToGnb(uint16_t cid) override
+    {
+        cellId = cid;
+    }
+
+    uint32_t GetArfcn() const override
+    {
+        return arfcn;
+    }
+
+    uint16_t bwpId{0};                ///< Component carrier / BWP ID
+    uint16_t cellId{1};               ///< Serving cell ID
+    uint32_t arfcn{100};              ///< Carrier ARFCN
+    uint32_t symbolsPerSlot{14};      ///< OFDM symbols per slot
+    Time slotPeriod{MilliSeconds(1)}; ///< Slot duration
+    uint32_t rbNum{25};               ///< Number of PRBs
+    uint8_t lastPreambleId{0};        ///< Last sent RACH preamble ID
+    uint8_t lastRaRnti{1};            ///< Last sent RA-RNTI
+    bool connectionReleased{false};   ///< Set once RRC signals connection release
+    uint32_t macPduCount{0};          ///< Total MAC PDUs passed to PHY
+    uint32_t macPduAfterRelease{0};   ///< MAC PDUs passed to PHY after release
+    uint32_t ctrlMsgCount{0};         ///< Total control messages passed to PHY
+};
+
+/**
+ * @brief Minimal UE CPHY SAP provider for deterministic UE RRC stack tests.
+ */
+class DeferredMaxRetxMockCphySapProvider : public NrUeCphySapProvider
+{
+  public:
+    void Reset() override
+    {
+    }
+
+    void StartCellSearch(uint32_t a) override
+    {
+        arfcn = a;
+    }
+
+    void SynchronizeWithGnb(uint16_t cid) override
+    {
+        cellId = cid;
+    }
+
+    void SynchronizeWithGnb(uint16_t cid, uint32_t a) override
+    {
+        cellId = cid;
+        arfcn = a;
+    }
+
+    uint16_t GetCellId() override
+    {
+        return cellId;
+    }
+
+    uint32_t GetArfcn() override
+    {
+        return arfcn;
+    }
+
+    void SetNumerology(uint16_t numerology) override
+    {
+        (void)numerology;
+    }
+
+    void SetDlBandwidth(uint16_t dlBandwidth) override
+    {
+        (void)dlBandwidth;
+    }
+
+    void ConfigureUplink(uint32_t ulArfcn, uint16_t ulBandwidth) override
+    {
+        (void)ulArfcn;
+        (void)ulBandwidth;
+    }
+
+    void ConfigureReferenceSignalPower(int8_t referenceSignalPower) override
+    {
+        (void)referenceSignalPower;
+    }
+
+    void SetRnti(uint16_t r) override
+    {
+        rnti = r;
+    }
+
+    void SetTransmissionMode(uint8_t txMode) override
+    {
+        (void)txMode;
+    }
+
+    void SetSrsConfigurationIndex(uint16_t srcCi) override
+    {
+        (void)srcCi;
+    }
+
+    void SetPa(double pa) override
+    {
+        (void)pa;
+    }
+
+    void SetRsrpFilterCoefficient(uint8_t rsrpFilterCoefficient) override
+    {
+        (void)rsrpFilterCoefficient;
+    }
+
+    void ResetPhyAfterRlf() override
+    {
+        ++resetAfterRlfCount;
+    }
+
+    void ResetRlfParams() override
+    {
+    }
+
+    void StartInSyncDetection() override
+    {
+    }
+
+    void StartRadioLinkMonitoring() override
+    {
+    }
+
+    void StopRadioLinkMonitoring() override
+    {
+    }
+
+    Time GetLastDciTime() override
+    {
+        return Time(0);
+    }
+
+    void SetImsi(uint64_t imsi) override
+    {
+        (void)imsi;
+    }
+
+    void SetSymbolsPerSlot(uint32_t symbolsPerSlot) override
+    {
+        (void)symbolsPerSlot;
+    }
+
+    void SetPattern(std::string tddPattern) override
+    {
+        (void)tddPattern;
+    }
+
+    void SetDlCtrlSyms(uint8_t numDlCtrlSyms) override
+    {
+        (void)numDlCtrlSyms;
+    }
+
+    void SetUlCtrlSyms(uint8_t numUlCtrlSyms) override
+    {
+        (void)numUlCtrlSyms;
+    }
+
+    void SetNumRbPerRbg(uint32_t numRbPerRbg) override
+    {
+        (void)numRbPerRbg;
+    }
+
+    uint16_t cellId{1};             ///< Synchronized cell ID
+    uint32_t arfcn{100};            ///< Synchronized ARFCN
+    uint16_t rnti{0};               ///< Configured UE RNTI
+    uint32_t resetAfterRlfCount{0}; ///< Count of ResetPhyAfterRlf calls
+};
+
+/**
+ * @brief Minimal UE RRC SAP user capturing SRB1 PDCP SAP provider and context-remove requests.
+ */
+class DeferredMaxRetxMockUeRrcSapUser : public NrUeRrcSapUser
+{
+  public:
+    void Setup(SetupParameters params) override
+    {
+        lastSetup = params;
+    }
+
+    void SendRrcConnectionRequest(RrcConnectionRequest msg) override
+    {
+        (void)msg;
+    }
+
+    void SendRrcConnectionSetupCompleted(RrcConnectionSetupCompleted msg) override
+    {
+        (void)msg;
+    }
+
+    void SendRrcConnectionReconfigurationCompleted(
+        RrcConnectionReconfigurationCompleted msg) override
+    {
+        (void)msg;
+    }
+
+    void SendRrcConnectionReestablishmentRequest(RrcConnectionReestablishmentRequest msg) override
+    {
+        (void)msg;
+    }
+
+    void SendRrcConnectionReestablishmentComplete(
+        RrcConnectionReestablishmentComplete msg) override
+    {
+        (void)msg;
+    }
+
+    void SendMeasurementReport(MeasurementReport msg) override
+    {
+        (void)msg;
+    }
+
+    void SendIdealUeContextRemoveRequest(uint16_t rnti) override
+    {
+        ++contextRemoveCount;
+        lastRemovedRnti = rnti;
+    }
+
+    void SendIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId) override
+    {
+        (void)rnti;
+        (void)bwpId;
+    }
+
+    SetupParameters lastSetup{};   ///< Most recent Setup parameters (includes SRB1 SAP provider)
+    uint32_t contextRemoveCount{0}; ///< Count of SendIdealUeContextRemoveRequest calls
+    uint16_t lastRemovedRnti{0};   ///< RNTI passed to SendIdealUeContextRemoveRequest
+};
+
+/**
+ * @brief AS SAP user proxy that detects synchronous release during UL DCI processing.
+ *
+ * When NotifyConnectionReleased() is invoked synchronously inside NrUeMac::ProcessUlDci(),
+ * this proxy records the violation and skips re-entrant NAS Disconnect() teardown so
+ * pre-fix runs report a clean test assertion failure instead of crashing via heap UAF
+ * or invalidated std::unordered_map iterators. When invoked outside ProcessUlDci(), it
+ * forwards directly to the real NrEpcUeNas AS SAP user so full LeaveConnectedMode()
+ * teardown executes end to end.
+ */
+class GuardedAsSapUserProxy : public NrAsSapUser
+{
+  public:
+    /**
+     * @brief Constructor.
+     *
+     * @param inner Real NrEpcUeNas AS SAP user.
+     * @param inProcessUlDci Pointer to flag active during NrUeMac UL DCI processing.
+     * @param syncReleaseFlag Output flag set if NotifyConnectionReleased runs inside UL DCI.
+     * @param phyReleasedFlag Output flag set whenever NotifyConnectionReleased runs.
+     */
+    GuardedAsSapUserProxy(NrAsSapUser* inner,
+                          const bool* inProcessUlDci,
+                          bool* syncReleaseFlag,
+                          bool* phyReleasedFlag)
+        : m_inner(inner),
+          m_inProcessUlDci(inProcessUlDci),
+          m_syncReleaseFlag(syncReleaseFlag),
+          m_phyReleasedFlag(phyReleasedFlag)
+    {
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+        m_inner->NotifyConnectionSuccessful();
+    }
+
+    void NotifyConnectionFailed() override
+    {
+        m_inner->NotifyConnectionFailed();
+    }
+
+    void NotifyConnectionReleased() override
+    {
+        *m_phyReleasedFlag = true;
+        if (*m_inProcessUlDci)
+        {
+            *m_syncReleaseFlag = true;
+            return;
+        }
+        m_inner->NotifyConnectionReleased();
+    }
+
+    void DeactivateQosFlow(uint8_t qfi) override
+    {
+        m_inner->DeactivateQosFlow(qfi);
+    }
+
+    void RecvData(Ptr<Packet> packet, uint8_t qfi) override
+    {
+        m_inner->RecvData(packet, qfi);
+    }
+
+  private:
+    NrAsSapUser* m_inner;         ///< Wrapped NrEpcUeNas AS SAP user
+    const bool* m_inProcessUlDci; ///< Active while NrUeMac processes an UL DCI
+    bool* m_syncReleaseFlag;      ///< Set if release fired synchronously inside UL DCI
+    bool* m_phyReleasedFlag;      ///< Set on any NotifyConnectionReleased call
+};
+
+/**
+ * @brief MAC SAP user invoking a test hook inside NotifyTxOpportunity for re-entrancy checks.
+ */
+class ReentrantMacSapUser : public NrMacSapUser
+{
+  public:
+    void NotifyTxOpportunity(TxOpportunityParameters txOpParams) override
+    {
+        ++txOppCount;
+        servedLcids.push_back(txOpParams.lcid);
+        if (onTxOpp)
+        {
+            onTxOpp(txOpParams);
+        }
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+    void ReceivePdu(ReceivePduParameters rxPduParams) override
+    {
+        (void)rxPduParams;
+    }
+
+    std::function<void(TxOpportunityParameters)> onTxOpp; ///< Hook invoked on TxOpportunity
+    uint32_t txOppCount{0};                               ///< Total TxOpportunities observed
+    std::vector<uint8_t> servedLcids;                     ///< LCIDs notified in order
+};
+
+/**
+ * @brief RAII scope guard executing a cleanup action on scope exit.
+ */
+class ScopedCleanupGuard
+{
+  public:
+    /**
+     * @brief Constructor.
+     *
+     * @param fn Cleanup callable invoked on destruction.
+     */
+    explicit ScopedCleanupGuard(std::function<void()> fn)
+        : m_fn(std::move(fn))
+    {
+    }
+
+    ~ScopedCleanupGuard()
+    {
+        if (m_fn)
+        {
+            m_fn();
+        }
+    }
+
+    ScopedCleanupGuard(const ScopedCleanupGuard&) = delete;
+    ScopedCleanupGuard& operator=(const ScopedCleanupGuard&) = delete;
+
+  private:
+    std::function<void()> m_fn; ///< Cleanup callback
+};
+
+/**
+ * @brief Test deferred RLC max-retx RLF signaling and UE MAC SendRetxData re-entrancy safety.
+ *
+ * Covers 3GPP TS 38.331 Sec. 5.3.10.3 and 3GPP TS 38.322 Sec. 5.3.2:
+ *  1. NrRlcAm::DoNotifyTxOpportunity() must defer m_maxRetxReachedCallback() out of
+ *     retransmission assembly so tearing down and freeing the RLC entity (refcount == 1)
+ *     inside the callback never causes heap-use-after-free or post-reset MAC calls.
+ *  2. NrNtnRlcAm::DoNotifyTxOpportunity() must defer m_maxRetxReachedCallback() for both
+ *     complete and re-segmented retransmissions so tearing down the RLC entity never causes
+ *     heap-use-after-free or post-reset TransmitPdu / ReportBufferStatus calls.
+ *  3. Full real UE protocol stack (NrUeRrc + NrEpcUeNas + NrSimpleUeComponentCarrierManager
+ *     + NrUeMac + NrPdcp + NrRlcAm/NrNtnRlcAm) with RlcMaxRetxTriggersRlf=true must complete
+ *     UL DCI processing before executing RLF teardown (LeaveConnectedMode, NrUeMac::DoReset,
+ *     m_drbMap.clear, m_srb1=nullptr) across NrRlcAm DRBs, NrNtnRlcAm DRBs, SRB1, and both
+ *     UseRrcReestablishment=true and false.
+ *  4. NrUeMac::SendRetxData() must not dereference invalidated std::unordered_map iterators
+ *     if a logical channel's NotifyTxOpportunity triggers MAC Reset() or RemoveLc().
+ */
+class NrRlcMaxRetxDeferredRlfTestCase : public TestCase
+{
+  public:
+    NrRlcMaxRetxDeferredRlfTestCase()
+        : TestCase("RLC-AM and NTN-RLC-AM deferred max-retx RLF and UE MAC SendRetxData safety")
+    {
+    }
+
+  private:
+    /**
+     * @brief Build an NrRlcAm STATUS PDU carrying ACK_SN and a list of NACKed SNs.
+     *
+     * @param ackSn ACK_SN value.
+     * @param nacks List of NACKed sequence numbers.
+     * @return Serialized RLC control PDU with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeRlcAmStatusPdu(uint16_t ackSn, const std::vector<int>& nacks)
+    {
+        NrRlcAmHeader hdr;
+        hdr.SetControlPdu(NrRlcAmHeader::STATUS_PDU);
+        hdr.SetAckSn(nr::SequenceNumber10(ackSn));
+        for (int nack : nacks)
+        {
+            hdr.PushNack(nack);
+        }
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(hdr);
+        NrRlcTag tag(Simulator::Now());
+        pkt->AddByteTag(tag);
+        return pkt;
+    }
+
+    /**
+     * @brief Build an NrNtnRlcAm 18-bit STATUS PDU carrying ACK_SN and NACKed SNs.
+     *
+     * @param ackSn ACK_SN value.
+     * @param nacks List of NACKed sequence numbers.
+     * @return Serialized NTN RLC control PDU with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeNtnRlcAmStatusPdu(uint32_t ackSn, const std::vector<uint32_t>& nacks)
+    {
+        NrNtnRlcAmHeader hdr;
+        hdr.SetControlPdu(true);
+        hdr.SetAckSn(ackSn);
+        for (uint32_t nack : nacks)
+        {
+            hdr.PushNack(nack);
+        }
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(hdr);
+        NrRlcTag tag(Simulator::Now());
+        pkt->AddByteTag(tag);
+        return pkt;
+    }
+
+    /**
+     * @brief Create a new-transmission UL DCI message for NrUeMac.
+     *
+     * @param rnti UE RNTI.
+     * @param tbSize Transport block size in bytes.
+     * @param harqId HARQ process ID.
+     * @return Constructed NrUlDciMessage.
+     */
+    static Ptr<NrUlDciMessage> MakeUlDciMessage(uint16_t rnti, uint32_t tbSize, uint8_t harqId)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        10,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        1);
+        dci->m_harqProcess = harqId;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(2);
+        return msg;
+    }
+
+    /**
+     * @brief Deliver a DL RLC PDU wrapped in MAC subheader and radio-bearer tag to NrUeMac.
+     *
+     * @param mac Target UE MAC.
+     * @param rnti UE RNTI.
+     * @param lcid Target logical channel ID.
+     * @param rlcPdu RLC PDU payload.
+     */
+    static void DeliverDlRlcPduToMac(Ptr<NrUeMac> mac,
+                                     uint16_t rnti,
+                                     uint8_t lcid,
+                                     Ptr<Packet> rlcPdu)
+    {
+        NrMacHeaderVs macHdr;
+        macHdr.SetLcId(lcid);
+        macHdr.SetSize(rlcPdu->GetSize());
+        rlcPdu->AddHeader(macHdr);
+        NrRadioBearerTag rbTag(rnti, lcid, 0);
+        rlcPdu->AddPacketTag(rbTag);
+        mac->GetPhySapUser()->ReceivePhyPdu(rlcPdu);
+    }
+
+    /**
+     * @brief Verify NrRlcAm::DoNotifyTxOpportunity defers m_maxRetxReachedCallback safely.
+     *
+     * @return true if all NrRlcAm deferral checks passed.
+     */
+    bool RunNrRlcAmDeferredMaxRetx()
+    {
+        Config::Reset();
+        DeferredMaxRetxMockMacSapProvider mockMac;
+        DeferredMaxRetxMockRlcSapUser mockUser;
+        Ptr<NrRlcAm> txRlc = CreateObject<NrRlcAm>();
+        ScopedCleanupGuard cleanup([&]() {
+            if (txRlc)
+            {
+                txRlc->Dispose();
+                txRlc = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        txRlc->SetAttribute("MaxRetxThreshold", UintegerValue(2));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(500)));
+        txRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(500)));
+        txRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(500)));
+        txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(5)));
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(3);
+        txRlc->SetNrMacSapProvider(&mockMac);
+        txRlc->SetNrRlcSapUser(&mockUser);
+
+        struct NrRlcAmCbState
+        {
+            bool inTxOpp{false};
+            bool cbCalledSynchronously{false};
+            uint32_t cbCount{0};
+            Time cbTime{Time::Min()};
+            DeferredMaxRetxMockMacSapProvider* mockMac{nullptr};
+            Ptr<NrRlcAm>* txRlc{nullptr};
+        };
+
+        NrRlcAmCbState cbState;
+        cbState.mockMac = &mockMac;
+        cbState.txRlc = &txRlc;
+        uint32_t cbCountImmediatelyAfterTxOpp = 0;
+        uint32_t refCountBeforeTrigger = 0;
+
+        txRlc->SetMaxRetxReachedCallback(MakeBoundCallback(
+            +[](NrRlcAmCbState* s) {
+                ++(s->cbCount);
+                s->cbTime = Simulator::Now();
+                s->mockMac->isReset = true;
+                if (s->inTxOpp)
+                {
+                    s->cbCalledSynchronously = true;
+                    return;
+                }
+                if (*(s->txRlc))
+                {
+                    (*(s->txRlc))->Dispose();
+                    *(s->txRlc) = nullptr;
+                }
+            },
+            &cbState));
+
+        // Initial TX of 2 separate AMD PDUs (SN 0 and SN 1); send one SDU per TxOpportunity so
+        // NrRlcAm does not concatenate both into SN 0. BSR timer stops while empty at t = 6 ms.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            NrMacSapUser::TxOpportunityParameters txOp{100, 0, 0, 0, 1, 3};
+            txRlc->DoTransmitPdcpPdu(Create<Packet>(10));
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+            txRlc->DoTransmitPdcpPdu(Create<Packet>(10));
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+        });
+
+        // At t = 10 ms, BSR timer has already stopped. NACK both SN 0 and SN 1 (cancels
+        // pollRetransmitTimer because POLL_SN == 1), perform retx #1 of SN 0 while SN 1
+        // stays in retxBuffer (so poll timer is not restarted), then NACK again.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            NrMacSapUser::ReceivePduParameters rx1{MakeRlcAmStatusPdu(2, {0, 1}), 1, 3};
+            txRlc->GetNrMacSapUser()->ReceivePdu(rx1);
+            NrMacSapUser::TxOpportunityParameters txOp{100, 0, 1, 0, 1, 3};
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+            NrMacSapUser::ReceivePduParameters rx2{MakeRlcAmStatusPdu(2, {0, 1}), 1, 3};
+            txRlc->GetNrMacSapUser()->ReceivePdu(rx2);
+        });
+
+        // At t = 20 ms, zero Simulator timers hold a ref to txRlc (refcount == 1).
+        // Retx #2 of SN 0 reaches MaxRetxThreshold == 2.
+        const Time triggerTime = MilliSeconds(20);
+        Simulator::Schedule(triggerTime, [&]() {
+            refCountBeforeTrigger = txRlc->GetReferenceCount();
+            NrMacSapUser::TxOpportunityParameters txOp{100, 0, 2, 0, 1, 3};
+            cbState.inTxOpp = true;
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+            cbState.inTxOpp = false;
+            cbCountImmediatelyAfterTxOpp = cbState.cbCount;
+        });
+
+        Simulator::Stop(MilliSeconds(30));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(refCountBeforeTrigger,
+                              1u,
+                              "NrRlcAm precondition: no Simulator event should hold an extra ref "
+                              "before triggering max-retx");
+        NS_TEST_EXPECT_MSG_EQ(cbState.cbCalledSynchronously,
+                              false,
+                              "NrRlcAm::DoNotifyTxOpportunity must not invoke "
+                              "m_maxRetxReachedCallback synchronously");
+        NS_TEST_EXPECT_MSG_EQ(cbCountImmediatelyAfterTxOpp,
+                              0u,
+                              "NrRlcAm max-retx callback must remain deferred until after "
+                              "DoNotifyTxOpportunity returns");
+        NS_TEST_EXPECT_MSG_EQ(cbState.cbCount,
+                              1u,
+                              "NrRlcAm deferred max-retx callback must fire exactly once");
+        NS_TEST_EXPECT_MSG_EQ(cbState.cbTime,
+                              triggerTime,
+                              "NrRlcAm deferred max-retx callback must run at trigger timestamp "
+                              "via ScheduleNow");
+        NS_TEST_EXPECT_MSG_EQ(mockMac.txPduAfterReset,
+                              0u,
+                              "NrRlcAm must not call TransmitPdu after callback resets MAC");
+        NS_TEST_EXPECT_MSG_EQ(mockMac.bsrAfterReset,
+                              0u,
+                              "NrRlcAm must not call BufferStatusReport after callback resets MAC");
+
+        return !cbState.cbCalledSynchronously && cbCountImmediatelyAfterTxOpp == 0u &&
+               cbState.cbCount == 1u && cbState.cbTime == triggerTime &&
+               mockMac.txPduAfterReset == 0u && mockMac.bsrAfterReset == 0u;
+    }
+
+    /**
+     * @brief Verify NrNtnRlcAm::DoNotifyTxOpportunity defers m_maxRetxReachedCallback safely.
+     *
+     * @param testResegmentation If true, split the max-retx retransmission across SI_FIRST
+     *        and SI_LAST segments.
+     * @return true if all NrNtnRlcAm deferral checks passed.
+     */
+    bool RunNrNtnRlcAmDeferredMaxRetx(bool testResegmentation)
+    {
+        Config::Reset();
+        DeferredMaxRetxMockMacSapProvider mockMac;
+        DeferredMaxRetxMockRlcSapUser mockUser;
+        Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+        ScopedCleanupGuard cleanup([&]() {
+            if (txRlc)
+            {
+                txRlc->Dispose();
+                txRlc = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        txRlc->SetAttribute("MaxRetxThreshold", UintegerValue(2));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(600)));
+        txRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(200)));
+        txRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+        txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(50)));
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(3);
+        txRlc->SetNrMacSapProvider(&mockMac);
+        txRlc->SetNrRlcSapUser(&mockUser);
+
+        struct NrNtnRlcAmCbState
+        {
+            bool inTxOpp{false};
+            bool cbCalledSynchronously{false};
+            uint32_t cbCount{0};
+            Time cbTime{Time::Min()};
+            DeferredMaxRetxMockMacSapProvider* mockMac{nullptr};
+            Ptr<NrNtnRlcAm>* txRlc{nullptr};
+        };
+
+        NrNtnRlcAmCbState cbState;
+        cbState.mockMac = &mockMac;
+        cbState.txRlc = &txRlc;
+        uint32_t cbCountAfterFirstSegment = 0;
+        uint32_t cbCountImmediatelyAfterTxOpp = 0;
+        uint32_t refCountBeforeTrigger = 0;
+
+        txRlc->SetMaxRetxReachedCallback(MakeBoundCallback(
+            +[](NrNtnRlcAmCbState* s) {
+                ++(s->cbCount);
+                s->cbTime = Simulator::Now();
+                s->mockMac->isReset = true;
+                if (s->inTxOpp)
+                {
+                    s->cbCalledSynchronously = true;
+                    return;
+                }
+                if (*(s->txRlc))
+                {
+                    (*(s->txRlc))->Dispose();
+                    *(s->txRlc) = nullptr;
+                }
+            },
+            &cbState));
+
+        // Initial TX of 2 30-byte SDUs (SN 0 and SN 1).
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            txRlc->DoTransmitPdcpPdu(Create<Packet>(30));
+            txRlc->DoTransmitPdcpPdu(Create<Packet>(30));
+            NrMacSapUser::TxOpportunityParameters txOp{100, 0, 0, 0, 1, 3};
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+        });
+
+        // NACK SN 0 and SN 1 (cancels pollRetransmitTimer), perform retx #1 of SN 0, then
+        // NACK SN 0 and SN 1 again so SN 0 reaches retx #2 next while SN 1 remains queued.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            NrMacSapUser::ReceivePduParameters rx1{MakeNtnRlcAmStatusPdu(2, {0, 1}), 1, 3};
+            txRlc->GetNrMacSapUser()->ReceivePdu(rx1);
+            NrMacSapUser::TxOpportunityParameters txOp{100, 0, 1, 0, 1, 3};
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+            // Drain SN 1 retx #1 so re-NACKing {0, 1} puts SN 0 back at the front of m_retxSnQueue.
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+            NrMacSapUser::ReceivePduParameters rx2{MakeNtnRlcAmStatusPdu(2, {0, 1}), 1, 3};
+            txRlc->GetNrMacSapUser()->ReceivePdu(rx2);
+        });
+
+        const Time triggerTime = MilliSeconds(20);
+        Simulator::Schedule(triggerTime, [&]() {
+            refCountBeforeTrigger = txRlc->GetReferenceCount();
+            if (testResegmentation)
+            {
+                // 18-bit SN header: SI_FIRST overhead = 4 B -> 20 B grant carries 16 B of 30 B.
+                NrMacSapUser::TxOpportunityParameters seg1{20, 0, 2, 0, 1, 3};
+                cbState.inTxOpp = true;
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity(seg1);
+                cbState.inTxOpp = false;
+                cbCountAfterFirstSegment = cbState.cbCount;
+
+                // SI_LAST overhead = 6 B -> 24 B grant carries remaining 14 B and completes SN 0.
+                NrMacSapUser::TxOpportunityParameters seg2{24, 0, 3, 0, 1, 3};
+                cbState.inTxOpp = true;
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity(seg2);
+                cbState.inTxOpp = false;
+                cbCountImmediatelyAfterTxOpp = cbState.cbCount;
+            }
+            else
+            {
+                NrMacSapUser::TxOpportunityParameters txOp{100, 0, 2, 0, 1, 3};
+                cbState.inTxOpp = true;
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+                cbState.inTxOpp = false;
+                cbCountImmediatelyAfterTxOpp = cbState.cbCount;
+            }
+        });
+
+        Simulator::Stop(MilliSeconds(30));
+        Simulator::Run();
+
+        const std::string tag = testResegmentation ? "NrNtnRlcAm (re-segmented)" : "NrNtnRlcAm";
+        NS_TEST_EXPECT_MSG_EQ(refCountBeforeTrigger,
+                              1u,
+                              tag << " precondition: no Simulator event should hold an extra ref "
+                                     "before triggering max-retx");
+        if (testResegmentation)
+        {
+            NS_TEST_EXPECT_MSG_EQ(cbCountAfterFirstSegment,
+                                  0u,
+                                  tag << " must not trigger max-retx on non-final SI_FIRST segment");
+        }
+        NS_TEST_EXPECT_MSG_EQ(cbState.cbCalledSynchronously,
+                              false,
+                              tag << "::DoNotifyTxOpportunity must not invoke "
+                                     "m_maxRetxReachedCallback synchronously");
+        NS_TEST_EXPECT_MSG_EQ(cbCountImmediatelyAfterTxOpp,
+                              0u,
+                              tag << " max-retx callback must remain deferred until after "
+                                     "DoNotifyTxOpportunity returns");
+        NS_TEST_EXPECT_MSG_EQ(cbState.cbCount,
+                              1u,
+                              tag << " deferred max-retx callback must fire exactly once");
+        NS_TEST_EXPECT_MSG_EQ(cbState.cbTime,
+                              triggerTime,
+                              tag << " deferred max-retx callback must run at trigger timestamp "
+                                     "via ScheduleNow");
+        NS_TEST_EXPECT_MSG_EQ(mockMac.txPduAfterReset,
+                              0u,
+                              tag << " must not invoke TransmitPdu on an already-reset MAC");
+        NS_TEST_EXPECT_MSG_EQ(mockMac.bsrAfterReset,
+                              0u,
+                              tag << " must not invoke BufferStatusReport on an already-reset MAC");
+
+        return !cbState.cbCalledSynchronously && cbCountImmediatelyAfterTxOpp == 0u &&
+               cbState.cbCount == 1u && cbState.cbTime == triggerTime &&
+               mockMac.txPduAfterReset == 0u && mockMac.bsrAfterReset == 0u &&
+               (!testResegmentation || cbCountAfterFirstSegment == 0u);
+    }
+
+    /**
+     * @brief Exercise full real UE stack RLF teardown on RLC max-retx with multiple active RETX LCs.
+     *
+     * @param useNtnRlcAm If true, use NrNtnRlcAm for DRBs; otherwise use NrRlcAm.
+     * @param useRrcReestablishment Value of NrUeRrc::UseRrcReestablishment.
+     * @param triggerOnSrb1 If true, trigger max-retx specifically on SRB1 (LCID 1) while DRB 1
+     *        also has pending RETX data in NrUeMac::m_ulBsrReceived.
+     * @return true if all full-stack assertions passed.
+     */
+    bool RunFullUeStackRlcMaxRetxRlf(bool useNtnRlcAm,
+                                     bool useRrcReestablishment,
+                                     bool triggerOnSrb1)
+    {
+        Config::Reset();
+        Config::SetDefault("ns3::NrRlcAm::MaxRetxThreshold", UintegerValue(2));
+        Config::SetDefault("ns3::NrRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(20)));
+        Config::SetDefault("ns3::NrRlcAm::BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        Config::SetDefault("ns3::NrNtnRlcAm::MaxRetxThreshold", UintegerValue(2));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(600)));
+        Config::SetDefault("ns3::NrNtnRlcAm::BufferStatusReportTimer", TimeValue(MilliSeconds(50)));
+
+        // Stack-allocated mocks declared before RAII guard so they outlive Simulator::Destroy().
+        DeferredMaxRetxMockPhySapProvider mockPhy;
+        DeferredMaxRetxMockCphySapProvider mockCphy;
+        DeferredMaxRetxMockUeRrcSapUser mockRrcSapUser;
+        bool inProcessUlDci = false;
+        bool syncReleaseDuringUlDci = false;
+        bool rlfFiredDuringUlDci = false;
+        uint32_t rlfCount = 0;
+        Time rlfTime = Time::Min();
+        std::string lastRlfCause;
+
+        Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+        Ptr<NrSimpleUeComponentCarrierManager> ccm =
+            CreateObject<NrSimpleUeComponentCarrierManager>();
+        Ptr<NrUeRrc> rrc = CreateObject<NrUeRrc>();
+        Ptr<NrEpcUeNas> nas = CreateObject<NrEpcUeNas>();
+        GuardedAsSapUserProxy guardedAsSapUser(nas->GetAsSapUser(),
+                                               &inProcessUlDci,
+                                               &syncReleaseDuringUlDci,
+                                               &mockPhy.connectionReleased);
+
+        ScopedCleanupGuard cleanup([&]() {
+            if (rrc)
+            {
+                ObjectMapValue drbMapVal;
+                rrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+                for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+                {
+                    Ptr<NrDataRadioBearerInfo> info =
+                        DynamicCast<NrDataRadioBearerInfo>(it->second);
+                    if (info)
+                    {
+                        if (info->m_rlc)
+                        {
+                            info->m_rlc->Dispose();
+                        }
+                        if (info->m_pdcp)
+                        {
+                            info->m_pdcp->Dispose();
+                        }
+                    }
+                }
+                PointerValue srb1Val;
+                rrc->GetAttribute("Srb1", srb1Val);
+                if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    if (srb1->m_rlc)
+                    {
+                        srb1->m_rlc->Dispose();
+                    }
+                    if (srb1->m_pdcp)
+                    {
+                        srb1->m_pdcp->Dispose();
+                    }
+                }
+                PointerValue srb0Val;
+                rrc->GetAttribute("Srb0", srb0Val);
+                if (auto srb0 = srb0Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    if (srb0->m_rlc)
+                    {
+                        srb0->m_rlc->Dispose();
+                    }
+                }
+            }
+            if (nas)
+            {
+                nas->Dispose();
+            }
+            if (rrc)
+            {
+                rrc->Dispose();
+            }
+            if (ccm)
+            {
+                ccm->Dispose();
+            }
+            if (mac)
+            {
+                mac->Dispose();
+            }
+            Simulator::Destroy();
+            nas = nullptr;
+            rrc = nullptr;
+            ccm = nullptr;
+            mac = nullptr;
+        });
+
+        mac->SetNumHarqProcess(16);
+        mac->SetPhySapProvider(&mockPhy);
+        mac->SetUeCmacSapUser(rrc->GetNrUeCmacSapUser(0));
+
+        ccm->SetNrCcmRrcSapUser(rrc->GetNrCcmRrcSapUser());
+        ccm->SetNumberOfComponentCarriers(1);
+        ccm->SetComponentCarrierMacSapProviders(0, mac->GetUeMacSapProvider());
+
+        rrc->SetAttribute("RlcMaxRetxTriggersRlf", BooleanValue(true));
+        rrc->SetAttribute("UseNtnRlcAm", BooleanValue(useNtnRlcAm));
+        rrc->SetAttribute("UseRrcReestablishment", BooleanValue(useRrcReestablishment));
+        rrc->SetUseRlcSm(false);
+        rrc->InitializeSap();
+        rrc->SetNrCcmRrcSapProvider(ccm->GetNrCcmRrcSapProvider());
+        rrc->SetNrMacSapProvider(ccm->GetNrMacSapProvider());
+        rrc->SetNrUeCphySapProvider(&mockCphy, 0);
+        rrc->SetNrUeCmacSapProvider(mac->GetUeCmacSapProvider(), 0);
+        rrc->SetNrUeRrcSapUser(&mockRrcSapUser);
+        rrc->SetAsSapUser(&guardedAsSapUser);
+        rrc->SetImsi(1);
+        rrc->InitializeSrb0();
+
+        nas->SetImsi(1);
+        nas->SetAsSapProvider(rrc->GetAsSapProvider());
+
+        struct RlfTraceState
+        {
+            const bool* inProcessUlDci{nullptr};
+            bool* rlfFiredDuringUlDci{nullptr};
+            uint32_t* rlfCount{nullptr};
+            Time* rlfTime{nullptr};
+        };
+
+        RlfTraceState rlfTraceState{&inProcessUlDci, &rlfFiredDuringUlDci, &rlfCount, &rlfTime};
+
+        rrc->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(
+                +[](RlfTraceState* s,
+                    uint64_t /*imsi*/,
+                    uint16_t /*cellId*/,
+                    uint16_t /*rnti*/) {
+                    ++(*(s->rlfCount));
+                    *(s->rlfTime) = Simulator::Now();
+                    if (*(s->inProcessUlDci))
+                    {
+                        *(s->rlfFiredDuringUlDci) = true;
+                    }
+                },
+                &rlfTraceState));
+
+        rrc->TraceConnectWithoutContext(
+            "RadioLinkFailureCause",
+            MakeBoundCallback(
+                +[](std::string* causePtr,
+                    uint64_t /*imsi*/,
+                    uint16_t /*cellId*/,
+                    uint16_t /*rnti*/,
+                    uint16_t /*oldState*/,
+                    std::string cause,
+                    int64_t /*t310ElapsedMs*/,
+                    int64_t /*msSinceLastHoSuccess*/) { *causePtr = cause; },
+                &lastRlfCause));
+
+        auto sendUlDci = [&](uint32_t slotIdx, uint32_t tbSize, uint8_t harqId) {
+            SfnSf sfn(0, static_cast<uint8_t>(slotIdx / 10), static_cast<uint16_t>(slotIdx % 10), 0);
+            mac->GetPhySapUser()->SlotIndication(sfn);
+            Ptr<NrUlDciMessage> dciMsg = MakeUlDciMessage(1, tbSize, harqId);
+            inProcessUlDci = true;
+            mac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+            inProcessUlDci = false;
+        };
+
+        // Bring UE cleanly into CONNECTED_NORMALLY via MIB -> SIB2 -> RAR -> RrcConnectionSetup.
+        Simulator::Schedule(MilliSeconds(0), [&]() {
+            nas->Connect(1, 100);
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = 25;
+            mib.numerology = 0;
+            rrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(1, 100, mib);
+
+            NrRrcSap::SystemInformation si{};
+            si.haveSib2 = true;
+            si.sib2.freqInfo.ulCarrierFreq = 100;
+            si.sib2.freqInfo.ulBandwidth = 25;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+                50;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+                10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 2;
+            si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 0;
+            rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(si);
+        });
+
+        Simulator::Schedule(MilliSeconds(2), [&]() {
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 2, 0));
+            Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+            rarMsg->SetRaRnti(mockPhy.lastRaRnti);
+            NrRarMessage::Rar rar{};
+            rar.rapId = mockPhy.lastPreambleId;
+            rar.rarPayload.raPreambleId = mockPhy.lastPreambleId;
+            rar.rarPayload.k2Delay = 2;
+            rar.rarPayload.ulMsg3Dci = MakeUlDciMessage(1, 64, 0)->GetDciInfoElement();
+            rarMsg->AddRar(rar);
+            mac->GetPhySapUser()->ReceiveControlMessage(rarMsg);
+        });
+
+        Simulator::Schedule(MilliSeconds(3), [&]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 0;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 65535;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 65535;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+
+        Simulator::Schedule(MilliSeconds(4), [&]() {
+            NrRrcSap::RrcConnectionReconfiguration reconfig{};
+            reconfig.rrcTransactionIdentifier = 1;
+            reconfig.haveRadioResourceConfigDedicated = true;
+
+            NrRrcSap::DrbToAddMod drb1{};
+            drb1.qosFlowIdentity = 1;
+            drb1.drbIdentity = 1;
+            drb1.rlcConfig.choice = NrRrcSap::RlcConfig::AM;
+            drb1.logicalChannelIdentity = 3;
+            drb1.logicalChannelConfig.priority = 2;
+            drb1.logicalChannelConfig.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            drb1.logicalChannelConfig.prioritizedBitRateKbps = 1000;
+            drb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            drb1.logicalChannelConfig.logicalChannelGroup = 1;
+            reconfig.radioResourceConfigDedicated.drbToAddModList.push_back(drb1);
+
+            NrRrcSap::DrbToAddMod drb2 = drb1;
+            drb2.qosFlowIdentity = 2;
+            drb2.drbIdentity = 2;
+            drb2.logicalChannelIdentity = 4;
+            drb2.logicalChannelConfig.logicalChannelGroup = 2;
+            reconfig.radioResourceConfigDedicated.drbToAddModList.push_back(drb2);
+
+            rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(reconfig);
+        });
+
+        Time triggerTime;
+        Time stopTime;
+
+        if (useNtnRlcAm)
+        {
+            // Three SDUs per DRB (12 B, 12 B, 22 B after 2 B PDCP header) ensure NrNtnRlcAm
+            // reports retxQueueSize >= 24 B so SN 0 (12 B + 4 B header = 16 B) completes in
+            // a single SendRetxData() TxOpportunity with zero pending timers (refcount == 1).
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(10), 1);
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(10), 1);
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(20), 1);
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(10), 2);
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(10), 2);
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(20), 2);
+            });
+            Simulator::Schedule(MilliSeconds(6), [&]() { sendUlDci(6, 200, 0); });
+            Simulator::Schedule(MilliSeconds(7), [&]() { sendUlDci(7, 200, 1); });
+            Simulator::Schedule(MilliSeconds(8), [&]() { sendUlDci(8, 200, 2); });
+            Simulator::Schedule(MilliSeconds(11), [&]() {
+                DeliverDlRlcPduToMac(mac, 1, 3, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
+                DeliverDlRlcPduToMac(mac, 1, 4, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
+            });
+            Simulator::Schedule(MilliSeconds(12), [&]() { sendUlDci(12, 200, 3); });
+            Simulator::Schedule(MilliSeconds(13), [&]() { sendUlDci(13, 200, 4); });
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                DeliverDlRlcPduToMac(mac, 1, 3, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
+                DeliverDlRlcPduToMac(mac, 1, 4, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
+            });
+            Simulator::Schedule(MilliSeconds(16), [&]() { sendUlDci(16, 200, 5); });
+            triggerTime = MilliSeconds(17);
+            stopTime = MilliSeconds(22);
+            Simulator::Schedule(triggerTime, [&]() { sendUlDci(17, 200, 6); });
+        }
+        else if (triggerOnSrb1)
+        {
+            // Trigger max-retx specifically on SRB1 (LCID 1) while DRB 1 (LCID 3) also has
+            // pending RETX data in NrUeMac::m_ulBsrReceived (activeLcsRetx == 2).
+            // 1 B payload + 2 B PDCP header + 4 B NrRlcAm header = 7 B (RLC_AM_MIN_TXOP_BYTES).
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                NrPdcpSapProvider::TransmitPdcpSduParameters srb1Tx{Create<Packet>(1), 1, 1};
+                mockRrcSapUser.lastSetup.srb1SapProvider->TransmitPdcpSdu(srb1Tx);
+            });
+            Simulator::Schedule(MilliSeconds(6), [&]() { sendUlDci(6, 200, 0); });
+            // At t = 27 ms (after SRB1 PollRetransmitTimer at 26 ms), SRB1 does retx #1 while
+            // DRB 1 does initial TX so both expire at 47 ms and both enter SendRetxData at 48 ms.
+            Simulator::Schedule(MilliSeconds(27), [&]() {
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(1), 1);
+                sendUlDci(27, 200, 1);
+            });
+            triggerTime = MilliSeconds(48);
+            stopTime = MilliSeconds(53);
+            Simulator::Schedule(triggerTime, [&]() { sendUlDci(48, 200, 2); });
+        }
+        else
+        {
+            // Both NrRlcAm DRBs (LCID 3 and LCID 4) send 1 B -> 7 B AM PDUs, expire
+            // PollRetransmitTimer together at 26 ms and 47 ms, and enter SendRetxData at 48 ms.
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(1), 1);
+                rrc->GetAsSapProvider()->SendData(Create<Packet>(1), 2);
+            });
+            Simulator::Schedule(MilliSeconds(6), [&]() { sendUlDci(6, 200, 0); });
+            Simulator::Schedule(MilliSeconds(27), [&]() { sendUlDci(27, 200, 1); });
+            triggerTime = MilliSeconds(48);
+            stopTime = MilliSeconds(53);
+            Simulator::Schedule(triggerTime, [&]() { sendUlDci(48, 200, 2); });
+        }
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+
+        ObjectMapValue drbMapVal;
+        rrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+        PointerValue srb1Val;
+        rrc->GetAttribute("Srb1", srb1Val);
+        Ptr<NrSignalingRadioBearerInfo> srb1After = srb1Val.Get<NrSignalingRadioBearerInfo>();
+
+        const std::string cfg = std::string(useNtnRlcAm ? "NrNtnRlcAm" : "NrRlcAm") +
+                                (triggerOnSrb1 ? "+SRB1" : "+DRB") +
+                                (useRrcReestablishment ? "+ReestOn" : "+ReestOff");
+
+        NS_TEST_EXPECT_MSG_EQ(rlfFiredDuringUlDci,
+                              false,
+                              cfg << ": RadioLinkFailure must not fire synchronously inside "
+                                     "NrUeMac::ProcessUlDci");
+        NS_TEST_EXPECT_MSG_EQ(syncReleaseDuringUlDci,
+                              false,
+                              cfg << ": NotifyConnectionReleased must not execute synchronously "
+                                     "inside NrUeMac::ProcessUlDci");
+        NS_TEST_EXPECT_MSG_EQ(rlfCount, 1u, cfg << ": RLF must be declared exactly once");
+        NS_TEST_EXPECT_MSG_EQ(rlfTime,
+                              triggerTime,
+                              cfg << ": deferred RLF must execute at the trigger timestamp");
+        if (useRrcReestablishment)
+        {
+            NS_TEST_EXPECT_MSG_EQ(lastRlfCause,
+                                  "RLC_MAX_RETX",
+                                  cfg << ": RLF cause must be RLC_MAX_RETX");
+        }
+        NS_TEST_EXPECT_MSG_EQ(mockRrcSapUser.contextRemoveCount,
+                              1u,
+                              cfg << ": UE must notify gNB context removal once on RLF");
+        NS_TEST_EXPECT_MSG_EQ(rrc->GetState(),
+                              NrUeRrc::IDLE_CELL_SEARCH,
+                              cfg << ": UE RRC must finish LeaveConnectedMode in IDLE_CELL_SEARCH");
+        NS_TEST_EXPECT_MSG_EQ(mac->GetRnti(),
+                              0u,
+                              cfg << ": UE MAC RNTI must be cleared by LeaveConnectedMode Reset");
+        NS_TEST_EXPECT_MSG_EQ(mockCphy.resetAfterRlfCount,
+                              1u,
+                              cfg << ": UE PHY must be reset once via LeaveConnectedMode");
+        NS_TEST_EXPECT_MSG_EQ(drbMapVal.GetN(),
+                              0u,
+                              cfg << ": DataRadioBearerMap must be cleared by LeaveConnectedMode");
+        NS_TEST_EXPECT_MSG_EQ(srb1After,
+                              nullptr,
+                              cfg << ": SRB1 must be cleared by LeaveConnectedMode");
+        NS_TEST_EXPECT_MSG_EQ(mockPhy.macPduAfterRelease,
+                              0u,
+                              cfg << ": no MAC PDU may be sent to PHY after connection release");
+
+        return !rlfFiredDuringUlDci && !syncReleaseDuringUlDci && rlfCount == 1u &&
+               rlfTime == triggerTime && rrc->GetState() == NrUeRrc::IDLE_CELL_SEARCH &&
+               mac->GetRnti() == 0u && mockCphy.resetAfterRlfCount == 1u &&
+               drbMapVal.GetN() == 0u && srb1After == nullptr && mockPhy.macPduAfterRelease == 0u;
+    }
+
+    /**
+     * @brief Verify NrUeMac::SendRetxData handles re-entrant Reset() and RemoveLc() safely.
+     */
+    void RunUeMacSendRetxDataReentrancySafety()
+    {
+        // Case A: First LC NotifyTxOpportunity synchronously invokes NrUeMac::Reset() across
+        // 4 active RETX LCs (clears m_ulBsrReceived and erases all LCID > 0 from m_lcInfoMap).
+        {
+            Config::Reset();
+            DeferredMaxRetxMockPhySapProvider mockPhy;
+            ReentrantMacSapUser lcUser;
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (mac)
+                {
+                    mac->Dispose();
+                    mac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&mockPhy);
+            mac->GetUeCmacSapProvider()->SetRnti(1);
+
+            struct PostResetTraceState
+            {
+                bool sawPostResetTrace{false};
+                std::size_t ulBsrMapSize{std::numeric_limits<std::size_t>::max()};
+            };
+
+            PostResetTraceState traceState;
+            mac->TraceConnectWithoutContext(
+                "UeMacStateMachineTrace",
+                MakeBoundCallback(
+                    +[](PostResetTraceState* state,
+                        const uint64_t /*imsi*/,
+                        const SfnSf /*sfnSf*/,
+                        const uint16_t /*nodeId*/,
+                        const uint16_t /*rnti*/,
+                        const uint8_t /*bwpId*/,
+                        const enum NrUeMac::SrBsrMachine /*srState*/,
+                        std::unordered_map<uint8_t, NrMacSapProvider::BufferStatusReportParameters>
+                            ulBsrReceived,
+                        int /*retx*/,
+                        std::string nameFunc) {
+                        if (nameFunc == "ProcessUlDci" || nameFunc == "SendBufferStatusReport")
+                        {
+                            state->sawPostResetTrace = true;
+                            state->ulBsrMapSize = ulBsrReceived.size();
+                        }
+                    },
+                    &traceState));
+
+            NrUeCmacSapProvider::LogicalChannelConfig lcCfg{};
+            lcCfg.priority = 2;
+            lcCfg.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            lcCfg.prioritizedBitRateKbps = 1000;
+            lcCfg.bucketSizeDurationMs = 100;
+            lcCfg.logicalChannelGroup = 1;
+
+            for (uint8_t lcid : {uint8_t{3}, uint8_t{4}, uint8_t{5}, uint8_t{6}})
+            {
+                mac->GetUeCmacSapProvider()->AddLc(lcid, lcCfg, &lcUser);
+                NrMacSapProvider::BufferStatusReportParameters bsr{};
+                bsr.rnti = 1;
+                bsr.lcid = lcid;
+                bsr.retxQueueSize = 20;
+                mac->GetUeMacSapProvider()->BufferStatusReport(bsr);
+            }
+
+            lcUser.onTxOpp = [&](NrMacSapUser::TxOpportunityParameters /*params*/) {
+                mac->GetUeCmacSapProvider()->Reset();
+            };
+
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(1, 200, 0));
+
+            NS_TEST_ASSERT_MSG_EQ(lcUser.txOppCount,
+                                  1u,
+                                  "NrUeMac::SendRetxData must stop iterating safely after "
+                                  "re-entrant MAC Reset()");
+            NS_TEST_ASSERT_MSG_EQ(mac->GetRnti(),
+                                  0u,
+                                  "NrUeMac RNTI must remain 0 after re-entrant Reset()");
+            if (traceState.sawPostResetTrace)
+            {
+                NS_TEST_ASSERT_MSG_EQ(traceState.ulBsrMapSize,
+                                      0u,
+                                      "NrUeMac BSR table must remain empty after re-entrant "
+                                      "Reset()");
+            }
+            // Re-adding LCID 3 asserts inside NrUeMac::DoAddLc if Reset() failed to clear it.
+            mac->GetUeCmacSapProvider()->AddLc(3, lcCfg, &lcUser);
+        }
+
+        // Case B: First LC NotifyTxOpportunity synchronously calls RemoveLc(params.lcid) while
+        // a second LC still has pending RETX data.
+        {
+            Config::Reset();
+            DeferredMaxRetxMockPhySapProvider mockPhy;
+            ReentrantMacSapUser lcUser;
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (mac)
+                {
+                    mac->Dispose();
+                    mac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&mockPhy);
+            mac->GetUeCmacSapProvider()->SetRnti(1);
+
+            NrUeCmacSapProvider::LogicalChannelConfig lcCfg{};
+            lcCfg.priority = 2;
+            lcCfg.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            lcCfg.prioritizedBitRateKbps = 1000;
+            lcCfg.bucketSizeDurationMs = 100;
+            lcCfg.logicalChannelGroup = 1;
+
+            for (uint8_t lcid : {uint8_t{3}, uint8_t{4}})
+            {
+                mac->GetUeCmacSapProvider()->AddLc(lcid, lcCfg, &lcUser);
+                NrMacSapProvider::BufferStatusReportParameters bsr{};
+                bsr.rnti = 1;
+                bsr.lcid = lcid;
+                bsr.retxQueueSize = 20;
+                mac->GetUeMacSapProvider()->BufferStatusReport(bsr);
+            }
+
+            bool removedFirst = false;
+            lcUser.onTxOpp = [&](NrMacSapUser::TxOpportunityParameters params) {
+                if (!removedFirst)
+                {
+                    removedFirst = true;
+                    mac->GetUeCmacSapProvider()->RemoveLc(params.lcid);
+                }
+            };
+
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(1, 200, 0));
+
+            NS_TEST_ASSERT_MSG_EQ(lcUser.txOppCount,
+                                  2u,
+                                  "NrUeMac::SendRetxData must safely continue serving remaining "
+                                  "RETX LCs after re-entrant RemoveLc()");
+        }
+    }
+
+    void DoRun() override
+    {
+        bool rlcAndRrcDeferredOk = true;
+        rlcAndRrcDeferredOk &= RunNrRlcAmDeferredMaxRetx();
+        rlcAndRrcDeferredOk &= RunNrNtnRlcAmDeferredMaxRetx(false);
+        rlcAndRrcDeferredOk &= RunNrNtnRlcAmDeferredMaxRetx(true);
+        rlcAndRrcDeferredOk &= RunFullUeStackRlcMaxRetxRlf(false, true, false);
+        rlcAndRrcDeferredOk &= RunFullUeStackRlcMaxRetxRlf(true, true, false);
+        rlcAndRrcDeferredOk &= RunFullUeStackRlcMaxRetxRlf(false, false, false);
+        rlcAndRrcDeferredOk &= RunFullUeStackRlcMaxRetxRlf(true, false, false);
+        rlcAndRrcDeferredOk &= RunFullUeStackRlcMaxRetxRlf(false, true, true);
+
+        // Guard live re-entrant unordered_map mutation behind RLC/RRC deferral checks so
+        // unfixed trees exit cleanly with assertion failure (exit code 1) instead of SIGSEGV,
+        // while fixed trees always verify NrUeMac::SendRetxData() iterator safety.
+        NS_TEST_EXPECT_MSG_EQ(rlcAndRrcDeferredOk,
+                              true,
+                              "Deferred RLC max-retx RLF checks must pass before running direct "
+                              "NrUeMac::SendRetxData re-entrancy stress");
+        if (!rlcAndRrcDeferredOk)
+        {
+            return;
+        }
+        RunUeMacSendRetxDataReentrancySafety();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -6718,6 +8200,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnBlindHarqCombiningAndDedupTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeSideHdFddTaDivergenceTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnMimoCsiFeederCascadeTestCase(), Duration::QUICK);
+        AddTestCase(new NrRlcMaxRetxDeferredRlfTestCase(), Duration::QUICK);
     }
 };
 

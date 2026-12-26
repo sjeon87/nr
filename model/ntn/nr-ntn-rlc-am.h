@@ -157,6 +157,11 @@ class NR_EXPORT NrNtnRlcAm : public NrRlc
     void ExpireStatusProhibitTimer();
     void ExpireBsrTimer();
 
+    /**
+     * @brief Invoke the max-retransmission callback outside DoNotifyTxOpportunity().
+     */
+    void NotifyMaxRetxReached();
+
     uint8_t m_snFieldLength{18};      //!< 12 or 18 bits (TS 38.322)
     uint32_t m_maxTxBufferSize{4 * 1024 * 1024}; //!< Default 4 MB for high-BDP NTN
     Time m_pollRetransmitTimerVal{MilliSeconds(600)};
@@ -193,6 +198,10 @@ class NR_EXPORT NrNtnRlcAm : public NrRlc
     EventId m_reassemblyTimer;
     EventId m_statusProhibitTimer;
     EventId m_bsrTimer;
+    /// Set once maxRetxThreshold has been reached so the RLF indication fires at most once
+    /// per RLC entity until re-establishment.
+    bool m_maxRetxReachedNotified{false};
+    EventId m_maxRetxReachedEvent; ///< Deferred max-retx RLF indication event
 };
 
 } // namespace ns3

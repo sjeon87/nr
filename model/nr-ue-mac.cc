@@ -470,6 +470,12 @@ NrUeMac::DoTransmitPdu(NrMacSapProvider::TransmitPduParameters params)
         NS_LOG_WARN("Null DCI received for transmission.");
         return;
     }
+    if (m_rnti == 0 || m_lcInfoMap.find(params.lcid) == m_lcInfoMap.end())
+    {
+        NS_LOG_WARN("Dropping TransmitPdu for unconfigured or reset LCID "
+                    << static_cast<uint32_t>(params.lcid) << " (RNTI " << m_rnti << ")");
+        return;
+    }
     NS_ASSERT(m_ulDci);
     NS_ASSERT(m_ulDci->m_harqProcess == params.harqProcessId);
 
@@ -1060,37 +1066,59 @@ NrUeMac::SendRetxData(uint32_t tbLimit, uint32_t activeLcsRetx)
         return;
     }
 
-    // Share what is left of the TB equally among the LCs with a RETX queue.
-    uint32_t lcsLeft = activeLcsRetx;
-    for (auto& itBsr : m_ulBsrReceived)
+    // Snapshot LCIDs before invoking NotifyTxOpportunity() because callbacks may
+    // re-entrantly mutate m_ulBsrReceived or m_lcInfoMap (e.g., RemoveLc() or Reset()),
+    // invalidating std::unordered_map iterators.
+    std::vector<uint8_t> retxLcids;
+    retxLcids.reserve(activeLcsRetx);
+    for (const auto& [lcid, bsr] : m_ulBsrReceived)
     {
-        auto& bsr = itBsr.second;
-        if (bsr.retxQueueSize == 0)
+        if (bsr.retxQueueSize > 0)
         {
+            retxLcids.push_back(lcid);
+        }
+    }
+
+    // Share what is left of the TB equally among the LCs with a RETX queue.
+    uint32_t lcsLeft = static_cast<uint32_t>(retxLcids.size());
+    for (uint8_t lcid : retxLcids)
+    {
+        if (m_rnti == 0 || m_ulDciTotalUsed >= tbLimit)
+        {
+            break;
+        }
+        auto bsrIt = m_ulBsrReceived.find(lcid);
+        auto lcIt = m_lcInfoMap.find(lcid);
+        if (bsrIt == m_ulBsrReceived.end() || lcIt == m_lcInfoMap.end() ||
+            bsrIt->second.retxQueueSize == 0)
+        {
+            --lcsLeft;
             continue;
         }
+
+        auto& bsr = bsrIt->second;
         const uint32_t room = (tbLimit - m_ulDciTotalUsed) / lcsLeft--;
         const uint32_t bytes = TxOppFitting(bsr.retxQueueSize, room);
         if (bytes < RLC_AM_MIN_TXOP_BYTES)
         {
-            NS_LOG_DEBUG("Only " << room << " B left for the RETX of LCID " << +bsr.lcid);
+            NS_LOG_DEBUG("Only " << room << " B left for the RETX of LCID " << +lcid);
             continue;
         }
 
         NrMacSapUser::TxOpportunityParameters txParams;
-        txParams.lcid = bsr.lcid;
+        txParams.lcid = lcid;
         txParams.rnti = m_rnti;
         txParams.bytes = bytes;
         txParams.layer = 0;
         txParams.harqId = m_ulDci->m_harqProcess;
         txParams.componentCarrierId = GetBwpId();
 
-        NS_LOG_INFO("Notifying RLC of LCID " << +bsr.lcid << " of a TxOpp of " << bytes
+        NS_LOG_INFO("Notifying RLC of LCID " << +lcid << " of a TxOpp of " << bytes
                                              << " B for a RETX PDU");
 
         // Update the cached BSR first: RLC may report its new buffer from within the TxOpportunity.
         bsr.retxQueueSize -= std::min(bytes, bsr.retxQueueSize);
-        m_lcInfoMap.at(bsr.lcid).macSapUser->NotifyTxOpportunity(txParams);
+        lcIt->second.macSapUser->NotifyTxOpportunity(txParams);
     }
 }
 
@@ -1109,7 +1137,7 @@ NrUeMac::SendTxData(uint32_t tbLimit, uint32_t activeTx)
     constexpr uint32_t rlcAmWorstCaseHeaderBytes = 4;
 
     // Apply shortest-job first policy to prioritize lcids with less data
-    while (m_ulDciTotalUsed < tbLimit)
+    while (m_rnti != 0 && m_ulDciTotalUsed < tbLimit)
     {
         uint32_t availableBytes = tbLimit - m_ulDciTotalUsed;
         if (availableBytes < MinDataSubPduBytes())
@@ -1167,7 +1195,14 @@ NrUeMac::SendTxData(uint32_t tbLimit, uint32_t activeTx)
             TxOppFitting(std::max<uint32_t>(smallestBufferBytes, RLC_AM_MIN_TXOP_BYTES),
                          availableBytes);
 
-        auto& bsr = m_ulBsrReceived.at(smallestBufferBsrLcid);
+        auto bsrIt = m_ulBsrReceived.find(smallestBufferBsrLcid);
+        auto lcIt = m_lcInfoMap.find(smallestBufferBsrLcid);
+        if (bsrIt == m_ulBsrReceived.end() || lcIt == m_lcInfoMap.end())
+        {
+            break;
+        }
+
+        auto& bsr = bsrIt->second;
         NS_LOG_DEBUG("LCID " << +bsr.lcid << " assigned a TxOp of " << bytesPerLcId << "/"
                              << bsr.txQueueSize << ", from the pool of " << availableBytes
                              << "B available");
@@ -1187,7 +1222,7 @@ NrUeMac::SendTxData(uint32_t tbLimit, uint32_t activeTx)
         // Update the cached BSR first: RLC may report its new buffer from within the
         // TxOpportunity. bytesPerLcId can exceed the queue, as it is at least the RLC minimum.
         bsr.txQueueSize -= std::min(bytesPerLcId, bsr.txQueueSize);
-        m_lcInfoMap.at(bsr.lcid).macSapUser->NotifyTxOpportunity(txParams);
+        lcIt->second.macSapUser->NotifyTxOpportunity(txParams);
     }
 }
 
@@ -1203,6 +1238,16 @@ NrUeMac::SendNewData()
 
     // Send STATUS first, reserving its MAC subheader and the SHORT_BSR.
     SendNewStatusData();
+
+    if (m_rnti == 0)
+    {
+        if (m_ulDciTotalUsed == 0)
+        {
+            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_pktBurst = nullptr;
+            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_lcidList.clear();
+        }
+        return;
+    }
 
     // Let's count how many LC we have, that are waiting with some data
     uint16_t activeLcsRetx = 0;
@@ -1247,6 +1292,16 @@ NrUeMac::SendNewData()
         }
     }
 
+    if (m_rnti == 0)
+    {
+        if (m_ulDciTotalUsed == 0)
+        {
+            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_pktBurst = nullptr;
+            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_lcidList.clear();
+        }
+        return;
+    }
+
     NS_ASSERT_MSG(m_ulDciTotalUsed <= tbLimit,
                   "The UL TBS of " << m_ulDci->m_tbSize << " B cannot fit the " << SHORT_BSR_BYTES
                                    << " B SHORT_BSR after " << m_ulDciTotalUsed
@@ -1280,9 +1335,30 @@ NrUeMac::SendNewStatusData()
 {
     NS_LOG_FUNCTION(this);
 
-    for (auto& bsrIt : m_ulBsrReceived)
+    std::vector<uint8_t> statusLcids;
+    statusLcids.reserve(m_ulBsrReceived.size());
+    for (const auto& [lcid, bsr] : m_ulBsrReceived)
     {
-        auto& bsr = bsrIt.second;
+        if (bsr.statusPduSize > 0)
+        {
+            statusLcids.push_back(lcid);
+        }
+    }
+
+    for (uint8_t lcid : statusLcids)
+    {
+        if (m_rnti == 0)
+        {
+            break;
+        }
+        auto bsrIt = m_ulBsrReceived.find(lcid);
+        auto lcIt = m_lcInfoMap.find(lcid);
+        if (bsrIt == m_ulBsrReceived.end() || lcIt == m_lcInfoMap.end())
+        {
+            continue;
+        }
+
+        auto& bsr = bsrIt->second;
 
         if (bsr.statusPduSize > 0)
         {
@@ -1291,14 +1367,14 @@ NrUeMac::SendNewStatusData()
                 m_ulDci->m_tbSize)
             {
                 NrMacSapUser::TxOpportunityParameters txParams;
-                txParams.lcid = bsr.lcid;
+                txParams.lcid = lcid;
                 txParams.rnti = m_rnti;
                 txParams.bytes = bsr.statusPduSize;
                 txParams.layer = 0;
                 txParams.harqId = m_ulDci->m_harqProcess;
                 txParams.componentCarrierId = GetBwpId();
 
-                NS_LOG_INFO("Notifying RLC of LCID " << +bsr.lcid
+                NS_LOG_INFO("Notifying RLC of LCID " << +lcid
                                                      << " of a TxOpp "
                                                         "of "
                                                      << bsr.statusPduSize << " B for a status PDU");
@@ -1306,7 +1382,7 @@ NrUeMac::SendNewStatusData()
                 // Update the cached BSR first: RLC may report its new buffer from within the
                 // TxOpportunity.
                 bsr.statusPduSize = 0;
-                m_lcInfoMap.at(bsr.lcid).macSapUser->NotifyTxOpportunity(txParams);
+                lcIt->second.macSapUser->NotifyTxOpportunity(txParams);
             }
             else
             {
