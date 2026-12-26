@@ -126,6 +126,9 @@ NrSpectrumSignalParametersCsiRs::NrSpectrumSignalParametersCsiRs(
     cellId = p.cellId;
     rnti = p.rnti;
     beamId = p.beamId;
+    residualCfoHz = p.residualCfoHz;
+    subcarrierSpacingHz = p.subcarrierSpacingHz;
+    feederSnrLinear = p.feederSnrLinear;
 }
 
 Ptr<SpectrumSignalParameters>

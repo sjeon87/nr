@@ -2655,6 +2655,16 @@ NrUePhy::CsiImEnded(const std::vector<MimoSignalChunk>& csiImSignalChunks)
         csiFeedbackSignal.m_covMat = m_avgIntCovMat;
     }
     csiFeedbackSignal.m_chanMat = m_csiRsMimoSignal.m_chanMat;
+    if (csiFeedbackSignal.m_feederSnrLinear <= 0.0)
+    {
+        csiFeedbackSignal.m_feederSnrLinear = m_csiRsMimoSignal.m_feederSnrLinear;
+    }
+    if (csiFeedbackSignal.m_residualCfoHz == 0.0 && m_csiRsMimoSignal.m_residualCfoHz != 0.0 &&
+        m_csiRsMimoSignal.m_subcarrierSpacingHz > 0.0)
+    {
+        csiFeedbackSignal.m_residualCfoHz = m_csiRsMimoSignal.m_residualCfoHz;
+        csiFeedbackSignal.m_subcarrierSpacingHz = m_csiRsMimoSignal.m_subcarrierSpacingHz;
+    }
     TriggerDlCqiGeneration(csiFeedbackSignal, NrPmSearch::PmiUpdate(true, true));
 }
 
@@ -2682,6 +2692,16 @@ NrUePhy::PdschMimoReceived(const std::vector<MimoSignalChunk>& pdschMimoChunks)
     if ((m_csiFeedbackType & CQI_CSI_RS) && m_csiRsMimoSignal.m_chanMat.GetSize() != 0)
     {
         csiFeedbackSignal.m_chanMat = m_csiRsMimoSignal.m_chanMat;
+        if (csiFeedbackSignal.m_feederSnrLinear <= 0.0)
+        {
+            csiFeedbackSignal.m_feederSnrLinear = m_csiRsMimoSignal.m_feederSnrLinear;
+        }
+        if (csiFeedbackSignal.m_residualCfoHz == 0.0 && m_csiRsMimoSignal.m_residualCfoHz != 0.0 &&
+            m_csiRsMimoSignal.m_subcarrierSpacingHz > 0.0)
+        {
+            csiFeedbackSignal.m_residualCfoHz = m_csiRsMimoSignal.m_residualCfoHz;
+            csiFeedbackSignal.m_subcarrierSpacingHz = m_csiRsMimoSignal.m_subcarrierSpacingHz;
+        }
     }
 
     // CSI-RS slot, or PDSCH only based CQI feedback
@@ -2695,24 +2715,44 @@ NrUePhy::TriggerDlCqiGeneration(const NrMimoSignal& csiFeedbackSignal,
                                 NrPmSearch::PmiUpdate pmiUpdateParams)
 {
     NS_LOG_FUNCTION(this);
+
+    double fallbackFeederSnr = 0.0;
+    if (csiFeedbackSignal.m_feederSnrLinear <= 0.0 && m_spectrumPhy)
+    {
+        fallbackFeederSnr =
+            m_spectrumPhy->GetFeederSnrLinear(nullptr, m_spectrumPhy->GetMobility());
+    }
+
+    NrMimoSignal cascadedSignal;
+    const NrMimoSignal* effectiveSignal = &csiFeedbackSignal;
+    if (csiFeedbackSignal.HasNtnPenalties() || fallbackFeederSnr > 0.0)
+    {
+        cascadedSignal = csiFeedbackSignal;
+        if (cascadedSignal.m_feederSnrLinear <= 0.0)
+        {
+            cascadedSignal.m_feederSnrLinear = fallbackFeederSnr;
+        }
+        cascadedSignal.ApplyNtnCascade();
+        effectiveSignal = &cascadedSignal;
+    }
+
     if (m_pmSearch)
     {
-        GenerateDlCqiReportMimo(csiFeedbackSignal, pmiUpdateParams);
+        GenerateDlCqiReportMimo(*effectiveSignal, pmiUpdateParams);
     }
     else
     {
         // Interference whitening: normalize the signal such that interference + noise covariance
         // matrix is the identity matrix
         auto intfNormChanMat =
-            csiFeedbackSignal.m_covMat.CalcIntfNormChannel(csiFeedbackSignal.m_chanMat);
+            effectiveSignal->m_covMat.CalcIntfNormChannel(effectiveSignal->m_chanMat);
         // Create a dummy precoding matrix
         ComplexMatrixArray precMat = ComplexMatrixArray(
-            csiFeedbackSignal.m_chanMat.GetNumCols(),
-            csiFeedbackSignal.m_chanMat.GetNumRows(),
-            csiFeedbackSignal.m_chanMat.GetNumPages(),
+            effectiveSignal->m_chanMat.GetNumCols(),
+            effectiveSignal->m_chanMat.GetNumRows(),
+            effectiveSignal->m_chanMat.GetNumPages(),
             std::valarray<std::complex<double>>(std::complex<double>(1.0, 0.0),
-                                                csiFeedbackSignal.m_chanMat.GetSize()));
-        ;
+                                                effectiveSignal->m_chanMat.GetSize()));
 
         NrSinrMatrix sinrMatrix = intfNormChanMat.ComputeSinrForPrecoding(precMat);
         GenerateDlCqiReport(sinrMatrix.GetVectorizedSpecVal());

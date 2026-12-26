@@ -132,9 +132,12 @@ struct NR_EXPORT NrSpectrumSignalParametersCsiRs : public SpectrumSignalParamete
      */
     NrSpectrumSignalParametersCsiRs(const NrSpectrumSignalParametersCsiRs& p);
 
-    uint16_t cellId; //!< cell id
-    uint16_t rnti;   //!< RNTI
-    uint16_t beamId; //!< the beam ID to report to gNB
+    uint16_t cellId;                 //!< cell id
+    uint16_t rnti;                   //!< RNTI
+    uint16_t beamId;                 //!< the beam ID to report to gNB
+    double residualCfoHz{0.0};       //!< Residual NTN Doppler CFO [Hz] (0 = none)
+    double subcarrierSpacingHz{0.0}; //!< Subcarrier spacing [Hz] for OFDM ICI
+    double feederSnrLinear{0.0};     //!< Transparent payload feeder SNR (linear, 0 = inf)
 };
 
 } // namespace ns3
