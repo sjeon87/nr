@@ -5641,6 +5641,47 @@ NrRrcConnectionReconfigurationHeader::PreSerialize() const
         {
             SerializeServingCellConfigCommon(m_mobilityControlInfo.servingCellConfigCommon);
         }
+
+        // ntn-Config-r17 (3GPP TS 38.331 Sec. 5.3.5.5.2 trailing optional field).
+        SerializeBoolean(m_mobilityControlInfo.haveNtnConfig);
+        if (m_mobilityControlInfo.haveNtnConfig)
+        {
+            auto writeU32 = [this](uint32_t v) {
+                for (int shift = 24; shift >= 0; shift -= 8)
+                {
+                    SerializeBitstring(std::bitset<8>((v >> shift) & 0xFFu));
+                }
+            };
+            auto writeU64 = [this](uint64_t v) {
+                for (int shift = 56; shift >= 0; shift -= 8)
+                {
+                    SerializeBitstring(std::bitset<8>((v >> shift) & 0xFFu));
+                }
+            };
+            auto writeDouble = [&writeU64](double d) {
+                uint64_t bits = 0;
+                std::memcpy(&bits, &d, sizeof(bits));
+                writeU64(bits);
+            };
+            auto writeTime = [&writeU64](Time t) {
+                writeU64(static_cast<uint64_t>(t.GetTimeStep()));
+            };
+
+            const auto& ntn = m_mobilityControlInfo.ntnConfig;
+            writeDouble(ntn.satPositionEcef.x);
+            writeDouble(ntn.satPositionEcef.y);
+            writeDouble(ntn.satPositionEcef.z);
+            writeDouble(ntn.satVelocityEcef.x);
+            writeDouble(ntn.satVelocityEcef.y);
+            writeDouble(ntn.satVelocityEcef.z);
+            writeTime(ntn.epochTime);
+            writeTime(ntn.ntnUlSyncValidityDuration);
+            writeDouble(ntn.taCommonSec);
+            writeDouble(ntn.taCommonDriftSecPerSec);
+            writeDouble(ntn.taCommonDriftVariantSecPerSec2);
+            writeU32(ntn.cellSpecificKoffsetSlots);
+            writeU32(ntn.kMacSlots);
+        }
     }
 
     if (m_haveRadioResourceConfigDedicated)
@@ -5884,6 +5925,59 @@ NrRrcConnectionReconfigurationHeader::Deserialize(Buffer::Iterator bIterator)
                     bIterator = DeserializeServingCellConfigCommon(
                         &m_mobilityControlInfo.servingCellConfigCommon,
                         bIterator);
+                }
+
+                // ntn-Config-r17 (3GPP TS 38.331 Sec. 5.3.5.5.2 trailing optional field)
+                bool haveNtnConfig = false;
+                bIterator = DeserializeBoolean(&haveNtnConfig, bIterator);
+                m_mobilityControlInfo.haveNtnConfig = haveNtnConfig;
+                m_mobilityControlInfo.ntnConfig = NrRrcSap::NtnConfig{};
+                if (haveNtnConfig)
+                {
+                    auto readU32 = [this, &bIterator]() -> uint32_t {
+                        uint32_t v = 0;
+                        for (int idx = 0; idx < 4; ++idx)
+                        {
+                            std::bitset<8> byteBits;
+                            bIterator = DeserializeBitstring(&byteBits, bIterator);
+                            v = (v << 8) | static_cast<uint32_t>(byteBits.to_ulong());
+                        }
+                        return v;
+                    };
+                    auto readU64 = [this, &bIterator]() -> uint64_t {
+                        uint64_t v = 0;
+                        for (int idx = 0; idx < 8; ++idx)
+                        {
+                            std::bitset<8> byteBits;
+                            bIterator = DeserializeBitstring(&byteBits, bIterator);
+                            v = (v << 8) | static_cast<uint64_t>(byteBits.to_ulong());
+                        }
+                        return v;
+                    };
+                    auto readDouble = [&readU64]() -> double {
+                        uint64_t bits = readU64();
+                        double d = 0.0;
+                        std::memcpy(&d, &bits, sizeof(d));
+                        return d;
+                    };
+                    auto readTime = [&readU64]() -> Time {
+                        return Time(static_cast<int64_t>(readU64()));
+                    };
+
+                    auto& ntn = m_mobilityControlInfo.ntnConfig;
+                    ntn.satPositionEcef.x = readDouble();
+                    ntn.satPositionEcef.y = readDouble();
+                    ntn.satPositionEcef.z = readDouble();
+                    ntn.satVelocityEcef.x = readDouble();
+                    ntn.satVelocityEcef.y = readDouble();
+                    ntn.satVelocityEcef.z = readDouble();
+                    ntn.epochTime = readTime();
+                    ntn.ntnUlSyncValidityDuration = readTime();
+                    ntn.taCommonSec = readDouble();
+                    ntn.taCommonDriftSecPerSec = readDouble();
+                    ntn.taCommonDriftVariantSecPerSec2 = readDouble();
+                    ntn.cellSpecificKoffsetSlots = readU32();
+                    ntn.kMacSlots = readU32();
                 }
             }
 
@@ -6303,6 +6397,21 @@ NrRrcConnectionReconfigurationHeader::Print(std::ostream& os) const
             os << "  scc.ulCtrlSymsNum: " << (int)scc.ulCtrlSymsNum << std::endl;
             os << "  scc.rbgSize: " << (int)scc.rbgSize << std::endl;
             os << "  scc.tddPattern: " << scc.tddPattern << std::endl;
+        }
+        os << "haveNtnConfig: " << m_mobilityControlInfo.haveNtnConfig << std::endl;
+        if (m_mobilityControlInfo.haveNtnConfig)
+        {
+            const auto& ntn = m_mobilityControlInfo.ntnConfig;
+            os << "  ntn.satPositionEcef: " << ntn.satPositionEcef << std::endl;
+            os << "  ntn.satVelocityEcef: " << ntn.satVelocityEcef << std::endl;
+            os << "  ntn.epochTime: " << ntn.epochTime << std::endl;
+            os << "  ntn.ntnUlSyncValidityDuration: " << ntn.ntnUlSyncValidityDuration << std::endl;
+            os << "  ntn.taCommonSec: " << ntn.taCommonSec << std::endl;
+            os << "  ntn.taCommonDriftSecPerSec: " << ntn.taCommonDriftSecPerSec << std::endl;
+            os << "  ntn.taCommonDriftVariantSecPerSec2: " << ntn.taCommonDriftVariantSecPerSec2
+               << std::endl;
+            os << "  ntn.cellSpecificKoffsetSlots: " << ntn.cellSpecificKoffsetSlots << std::endl;
+            os << "  ntn.kMacSlots: " << ntn.kMacSlots << std::endl;
         }
     }
     os << "haveRadioResourceConfigDedicated: " << m_haveRadioResourceConfigDedicated << std::endl;

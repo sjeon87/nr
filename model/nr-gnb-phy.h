@@ -551,6 +551,17 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      */
     void SetSib19(const NrRrcSap::SystemInformationBlockType19& sib19);
     NrRrcSap::SystemInformationBlockType19 GetSib19() const;
+
+    /**
+     * @brief Build a fresh non-mutating snapshot of this cell's current SIB19 parameters
+     *        at Simulator::Now() (invoking any configured ephemeris provider callback or
+     *        auto-updating ephemeris and re-centering the quadratic common-TA polynomial
+     *        when auto-update is enabled).
+     *
+     * @return Current SIB19 snapshot without mutating cached m_sib19 or broadcast timing.
+     */
+    NrRrcSap::SystemInformationBlockType19 GetCurrentSib19() const;
+
     bool HasSib19() const;
     void SetSib19Periodicity(Time periodicity);
     void SetAutoUpdateSib19Ephemeris(bool enable);

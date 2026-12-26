@@ -57,9 +57,36 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     NrNtnTaCommonInfo GetTaCommonInfo() const;
 
     /**
+     * @brief Clear cached network common TA parameters (e.g., on handover to a cell without
+     *        SIB19 / ntn-Config-r17 per 3GPP TS 38.331 Sec. 5.3.5.5.2).
+     */
+    void ClearTaCommonInfo();
+
+    /**
      * @brief Update satellite ephemeris and UL sync validity window (SIB19).
      */
     void SetEphemeris(const NrNtnEphemerisState& ephemeris);
+
+    /**
+     * @brief Clear cached satellite ephemeris and mark ephemeris as unloaded (e.g., on handover
+     *        to a cell without SIB19 / ntn-Config-r17 per 3GPP TS 38.331 Sec. 5.3.5.5.2).
+     */
+    void ClearEphemeris();
+
+    /**
+     * @brief Check whether satellite ephemeris assistance is currently loaded.
+     *
+     * @return True if ephemeris has been loaded and not cleared, false otherwise.
+     */
+    bool HasEphemeris() const;
+
+    /**
+     * @brief Get the currently cached satellite ephemeris state.
+     *
+     * @return Cached satellite ephemeris state (default-initialized when unloaded).
+     */
+    NrNtnEphemerisState GetEphemeris() const;
+
     bool IsUlSyncValid(Time now) const;
 
     /**

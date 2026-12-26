@@ -1477,6 +1477,59 @@ NrUeManager::GetRrcConnectionReconfigurationForHandover(uint8_t componentCarrier
     result.mobilityControlInfo.servingCellConfigCommon.rbgSize =
         targetComponentCarrier->GetPhy()->GetNumRbPerRbg();
 
+    // 3GPP TS 38.331 Sec. 5.3.5.5.2 (ReconfigurationWithSync, ntn-Config-r17):
+    // Embed a fresh snapshot of this target cell's NTN assistance (common TA
+    // polynomial and satellite ephemeris) at handover/CHO preparation time when
+    // SIB19 is configured on the target cell.
+    Ptr<NrGnbPhy> sib19Phy;
+    if (targetComponentCarrier->GetPhy() && targetComponentCarrier->GetPhy()->HasSib19())
+    {
+        sib19Phy = targetComponentCarrier->GetPhy();
+    }
+    else
+    {
+        const uint16_t targetCellId = targetComponentCarrier->GetCellId();
+        Ptr<NrGnbPhy> fallbackSib19Phy;
+        for (const auto& [ccId, cc] : m_rrc->m_componentCarrierPhyConf)
+        {
+            Ptr<NrGnbPhy> phy = cc ? cc->GetPhy() : nullptr;
+            if (!phy || !phy->HasSib19())
+            {
+                continue;
+            }
+            if (cc->GetCellId() == targetCellId)
+            {
+                sib19Phy = phy;
+                break;
+            }
+            if (!fallbackSib19Phy)
+            {
+                fallbackSib19Phy = phy;
+            }
+        }
+        if (!sib19Phy)
+        {
+            sib19Phy = fallbackSib19Phy;
+        }
+    }
+    if (sib19Phy)
+    {
+        const NrRrcSap::SystemInformationBlockType19 sib19 = sib19Phy->GetCurrentSib19();
+        result.mobilityControlInfo.haveNtnConfig = true;
+        result.mobilityControlInfo.ntnConfig.satPositionEcef = sib19.satPositionEcef;
+        result.mobilityControlInfo.ntnConfig.satVelocityEcef = sib19.satVelocityEcef;
+        result.mobilityControlInfo.ntnConfig.epochTime = sib19.epochTime;
+        result.mobilityControlInfo.ntnConfig.ntnUlSyncValidityDuration =
+            sib19.ntnUlSyncValidityDuration;
+        result.mobilityControlInfo.ntnConfig.taCommonSec = sib19.taCommonSec;
+        result.mobilityControlInfo.ntnConfig.taCommonDriftSecPerSec = sib19.taCommonDriftSecPerSec;
+        result.mobilityControlInfo.ntnConfig.taCommonDriftVariantSecPerSec2 =
+            sib19.taCommonDriftVariantSecPerSec2;
+        result.mobilityControlInfo.ntnConfig.cellSpecificKoffsetSlots =
+            sib19.cellSpecificKoffsetSlots;
+        result.mobilityControlInfo.ntnConfig.kMacSlots = sib19.kMacSlots;
+    }
+
     if (m_caSupportConfigured && m_rrc->m_numberOfComponentCarriers > 1)
     {
         // Release sCells

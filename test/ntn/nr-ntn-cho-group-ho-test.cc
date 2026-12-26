@@ -11,6 +11,7 @@
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-epc-x2-sap.h"
 #include "ns3/nr-epc-x2.h"
+#include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
@@ -28,6 +29,7 @@
 #include "ns3/test.h"
 
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -3597,6 +3599,1263 @@ class NrNtnChoDynamicIslRemoveX2TestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 10: Post-HO / CHO NrNtnTimingAdvance m_taCommon & m_ephemeris Retargeting
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Standalone 2-hop NTN propagation delay model adding a per-satellite one-way
+ *        feeder-link delay to the ECEF service-link speed-of-light delay.
+ */
+class TestTwoHopFeederDelayModel : public PropagationDelayModel
+{
+  public:
+    /**
+     * @brief Configure the one-way feeder-link delay for a given satellite mobility model.
+     *
+     * @param satMob Satellite mobility model pointer.
+     * @param oneWayDelay One-way feeder-link propagation delay.
+     */
+    void SetFeederOneWayDelay(Ptr<const MobilityModel> satMob, Time oneWayDelay)
+    {
+        m_feederOneWay[PeekPointer(satMob)] = oneWayDelay;
+    }
+
+    /**
+     * @brief Compute one-way delay between @p a and @p b (service link + feeder link if any).
+     *
+     * @param a First endpoint mobility model.
+     * @param b Second endpoint mobility model.
+     * @return Total one-way propagation delay.
+     */
+    Time GetDelay(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const override
+    {
+        const double distM =
+            CalculateDistance(nr_ntn::GetEcefPosition(a), nr_ntn::GetEcefPosition(b));
+        Time total = Seconds(distM / nr_ntn::SPEED_OF_LIGHT_MPS);
+        if (auto it = m_feederOneWay.find(PeekPointer(a)); it != m_feederOneWay.end())
+        {
+            total += it->second;
+        }
+        else if (auto it = m_feederOneWay.find(PeekPointer(b)); it != m_feederOneWay.end())
+        {
+            total += it->second;
+        }
+        return total;
+    }
+
+  private:
+    int64_t DoAssignStreams(int64_t /*stream*/) override
+    {
+        return 0;
+    }
+
+    std::map<const MobilityModel*, Time> m_feederOneWay; ///< Per-satellite one-way feeder delay
+};
+
+/**
+ * @ingroup tests
+ * @brief Bundle of installed 2-satellite NTN handover/CHO scenario objects for TA retargeting.
+ */
+struct NtnTaRetargetScenario
+{
+    NodeContainer satNodes;                            ///< Satellite gNB nodes (Sat 0, Sat 1)
+    NodeContainer ueNodes;                             ///< Ground UE node container (1 UE)
+    NetDeviceContainer gnbDevs;                        ///< Installed gNB net devices
+    NetDeviceContainer ueDevs;                         ///< Installed UE net devices
+    Ptr<NrHelper> nrHelper;                            ///< NR helper instance
+    Ptr<NrPointToPointEpcHelper> epcHelper;            ///< EPC helper instance
+    Ptr<IdealBeamformingHelper> bfHelper;              ///< Ideal beamforming helper
+    Ptr<TestTwoHopFeederDelayModel> delayModel;        ///< Standalone 2-hop feeder delay model
+    Ptr<GeocentricEcefMobilityModel> sat0Mob;          ///< Source satellite ECEF mobility
+    Ptr<GeocentricEcefMobilityModel> sat1Mob;          ///< Target satellite ECEF mobility
+    Ptr<GeocentricEcefMobilityModel> ueMob;            ///< Ground UE ECEF mobility
+    Ptr<NrGnbNetDevice> gnb0Dev;                       ///< Source satellite gNB net device
+    Ptr<NrGnbNetDevice> gnb1Dev;                       ///< Target satellite gNB net device
+    Ptr<NrUeNetDevice> ueDev;                          ///< Ground UE net device
+    Ptr<NrNtnTimingAdvance> ueTaDl;                    ///< UE BWP 0 (DL) NTN TA manager
+    Ptr<NrNtnTimingAdvance> ueTaUl;                    ///< UE BWP 1 (UL) NTN TA manager
+    Ptr<NrNtnChoAlgorithm> srcChoAlg;                  ///< Source gNB CHO algorithm instance
+    Ptr<Node> remoteHost;                              ///< EPC remote host node
+    Ipv4Address remoteHostAddr;                        ///< EPC remote host IPv4 address
+    uint16_t cell0{0};                                 ///< Source cell ID
+    uint16_t cell1{0};                                 ///< Target cell ID
+};
+
+/**
+ * @ingroup tests
+ * @brief Build a deterministic 2-satellite NTN HO/CHO scenario with configurable 2-hop
+ *        feeder delays, per-cell K_offset, open-loop TA mode, RACH-less HO, and per-BWP TA.
+ *
+ * @param sat0FeederOneWay One-way feeder-link delay for source Sat 0.
+ * @param sat1FeederOneWay One-way feeder-link delay for target Sat 1.
+ * @param sat0KoffsetSlots Cell-specific K_offset [slots] for source Sat 0.
+ * @param sat1KoffsetSlots Cell-specific K_offset [slots] for target Sat 1.
+ * @param useIdealOpenLoopTa Value for NrNtnTimingAdvance::UseIdealOpenLoopTa attribute.
+ * @param enableRachLessHo If true, enable RACH-less handover on gNB and UE RRC.
+ * @param distinctPerBwpTa If true, attach distinct NrNtnTimingAdvance objects to BWP 0 and BWP 1.
+ * @return Populated NtnTaRetargetScenario with UE attached to Sat 0 and X2 between Sat 0 and Sat 1.
+ */
+NtnTaRetargetScenario
+BuildNtnTaRetargetScenario(Time sat0FeederOneWay,
+                           Time sat1FeederOneWay,
+                           uint32_t sat0KoffsetSlots,
+                           uint32_t sat1KoffsetSlots,
+                           bool useIdealOpenLoopTa,
+                           bool enableRachLessHo,
+                           bool distinctPerBwpTa = false)
+{
+    Config::Reset();
+    RngSeedManager::SetSeed(1);
+    RngSeedManager::SetRun(1);
+    Config::SetDefault("ns3::NrUePhy::UeMeasurementsFilterPeriod", TimeValue(MilliSeconds(200)));
+    Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(5)));
+    Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                       TimeValue(MilliSeconds(300)));
+    Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                       TimeValue(MilliSeconds(400)));
+    Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(MilliSeconds(500)));
+    Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(MilliSeconds(300)));
+    Config::SetDefault("ns3::NrGnbRrc::EnableRachLessHandover", BooleanValue(enableRachLessHo));
+    Config::SetDefault("ns3::NrUeRrc::EnableRachLessHandover", BooleanValue(enableRachLessHo));
+
+    NtnTaRetargetScenario s;
+    s.satNodes.Create(2);
+    s.sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+    s.sat0Mob->SetGeographicPosition(Vector(0.0, -10.0, 600000.0));
+    s.satNodes.Get(0)->AggregateObject(s.sat0Mob);
+
+    s.sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+    s.sat1Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+    s.satNodes.Get(1)->AggregateObject(s.sat1Mob);
+
+    s.ueNodes.Create(1);
+    s.ueMob = CreateObject<GeocentricEcefMobilityModel>();
+    s.ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+    s.ueNodes.Get(0)->AggregateObject(s.ueMob);
+
+    s.delayModel = CreateObject<TestTwoHopFeederDelayModel>();
+    s.delayModel->SetFeederOneWayDelay(s.sat0Mob, sat0FeederOneWay);
+    s.delayModel->SetFeederOneWayDelay(s.sat1Mob, sat1FeederOneWay);
+
+    CcBwpCreator ccBwpCreator;
+    OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+        CcBwpCreator::SimpleOperationBandConf(2.17e9, 10e6, 1));
+    OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+        CcBwpCreator::SimpleOperationBandConf(1.98e9, 10e6, 1));
+    Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+    chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+    chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+    chHelper->SetPropagationDelayModel(s.delayModel);
+    chHelper->AssignChannelsToBands({bandDl, bandUl},
+                                    NrChannelHelper::INIT_PROPAGATION |
+                                        NrChannelHelper::INIT_FADING);
+    auto allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+    s.epcHelper = CreateObject<NrPointToPointEpcHelper>();
+    s.epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+    s.bfHelper = CreateObject<IdealBeamformingHelper>();
+    s.bfHelper->SetAttribute("BeamformingMethod",
+                             TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+    s.nrHelper = CreateObject<NrHelper>();
+    s.nrHelper->SetEpcHelper(s.epcHelper);
+    s.nrHelper->SetBeamformingHelper(s.bfHelper);
+    s.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+    s.nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+    s.nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(64));
+    s.nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+    s.nrHelper->SetGnbMacAttribute("NumberOfRaPreambles", UintegerValue(52));
+    s.nrHelper->SetGnbMacAttribute("PreambleTransMax", UintegerValue(50));
+    s.nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+    s.nrHelper->SetHandoverAlgorithmType("ns3::NrNtnChoAlgorithm");
+    s.nrHelper->SetHandoverAlgorithmAttribute("TriggerMode", StringValue("CondEventT1"));
+
+    s.nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+    s.nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+    s.nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+    s.nrHelper->SetGnbAntennaAttribute(
+        "AntennaElement",
+        PointerValue(
+            CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+    s.nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+    s.nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+    s.nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+    s.nrHelper->SetUeAntennaAttribute(
+        "AntennaElement",
+        PointerValue(
+            CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+    s.gnbDevs = s.nrHelper->InstallGnbDevice(s.satNodes, allBwps);
+    s.ueDevs = s.nrHelper->InstallUeDevice(s.ueNodes, allBwps);
+    s.gnb0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+    s.gnb1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+    s.ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+
+    const uint32_t kOffsets[2] = {sat0KoffsetSlots, sat1KoffsetSlots};
+    for (uint32_t g = 0; g < 2; ++g)
+    {
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(g));
+        gnb->GetPhy(0)->SetAttribute("Numerology", UintegerValue(0));
+        gnb->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnb->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsets[g]));
+        gnb->GetPhy(1)->SetAttribute("Numerology", UintegerValue(0));
+        gnb->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnb->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsets[g]));
+        gnb->GetPhy(1)->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                       TimeValue(MicroSeconds(50)));
+    }
+    s.nrHelper->AddX2Interface(s.satNodes);
+
+    s.ueTaDl = CreateObject<NrNtnTimingAdvance>();
+    s.ueTaDl->SetAttribute("UseIdealOpenLoopTa", BooleanValue(useIdealOpenLoopTa));
+    s.ueTaDl->SetUeMobility(s.ueMob);
+    s.ueTaDl->SetSatelliteMobility(s.sat0Mob);
+    s.ueTaDl->SetPropagationDelayModel(s.delayModel);
+    if (distinctPerBwpTa)
+    {
+        s.ueTaUl = CreateObject<NrNtnTimingAdvance>();
+        s.ueTaUl->SetAttribute("UseIdealOpenLoopTa", BooleanValue(useIdealOpenLoopTa));
+        s.ueTaUl->SetUeMobility(s.ueMob);
+        s.ueTaUl->SetSatelliteMobility(s.sat0Mob);
+        s.ueTaUl->SetPropagationDelayModel(s.delayModel);
+    }
+    else
+    {
+        s.ueTaUl = s.ueTaDl;
+    }
+    s.ueDev->GetPhy(0)->SetNtnTimingAdvance(s.ueTaDl);
+    s.ueDev->GetPhy(1)->SetNtnTimingAdvance(s.ueTaUl);
+
+    auto [remoteHost, remoteHostAddr] =
+        s.epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+    s.remoteHost = remoteHost;
+    s.remoteHostAddr = remoteHostAddr;
+
+    InternetStackHelper internet;
+    internet.Install(s.ueNodes);
+    s.epcHelper->AssignUeIpv4Address(s.ueDevs);
+    s.nrHelper->AttachToGnb(s.ueDevs.Get(0), s.gnbDevs.Get(0));
+
+    s.cell0 = s.gnb0Dev->GetCellId();
+    s.cell1 = s.gnb1Dev->GetCellId();
+
+    PointerValue pv;
+    s.gnbDevs.Get(0)->GetAttribute("NrHandoverAlgorithm", pv);
+    s.srcChoAlg = pv.Get<NrNtnChoAlgorithm>();
+    return s;
+}
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.5.5.2 (ReconfigurationWithSync, ntn-Config-r17) and
+ *        TS 38.213 Sec. 4.2 NTN Timing Advance retargeting in
+ *        NrUeRrc::RetargetNtnTimingAdvanceToCell across handover and CHO:
+ *        (A) Autonomous CondEventT1 CHO from transparent NTN source to transparent NTN target
+ *            with distinct common TA polynomial, ephemeris position/velocity/epoch/validity,
+ *            and no post-HO over-the-air SIB19 immediately retargets m_taCommon and m_ephemeris,
+ *            recovers UL sync validity from an expired source ephemeris, resets closed-loop N_TA
+ *            while preserving N_TA_offset, and sustains post-HO UL sync and UL UDP delivery;
+ *        (B) Reactive X2 handover from SIB19-broadcasting NTN source to a target cell without
+ *            SIB19 (UseIdealOpenLoopTa=false) clears stale m_taCommon and m_ephemeris across
+ *            all per-BWP NrNtnTimingAdvance instances so IsUlSyncValid() becomes false and
+ *            GetCommonTa() becomes zero;
+ *        (C) Reactive X2 handover in ideal open-loop mode (UseIdealOpenLoopTa=true) to a target
+ *            cell without SIB19 clears stale m_taCommon so the 2-hop delay-model branch
+ *            produces zero residual TA error;
+ *        (D) RACH-less autonomous CHO from transparent NTN (taCommon > 0) to regenerative NTN
+ *            (HasSib19() == true with taCommonSec == 0) immediately zeroes m_taCommon, loads
+ *            target ephemeris, and sustains zero-RACH post-HO UL UDP delivery.
+ */
+class NrNtnHoChoTaRetargetingTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnHoChoTaRetargetingTestCase()
+        : TestCase("NrUeRrc::RetargetNtnTimingAdvanceToCell updates and clears m_taCommon and "
+                   "m_ephemeris on HO and CHO (TS 38.331 Sec. 5.3.5.5.2, TS 38.213 Sec. 4.2)")
+    {
+    }
+
+  private:
+    /**
+     * @brief Evaluate quadratic common TA polynomial at offset @p dtSec from epoch.
+     *
+     * @param ta0 Common TA at epoch [s].
+     * @param drift First derivative [s/s].
+     * @param driftVar Second derivative [s/s^2].
+     * @param dtSec Elapsed time since epoch [s].
+     * @return Evaluated common TA [s].
+     */
+    static double EvalCommonTaPoly(double ta0, double drift, double driftVar, double dtSec)
+    {
+        return std::max(0.0, ta0 + drift * dtSec + 0.5 * driftVar * dtSec * dtSec);
+    }
+
+    /**
+     * @brief Sub-test A: Autonomous CondEventT1 CHO between two transparent NTN satellites
+     *        with distinct SIB19 common TA polynomials and ephemerides (no post-HO SIB19 RX).
+     */
+    void VerifyChoRetargetsTargetSib19TaCommonAndEphemeris()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+        uint32_t sib19RxAtHoStart = 0;
+        uint32_t sib19RxAtHo = 0;
+        uint32_t sib19RxAtEnd = 0;
+        bool validAt350Ms = false;
+        bool validAt500MsBeforeHo = true;
+        Time commonAt350Ms;
+
+        bool capturedAtHo = false;
+        Time hoTime = Seconds(0);
+        Time oneWayAtHo;
+        Time commonAtHo;
+        Time commonPlus100AtHo;
+        Time commonPlus200AtHo;
+        Time ueSpecAtHo;
+        Time ueSpecPlus100AtHo;
+        Time totalTaAtHo;
+        Time residualAtHo;
+        uint32_t nTaOffsetAtHo = 0;
+        bool validAtHo = false;
+        bool validAt650Ms = false;
+        bool validAt750Ms = true;
+
+        bool targetHasReportedTa = false;
+        Time targetReportedTa;
+        uint64_t ulRxBytes = 0;
+
+        const Vector ueEcef = GeoToEcef(0.0, 0.0, 0.0);
+        const Vector sat0Ecef = GeoToEcef(0.0, -10.0, 600000.0);
+        const Vector sat1Ecef = GeoToEcef(0.0, 0.0, 600000.0);
+
+        const Time targetEpoch = MilliSeconds(400);
+        const Vector targetVel(3000.0, 0.0, 0.0);
+        const Vector targetPosAtEpoch(sat1Ecef.x - targetVel.x * 0.15, sat1Ecef.y, sat1Ecef.z);
+        const double targetTaCommon0 = 0.004;
+        const double targetDrift = -3.0e-6;
+        const double targetDriftVar = -1.0e-6;
+        const Time targetValidity = MilliSeconds(300);
+        constexpr uint32_t kNTaOffsetTc = 25600u;
+
+        struct HoStartCtx
+        {
+            std::function<void(uint64_t, uint16_t, uint16_t, uint16_t)> cb;
+        };
+        HoStartCtx hoStartCtx;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnTaRetargetScenario s = BuildNtnTaRetargetScenario(MilliSeconds(6),
+                                                                 MilliSeconds(2),
+                                                                 24,
+                                                                 14,
+                                                                 false,
+                                                                 false,
+                                                                 false);
+            cell0 = s.cell0;
+            cell1 = s.cell1;
+            s.ueTaDl->SetAttribute("NTaOffsetTc", UintegerValue(kNTaOffsetTc));
+
+            // Source Sat 0 SIB19: 12 ms common TA with positive drift, validity expires at 400 ms
+            NrRrcSap::SystemInformationBlockType19 srcSib19;
+            srcSib19.satPositionEcef = sat0Ecef;
+            srcSib19.satVelocityEcef = Vector(0.0, 0.0, 0.0);
+            srcSib19.epochTime = Seconds(0);
+            srcSib19.taCommonSec = 0.012;
+            srcSib19.taCommonDriftSecPerSec = 5.0e-6;
+            srcSib19.taCommonDriftVariantSecPerSec2 = 2.0e-6;
+            srcSib19.ntnUlSyncValidityDuration = MilliSeconds(400);
+            s.gnb0Dev->GetPhy(0)->SetAutoUpdateSib19Ephemeris(false);
+            s.gnb0Dev->GetPhy(0)->SetSib19(srcSib19);
+            s.gnb0Dev->GetPhy(0)->SetSib19Periodicity(MilliSeconds(40));
+
+            // Target Sat 1 SIB19: 4 ms common TA with negative drift, radial velocity +3000 m/s,
+            // 10 s periodicity so NO over-the-air SIB19 arrives on Sat 1 after CHO.
+            NrRrcSap::SystemInformationBlockType19 tgtSib19;
+            tgtSib19.satPositionEcef = targetPosAtEpoch;
+            tgtSib19.satVelocityEcef = targetVel;
+            tgtSib19.epochTime = targetEpoch;
+            tgtSib19.taCommonSec = targetTaCommon0;
+            tgtSib19.taCommonDriftSecPerSec = targetDrift;
+            tgtSib19.taCommonDriftVariantSecPerSec2 = targetDriftVar;
+            tgtSib19.ntnUlSyncValidityDuration = targetValidity;
+            s.gnb1Dev->GetPhy(0)->SetAutoUpdateSib19Ephemeris(false);
+            s.gnb1Dev->GetPhy(0)->SetSib19(tgtSib19);
+            s.gnb1Dev->GetPhy(0)->SetSib19Periodicity(Seconds(10));
+
+            spy.Attach(s.gnb0Dev->GetRrc());
+
+            // CondEventT1: tServiceStop = 750 ms, T1LeadTime = 200 ms -> t1Threshold = 550 ms
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.sat0Mob;
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(750);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.sat1Mob;
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            Ptr<NrUeNetDevice> ueDev = s.ueDev;
+            Ptr<NrNtnTimingAdvance> ueTa = s.ueTaDl;
+            hoStartCtx.cb = [&, ueDev, ueTa](uint64_t, uint16_t, uint16_t, uint16_t) {
+                ++hoStartCount;
+                sib19RxAtHoStart = ueDev->GetPhy(0)->GetSib19RxCount();
+                Simulator::ScheduleNow([&, ueDev, ueTa]() {
+                    capturedAtHo = true;
+                    hoTime = Simulator::Now();
+                    sib19RxAtHo = ueDev->GetPhy(0)->GetSib19RxCount();
+                    oneWayAtHo = ueTa->GetTrueOneWayDelay();
+                    commonAtHo = ueTa->GetCommonTa(hoTime);
+                    commonPlus100AtHo = ueTa->GetCommonTa(hoTime + MilliSeconds(100));
+                    commonPlus200AtHo = ueTa->GetCommonTa(hoTime + MilliSeconds(200));
+                    ueSpecAtHo = ueTa->GetUeSpecificTa(hoTime);
+                    ueSpecPlus100AtHo = ueTa->GetUeSpecificTa(hoTime + MilliSeconds(100));
+                    totalTaAtHo = ueTa->GetTotalTa(hoTime);
+                    residualAtHo = ueTa->GetResidualTaError(hoTime);
+                    nTaOffsetAtHo = ueTa->GetNTaOffsetTc();
+                    validAtHo = ueTa->IsUlSyncValid(hoTime);
+                    validAt650Ms = ueTa->IsUlSyncValid(MilliSeconds(650));
+                    validAt750Ms = ueTa->IsUlSyncValid(MilliSeconds(750));
+                });
+            };
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](HoStartCtx* ctx,
+                        uint64_t imsi,
+                        uint16_t cid,
+                        uint16_t rnti,
+                        uint16_t tcid) { ctx->cb(imsi, cid, rnti, tcid); },
+                    &hoStartCtx));
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            // Post-CHO UL UDP traffic from UE to remoteHost through Target Sat 1
+            constexpr uint16_t ulPort = 9010;
+            PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            ApplicationContainer sinkApps = sinkHelper.Install(s.remoteHost);
+            sinkApps.Start(MilliSeconds(500));
+            sinkApps.Stop(MilliSeconds(950));
+
+            UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(30));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(300));
+            ApplicationContainer ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(620));
+            ulClientApps.Stop(MilliSeconds(900));
+
+            Simulator::Schedule(MilliSeconds(200),
+                                [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            // t = 350 ms: verify source SIB19 was received and sever source Uu RRC DL
+            Simulator::Schedule(MilliSeconds(350), [&, ueDev, ueTa]() {
+                validAt350Ms = ueTa->IsUlSyncValid(Simulator::Now());
+                commonAt350Ms = ueTa->GetCommonTa(Simulator::Now());
+                spy.dropAllReconfigs = true;
+            });
+
+            // t = 500 ms: source ephemeris has expired (> 400 ms); inject non-zero closed-loop TA
+            Simulator::Schedule(MilliSeconds(500), [&, ueTa]() {
+                validAt500MsBeforeHo = ueTa->IsUlSyncValid(Simulator::Now());
+                ueTa->ApplyRarTaCommand(200, 0);
+            });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            ueFinalState = s.ueDev->GetRrc()->GetState();
+            sib19RxAtEnd = s.ueDev->GetPhy(0)->GetSib19RxCount();
+            const uint16_t newRnti = s.ueDev->GetRrc()->GetRnti();
+            targetHasReportedTa = s.gnb1Dev->GetMac(1)->HasUeReportedTa(newRnti);
+            if (targetHasReportedTa)
+            {
+                targetReportedTa = s.gnb1Dev->GetMac(1)->GetUeReportedTa(newRnti);
+            }
+            ulRxBytes = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+        }
+
+        // Pre-CHO source sanity assertions
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(sib19RxAtHoStart,
+                                    1u,
+                                    "UE must receive source Sat 0 SIB19 before CHO");
+        NS_TEST_EXPECT_MSG_EQ(validAt350Ms,
+                              true,
+                              "Source Sat 0 ephemeris must be valid at t = 350 ms");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonAt350Ms.GetSeconds(),
+            EvalCommonTaPoly(0.012, 5.0e-6, 2.0e-6, 0.35),
+            1e-6,
+            "UE common TA before CHO must match source Sat 0 SIB19 (~12 ms)");
+        NS_TEST_EXPECT_MSG_EQ(validAt500MsBeforeHo,
+                              false,
+                              "Source Sat 0 ephemeris must expire by t = 500 ms before CHO");
+
+        // CHO execution and zero post-CHO SIB19 isolation assertions
+        NS_TEST_ASSERT_MSG_EQ(hoStartCount, 1u, "UE must autonomously execute CondEventT1 CHO");
+        NS_TEST_ASSERT_MSG_EQ(capturedAtHo, true, "Immediate post-retarget probe must execute");
+        NS_TEST_EXPECT_MSG_EQ(
+            sib19RxAtHo,
+            sib19RxAtHoStart,
+            "No target SIB19 may have arrived at immediate post-retarget instant");
+        NS_TEST_EXPECT_MSG_EQ(sib19RxAtEnd,
+                              sib19RxAtHoStart,
+                              "Target Sat 1 10 s SIB19 periodicity must prevent OTA SIB19 RX");
+
+        // Expected target Sat 1 NTN TA values at hoTime (TS 38.331 Sec. 5.3.5.5.2, TS 38.213 4.2)
+        const double d1M = CalculateDistance(ueEcef, sat1Ecef);
+        const double expectedOneWay1Sec = d1M / nr_ntn::SPEED_OF_LIGHT_MPS + 0.002;
+        const double dtHo = (hoTime - targetEpoch).GetSeconds();
+        const double dtHoPlus100 = (hoTime + MilliSeconds(100) - targetEpoch).GetSeconds();
+        const double dtHoPlus200 = (hoTime + MilliSeconds(200) - targetEpoch).GetSeconds();
+
+        const double expectedCommonAtHo =
+            EvalCommonTaPoly(targetTaCommon0, targetDrift, targetDriftVar, dtHo);
+        const double expectedCommonPlus100 =
+            EvalCommonTaPoly(targetTaCommon0, targetDrift, targetDriftVar, dtHoPlus100);
+        const double expectedCommonPlus200 =
+            EvalCommonTaPoly(targetTaCommon0, targetDrift, targetDriftVar, dtHoPlus200);
+
+        const Vector predSatAtHo(targetPosAtEpoch.x + targetVel.x * dtHo,
+                                 targetPosAtEpoch.y + targetVel.y * dtHo,
+                                 targetPosAtEpoch.z + targetVel.z * dtHo);
+        const Vector predSatPlus100(targetPosAtEpoch.x + targetVel.x * dtHoPlus100,
+                                    targetPosAtEpoch.y + targetVel.y * dtHoPlus100,
+                                    targetPosAtEpoch.z + targetVel.z * dtHoPlus100);
+        const double expectedUeSpecAtHo =
+            2.0 * CalculateDistance(ueEcef, predSatAtHo) / nr_ntn::SPEED_OF_LIGHT_MPS;
+        const double expectedUeSpecPlus100 =
+            2.0 * CalculateDistance(ueEcef, predSatPlus100) / nr_ntn::SPEED_OF_LIGHT_MPS;
+        const double expectedTaOffsetSec =
+            static_cast<double>(kNTaOffsetTc) * NrNtnTimingAdvance::NR_TC_SECONDS;
+        const double expectedTotalAtHo =
+            expectedCommonAtHo + expectedUeSpecAtHo + expectedTaOffsetSec;
+        const double expectedResidualAtHo =
+            (2.0 * expectedOneWay1Sec) + expectedTaOffsetSec - expectedTotalAtHo;
+
+        constexpr double kTolSec = 1e-8;
+        NS_TEST_EXPECT_MSG_EQ_TOL(oneWayAtHo.GetSeconds(),
+                                  expectedOneWay1Sec,
+                                  1e-6,
+                                  "True one-way delay must retarget to Target Sat 1 (~4.001 ms)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonAtHo.GetSeconds(),
+            expectedCommonAtHo,
+            kTolSec,
+            "m_taCommon must immediately switch to Target Sat 1 (~4 ms), not stale 12 ms source");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonPlus100AtHo.GetSeconds(),
+            expectedCommonPlus100,
+            kTolSec,
+            "m_taCommon drift at t_HO + 100 ms must follow Target Sat 1 negative drift");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonPlus200AtHo.GetSeconds(),
+            expectedCommonPlus200,
+            kTolSec,
+            "m_taCommon quadratic drift at t_HO + 200 ms must follow Target Sat 1 polynomial");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueSpecAtHo.GetSeconds(),
+            expectedUeSpecAtHo,
+            kTolSec,
+            "m_ephemeris must immediately switch to Target Sat 1 (~4.003 ms), not stale Sat 0");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            (ueSpecPlus100AtHo - ueSpecAtHo).GetSeconds(),
+            expectedUeSpecPlus100 - expectedUeSpecAtHo,
+            kTolSec,
+            "m_ephemeris velocity extrapolation at t_HO + 100 ms must use Target Sat 1 velocity "
+            "(+2.001 us for +3000 m/s radial velocity)");
+        NS_TEST_EXPECT_MSG_EQ(nTaOffsetAtHo,
+                              kNTaOffsetTc,
+                              "N_TA_offset must be preserved across handover/CHO retargeting");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            totalTaAtHo.GetSeconds(),
+            expectedTotalAtHo,
+            kTolSec,
+            "Total TA at t_HO must equal target common + target UE-specific + N_TA_offset with "
+            "closed-loop N_TA reset to zero");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            residualAtHo.GetSeconds(),
+            expectedResidualAtHo,
+            kTolSec,
+            "Residual TA error at t_HO must match target open-loop residual (near zero)");
+        NS_TEST_EXPECT_MSG_LT(std::abs(residualAtHo.GetSeconds()),
+                              10e-6,
+                              "Post-CHO residual TA error must be < 10 us, not stale multi-ms");
+        NS_TEST_EXPECT_MSG_EQ(
+            validAtHo,
+            true,
+            "Target Sat 1 valid ephemeris must immediately restore IsUlSyncValid(t_HO) = true");
+        NS_TEST_EXPECT_MSG_EQ(
+            validAt650Ms,
+            true,
+            "Target Sat 1 ephemeris must remain valid at 650 ms (within 400 + 300 ms window)");
+        NS_TEST_EXPECT_MSG_EQ(
+            validAt750Ms,
+            false,
+            "Target Sat 1 ephemeris must expire at 750 ms (beyond 400 + 300 ms window)");
+
+        // End-to-end post-CHO UL sync verification on Target Sat 1
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "CHO to Target Sat 1 must complete cleanly");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell1, "HandoverEndOk must report Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, "UE serving cell must be Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must reach CONNECTED_NORMALLY on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(targetHasReportedTa,
+                              true,
+                              "Target Sat 1 UL MAC must receive post-CHO UE NTN_TA_REPORT");
+        if (targetHasReportedTa)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                targetReportedTa.GetSeconds(),
+                expectedTotalAtHo,
+                50e-6,
+                "Target Sat 1 reported TA must match Target Sat 1 (~8.01 ms), not stale ~20.9 ms");
+        }
+        NS_TEST_EXPECT_MSG_GT(ulRxBytes,
+                              0u,
+                              "Post-CHO UL UDP traffic must succeed over Target Sat 1");
+    }
+
+    /**
+     * @brief Sub-test B: Reactive X2 handover from SIB19-broadcasting transparent NTN source
+     *        to a target cell with NO SIB19 configured (UseIdealOpenLoopTa=false), verifying
+     *        that stale m_taCommon and m_ephemeris are cleared on every per-BWP TA manager.
+     */
+    void VerifyReactiveHoToCellWithoutSib19ClearsStaleTaAndEphemeris()
+    {
+        uint16_t cell1 = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sib19RxBeforeHo = 0;
+        bool validBeforeHoDl = false;
+        bool validBeforeHoUl = false;
+
+        bool capturedAtHo = false;
+        Time commonDlAtHo;
+        Time commonDlPlus200;
+        NrNtnTaCommonInfo commonInfoDlAtHo{};
+        bool validDlAtHo = true;
+        Time ueSpecDlAtHo;
+        Time totalDlAtHo;
+        Time residualDlAtHo;
+
+        Time commonUlAtHo;
+        NrNtnTaCommonInfo commonInfoUlAtHo{};
+        bool validUlAtHo = true;
+        Time ueSpecUlAtHo;
+        Time totalUlAtHo;
+        Time residualUlAtHo;
+
+        bool targetHasReportedTa = false;
+        Time targetReportedTa;
+
+        const Vector ueEcef = GeoToEcef(0.0, 0.0, 0.0);
+        const Vector sat0Ecef = GeoToEcef(0.0, -10.0, 600000.0);
+        const Vector sat1Ecef = GeoToEcef(0.0, 0.0, 600000.0);
+
+        struct ProbeCtx
+        {
+            std::function<void()> onHoStart;
+        };
+        ProbeCtx probeCtx;
+
+        {
+            NtnChoSimCleanupGuard cleanup;
+
+            NtnTaRetargetScenario s = BuildNtnTaRetargetScenario(MilliSeconds(6),
+                                                                 Seconds(0),
+                                                                 24,
+                                                                 12,
+                                                                 false,
+                                                                 false,
+                                                                 true);
+            cell1 = s.cell1;
+
+            // Source Sat 0 broadcasts SIB19 (12 ms common TA + drift + Sat 0 ephemeris).
+            // Target Sat 1 intentionally has NO SIB19 (HasSib19() == false on all PHYs).
+            NrRrcSap::SystemInformationBlockType19 srcSib19;
+            srcSib19.satPositionEcef = sat0Ecef;
+            srcSib19.satVelocityEcef = Vector(0.0, 0.0, 0.0);
+            srcSib19.epochTime = Seconds(0);
+            srcSib19.taCommonSec = 0.012;
+            srcSib19.taCommonDriftSecPerSec = 5.0e-6;
+            srcSib19.taCommonDriftVariantSecPerSec2 = 2.0e-6;
+            srcSib19.ntnUlSyncValidityDuration = Seconds(60);
+            s.gnb0Dev->GetPhy(0)->SetAutoUpdateSib19Ephemeris(false);
+            s.gnb0Dev->GetPhy(0)->SetSib19(srcSib19);
+            s.gnb0Dev->GetPhy(0)->SetSib19Periodicity(MilliSeconds(40));
+
+            Ptr<NrNtnTimingAdvance> taDl = s.ueTaDl;
+            Ptr<NrNtnTimingAdvance> taUl = s.ueTaUl;
+            probeCtx.onHoStart = [&, taDl, taUl]() {
+                ++hoStartCount;
+                Simulator::ScheduleNow([&, taDl, taUl]() {
+                    capturedAtHo = true;
+                    const Time now = Simulator::Now();
+                    commonDlAtHo = taDl->GetCommonTa(now);
+                    commonDlPlus200 = taDl->GetCommonTa(now + MilliSeconds(200));
+                    commonInfoDlAtHo = taDl->GetTaCommonInfo();
+                    validDlAtHo = taDl->IsUlSyncValid(now);
+                    ueSpecDlAtHo = taDl->GetUeSpecificTa(now);
+                    totalDlAtHo = taDl->GetTotalTa(now);
+                    residualDlAtHo = taDl->GetResidualTaError(now);
+
+                    commonUlAtHo = taUl->GetCommonTa(now);
+                    commonInfoUlAtHo = taUl->GetTaCommonInfo();
+                    validUlAtHo = taUl->IsUlSyncValid(now);
+                    ueSpecUlAtHo = taUl->GetUeSpecificTa(now);
+                    totalUlAtHo = taUl->GetTotalTa(now);
+                    residualUlAtHo = taUl->GetResidualTaError(now);
+                });
+            };
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](ProbeCtx* ctx, uint64_t, uint16_t, uint16_t, uint16_t) {
+                        ctx->onHoStart();
+                    },
+                    &probeCtx));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            Simulator::Schedule(MilliSeconds(300), [&, ueDev = s.ueDev, taDl, taUl]() {
+                sib19RxBeforeHo = ueDev->GetPhy(0)->GetSib19RxCount();
+                validBeforeHoDl = taDl->IsUlSyncValid(Simulator::Now());
+                validBeforeHoUl = taUl->IsUlSyncValid(Simulator::Now());
+                taDl->ApplyRarTaCommand(150, 0);
+                taUl->ApplyRarTaCommand(150, 0);
+            });
+
+            // Trigger reactive X2 handover at t = 350 ms
+            s.nrHelper->HandoverRequest(MilliSeconds(350), s.ueDev, s.gnb0Dev, s.gnb1Dev);
+
+            Simulator::Stop(MilliSeconds(850));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            const uint16_t newRnti = s.ueDev->GetRrc()->GetRnti();
+            targetHasReportedTa = s.gnb1Dev->GetMac(1)->HasUeReportedTa(newRnti);
+            if (targetHasReportedTa)
+            {
+                targetReportedTa = s.gnb1Dev->GetMac(1)->GetUeReportedTa(newRnti);
+            }
+        }
+
+        const double expectedTargetRttSec =
+            2.0 * CalculateDistance(ueEcef, sat1Ecef) / nr_ntn::SPEED_OF_LIGHT_MPS;
+        constexpr double kTolSec = 1e-6;
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(sib19RxBeforeHo,
+                                    1u,
+                                    "UE must receive source Sat 0 SIB19 before reactive HO");
+        NS_TEST_EXPECT_MSG_EQ(validBeforeHoDl, true, "DL TA must have valid source ephemeris");
+        NS_TEST_EXPECT_MSG_EQ(validBeforeHoUl, true, "UL TA must have valid source ephemeris");
+        NS_TEST_ASSERT_MSG_EQ(hoStartCount, 1u, "Reactive X2 HO must start once");
+        NS_TEST_ASSERT_MSG_EQ(capturedAtHo, true, "Immediate post-retarget probe must execute");
+
+        // DL BWP TA manager assertions
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonDlAtHo.GetSeconds(),
+            0.0,
+            1e-12,
+            "Target without SIB19 must clear stale source m_taCommon to 0 (DL TA)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonDlPlus200.GetSeconds(),
+            0.0,
+            1e-12,
+            "Target without SIB19 must clear stale source m_taCommon drift to 0 (DL TA)");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoDlAtHo.taCommonSec,
+                              0.0,
+                              "Cleared m_taCommon.taCommonSec must be 0 (DL TA)");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoDlAtHo.taCommonDriftSecPerSec,
+                              0.0,
+                              "Cleared m_taCommon.taCommonDriftSecPerSec must be 0 (DL TA)");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoDlAtHo.taCommonDriftVariant,
+                              0.0,
+                              "Cleared m_taCommon.taCommonDriftVariant must be 0 (DL TA)");
+        NS_TEST_EXPECT_MSG_EQ(
+            validDlAtHo,
+            false,
+            "Clearing source ephemeris on non-SIB19 target with UseIdealOpenLoopTa=false must "
+            "report IsUlSyncValid() == false (DL TA)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueSpecDlAtHo.GetSeconds(),
+            expectedTargetRttSec,
+            kTolSec,
+            "After clearing stale source ephemeris, GetUeSpecificTa must match Target Sat 1 "
+            "(~4.003 ms), not stale Sat 0 (~8.88 ms) (DL TA)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(totalDlAtHo.GetSeconds(),
+                                  expectedTargetRttSec,
+                                  kTolSec,
+                                  "Total TA on non-SIB19 target must match Target Sat 1 RTT");
+        NS_TEST_EXPECT_MSG_EQ_TOL(residualDlAtHo.GetSeconds(),
+                                  0.0,
+                                  kTolSec,
+                                  "Residual TA error on non-SIB19 target must be ~0 (DL TA)");
+
+        // UL BWP distinct TA manager assertions
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonUlAtHo.GetSeconds(),
+            0.0,
+            1e-12,
+            "Target without SIB19 must clear stale source m_taCommon to 0 (UL TA)");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoUlAtHo.taCommonSec,
+                              0.0,
+                              "Cleared m_taCommon.taCommonSec must be 0 (UL TA)");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoUlAtHo.taCommonDriftSecPerSec,
+                              0.0,
+                              "Cleared m_taCommon.taCommonDriftSecPerSec must be 0 (UL TA)");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoUlAtHo.taCommonDriftVariant,
+                              0.0,
+                              "Cleared m_taCommon.taCommonDriftVariant must be 0 (UL TA)");
+        NS_TEST_EXPECT_MSG_EQ(
+            validUlAtHo,
+            false,
+            "Clearing source ephemeris on non-SIB19 target with UseIdealOpenLoopTa=false must "
+            "report IsUlSyncValid() == false (UL TA)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ueSpecUlAtHo.GetSeconds(),
+                                  expectedTargetRttSec,
+                                  kTolSec,
+                                  "Distinct UL TA GetUeSpecificTa must match Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ_TOL(totalUlAtHo.GetSeconds(),
+                                  expectedTargetRttSec,
+                                  kTolSec,
+                                  "Distinct UL TA GetTotalTa must match Target Sat 1 RTT");
+        NS_TEST_EXPECT_MSG_EQ_TOL(residualUlAtHo.GetSeconds(),
+                                  0.0,
+                                  kTolSec,
+                                  "Distinct UL TA residual error must be ~0");
+
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "Reactive X2 HO to non-SIB19 target must complete");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell1, "HandoverEndOk must report Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, "UE serving cell must be Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(targetHasReportedTa,
+                              true,
+                              "Target Sat 1 UL MAC must receive post-HO UE NTN_TA_REPORT");
+        if (targetHasReportedTa)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                targetReportedTa.GetSeconds(),
+                expectedTargetRttSec,
+                50e-6,
+                "Target Sat 1 reported TA must match Target Sat 1 (~4.003 ms), not stale ~20.9 ms");
+        }
+    }
+
+    /**
+     * @brief Sub-test C: Reactive X2 handover in ideal open-loop mode (UseIdealOpenLoopTa=true)
+     *        from SIB19 source to a non-SIB19 2-hop target cell, verifying that clearing all
+     *        m_taCommon fields restores the ideal 2-hop propagation-delay-model branch.
+     */
+    void VerifyIdealOpenLoopModeClearsStaleCommonTaOnNoSib19Target()
+    {
+        uint16_t cell1 = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint32_t sib19RxBeforeHo = 0;
+        bool capturedAtHo = false;
+        Time commonAtHo;
+        NrNtnTaCommonInfo commonInfoAtHo{};
+        bool validAtHo = false;
+        Time totalAtHo;
+        Time residualAtHo;
+        bool targetHasReportedTa = false;
+        Time targetReportedTa;
+
+        const Vector ueEcef = GeoToEcef(0.0, 0.0, 0.0);
+        const Vector sat0Ecef = GeoToEcef(0.0, -10.0, 600000.0);
+        const Vector sat1Ecef = GeoToEcef(0.0, 0.0, 600000.0);
+
+        struct ProbeCtx
+        {
+            std::function<void()> onHoStart;
+        };
+        ProbeCtx probeCtx;
+
+        {
+            NtnChoSimCleanupGuard cleanup;
+
+            // Target Sat 1 has 1.5 ms one-way feeder delay in delayModel and NO SIB19.
+            NtnTaRetargetScenario s = BuildNtnTaRetargetScenario(MilliSeconds(6),
+                                                                 MicroSeconds(1500),
+                                                                 24,
+                                                                 14,
+                                                                 true,
+                                                                 false,
+                                                                 false);
+            cell1 = s.cell1;
+
+            NrRrcSap::SystemInformationBlockType19 srcSib19;
+            srcSib19.satPositionEcef = sat0Ecef;
+            srcSib19.satVelocityEcef = Vector(0.0, 0.0, 0.0);
+            srcSib19.epochTime = Seconds(0);
+            srcSib19.taCommonSec = 0.012;
+            srcSib19.taCommonDriftSecPerSec = 5.0e-6;
+            srcSib19.taCommonDriftVariantSecPerSec2 = 2.0e-6;
+            srcSib19.ntnUlSyncValidityDuration = Seconds(60);
+            s.gnb0Dev->GetPhy(0)->SetAutoUpdateSib19Ephemeris(false);
+            s.gnb0Dev->GetPhy(0)->SetSib19(srcSib19);
+            s.gnb0Dev->GetPhy(0)->SetSib19Periodicity(MilliSeconds(40));
+
+            Ptr<NrNtnTimingAdvance> ueTa = s.ueTaDl;
+            probeCtx.onHoStart = [&, ueTa]() {
+                ++hoStartCount;
+                Simulator::ScheduleNow([&, ueTa]() {
+                    capturedAtHo = true;
+                    const Time now = Simulator::Now();
+                    commonAtHo = ueTa->GetCommonTa(now);
+                    commonInfoAtHo = ueTa->GetTaCommonInfo();
+                    validAtHo = ueTa->IsUlSyncValid(now);
+                    totalAtHo = ueTa->GetTotalTa(now);
+                    residualAtHo = ueTa->GetResidualTaError(now);
+                });
+            };
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](ProbeCtx* ctx, uint64_t, uint16_t, uint16_t, uint16_t) {
+                        ctx->onHoStart();
+                    },
+                    &probeCtx));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoEndOkCount));
+
+            Simulator::Schedule(MilliSeconds(300), [&, ueDev = s.ueDev]() {
+                sib19RxBeforeHo = ueDev->GetPhy(0)->GetSib19RxCount();
+            });
+
+            s.nrHelper->HandoverRequest(MilliSeconds(350), s.ueDev, s.gnb0Dev, s.gnb1Dev);
+
+            Simulator::Stop(MilliSeconds(850));
+            Simulator::Run();
+
+            const uint16_t newRnti = s.ueDev->GetRrc()->GetRnti();
+            targetHasReportedTa = s.gnb1Dev->GetMac(1)->HasUeReportedTa(newRnti);
+            if (targetHasReportedTa)
+            {
+                targetReportedTa = s.gnb1Dev->GetMac(1)->GetUeReportedTa(newRnti);
+            }
+        }
+
+        const double expectedTwoHopRttSec =
+            2.0 * (CalculateDistance(ueEcef, sat1Ecef) / nr_ntn::SPEED_OF_LIGHT_MPS + 0.0015);
+        constexpr double kTolSec = 1e-6;
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(sib19RxBeforeHo,
+                                    1u,
+                                    "UE must receive source Sat 0 SIB19 before HO");
+        NS_TEST_ASSERT_MSG_EQ(hoStartCount, 1u, "Reactive HO must start once");
+        NS_TEST_ASSERT_MSG_EQ(capturedAtHo, true, "Immediate post-retarget probe must execute");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonAtHo.GetSeconds(),
+            0.0,
+            1e-12,
+            "Ideal open-loop HO to non-SIB19 target must clear stale source m_taCommon");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoAtHo.taCommonSec,
+                              0.0,
+                              "Ideal mode cleared taCommonSec must be 0");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoAtHo.taCommonDriftSecPerSec,
+                              0.0,
+                              "Ideal mode cleared taCommonDriftSecPerSec must be 0");
+        NS_TEST_EXPECT_MSG_EQ(commonInfoAtHo.taCommonDriftVariant,
+                              0.0,
+                              "Ideal mode cleared taCommonDriftVariant must be 0");
+        NS_TEST_EXPECT_MSG_EQ(
+            validAtHo,
+            true,
+            "Ideal open-loop mode must remain IsUlSyncValid() == true after ephemeris clear");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            totalAtHo.GetSeconds(),
+            expectedTwoHopRttSec,
+            kTolSec,
+            "Zeroing all m_taCommon fields must re-enable ideal 2-hop GetTotalTa (~7.003 ms)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(residualAtHo.GetSeconds(),
+                                  0.0,
+                                  kTolSec,
+                                  "Ideal 2-hop residual TA error after HO must be ~0");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "Ideal mode HO to non-SIB19 target must complete");
+        NS_TEST_EXPECT_MSG_EQ(targetHasReportedTa,
+                              true,
+                              "Target Sat 1 must receive post-HO NTN_TA_REPORT");
+        if (targetHasReportedTa)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(targetReportedTa.GetSeconds(),
+                                      expectedTwoHopRttSec,
+                                      50e-6,
+                                      "Target Sat 1 reported TA must match ideal 2-hop RTT");
+        }
+        (void)cell1;
+    }
+
+    /**
+     * @brief Sub-test D: RACH-less autonomous CondEventT1 CHO from transparent NTN
+     *        (taCommon = 12 ms) to regenerative NTN (HasSib19() == true with taCommonSec = 0),
+     *        verifying immediate zeroing of m_taCommon and zero-RACH post-CHO UL UDP delivery.
+     */
+    void VerifyRachLessChoTransparentToRegenerativeZeroCommonTa()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+        uint32_t sib19RxAtHoStart = 0;
+        uint32_t sib19RxAtEnd = 0;
+
+        bool capturedAtHo = false;
+        Time commonAtHo;
+        Time ueSpecAtHo;
+        Time totalAtHo;
+        Time residualAtHo;
+        bool validAtHo = false;
+
+        bool targetHasReportedTa = false;
+        Time targetReportedTa;
+        uint64_t ulRxBytes = 0;
+
+        const Vector ueEcef = GeoToEcef(0.0, 0.0, 0.0);
+        const Vector sat0Ecef = GeoToEcef(0.0, -10.0, 600000.0);
+        const Vector sat1Ecef = GeoToEcef(0.0, 0.0, 600000.0);
+
+        struct ProbeCtx
+        {
+            std::function<void()> onHoStart;
+        };
+        ProbeCtx probeCtx;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnTaRetargetScenario s = BuildNtnTaRetargetScenario(MilliSeconds(6),
+                                                                 Seconds(0),
+                                                                 24,
+                                                                 12,
+                                                                 false,
+                                                                 true,
+                                                                 false);
+            cell0 = s.cell0;
+            cell1 = s.cell1;
+
+            // Source transparent Sat 0 SIB19: 12 ms common TA
+            NrRrcSap::SystemInformationBlockType19 srcSib19;
+            srcSib19.satPositionEcef = sat0Ecef;
+            srcSib19.satVelocityEcef = Vector(0.0, 0.0, 0.0);
+            srcSib19.epochTime = Seconds(0);
+            srcSib19.taCommonSec = 0.012;
+            srcSib19.taCommonDriftSecPerSec = 4.0e-6;
+            srcSib19.ntnUlSyncValidityDuration = Seconds(60);
+            s.gnb0Dev->GetPhy(0)->SetSib19(srcSib19);
+            s.gnb0Dev->GetPhy(0)->SetSib19Periodicity(MilliSeconds(40));
+
+            // Target regenerative Sat 1 SIB19: taCommonSec == 0.0, default auto-update enabled,
+            // 10 s periodicity so no post-CHO over-the-air SIB19 arrives.
+            NrRrcSap::SystemInformationBlockType19 tgtSib19;
+            tgtSib19.satPositionEcef = sat1Ecef;
+            tgtSib19.satVelocityEcef = Vector(0.0, 0.0, 0.0);
+            tgtSib19.epochTime = Seconds(0);
+            tgtSib19.taCommonSec = 0.0;
+            tgtSib19.taCommonDriftSecPerSec = 0.0;
+            tgtSib19.taCommonDriftVariantSecPerSec2 = 0.0;
+            tgtSib19.ntnUlSyncValidityDuration = Seconds(60);
+            s.gnb1Dev->GetPhy(0)->SetSib19(tgtSib19);
+            s.gnb1Dev->GetPhy(0)->SetSib19Periodicity(Seconds(10));
+
+            spy.Attach(s.gnb0Dev->GetRrc());
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.sat0Mob;
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(750);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.sat1Mob;
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            Ptr<NrUeNetDevice> ueDev = s.ueDev;
+            Ptr<NrNtnTimingAdvance> ueTa = s.ueTaDl;
+            probeCtx.onHoStart = [&, ueDev, ueTa]() {
+                ++hoStartCount;
+                sib19RxAtHoStart = ueDev->GetPhy(0)->GetSib19RxCount();
+                Simulator::ScheduleNow([&, ueTa]() {
+                    capturedAtHo = true;
+                    const Time now = Simulator::Now();
+                    commonAtHo = ueTa->GetCommonTa(now);
+                    ueSpecAtHo = ueTa->GetUeSpecificTa(now);
+                    totalAtHo = ueTa->GetTotalTa(now);
+                    residualAtHo = ueTa->GetResidualTaError(now);
+                    validAtHo = ueTa->IsUlSyncValid(now);
+                });
+            };
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](ProbeCtx* ctx, uint64_t, uint16_t, uint16_t, uint16_t) {
+                        ctx->onHoStart();
+                    },
+                    &probeCtx));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            constexpr uint16_t ulPort = 9011;
+            PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            ApplicationContainer sinkApps = sinkHelper.Install(s.remoteHost);
+            sinkApps.Start(MilliSeconds(500));
+            sinkApps.Stop(MilliSeconds(950));
+
+            UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(30));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(300));
+            ApplicationContainer ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(600));
+            ulClientApps.Stop(MilliSeconds(900));
+
+            Simulator::Schedule(MilliSeconds(200),
+                                [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+            Simulator::Schedule(MilliSeconds(350), [&]() { spy.dropAllReconfigs = true; });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            ueFinalState = s.ueDev->GetRrc()->GetState();
+            sib19RxAtEnd = s.ueDev->GetPhy(0)->GetSib19RxCount();
+            const uint16_t newRnti = s.ueDev->GetRrc()->GetRnti();
+            targetHasReportedTa = s.gnb1Dev->GetMac(1)->HasUeReportedTa(newRnti);
+            if (targetHasReportedTa)
+            {
+                targetReportedTa = s.gnb1Dev->GetMac(1)->GetUeReportedTa(newRnti);
+            }
+            ulRxBytes = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+        }
+
+        const double expectedTargetRttSec =
+            2.0 * CalculateDistance(ueEcef, sat1Ecef) / nr_ntn::SPEED_OF_LIGHT_MPS;
+        constexpr double kTolSec = 1e-6;
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(sib19RxAtHoStart,
+                                    1u,
+                                    "UE must receive source transparent Sat 0 SIB19 before CHO");
+        NS_TEST_ASSERT_MSG_EQ(hoStartCount, 1u, "RACH-less CondEventT1 CHO must execute once");
+        NS_TEST_ASSERT_MSG_EQ(capturedAtHo, true, "Immediate post-retarget probe must execute");
+        NS_TEST_EXPECT_MSG_EQ(sib19RxAtEnd,
+                              sib19RxAtHoStart,
+                              "No post-CHO OTA SIB19 should arrive from Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            commonAtHo.GetSeconds(),
+            0.0,
+            1e-12,
+            "Regenerative target SIB19 with taCommonSec=0 must overwrite stale 12 ms source TA");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueSpecAtHo.GetSeconds(),
+            expectedTargetRttSec,
+            kTolSec,
+            "Regenerative target ephemeris must immediately match Target Sat 1 (~4.003 ms)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            totalAtHo.GetSeconds(),
+            expectedTargetRttSec,
+            kTolSec,
+            "RACH-less post-CHO GetTotalTa must match regenerative Target Sat 1 RTT");
+        NS_TEST_EXPECT_MSG_EQ_TOL(residualAtHo.GetSeconds(),
+                                  0.0,
+                                  kTolSec,
+                                  "RACH-less post-CHO residual TA error must be ~0");
+        NS_TEST_EXPECT_MSG_EQ(
+            validAtHo,
+            true,
+            "Regenerative target SIB19 ephemeris must set IsUlSyncValid(t_HO) == true");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "RACH-less CHO must complete on Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell1, "HandoverEndOk must report Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, "UE serving cell must be Target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must reach CONNECTED_NORMALLY after RACH-less CHO");
+        NS_TEST_EXPECT_MSG_EQ(targetHasReportedTa,
+                              true,
+                              "Target Sat 1 UL MAC must receive post-CHO NTN_TA_REPORT");
+        if (targetHasReportedTa)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                targetReportedTa.GetSeconds(),
+                expectedTargetRttSec,
+                50e-6,
+                "Target Sat 1 reported TA must match regenerative RTT (~4.003 ms)");
+        }
+        NS_TEST_EXPECT_MSG_GT(ulRxBytes,
+                              0u,
+                              "Zero-RACH post-CHO UL UDP traffic must succeed over Target Sat 1");
+    }
+
+    void DoRun() override
+    {
+        VerifyChoRetargetsTargetSib19TaCommonAndEphemeris();
+        VerifyReactiveHoToCellWithoutSib19ClearsStaleTaAndEphemeris();
+        VerifyIdealOpenLoopModeClearsStaleCommonTaOnNoSib19Target();
+        VerifyRachLessChoTransparentToRegenerativeZeroCommonTa();
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -3619,6 +4878,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnChoTargetExecutionFailureCleanupTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnChoX2PrepTimeoutHolTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnChoDynamicIslRemoveX2TestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHoChoTaRetargetingTestCase(), Duration::QUICK);
     }
 };
 

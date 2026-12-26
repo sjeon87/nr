@@ -1002,32 +1002,8 @@ NrGnbPhy::GetSib19() const
     return m_sib19;
 }
 
-bool
-NrGnbPhy::HasSib19() const
-{
-    return m_hasSib19;
-}
-
-void
-NrGnbPhy::SetSib19Periodicity(Time periodicity)
-{
-    m_sib19Periodicity = periodicity;
-}
-
-void
-NrGnbPhy::SetAutoUpdateSib19Ephemeris(bool enable)
-{
-    m_autoUpdateSib19Ephemeris = enable;
-}
-
-void
-NrGnbPhy::SetSib19EphemerisProvider(Sib19ProviderCallback cb)
-{
-    m_sib19ProviderCallback = cb;
-}
-
-void
-NrGnbPhy::QueueSib19()
+NrRrcSap::SystemInformationBlockType19
+NrGnbPhy::GetCurrentSib19() const
 {
     NS_LOG_FUNCTION(this);
     const Time now = Simulator::Now();
@@ -1058,6 +1034,39 @@ NrGnbPhy::QueueSib19()
         sib19.satVelocityEcef = mob->GetVelocity();
         sib19.epochTime = now;
     }
+    return sib19;
+}
+
+bool
+NrGnbPhy::HasSib19() const
+{
+    return m_hasSib19;
+}
+
+void
+NrGnbPhy::SetSib19Periodicity(Time periodicity)
+{
+    m_sib19Periodicity = periodicity;
+}
+
+void
+NrGnbPhy::SetAutoUpdateSib19Ephemeris(bool enable)
+{
+    m_autoUpdateSib19Ephemeris = enable;
+}
+
+void
+NrGnbPhy::SetSib19EphemerisProvider(Sib19ProviderCallback cb)
+{
+    m_sib19ProviderCallback = cb;
+}
+
+void
+NrGnbPhy::QueueSib19()
+{
+    NS_LOG_FUNCTION(this);
+    const Time now = Simulator::Now();
+    NrRrcSap::SystemInformationBlockType19 sib19 = GetCurrentSib19();
     m_sib19 = sib19;
     Ptr<NrSib19Message> msg = Create<NrSib19Message>();
     msg->SetSib19(sib19);
