@@ -105,6 +105,47 @@ class NR_EXPORT NrIntfNormChanMat : public ComplexMatrixArray
     /// @brief ExtractOptimalPrecodingMatrices extracts optimal precoding matrices for a given rank
     virtual ComplexMatrixArray ExtractOptimalPrecodingMatrices(uint8_t rank) const;
 
+    /**
+     * @brief Apply NTN residual Doppler OFDM ICI and transparent-payload feeder-link SNR cascade
+     *        to a single linear SINR value (3GPP TR 38.811 Sec. 6.1.2, TR 38.821 Sec. 6.1.1).
+     *
+     * @param linearSinr Pre-cascade linear SINR.
+     * @param residualCfoHz Residual NTN Doppler CFO [Hz] (0 = none).
+     * @param subcarrierSpacingHz OFDM subcarrier spacing [Hz] (<= 0 disables ICI).
+     * @param feederSnrLinear Transparent-payload feeder-link SNR (linear, <= 0 = inf).
+     * @return Cascaded effective linear SINR.
+     */
+    static double ApplyNtnSinrPenalties(double linearSinr,
+                                        double residualCfoHz,
+                                        double subcarrierSpacingHz,
+                                        double feederSnrLinear);
+
+    /**
+     * @brief Configure NTN residual Doppler ICI and transparent-payload feeder-link SNR cascade
+     *        parameters to apply post-equalization per layer in ComputeSinrForPrecoding().
+     *
+     * @param residualCfoHz Residual NTN Doppler CFO [Hz] (0 = none).
+     * @param subcarrierSpacingHz OFDM subcarrier spacing [Hz] (<= 0 disables ICI).
+     * @param feederSnrLinear Transparent-payload feeder-link SNR (linear, <= 0 = inf).
+     */
+    void SetNtnSinrPenalties(double residualCfoHz,
+                             double subcarrierSpacingHz,
+                             double feederSnrLinear);
+
+    /**
+     * @brief Copy NTN SINR penalty metadata from another interference-normalized channel matrix.
+     *
+     * @param other Source matrix whose NTN penalty parameters are copied.
+     */
+    void CopyNtnSinrPenaltiesFrom(const NrIntfNormChanMat& other);
+
+    /**
+     * @brief Check whether NTN Doppler ICI or transparent feeder-link SNR cascade is configured.
+     *
+     * @return True when post-equalization NTN SINR penalties are active.
+     */
+    bool HasNtnSinrPenalties() const;
+
   private:
     /// @brief Compute the MSE (mean square error) for an MMSE receiver, for SISO and MIMO.
     /// @param precMats the precoding matrices (dim: nTxPorts * rank * nRbs)
@@ -116,6 +157,10 @@ class NR_EXPORT NrIntfNormChanMat : public ComplexMatrixArray
     /// @param precMats the precoding matrices (dim: nTxPorts * rank * nRbs)
     /// @returns the MSE matrix as inv(I + precMats' * this' * this * precMats).
     virtual ComplexMatrixArray ComputeMseMimo(const ComplexMatrixArray& precMats) const;
+
+    double m_residualCfoHz{0.0};       ///< Residual NTN Doppler CFO [Hz] (0 = none)
+    double m_subcarrierSpacingHz{0.0}; ///< Subcarrier spacing [Hz] for OFDM ICI
+    double m_feederSnrLinear{0.0};     ///< Transparent payload feeder SNR (linear, 0 = inf)
 };
 
 /// @brief NrSinrMatrix stores the MIMO SINR matrix, with dimension rank x nRbs

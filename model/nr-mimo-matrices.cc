@@ -4,6 +4,8 @@
 
 #include "nr-mimo-matrices.h"
 
+#include <cmath>
+
 namespace ns3
 {
 
@@ -41,6 +43,65 @@ NrCovMat::CalcIntfNormChannel(const ComplexMatrixArray& chanMat) const
     }
 }
 
+double
+NrIntfNormChanMat::ApplyNtnSinrPenalties(double linearSinr,
+                                         double residualCfoHz,
+                                         double subcarrierSpacingHz,
+                                         double feederSnrLinear)
+{
+    double eff = linearSinr;
+    if (eff <= 0.0)
+    {
+        return eff;
+    }
+    // 1. Residual Doppler OFDM ICI degradation:
+    //    alpha = sinc^2(pi * |df| / scs), SINR_eff = alpha * s / (1 + (1 - alpha) * s)
+    if (residualCfoHz != 0.0 && subcarrierSpacingHz > 0.0)
+    {
+        const double eps = std::abs(residualCfoHz) / subcarrierSpacingHz;
+        double alpha = 1.0;
+        if (eps > 1e-12)
+        {
+            const double x = M_PI * eps;
+            const double sinc = std::sin(x) / x;
+            alpha = sinc * sinc;
+        }
+        const double ici = 1.0 - alpha;
+        eff = (alpha * eff) / (1.0 + ici * eff);
+    }
+    // 2. Transparent (bent-pipe) satellite feeder-link SNR cascade:
+    //    1/SINR_tot = 1/SINR_service + 1/SNR_feeder
+    if (feederSnrLinear > 0.0)
+    {
+        eff = (eff * feederSnrLinear) / (eff + feederSnrLinear);
+    }
+    return eff;
+}
+
+void
+NrIntfNormChanMat::SetNtnSinrPenalties(double residualCfoHz,
+                                       double subcarrierSpacingHz,
+                                       double feederSnrLinear)
+{
+    m_residualCfoHz = residualCfoHz;
+    m_subcarrierSpacingHz = subcarrierSpacingHz;
+    m_feederSnrLinear = feederSnrLinear;
+}
+
+void
+NrIntfNormChanMat::CopyNtnSinrPenaltiesFrom(const NrIntfNormChanMat& other)
+{
+    m_residualCfoHz = other.m_residualCfoHz;
+    m_subcarrierSpacingHz = other.m_subcarrierSpacingHz;
+    m_feederSnrLinear = other.m_feederSnrLinear;
+}
+
+bool
+NrIntfNormChanMat::HasNtnSinrPenalties() const
+{
+    return (m_feederSnrLinear > 0.0) || (m_residualCfoHz != 0.0 && m_subcarrierSpacingHz > 0.0);
+}
+
 NrSinrMatrix
 NrIntfNormChanMat::ComputeSinrForPrecoding(const ComplexMatrixArray& precMats) const
 {
@@ -48,13 +109,22 @@ NrIntfNormChanMat::ComputeSinrForPrecoding(const ComplexMatrixArray& precMats) c
 
     // Compute the SINR values from the diagonal elements of the mseMat.
     // Result is a 2D Matrix, size rank x nRbs.
+    const bool applyNtn = HasNtnSinrPenalties();
     auto res = DoubleMatrixArray{mseMat.GetNumRows(), mseMat.GetNumPages()};
     for (size_t iRb = 0; iRb < mseMat.GetNumPages(); iRb++)
     {
         for (size_t layer = 0; layer < mseMat.GetNumRows(); layer++)
         {
             auto denominator = std::real(mseMat.Elem(layer, layer, iRb));
-            res(layer, iRb) = 1.0 / denominator - 1.0;
+            double sinr = 1.0 / denominator - 1.0;
+            if (applyNtn)
+            {
+                sinr = ApplyNtnSinrPenalties(sinr,
+                                             m_residualCfoHz,
+                                             m_subcarrierSpacingHz,
+                                             m_feederSnrLinear);
+            }
+            res(layer, iRb) = sinr;
         }
     }
     return NrSinrMatrix{res};
@@ -96,7 +166,9 @@ NrIntfNormChanMat::GetWidebandChannel() const
             }
         }
     }
-    return Havg;
+    NrIntfNormChanMat res{Havg};
+    res.CopyNtnSinrPenaltiesFrom(*this);
+    return res;
 }
 
 uint8_t

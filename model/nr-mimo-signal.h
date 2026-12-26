@@ -41,7 +41,7 @@ struct NR_EXPORT NrMimoSignal : public SimpleRefCount<NrMimoSignal>
     static NrCovMat ComputeAvgCovMatMimo(const std::vector<MimoSignalChunk>& mimoChunks);
 
     /**
-     * Check whether this signal carries pending NTN SINR degradation parameters
+     * Check whether this signal carries NTN SINR degradation parameters
      * (transparent-payload feeder-link SNR cascade or residual Doppler CFO ICI).
      *
      * @return True when feeder-link cascade or Doppler ICI parameters are active.
@@ -49,11 +49,14 @@ struct NR_EXPORT NrMimoSignal : public SimpleRefCount<NrMimoSignal>
     bool HasNtnPenalties() const;
 
     /**
-     * Fold transparent-payload feeder-link noise (3GPP TR 38.811 Sec. 6.1.2) and residual
-     * Doppler OFDM ICI into m_chanMat and m_covMat in place, then clear the pending NTN
-     * penalty fields so repeated calls are idempotent.
+     * Compute the interference-normalized channel matrix from m_covMat and m_chanMat and attach
+     * this signal's NTN SINR degradation parameters so post-equalization
+     * ComputeSinrForPrecoding() applies the exact per-layer cascade (3GPP TR 38.811 Sec. 6.1.2,
+     * TR 38.821 Sec. 6.1.1, TS 38.214 Sec. 5.2.2.1).
+     *
+     * @return Interference-normalized channel matrix with NTN penalty metadata attached.
      */
-    void ApplyNtnCascade();
+    NrIntfNormChanMat CalcIntfNormChannel() const;
 
     ComplexMatrixArray m_chanMat{}; ///< Channel Matrix; nRxPorts * nTxPorts * nRbs
     NrCovMat m_covMat{}; ///< Interference and noise covariance matrix; nRxPorts * nRxPorts * nRbs

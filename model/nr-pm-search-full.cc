@@ -74,7 +74,7 @@ NrPmSearchFull::CreateCqiFeedbackMimo(const NrMimoSignal& rxSignalRb, PmiUpdate 
     NS_ASSERT_MSG(nCols == m_nGnbPorts, "Channel mat has {} cols but gNB has {} ports");
 
     // Compute the interference-normalized channel matrix
-    auto rbNormChanMat = rxSignalRb.m_covMat.CalcIntfNormChannel(rxSignalRb.m_chanMat);
+    auto rbNormChanMat = rxSignalRb.CalcIntfNormChannel();
 
     // Update optimal precoding matrices based on received signal, if update is requested
     ConditionallyUpdatePrecoding(rbNormChanMat, pmiUpdate);

@@ -4,9 +4,7 @@
 
 #include "nr-mimo-signal.h"
 
-#include <algorithm>
 #include <cmath>
-#include <complex>
 
 namespace ns3
 {
@@ -62,50 +60,12 @@ NrMimoSignal::HasNtnPenalties() const
     return (m_feederSnrLinear > 0.0) || (m_residualCfoHz != 0.0 && m_subcarrierSpacingHz > 0.0);
 }
 
-void
-NrMimoSignal::ApplyNtnCascade()
+NrIntfNormChanMat
+NrMimoSignal::CalcIntfNormChannel() const
 {
-    if (!HasNtnPenalties())
-    {
-        return;
-    }
-    if (m_chanMat.GetSize() == 0 || m_covMat.GetSize() == 0)
-    {
-        m_residualCfoHz = 0.0;
-        m_subcarrierSpacingHz = 0.0;
-        m_feederSnrLinear = 0.0;
-        return;
-    }
-
-    double alpha = 1.0;
-    if (m_residualCfoHz != 0.0 && m_subcarrierSpacingHz > 0.0)
-    {
-        const double eps = std::abs(m_residualCfoHz) / m_subcarrierSpacingHz;
-        if (eps > 1e-12)
-        {
-            const double x = M_PI * eps;
-            const double sinc = std::sin(x) / x;
-            alpha = std::clamp(sinc * sinc, 0.0, 1.0);
-        }
-    }
-
-    // Transparent bent-pipe feeder-link noise re-radiated through H plus residual Doppler ICI:
-    // H_eff = sqrt(alpha) * H, R_eff = R_0 + ((1 - alpha) + alpha / SNR_feeder) * H * H^H.
-    const double noiseScale =
-        (1.0 - alpha) + ((m_feederSnrLinear > 0.0) ? (alpha / m_feederSnrLinear) : 0.0);
-    if (noiseScale > 0.0)
-    {
-        m_covMat.AddInterferenceSignal(m_chanMat *
-                                       std::complex<double>{std::sqrt(noiseScale), 0.0});
-    }
-    if (alpha < 1.0)
-    {
-        m_chanMat = m_chanMat * std::complex<double>{std::sqrt(alpha), 0.0};
-    }
-
-    m_residualCfoHz = 0.0;
-    m_subcarrierSpacingHz = 0.0;
-    m_feederSnrLinear = 0.0;
+    auto intfNormChanMat = m_covMat.CalcIntfNormChannel(m_chanMat);
+    intfNormChanMat.SetNtnSinrPenalties(m_residualCfoHz, m_subcarrierSpacingHz, m_feederSnrLinear);
+    return intfNormChanMat;
 }
 
 ComplexMatrixArray
