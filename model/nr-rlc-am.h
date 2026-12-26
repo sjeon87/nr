@@ -53,6 +53,15 @@ class NR_EXPORT NrRlcAm : public NrRlc
     void DoNotifyHarqDeliveryFailure() override;
     void DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams) override;
 
+    /**
+     * @brief Re-establish this AM RLC entity (3GPP TS 38.322 Sec. 5.1.2).
+     *
+     * Cancels all TX/RX timers, clears TX/retx/txed/RX buffers, resets all TX and RX
+     * sequence number state variables to 0, resets the peer entity ID, bumps the local
+     * entity ID, and reports a zeroed BSR to MAC for this LCID.
+     */
+    void Reestablish() override;
+
   private:
     /**
      * This method will schedule a timeout at WaitReplyTimeout interval

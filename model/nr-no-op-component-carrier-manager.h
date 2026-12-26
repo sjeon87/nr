@@ -148,6 +148,15 @@ class NR_EXPORT NrNoOpComponentCarrierManager : public NrGnbComponentCarrierMana
      */
     virtual void DoSetUePrimaryBwp(uint16_t rnti, uint8_t bwpId);
     /**
+     * @brief Clear any per-UE primary BWP override so routing reverts to default policy.
+     *
+     * Base implementation is a no-op; CCM algorithms that support per-UE BWP
+     * overrides (e.g. BwpManagerGnb) override this.
+     *
+     * @param rnti the C-RNTI of the UE
+     */
+    virtual void DoClearUePrimaryBwp(uint16_t rnti);
+    /**
      * @brief Forwards uplink BSR to CCM, called by MAC through CCM SAP interface.
      * @param bsr the BSR
      * @param componentCarrierId the component carrier ID

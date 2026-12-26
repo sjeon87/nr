@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "ns3/applications-module.h"
+#include "ns3/bwp-manager-gnb.h"
 #include "ns3/cc-bwp-helper.h"
+#include "ns3/constant-position-mobility-model.h"
 #include "ns3/core-module.h"
 #include "ns3/error-model.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
@@ -9,17 +11,28 @@
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-epc-ue-nas.h"
 #include "ns3/nr-epc-x2-sap.h"
 #include "ns3/nr-epc-x2.h"
+#include "ns3/nr-gnb-cmac-sap.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
+#include "ns3/nr-mac-sap.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-ntn-cho-algorithm.h"
 #include "ns3/nr-ntn-timing-advance.h"
+#include "ns3/nr-pdcp-header.h"
+#include "ns3/nr-pdcp-tag.h"
+#include "ns3/nr-pdcp.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
+#include "ns3/nr-radio-bearer-info.h"
+#include "ns3/nr-rlc-am-header.h"
+#include "ns3/nr-rlc-am.h"
+#include "ns3/nr-rlc-tag.h"
+#include "ns3/nr-rrc-header.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/nr-rrc-sap.h"
 #include "ns3/nr-ue-net-device.h"
@@ -27,6 +40,7 @@
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/point-to-point-module.h"
 #include "ns3/propagation-delay-model.h"
+#include "ns3/propagation-loss-model.h"
 #include "ns3/test.h"
 
 #include <cmath>
@@ -105,6 +119,7 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
 
     void SetupUe(uint16_t rnti, SetupUeParameters params) override
     {
+        ++setupUeCount;
         m_inner->SetupUe(rnti, params);
     }
 
@@ -120,6 +135,14 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
 
     void SendRrcConnectionSetup(uint16_t rnti, RrcConnectionSetup msg) override
     {
+        ++connSetupCount;
+        ++connSetupCountByRnti[rnti];
+        lastConnSetupDrbCount =
+            static_cast<uint32_t>(msg.radioResourceConfigDedicated.drbToAddModList.size());
+        if (onConnSetup)
+        {
+            onConnSetup(rnti, msg);
+        }
         m_inner->SendRrcConnectionSetup(rnti, msg);
     }
 
@@ -161,6 +184,8 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
 
     void SendRrcConnectionReject(uint16_t rnti, RrcConnectionReject msg) override
     {
+        ++connRejectCount;
+        ++connRejectCountByRnti[rnti];
         m_inner->SendRrcConnectionReject(rnti, msg);
     }
 
@@ -190,7 +215,17 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
     uint32_t droppedReconfigCount{0}; ///< Count of dropped source RRC Reconfigs after cut
     Time lastNonHoReconfigTime{Seconds(0)}; ///< Timestamp of latest non-HO RRC Reconfig
     std::map<uint16_t, uint32_t>
-        nonHoReconfigCountByRnti; ///< Count of non-HO RRC Reconfigs per source RNTI
+        nonHoReconfigCountByRnti;     ///< Count of non-HO RRC Reconfigs per source RNTI
+    uint32_t setupUeCount{0};         ///< Count of SetupUe calls from gNB RRC
+    uint32_t connSetupCount{0};       ///< Count of SendRrcConnectionSetup calls
+    uint32_t lastConnSetupDrbCount{0}; ///< drbToAddModList size in latest SendRrcConnectionSetup
+    uint32_t connRejectCount{0};      ///< Count of SendRrcConnectionReject calls
+    std::map<uint16_t, uint32_t>
+        connSetupCountByRnti; ///< Count of SendRrcConnectionSetup per RNTI
+    std::map<uint16_t, uint32_t>
+        connRejectCountByRnti; ///< Count of SendRrcConnectionReject per RNTI
+    std::function<void(uint16_t, const RrcConnectionSetup&)>
+        onConnSetup; ///< Optional hook invoked on SendRrcConnectionSetup
 
   private:
     Ptr<NrGnbRrc> m_gnbRrc;             ///< Observed source gNB RRC
@@ -6004,6 +6039,2272 @@ class NrNtnRealRrcConnectionReleaseGuardTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 12: gNB RecvRrcConnectionRequest Reset & Reconnection (TS 38.331 5.3.3.3/4)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Forwarding proxy on NrUeRrcSapUser to optionally drop ideal UE context remove
+ *        requests (simulating silent UE link loss where gNB context stays live) and count
+ *        UE uplink RRC signaling messages.
+ */
+class SpyUeRrcSapUser : public NrUeRrcSapUser
+{
+  public:
+    /**
+     * @brief Attach this proxy in front of the UE RRC's active NrUeRrcSapUser.
+     *
+     * @param ueRrc UE RRC instance to observe.
+     */
+    void Attach(Ptr<NrUeRrc> ueRrc)
+    {
+        Detach();
+        if (ueRrc)
+        {
+            m_ueRrc = ueRrc;
+            m_inner = ueRrc->GetNrUeRrcSapUser();
+            ueRrc->SetNrUeRrcSapUser(this);
+        }
+    }
+
+    /**
+     * @brief Restore the original NrUeRrcSapUser before simulator disposal.
+     */
+    void Detach()
+    {
+        if (m_ueRrc && m_inner)
+        {
+            m_ueRrc->SetNrUeRrcSapUser(m_inner);
+        }
+        m_ueRrc = nullptr;
+        m_inner = nullptr;
+    }
+
+    /**
+     * @brief Reset signaling counters.
+     */
+    void ResetCounters()
+    {
+        connReqSentCount = 0;
+        connSetupCompleteSentCount = 0;
+        reconfigCompleteSentCount = 0;
+    }
+
+    void Setup(SetupParameters params) override
+    {
+        m_inner->Setup(params);
+    }
+
+    void SendRrcConnectionRequest(RrcConnectionRequest msg) override
+    {
+        ++connReqSentCount;
+        m_inner->SendRrcConnectionRequest(msg);
+    }
+
+    void SendRrcConnectionSetupCompleted(RrcConnectionSetupCompleted msg) override
+    {
+        ++connSetupCompleteSentCount;
+        m_inner->SendRrcConnectionSetupCompleted(msg);
+    }
+
+    void SendRrcConnectionReconfigurationCompleted(
+        RrcConnectionReconfigurationCompleted msg) override
+    {
+        ++reconfigCompleteSentCount;
+        m_inner->SendRrcConnectionReconfigurationCompleted(msg);
+    }
+
+    void SendRrcConnectionReestablishmentRequest(RrcConnectionReestablishmentRequest msg) override
+    {
+        m_inner->SendRrcConnectionReestablishmentRequest(msg);
+    }
+
+    void SendRrcConnectionReestablishmentComplete(RrcConnectionReestablishmentComplete msg) override
+    {
+        m_inner->SendRrcConnectionReestablishmentComplete(msg);
+    }
+
+    void SendMeasurementReport(MeasurementReport msg) override
+    {
+        m_inner->SendMeasurementReport(msg);
+    }
+
+    void SendIdealUeContextRemoveRequest(uint16_t rnti) override
+    {
+        if (dropIdealContextRemove)
+        {
+            ++droppedContextRemoveCount;
+            return;
+        }
+        m_inner->SendIdealUeContextRemoveRequest(rnti);
+    }
+
+    void SendIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId) override
+    {
+        m_inner->SendIdealBwpSwitchIndication(rnti, bwpId);
+    }
+
+    bool dropIdealContextRemove{false};    ///< Suppress ideal context remove when true
+    uint32_t droppedContextRemoveCount{0}; ///< Count of suppressed ideal context removes
+    uint32_t connReqSentCount{0};          ///< Count of RrcConnectionRequest sent by UE
+    uint32_t connSetupCompleteSentCount{0}; ///< Count of RrcConnectionSetupComplete sent by UE
+    uint32_t reconfigCompleteSentCount{0}; ///< Count of RrcConnectionReconfigComplete sent by UE
+
+  private:
+    Ptr<NrUeRrc> m_ueRrc;             ///< Observed UE RRC
+    NrUeRrcSapUser* m_inner{nullptr}; ///< Original UE RRC SAP user
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding proxy on NrGnbCmacSapUser that can deterministically reuse an existing
+ *        C-RNTI once during contention-based random access.
+ */
+class ReuseRntiCmacSapUser : public NrGnbCmacSapUser
+{
+  public:
+    /**
+     * @brief Attach this proxy to a single gNB MAC component carrier.
+     *
+     * @param mac Target gNB MAC instance.
+     * @param inner Original NrGnbCmacSapUser owned by NrGnbRrc.
+     * @param sharedReuseRnti Optional pointer to a shared one-shot RNTI override.
+     */
+    void Attach(Ptr<NrGnbMac> mac, NrGnbCmacSapUser* inner, uint16_t* sharedReuseRnti)
+    {
+        Detach();
+        if (mac && inner)
+        {
+            m_mac = mac;
+            m_inner = inner;
+            m_sharedReuseRnti = sharedReuseRnti;
+            m_mac->SetGnbCmacSapUser(this);
+        }
+    }
+
+    /**
+     * @brief Restore the original NrGnbCmacSapUser before simulator disposal.
+     */
+    void Detach()
+    {
+        if (m_mac && m_inner)
+        {
+            m_mac->SetGnbCmacSapUser(m_inner);
+        }
+        m_mac = nullptr;
+        m_inner = nullptr;
+        m_sharedReuseRnti = nullptr;
+    }
+
+    uint16_t AllocateTemporaryCellRnti() override
+    {
+        if (m_sharedReuseRnti && *m_sharedReuseRnti != 0)
+        {
+            const uint16_t reused = *m_sharedReuseRnti;
+            *m_sharedReuseRnti = 0;
+            ++reusedCount;
+            return reused;
+        }
+        return m_inner->AllocateTemporaryCellRnti();
+    }
+
+    void NotifyLcConfigResult(uint16_t rnti, uint8_t lcid, bool success) override
+    {
+        m_inner->NotifyLcConfigResult(rnti, lcid, success);
+    }
+
+    void RrcConfigurationUpdateInd(UeConfig params) override
+    {
+        m_inner->RrcConfigurationUpdateInd(params);
+    }
+
+    bool IsRandomAccessCompleted(uint16_t rnti) override
+    {
+        return m_inner->IsRandomAccessCompleted(rnti);
+    }
+
+    uint32_t reusedCount{0}; ///< Count of times the shared RNTI override was returned
+
+  private:
+    Ptr<NrGnbMac> m_mac;                  ///< Observed gNB MAC instance
+    NrGnbCmacSapUser* m_inner{nullptr};   ///< Original gNB RRC CMAC SAP user
+    uint16_t* m_sharedReuseRnti{nullptr}; ///< Shared one-shot RNTI override across CCs
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding proxy on NrMacSapProvider for SRB1 (LCID 1) NrRlcAm to observe BSR
+ *        emissions, DL PDU transmissions, RLC/PDCP SNs, and NrRlcTag transmitting entity IDs.
+ */
+class SpySrb1MacSapProvider : public NrMacSapProvider
+{
+  public:
+    /**
+     * @brief Snapshot of a single DL SRB1 PDU passed from NrRlcAm to MAC.
+     */
+    struct TxPduRecord
+    {
+        Time time{Seconds(0)};  ///< Simulation time of TransmitPdu
+        uint16_t rnti{0};       ///< UE C-RNTI
+        uint8_t lcid{0};        ///< Logical channel ID
+        bool isDataPdu{false};  ///< True for RLC-AM Data PDU, false for Control/STATUS PDU
+        uint16_t rlcSn{0};      ///< RLC-AM sequence number (valid when isDataPdu is true)
+        bool hasPdcpHdr{false}; ///< True when payload carries a PDCP header
+        uint32_t pdcpSn{0};     ///< PDCP sequence number (valid when hasPdcpHdr is true)
+        uint32_t txEntityId{0}; ///< NrRlcTag transmitting RLC entity ID
+        uint32_t pduSize{0};    ///< Total RLC PDU byte size
+    };
+
+    /**
+     * @brief Snapshot of a single BufferStatusReport emitted by NrRlcAm to MAC.
+     */
+    struct BsrRecord
+    {
+        Time time{Seconds(0)};     ///< Simulation time of BufferStatusReport
+        uint16_t rnti{0};          ///< UE C-RNTI
+        uint8_t lcid{0};           ///< Logical channel ID
+        uint32_t txQueueSize{0};   ///< TX queue bytes reported
+        uint32_t retxQueueSize{0}; ///< RETX queue bytes reported
+        uint16_t statusPduSize{0}; ///< STATUS PDU bytes reported
+    };
+
+    /**
+     * @brief Attach this spy to a specific SRB1 NrRlc instance.
+     *
+     * @param rlc SRB1 NrRlc instance to observe.
+     * @param inner Original NrMacSapProvider (BwpManagerGnb::GetNrMacSapProvider()).
+     */
+    void Attach(Ptr<NrRlc> rlc, NrMacSapProvider* inner)
+    {
+        Detach();
+        if (rlc && inner)
+        {
+            m_rlc = rlc;
+            m_inner = inner;
+            m_rlc->SetNrMacSapProvider(this);
+        }
+    }
+
+    /**
+     * @brief Restore the original NrMacSapProvider before simulator disposal.
+     */
+    void Detach()
+    {
+        if (m_rlc && m_inner)
+        {
+            m_rlc->SetNrMacSapProvider(m_inner);
+        }
+        m_rlc = nullptr;
+        m_inner = nullptr;
+    }
+
+    /**
+     * @brief Clear all recorded TX PDUs and BSRs.
+     */
+    void ClearRecords()
+    {
+        txPdus.clear();
+        bsrs.clear();
+    }
+
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        TxPduRecord rec;
+        rec.time = Simulator::Now();
+        rec.rnti = params.rnti;
+        rec.lcid = params.lcid;
+        if (params.pdu)
+        {
+            rec.pduSize = params.pdu->GetSize();
+            NrRlcTag rlcTag;
+            if (params.pdu->FindFirstMatchingByteTag(rlcTag))
+            {
+                rec.txEntityId = rlcTag.GetTxEntityId();
+            }
+            Ptr<Packet> copy = params.pdu->Copy();
+            NrRlcAmHeader rlcHdr;
+            copy->RemoveHeader(rlcHdr);
+            rec.isDataPdu = rlcHdr.IsDataPdu();
+            if (rec.isDataPdu)
+            {
+                rec.rlcSn = rlcHdr.GetSequenceNumber().GetValue();
+                if ((rlcHdr.GetFramingInfo() & NrRlcAmHeader::NO_FIRST_BYTE) == 0 &&
+                    copy->GetSize() >= 2)
+                {
+                    NrPdcpHeader pdcpHdr;
+                    copy->PeekHeader(pdcpHdr);
+                    rec.hasPdcpHdr = true;
+                    rec.pdcpSn = pdcpHdr.GetSequenceNumber();
+                }
+            }
+        }
+        txPdus.push_back(rec);
+        m_inner->TransmitPdu(params);
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        BsrRecord rec;
+        rec.time = Simulator::Now();
+        rec.rnti = params.rnti;
+        rec.lcid = params.lcid;
+        rec.txQueueSize = params.txQueueSize;
+        rec.retxQueueSize = params.retxQueueSize;
+        rec.statusPduSize = params.statusPduSize;
+        bsrs.push_back(rec);
+        m_inner->BufferStatusReport(params);
+    }
+
+    std::vector<TxPduRecord> txPdus; ///< Recorded DL SRB1 TransmitPdu calls
+    std::vector<BsrRecord> bsrs;     ///< Recorded DL SRB1 BufferStatusReport calls
+
+  private:
+    Ptr<NrRlc> m_rlc;                   ///< Observed SRB1 RLC entity
+    NrMacSapProvider* m_inner{nullptr}; ///< Original MAC SAP provider
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII guard that detaches all RRC, UE-RRC, CMAC, and SRB1-MAC proxies before calling
+ *        Simulator::Destroy(), ensuring clean teardown on any early assertion failure.
+ */
+struct ConnReconnSimGuard
+{
+    /**
+     * @brief Detach all registered proxies and destroy simulator state.
+     */
+    ~ConnReconnSimGuard()
+    {
+        for (auto* spy : gnbRrcSpies)
+        {
+            if (spy)
+            {
+                spy->Detach();
+            }
+        }
+        if (ueRrcSpy)
+        {
+            ueRrcSpy->Detach();
+        }
+        for (auto* cmac : cmacSpies)
+        {
+            if (cmac)
+            {
+                cmac->Detach();
+            }
+        }
+        if (srb1MacSpy)
+        {
+            srb1MacSpy->Detach();
+        }
+        Simulator::Destroy();
+    }
+
+    std::vector<SpyGnbRrcSapUser*> gnbRrcSpies;   ///< Registered gNB RRC SAP spies
+    SpyUeRrcSapUser* ueRrcSpy{nullptr};           ///< Registered UE RRC SAP spy
+    std::vector<ReuseRntiCmacSapUser*> cmacSpies; ///< Registered CMAC SAP spies
+    SpySrb1MacSapProvider* srb1MacSpy{nullptr};   ///< Registered SRB1 MAC SAP spy
+};
+
+/**
+ * @ingroup tests
+ * @brief Build a complete synthetic UL SRB1 RLC-AM Data PDU encapsulating a PDCP DATA PDU
+ *        and an UL-DCCH RRC payload for deterministic gNB SRB1 reset verification.
+ *
+ * @param rrcPayload Serialized UL-DCCH RRC message payload.
+ * @param rlcSn 10-bit RLC-AM sequence number.
+ * @param pdcpSn 12-bit PDCP sequence number.
+ * @param txEntityId NrRlcTag transmitting RLC entity identifier.
+ * @param pollingBit RLC-AM polling bit (STATUS_REPORT_NOT_REQUESTED or STATUS_REPORT_IS_REQUESTED).
+ * @return Ready-to-deliver RLC-AM PDU packet with NrPdcpTag and NrRlcTag attached.
+ */
+Ptr<Packet>
+BuildSyntheticUlSrb1RlcAmDataPdu(Ptr<Packet> rrcPayload,
+                                 uint16_t rlcSn,
+                                 uint32_t pdcpSn,
+                                 uint32_t txEntityId,
+                                 uint8_t pollingBit)
+{
+    Ptr<Packet> p = rrcPayload->Copy();
+
+    NrPdcpHeader pdcpHdr;
+    pdcpHdr.SetDcBit(NrPdcpHeader::DATA_PDU);
+    pdcpHdr.SetSequenceNumber(pdcpSn);
+    p->AddHeader(pdcpHdr);
+    NrPdcpTag pdcpTag(Simulator::Now());
+    p->AddByteTag(pdcpTag, 1, pdcpHdr.GetSerializedSize());
+
+    NrRlcAmHeader rlcHdr;
+    rlcHdr.SetDataPdu();
+    rlcHdr.SetResegmentationFlag(NrRlcAmHeader::PDU);
+    rlcHdr.SetPollingBit(pollingBit);
+    rlcHdr.SetFramingInfo(NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE);
+    rlcHdr.PushExtensionBit(NrRlcAmHeader::DATA_FIELD_FOLLOWS);
+    rlcHdr.SetSequenceNumber(nr::SequenceNumber10(rlcSn));
+    p->AddHeader(rlcHdr);
+
+    NrRlcTag rlcTag;
+    rlcTag.SetSenderTimestamp(Simulator::Now());
+    rlcTag.SetTxEntityId(txEntityId);
+    p->AddByteTag(rlcTag, 1, rlcHdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.3.3 / 5.3.3.4 gNB RecvRrcConnectionRequest handling
+ *        when an existing UE context is in CONNECTED_NORMALLY or HANDOVER_LEAVING:
+ *        - Must NOT fall through into case HANDOVER_JOINING's break (which left UE context
+ *          zombified in INITIAL_RANDOM_ACCESS without sending RrcConnectionSetup or arming
+ *          ConnectionSetupTimeout);
+ *        - Must reset SRB1 NrRlcAm and NrPdcp in-place (without calling DoSetupUe()), clearing
+ *          stale TX/RX SNs, pending/retransmitting PDUs (cancelled HandoverCommand), RLC timers,
+ *          peer entity ID, bumping local entity ID, emitting zeroed LCID 1 BSR, and clearing PDCP
+ *          reordering window/timers/TX SDU buffers;
+ *        - Must tear down stale DRBs and cancel CHO candidates;
+ *        - Must reset non-default primary BWP back to default component carrier without breaking
+ *          FDD DL scheduling;
+ *        - Must work end-to-end in both Ideal RRC and Real RRC (UseIdealRrc=false) + EPC with
+ *          NrPdcp::EnableReordering=true through RrcConnectionSetupComplete ->
+ *          RrcConnectionReconfiguration -> active DL and UL DRB traffic;
+ *        - Must arm ConnectionSetupTimeout and ConnectionRejectedTimeout (AdmitRrcConnectionRequest
+ *          = false), while still ignoring RecvRrcConnectionRequest in HANDOVER_JOINING.
+ */
+class NrNtnGnbRrcConnRequestReconnectionTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnGnbRrcConnRequestReconnectionTestCase()
+        : TestCase("3GPP TS 38.331 5.3.3.3 and 5.3.3.4 gNB RecvRrcConnectionRequest reset and "
+                   "reconnection (Ideal and Real RRC, EPC, SRB1 RLC and PDCP, BWP)")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-tests A (Ideal RRC) and B (Real RRC): Full over-the-air same-RNTI reconnection
+     *        from CONNECTED_NORMALLY with a prepared CHO candidate on Sat 1, EPC, and
+     *        NrPdcp::EnableReordering=true (for Real RRC), verifying RrcConnectionSetup, CHO
+     *        cancellation, SRB1 PDCP reset, DRB recreation, and active DL & UL UDP traffic.
+     *
+     * @param useIdealRrc True for Ideal RRC (Sub-test A), false for Real RRC (Sub-test B).
+     */
+    void VerifyReconnectFromConnectedNormally(bool useIdealRrc)
+    {
+        const std::string tag = useIdealRrc ? "[Sub-test A: Ideal CONNECTED_NORMALLY] "
+                                            : "[Sub-test B: Real CONNECTED_NORMALLY] ";
+
+        uint16_t cell0 = 0;
+        uint16_t srcRnti = 0;
+        uint16_t reuseRntiOnce = 0;
+        uint32_t sat1UeCountBeforeReconn = 0;
+        uint16_t sat1OldTargetRnti = 0;
+        uint32_t sat1UeCountAtEnd = 999;
+        bool sat1HasOldTargetAtEnd = true;
+        uint16_t sat1NewTargetRnti = 0;
+        uint32_t connSetupAfterReset = 0;
+        uint32_t lastConnSetupDrbCount = 999;
+        uint32_t setupUeAfterReset = 0;
+        uint32_t ueConnReqSent = 0;
+        uint32_t ueConnSetupCompleteSent = 0;
+        uint32_t ueReconfigCompleteSent = 0;
+        uint32_t reusedRntiCount = 0;
+        bool pdcpReorderingEnabled = false;
+        NrPdcp::Status srb1PdcpBeforeReset{0, 0};
+        NrPdcp::Status srb1PdcpAtConnSetup{999, 999};
+        uint32_t drbCountAtConnSetup = 999;
+        uint32_t drbCountAtEnd = 0;
+        NrUeManager::State gnbFinalState = NrUeManager::INITIAL_RANDOM_ACCESS;
+        bool gnbHasSrcAtEnd = false;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+        uint16_t ueFinalCell = 0;
+        uint16_t ueFinalRnti = 0;
+        NrEpcUeNas::State nasFinalState = NrEpcUeNas::OFF;
+        uint64_t dlRxBytes = 0;
+        uint64_t ulRxBytes = 0;
+
+        {
+            SpyGnbRrcSapUser spy0;
+            SpyUeRrcSapUser ueSpy;
+            ReuseRntiCmacSapUser cmacSpy0;
+            ReuseRntiCmacSapUser cmacSpy1;
+            ConnReconnSimGuard cleanup;
+            cleanup.gnbRrcSpies.push_back(&spy0);
+            cleanup.ueRrcSpy = &ueSpy;
+            cleanup.cmacSpies.push_back(&cmacSpy0);
+            cleanup.cmacSpies.push_back(&cmacSpy1);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                Seconds(2.0),
+                52,
+                50,
+                40,
+                useIdealRrc);
+            if (!useIdealRrc)
+            {
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+                Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(2.0)));
+            }
+
+            cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            ueRrc->SetAttribute("T300", TimeValue(Seconds(2.0)));
+
+            spy0.Attach(sat0Rrc);
+            ueSpy.Attach(ueRrc);
+            cmacSpy0.Attach(sat0Dev->GetMac(0), sat0Rrc->GetNrGnbCmacSapUser(0), &reuseRntiOnce);
+            cmacSpy1.Attach(sat0Dev->GetMac(1), sat0Rrc->GetNrGnbCmacSapUser(1), &reuseRntiOnce);
+
+            // Connect a remote host to PGW for post-reconnection DL and UL UDP verification.
+            NodeContainer remoteHostContainer;
+            remoteHostContainer.Create(1);
+            Ptr<Node> remoteHost = remoteHostContainer.Get(0);
+            InternetStackHelper internet;
+            internet.Install(remoteHostContainer);
+
+            PointToPointHelper p2ph;
+            p2ph.SetDeviceAttribute("DataRate", DataRateValue(DataRate("100Gb/s")));
+            p2ph.SetDeviceAttribute("Mtu", UintegerValue(2500));
+            p2ph.SetChannelAttribute("Delay", TimeValue(MilliSeconds(1)));
+            NetDeviceContainer internetDevs = p2ph.Install(s.epcHelper->GetPgwNode(), remoteHost);
+            Ipv4AddressHelper ipv4h;
+            ipv4h.SetBase("1.0.0.0", "255.0.0.0");
+            Ipv4InterfaceContainer internetIfaces = ipv4h.Assign(internetDevs);
+            Ipv4Address remoteHostAddr = internetIfaces.GetAddress(1);
+            Ipv4Address ueAddr = s.ueNodes.Get(0)->GetObject<Ipv4>()->GetAddress(1, 0).GetLocal();
+
+            Ipv4StaticRoutingHelper routingHelper;
+            routingHelper.GetStaticRouting(remoteHost->GetObject<Ipv4>())
+                ->AddNetworkRouteTo(Ipv4Address("7.0.0.0"), Ipv4Mask("255.0.0.0"), 1);
+            routingHelper.GetStaticRouting(s.ueNodes.Get(0)->GetObject<Ipv4>())
+                ->SetDefaultRoute(s.epcHelper->GetUeDefaultGatewayAddress(), 1);
+
+            constexpr uint16_t dlPort = 9101;
+            constexpr uint16_t ulPort = 9102;
+            PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+            ApplicationContainer dlSinkApps = dlSinkHelper.Install(s.ueNodes.Get(0));
+            dlSinkApps.Start(MilliSeconds(500));
+            dlSinkApps.Stop(MilliSeconds(950));
+            Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+            UdpClientHelper dlClient(ueAddr, dlPort);
+            dlClient.SetAttribute("MaxPackets", UintegerValue(25));
+            dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            dlClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer dlClientApps = dlClient.Install(remoteHost);
+            dlClientApps.Start(MilliSeconds(600));
+            dlClientApps.Stop(MilliSeconds(900));
+
+            PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            ApplicationContainer ulSinkApps = ulSinkHelper.Install(remoteHost);
+            ulSinkApps.Start(MilliSeconds(500));
+            ulSinkApps.Stop(MilliSeconds(950));
+            Ptr<PacketSink> ulSink = DynamicCast<PacketSink>(ulSinkApps.Get(0));
+
+            UdpClientHelper ulClient(remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(25));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(600));
+            ulClientApps.Stop(MilliSeconds(900));
+
+            // Prepare a CHO candidate on Sat 1 with far-future T1 so Sat 1 holds a prepared
+            // HANDOVER_JOINING context while UE stays CONNECTED_NORMALLY on Sat 0.
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(10.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            Simulator::Schedule(MilliSeconds(200), [&, alg = s.srcChoAlg]() {
+                srcRnti = ueRrc->GetRnti();
+                alg->EvaluateAllUes();
+            });
+
+            // t = 320 ms: UE drops link silently (gNB keeps CONNECTED_NORMALLY + CHO candidate).
+            Simulator::Schedule(MilliSeconds(320), [&, sat0Rrc, sat1Rrc]() {
+                sat1UeCountBeforeReconn = static_cast<uint32_t>(sat1Rrc->GetUeMap().size());
+                if (!sat1Rrc->GetUeMap().empty())
+                {
+                    sat1OldTargetRnti = sat1Rrc->GetUeMap().begin()->first;
+                }
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    PointerValue pv;
+                    sat0Rrc->GetUeManager(srcRnti)->GetAttribute("Srb1", pv);
+                    Ptr<NrSignalingRadioBearerInfo> srb1 = pv.Get<NrSignalingRadioBearerInfo>();
+                    if (srb1 && srb1->m_pdcp)
+                    {
+                        BooleanValue reord;
+                        srb1->m_pdcp->GetAttribute("EnableReordering", reord);
+                        pdcpReorderingEnabled = reord.Get();
+                        srb1PdcpBeforeReset = srb1->m_pdcp->GetStatus();
+                    }
+                }
+                ueSpy.dropIdealContextRemove = true;
+                ueRrc->ForceRadioLinkFailure();
+            });
+
+            // t = 330 ms: reconnect UE over the air to Sat 0 with the exact same C-RNTI.
+            Simulator::Schedule(MilliSeconds(330), [&, sat0Dev, sat0Rrc, ueDev = s.ueDev]() {
+                spy0.connSetupCount = 0;
+                spy0.lastConnSetupDrbCount = 999;
+                spy0.setupUeCount = 0;
+                ueSpy.ResetCounters();
+                spy0.onConnSetup = [&, sat0Rrc](uint16_t rnti, const NrRrcSap::RrcConnectionSetup&) {
+                    if (rnti == srcRnti && sat0Rrc->HasUeManager(rnti))
+                    {
+                        Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(rnti);
+                        PointerValue pv;
+                        mgr->GetAttribute("Srb1", pv);
+                        Ptr<NrSignalingRadioBearerInfo> srb1 = pv.Get<NrSignalingRadioBearerInfo>();
+                        if (srb1 && srb1->m_pdcp)
+                        {
+                            srb1PdcpAtConnSetup = srb1->m_pdcp->GetStatus();
+                        }
+                        ObjectMapValue drbs;
+                        mgr->GetAttribute("DataRadioBearerMap", drbs);
+                        drbCountAtConnSetup = static_cast<uint32_t>(drbs.GetN());
+                    }
+                };
+                reuseRntiOnce = srcRnti;
+                ueDev->GetNas()->Connect(cell0, sat0Dev->GetBwpArfcn(0));
+            });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            sat1UeCountAtEnd = static_cast<uint32_t>(sat1Rrc->GetUeMap().size());
+            sat1HasOldTargetAtEnd =
+                (sat1OldTargetRnti != 0) && sat1Rrc->HasUeManager(sat1OldTargetRnti);
+            if (!sat1Rrc->GetUeMap().empty())
+            {
+                sat1NewTargetRnti = sat1Rrc->GetUeMap().begin()->first;
+            }
+            connSetupAfterReset = spy0.connSetupCount;
+            lastConnSetupDrbCount = spy0.lastConnSetupDrbCount;
+            setupUeAfterReset = spy0.setupUeCount;
+            ueConnReqSent = ueSpy.connReqSentCount;
+            ueConnSetupCompleteSent = ueSpy.connSetupCompleteSentCount;
+            ueReconfigCompleteSent = ueSpy.reconfigCompleteSentCount;
+            reusedRntiCount = cmacSpy0.reusedCount + cmacSpy1.reusedCount;
+            gnbHasSrcAtEnd = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            if (gnbHasSrcAtEnd)
+            {
+                Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(srcRnti);
+                gnbFinalState = mgr->GetState();
+                ObjectMapValue drbs;
+                mgr->GetAttribute("DataRadioBearerMap", drbs);
+                drbCountAtEnd = static_cast<uint32_t>(drbs.GetN());
+            }
+            ueFinalState = ueRrc->GetState();
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalRnti = ueRrc->GetRnti();
+            nasFinalState = s.ueDev->GetNas()->GetState();
+            dlRxBytes = dlSink->GetTotalRx();
+            ulRxBytes = ulSink->GetTotalRx();
+        }
+
+        NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach to Sat 0 initially");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(sat1UeCountBeforeReconn,
+                              1u,
+                              tag + "Sat 1 must hold prepared CHO candidate before reconnection");
+        NS_TEST_ASSERT_MSG_EQ(reusedRntiCount,
+                              1u,
+                              tag + "Reconnecting UE must reuse srcRnti via RACH");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(ueConnReqSent,
+                              1u,
+                              tag + "Reconnecting UE must transmit RrcConnectionRequest");
+
+        if (!useIdealRrc)
+        {
+            NS_TEST_ASSERT_MSG_EQ(pdcpReorderingEnabled,
+                                  true,
+                                  tag + "SRB1 NrPdcp must have EnableReordering=true");
+            NS_TEST_ASSERT_MSG_GT(srb1PdcpBeforeReset.txSn,
+                                  0u,
+                                  tag + "SRB1 PDCP TX SN must be non-zero before reconnection");
+            NS_TEST_ASSERT_MSG_GT(srb1PdcpBeforeReset.rxSn,
+                                  0u,
+                                  tag + "SRB1 PDCP RX SN must be non-zero before reconnection");
+        }
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(connSetupAfterReset,
+                              1u,
+                              tag + "gNB must send RrcConnectionSetup when resetting from "
+                                     "CONNECTED_NORMALLY (must not hit HANDOVER_JOINING break)");
+        NS_TEST_EXPECT_MSG_EQ(setupUeAfterReset,
+                              0u,
+                              tag + "Resetting UE context must NOT invoke DoSetupUe() in-place");
+        NS_TEST_EXPECT_MSG_EQ(lastConnSetupDrbCount,
+                              0u,
+                              tag + "RrcConnectionSetup must carry empty drbToAddModList after "
+                                     "stale DRB teardown");
+        NS_TEST_EXPECT_MSG_EQ(drbCountAtConnSetup,
+                              0u,
+                              tag + "Stale DRBs must be cleared before RrcConnectionSetup");
+        if (!useIdealRrc)
+        {
+            NS_TEST_EXPECT_MSG_EQ(srb1PdcpAtConnSetup.txSn,
+                                  0u,
+                                  tag + "SRB1 PDCP TX SN must be reset to 0 on context reset");
+            NS_TEST_EXPECT_MSG_EQ(srb1PdcpAtConnSetup.rxSn,
+                                  0u,
+                                  tag + "SRB1 PDCP RX SN must be reset to 0 on context reset");
+        }
+        NS_TEST_EXPECT_MSG_EQ(sat1HasOldTargetAtEnd,
+                              false,
+                              tag + "Pre-reset CHO candidate on Sat 1 must be cancelled on reset");
+        NS_TEST_EXPECT_MSG_EQ(
+            sat1UeCountAtEnd,
+            1u,
+            tag + "NotifyUeConnected must freshly re-prepare CHO candidate on Sat 1 after "
+                  "reconnection reaches CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_NE(sat1NewTargetRnti,
+                              0u,
+                              tag + "Re-prepared CHO candidate on Sat 1 must have a valid RNTI");
+        NS_TEST_EXPECT_MSG_NE(
+            sat1NewTargetRnti,
+            sat1OldTargetRnti,
+            tag + "Re-prepared CHO candidate must be a fresh target context, not stale RNTI");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(ueConnSetupCompleteSent,
+                              1u,
+                              tag + "UE must send RrcConnectionSetupComplete after reconnection");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ueReconfigCompleteSent,
+            1u,
+            tag + "UE must complete RrcConnectionReconfiguration after reconnection");
+        NS_TEST_EXPECT_MSG_EQ(gnbHasSrcAtEnd, true, tag + "Sat 0 must retain reconnected UE");
+        NS_TEST_EXPECT_MSG_EQ(gnbFinalState,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              tag + "Sat 0 UE manager must reach CONNECTED_NORMALLY (not stuck "
+                                     "in INITIAL_RANDOM_ACCESS)");
+        NS_TEST_EXPECT_MSG_EQ(drbCountAtEnd,
+                              1u,
+                              tag + "Exactly one fresh DRB must be active after EPC reconnection");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must reach CONNECTED_NORMALLY after reconnection");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell0, tag + "UE must remain on Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalRnti, srcRnti, tag + "UE must reconnect with srcRnti");
+        NS_TEST_EXPECT_MSG_EQ(nasFinalState,
+                              NrEpcUeNas::ACTIVE,
+                              tag + "UE NAS must return to ACTIVE after reconnection");
+        NS_TEST_EXPECT_MSG_GT(dlRxBytes,
+                              0u,
+                              tag + "Post-reconnection DL UDP traffic must flow over new DRB");
+        NS_TEST_EXPECT_MSG_GT(ulRxBytes,
+                              0u,
+                              tag + "Post-reconnection UL UDP traffic must flow over new DRB");
+    }
+
+    /**
+     * @brief Sub-tests C (Ideal RRC) and D (Real RRC): Full over-the-air same-RNTI reconnection
+     *        from HANDOVER_LEAVING with an active HandoverLeavingTimeout (and in Real RRC, an
+     *        unacknowledged/retransmitting HandoverCommand on SRB1 RLC-AM + EnableReordering=true).
+     *
+     * @param useIdealRrc True for Ideal RRC (Sub-test C), false for Real RRC (Sub-test D).
+     */
+    void VerifyReconnectFromHandoverLeaving(bool useIdealRrc)
+    {
+        const std::string tag = useIdealRrc ? "[Sub-test C: Ideal HANDOVER_LEAVING] "
+                                            : "[Sub-test D: Real HANDOVER_LEAVING] ";
+
+        uint16_t cell0 = 0;
+        uint16_t srcRnti = 0;
+        uint16_t reuseRntiOnce = 0;
+        uint32_t sat1UeCountBeforeReconn = 0;
+        uint32_t sat1UeCountAtEnd = 999;
+        NrUeManager::State gnbStateBeforeReconn = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t connSetupAfterReset = 0;
+        uint32_t lastConnSetupDrbCount = 999;
+        uint32_t setupUeAfterReset = 0;
+        uint32_t ueConnReqSent = 0;
+        uint32_t ueConnSetupCompleteSent = 0;
+        uint32_t ueReconfigCompleteSent = 0;
+        uint32_t reusedRntiCount = 0;
+        uint32_t hoFailureLeavingCount = 0;
+        uint32_t ueHoStartAfterReconn = 0;
+        bool pdcpReorderingEnabled = false;
+        NrPdcp::Status srb1PdcpBeforeReset{0, 0};
+        NrPdcp::Status srb1PdcpAtConnSetup{999, 999};
+        uint32_t drbCountAtConnSetup = 999;
+        uint32_t drbCountAtEnd = 0;
+        NrUeManager::State gnbFinalState = NrUeManager::INITIAL_RANDOM_ACCESS;
+        bool gnbHasSrcAtEnd = false;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+        uint16_t ueFinalCell = 0;
+        uint16_t ueFinalRnti = 0;
+        NrEpcUeNas::State nasFinalState = NrEpcUeNas::OFF;
+        uint64_t dlRxBytes = 0;
+        uint64_t ulRxBytes = 0;
+
+        {
+            SpyGnbRrcSapUser spy0;
+            SpyUeRrcSapUser ueSpy;
+            ReuseRntiCmacSapUser cmacSpy0;
+            ReuseRntiCmacSapUser cmacSpy1;
+            ConnReconnSimGuard cleanup;
+            cleanup.gnbRrcSpies.push_back(&spy0);
+            cleanup.ueRrcSpy = &ueSpy;
+            cleanup.cmacSpies.push_back(&cmacSpy0);
+            cleanup.cmacSpies.push_back(&cmacSpy1);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                Seconds(2.0),
+                52,
+                50,
+                40,
+                useIdealRrc);
+            if (!useIdealRrc)
+            {
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+                Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(2.0)));
+            }
+
+            cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            // Set HandoverLeavingTimeoutDuration short enough that it WOULD fire (~490 ms) if not
+            // cancelled on reset; keep Target Sat 1 HandoverJoiningTimeout beyond simulation end
+            // so unrelated target expiry cannot interfere with source reset testing.
+            sat0Rrc->SetAttribute("HandoverLeavingTimeoutDuration", TimeValue(MilliSeconds(250)));
+            sat1Rrc->SetAttribute("HandoverJoiningTimeoutDuration", TimeValue(Seconds(5.0)));
+            ueRrc->SetAttribute("T300", TimeValue(Seconds(2.0)));
+
+            spy0.Attach(sat0Rrc);
+            ueSpy.Attach(ueRrc);
+            cmacSpy0.Attach(sat0Dev->GetMac(0), sat0Rrc->GetNrGnbCmacSapUser(0), &reuseRntiOnce);
+            cmacSpy1.Attach(sat0Dev->GetMac(1), sat0Rrc->GetNrGnbCmacSapUser(1), &reuseRntiOnce);
+
+            sat0Rrc->TraceConnectWithoutContext(
+                "HandoverFailureLeaving",
+                MakeBoundCallback(+[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                                  &hoFailureLeavingCount));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &ueHoStartAfterReconn));
+
+            NodeContainer remoteHostContainer;
+            remoteHostContainer.Create(1);
+            Ptr<Node> remoteHost = remoteHostContainer.Get(0);
+            InternetStackHelper internet;
+            internet.Install(remoteHostContainer);
+
+            PointToPointHelper p2ph;
+            p2ph.SetDeviceAttribute("DataRate", DataRateValue(DataRate("100Gb/s")));
+            p2ph.SetDeviceAttribute("Mtu", UintegerValue(2500));
+            p2ph.SetChannelAttribute("Delay", TimeValue(MilliSeconds(1)));
+            NetDeviceContainer internetDevs = p2ph.Install(s.epcHelper->GetPgwNode(), remoteHost);
+            Ipv4AddressHelper ipv4h;
+            ipv4h.SetBase("1.0.0.0", "255.0.0.0");
+            Ipv4InterfaceContainer internetIfaces = ipv4h.Assign(internetDevs);
+            Ipv4Address remoteHostAddr = internetIfaces.GetAddress(1);
+            Ipv4Address ueAddr = s.ueNodes.Get(0)->GetObject<Ipv4>()->GetAddress(1, 0).GetLocal();
+
+            Ipv4StaticRoutingHelper routingHelper;
+            routingHelper.GetStaticRouting(remoteHost->GetObject<Ipv4>())
+                ->AddNetworkRouteTo(Ipv4Address("7.0.0.0"), Ipv4Mask("255.0.0.0"), 1);
+            routingHelper.GetStaticRouting(s.ueNodes.Get(0)->GetObject<Ipv4>())
+                ->SetDefaultRoute(s.epcHelper->GetUeDefaultGatewayAddress(), 1);
+
+            constexpr uint16_t dlPort = 9111;
+            constexpr uint16_t ulPort = 9112;
+            PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+            ApplicationContainer dlSinkApps = dlSinkHelper.Install(s.ueNodes.Get(0));
+            dlSinkApps.Start(MilliSeconds(500));
+            dlSinkApps.Stop(MilliSeconds(950));
+            Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+            UdpClientHelper dlClient(ueAddr, dlPort);
+            dlClient.SetAttribute("MaxPackets", UintegerValue(25));
+            dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            dlClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer dlClientApps = dlClient.Install(remoteHost);
+            dlClientApps.Start(MilliSeconds(600));
+            dlClientApps.Stop(MilliSeconds(900));
+
+            PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            ApplicationContainer ulSinkApps = ulSinkHelper.Install(remoteHost);
+            ulSinkApps.Start(MilliSeconds(500));
+            ulSinkApps.Stop(MilliSeconds(950));
+            Ptr<PacketSink> ulSink = DynamicCast<PacketSink>(ulSinkApps.Get(0));
+
+            UdpClientHelper ulClient(remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(25));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(600));
+            ulClientApps.Stop(MilliSeconds(900));
+
+            // t = 220 ms: UE silently drops link; gNB keeps context in CONNECTED_NORMALLY.
+            Simulator::Schedule(MilliSeconds(220), [&]() {
+                srcRnti = ueRrc->GetRnti();
+                ueSpy.dropIdealContextRemove = true;
+                ueRrc->ForceRadioLinkFailure();
+            });
+
+            // t = 225 ms: trigger reactive HO on Sat 0 so Sat 0 enters HANDOVER_LEAVING, arms
+            // HandoverLeavingTimeout, and (in Real RRC) transmits HandoverCommand on SRB1 RLC-AM
+            // while UE is IDLE (stays unacked and retransmitting past PollRetransmitTimer).
+            Simulator::Schedule(MilliSeconds(225), [&, sat0Rrc, cell1]() {
+                if (srcRnti != 0)
+                {
+                    sat0Rrc->SendHandoverRequest(srcRnti, cell1);
+                }
+            });
+
+            // t = 300 ms: reconnect UE over the air to Sat 0 with the exact same C-RNTI.
+            Simulator::Schedule(MilliSeconds(300), [&, sat0Dev, sat0Rrc, sat1Rrc, ueDev = s.ueDev]() {
+                sat1UeCountBeforeReconn = static_cast<uint32_t>(sat1Rrc->GetUeMap().size());
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(srcRnti);
+                    gnbStateBeforeReconn = mgr->GetState();
+                    PointerValue pv;
+                    mgr->GetAttribute("Srb1", pv);
+                    Ptr<NrSignalingRadioBearerInfo> srb1 = pv.Get<NrSignalingRadioBearerInfo>();
+                    if (srb1 && srb1->m_pdcp)
+                    {
+                        BooleanValue reord;
+                        srb1->m_pdcp->GetAttribute("EnableReordering", reord);
+                        pdcpReorderingEnabled = reord.Get();
+                        srb1PdcpBeforeReset = srb1->m_pdcp->GetStatus();
+                    }
+                }
+                spy0.connSetupCount = 0;
+                spy0.lastConnSetupDrbCount = 999;
+                spy0.setupUeCount = 0;
+                ueSpy.ResetCounters();
+                ueHoStartAfterReconn = 0;
+                spy0.onConnSetup = [&, sat0Rrc](uint16_t rnti, const NrRrcSap::RrcConnectionSetup&) {
+                    if (rnti == srcRnti && sat0Rrc->HasUeManager(rnti))
+                    {
+                        Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(rnti);
+                        PointerValue pv;
+                        mgr->GetAttribute("Srb1", pv);
+                        Ptr<NrSignalingRadioBearerInfo> srb1 = pv.Get<NrSignalingRadioBearerInfo>();
+                        if (srb1 && srb1->m_pdcp)
+                        {
+                            srb1PdcpAtConnSetup = srb1->m_pdcp->GetStatus();
+                        }
+                        ObjectMapValue drbs;
+                        mgr->GetAttribute("DataRadioBearerMap", drbs);
+                        drbCountAtConnSetup = static_cast<uint32_t>(drbs.GetN());
+                    }
+                };
+                reuseRntiOnce = srcRnti;
+                ueDev->GetNas()->Connect(cell0, sat0Dev->GetBwpArfcn(0));
+            });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            sat1UeCountAtEnd = static_cast<uint32_t>(sat1Rrc->GetUeMap().size());
+            connSetupAfterReset = spy0.connSetupCount;
+            lastConnSetupDrbCount = spy0.lastConnSetupDrbCount;
+            setupUeAfterReset = spy0.setupUeCount;
+            ueConnReqSent = ueSpy.connReqSentCount;
+            ueConnSetupCompleteSent = ueSpy.connSetupCompleteSentCount;
+            ueReconfigCompleteSent = ueSpy.reconfigCompleteSentCount;
+            reusedRntiCount = cmacSpy0.reusedCount + cmacSpy1.reusedCount;
+            gnbHasSrcAtEnd = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            if (gnbHasSrcAtEnd)
+            {
+                Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(srcRnti);
+                gnbFinalState = mgr->GetState();
+                ObjectMapValue drbs;
+                mgr->GetAttribute("DataRadioBearerMap", drbs);
+                drbCountAtEnd = static_cast<uint32_t>(drbs.GetN());
+            }
+            ueFinalState = ueRrc->GetState();
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalRnti = ueRrc->GetRnti();
+            nasFinalState = s.ueDev->GetNas()->GetState();
+            dlRxBytes = dlSink->GetTotalRx();
+            ulRxBytes = ulSink->GetTotalRx();
+        }
+
+        NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach to Sat 0 initially");
+        NS_TEST_ASSERT_MSG_EQ(gnbStateBeforeReconn,
+                              NrUeManager::HANDOVER_LEAVING,
+                              tag + "Sat 0 UE manager must be in HANDOVER_LEAVING before "
+                                     "reconnection");
+        NS_TEST_ASSERT_MSG_EQ(reusedRntiCount,
+                              1u,
+                              tag + "Reconnecting UE must reuse srcRnti via RACH");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(ueConnReqSent,
+                              1u,
+                              tag + "Reconnecting UE must transmit RrcConnectionRequest");
+
+        if (!useIdealRrc)
+        {
+            NS_TEST_ASSERT_MSG_EQ(pdcpReorderingEnabled,
+                                  true,
+                                  tag + "SRB1 NrPdcp must have EnableReordering=true");
+            NS_TEST_ASSERT_MSG_GT(srb1PdcpBeforeReset.txSn,
+                                  1u,
+                                  tag + "SRB1 PDCP TX SN must include pending HandoverCommand");
+            NS_TEST_ASSERT_MSG_GT(srb1PdcpBeforeReset.rxSn,
+                                  0u,
+                                  tag + "SRB1 PDCP RX SN must be non-zero before reconnection");
+        }
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(connSetupAfterReset,
+                              1u,
+                              tag + "gNB must send RrcConnectionSetup when resetting from "
+                                     "HANDOVER_LEAVING (must not hit HANDOVER_JOINING break)");
+        NS_TEST_EXPECT_MSG_EQ(setupUeAfterReset,
+                              0u,
+                              tag + "Resetting UE context must NOT invoke DoSetupUe() in-place");
+        NS_TEST_EXPECT_MSG_EQ(lastConnSetupDrbCount,
+                              0u,
+                              tag + "RrcConnectionSetup must carry empty drbToAddModList");
+        NS_TEST_EXPECT_MSG_EQ(drbCountAtConnSetup,
+                              0u,
+                              tag + "Stale DRBs must be cleared before RrcConnectionSetup");
+        if (!useIdealRrc)
+        {
+            NS_TEST_EXPECT_MSG_EQ(srb1PdcpAtConnSetup.txSn,
+                                  0u,
+                                  tag + "SRB1 PDCP TX SN must be reset to 0 on context reset");
+            NS_TEST_EXPECT_MSG_EQ(srb1PdcpAtConnSetup.rxSn,
+                                  0u,
+                                  tag + "SRB1 PDCP RX SN must be reset to 0 on context reset");
+        }
+        NS_TEST_ASSERT_MSG_EQ(sat1UeCountBeforeReconn,
+                              1u,
+                              tag + "Sat 1 must hold reactive HO HANDOVER_JOINING context before "
+                                     "reconnection");
+        NS_TEST_EXPECT_MSG_EQ(
+            sat1UeCountAtEnd,
+            0u,
+            tag + "Abandoned reactive HO target context on Sat 1 must be cancelled via X2 "
+                  "HANDOVER CANCEL on reset");
+        NS_TEST_EXPECT_MSG_EQ(hoFailureLeavingCount,
+                              0u,
+                              tag + "HandoverLeavingTimeout must be cancelled and must not fire");
+        NS_TEST_EXPECT_MSG_EQ(
+            ueHoStartAfterReconn,
+            0u,
+            tag + "Cancelled HandoverCommand on SRB1 must never be delivered to reconnected UE");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(ueConnSetupCompleteSent,
+                              1u,
+                              tag + "UE must send RrcConnectionSetupComplete after reconnection");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ueReconfigCompleteSent,
+            1u,
+            tag + "UE must complete RrcConnectionReconfiguration after reconnection");
+        NS_TEST_EXPECT_MSG_EQ(gnbHasSrcAtEnd, true, tag + "Sat 0 must retain reconnected UE");
+        NS_TEST_EXPECT_MSG_EQ(gnbFinalState,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              tag + "Sat 0 UE manager must reach CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_EQ(drbCountAtEnd,
+                              1u,
+                              tag + "Exactly one fresh DRB must be active after EPC reconnection");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must reach CONNECTED_NORMALLY on Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell0, tag + "UE must stay on Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalRnti, srcRnti, tag + "UE must keep srcRnti on Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(nasFinalState,
+                              NrEpcUeNas::ACTIVE,
+                              tag + "UE NAS must return to ACTIVE after reconnection");
+        NS_TEST_EXPECT_MSG_GT(dlRxBytes,
+                              0u,
+                              tag + "Post-reconnection DL UDP traffic must flow over new DRB");
+        NS_TEST_EXPECT_MSG_GT(ulRxBytes,
+                              0u,
+                              tag + "Post-reconnection UL UDP traffic must flow over new DRB");
+    }
+
+    /**
+     * @brief Sub-test E: Deep SRB1 NrRlcAm and NrPdcp reset verification in Real RRC with
+     *        NrPdcp::EnableReordering=true, NrPdcp::ReorderingTimer=80ms, and
+     *        NrPdcp::DiscardTimer=1s. Verifies zeroed LCID 1 BSR, cleared TX/RX buffers and
+     *        timers (no phantom HandoverCommand retx, no phantom RLC STATUS PDU, no phantom
+     *        reordering-expired MeasurementReport), explicit peer entity ID reset (accepts
+     *        txEntityId=1 < previous UE entity ID at RLC SN=0 / PDCP SN=0), bumped local
+     *        m_rlcEntityId on fresh DL RrcConnectionReconfiguration, and fresh DL RLC/PDCP SN=0.
+     */
+    void VerifyDeepSrb1RlcAndPdcpReset()
+    {
+        const std::string tag = "[Sub-test E: Deep SRB1 RLC-AM & PDCP reset] ";
+
+        uint16_t srcRnti = 0;
+        NrUeManager::State stateBeforeReset = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t txEntityIdBefore = 0;
+        NrPdcp::Status pdcpStatusBefore{0, 0};
+        uint32_t pdcpTxBufBefore = 0;
+
+        NrUeManager::State stateRightAfterReset = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t connSetupAfterReset = 0;
+        uint32_t lastConnSetupDrbCount = 999;
+        uint32_t setupUeAfterReset = 0;
+        NrPdcp::Status pdcpStatusRightAfterReset{999, 999};
+        uint32_t pdcpTxBufRightAfterReset = 999;
+        bool zeroBsrEmittedOnReset = false;
+
+        uint32_t quietWindowTxCount = 999;
+        uint32_t quietWindowMeasReports = 999;
+        uint32_t postResetMeasReportCount = 0;
+        uint32_t quietWindowPdcpRxSn = 999;
+
+        bool injectedSetupComplete = false;
+        NrUeManager::State stateAfterSetupComplete = NrUeManager::INITIAL_RANDOM_ACCESS;
+        NrPdcp::Status pdcpStatusAfterSetupComplete{999, 999};
+        bool foundPostResetDlData = false;
+        uint32_t firstPostResetTxEntityId = 0;
+        uint16_t firstPostResetRlcSn = 999;
+        bool firstPostResetHasPdcpHdr = false;
+        uint32_t firstPostResetPdcpSn = 999;
+
+        {
+            SpyGnbRrcSapUser spy0;
+            SpyUeRrcSapUser ueSpy;
+            SpySrb1MacSapProvider srb1MacSpy;
+            ConnReconnSimGuard cleanup;
+            cleanup.gnbRrcSpies.push_back(&spy0);
+            cleanup.ueRrcSpy = &ueSpy;
+            cleanup.srb1MacSpy = &srb1MacSpy;
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                Seconds(2.0),
+                52,
+                50,
+                40,
+                false);
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(MilliSeconds(80)));
+            Config::SetDefault("ns3::NrPdcp::DiscardTimer", TimeValue(Seconds(1.0)));
+
+            const uint16_t cell1 = s.cellIds[1];
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            sat0Rrc->SetAttribute("ConnectionSetupTimeoutDuration", TimeValue(Seconds(1.0)));
+            sat0Rrc->SetAttribute("HandoverLeavingTimeoutDuration", TimeValue(Seconds(2.0)));
+            sat1Rrc->SetAttribute("HandoverJoiningTimeoutDuration", TimeValue(Seconds(5.0)));
+
+            spy0.Attach(sat0Rrc);
+            ueSpy.Attach(ueRrc);
+
+            sat0Rrc->TraceConnectWithoutContext(
+                "RecvMeasurementReport",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, NrRrcSap::MeasurementReport) {
+                        ++(*c);
+                    },
+                    &postResetMeasReportCount));
+
+            Ptr<NrSignalingRadioBearerInfo> srb1;
+
+            // t = 220 ms: attach SRB1 MAC spy and silently drop UE so gNB context stays live.
+            Simulator::Schedule(MilliSeconds(220), [&, sat0Dev, sat0Rrc]() {
+                srcRnti = ueRrc->GetRnti();
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    PointerValue pv;
+                    sat0Rrc->GetUeManager(srcRnti)->GetAttribute("Srb1", pv);
+                    srb1 = pv.Get<NrSignalingRadioBearerInfo>();
+                    if (srb1 && srb1->m_rlc)
+                    {
+                        srb1MacSpy.Attach(srb1->m_rlc, sat0Dev->GetBwpManager()->GetNrMacSapProvider());
+                    }
+                }
+                ueSpy.dropIdealContextRemove = true;
+                ueRrc->ForceRadioLinkFailure();
+            });
+
+            // t = 225 ms: trigger reactive HO so Sat 0 enters HANDOVER_LEAVING with an unacked
+            // HandoverCommand actively retransmitting on SRB1 RLC-AM and buffered in NrPdcp.
+            Simulator::Schedule(MilliSeconds(225), [&, sat0Rrc, cell1]() {
+                if (srcRnti != 0)
+                {
+                    sat0Rrc->SendHandoverRequest(srcRnti, cell1);
+                }
+            });
+
+            // t = 300.001 ms (off slot/symbol boundary so ScheduleNow executes with no
+            // intervening MAC event): seed out-of-order UL PDCP MeasurementReport (starts PDCP
+            // reordering timer = 80 ms) and out-of-order UL RLC AMD PDU with poll=1 (starts RLC
+            // reordering timer and requests STATUS PDU), then trigger RecvRrcConnectionRequest.
+            Simulator::Schedule(MilliSeconds(300) + MicroSeconds(1), [&, sat0Rrc, ueDev = s.ueDev]() {
+                if (srcRnti == 0 || !sat0Rrc->HasUeManager(srcRnti) || !srb1 || !srb1->m_rlc ||
+                    !srb1->m_pdcp)
+                {
+                    return;
+                }
+                Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(srcRnti);
+                stateBeforeReset = mgr->GetState();
+                pdcpStatusBefore = srb1->m_pdcp->GetStatus();
+                pdcpTxBufBefore = static_cast<uint32_t>(srb1->m_pdcp->GetBufferedTxSdus().size());
+                for (const auto& rec : srb1MacSpy.txPdus)
+                {
+                    if (rec.isDataPdu && rec.txEntityId > 0)
+                    {
+                        txEntityIdBefore = rec.txEntityId;
+                        break;
+                    }
+                }
+
+                // Inject out-of-order UL PDCP MeasurementReport at in-order RLC SN = curRxSn,
+                // PDCP SN = curRxSn + 2 (txEntityId=0 bypasses peer entity re-establishment check).
+                const uint32_t curRxSn = pdcpStatusBefore.rxSn;
+                NrRrcSap::MeasurementReport measMsg{};
+                measMsg.measResults.measId = 1;
+                measMsg.measResults.measResultPCell.rsrpResult = 50;
+                measMsg.measResults.measResultPCell.rsrqResult = 20;
+                measMsg.measResults.haveMeasResultNeighCells = false;
+                measMsg.measResults.haveMeasResultServFreqList = false;
+                NrMeasurementReportHeader measHdr;
+                measHdr.SetMessage(measMsg);
+                Ptr<Packet> measSdu = Create<Packet>();
+                measSdu->AddHeader(measHdr);
+
+                Ptr<Packet> oooPdcpPdu =
+                    BuildSyntheticUlSrb1RlcAmDataPdu(measSdu,
+                                                     static_cast<uint16_t>(curRxSn),
+                                                     curRxSn + 2,
+                                                     0,
+                                                     NrRlcAmHeader::STATUS_REPORT_NOT_REQUESTED);
+                srb1->m_rlc->GetNrMacSapUser()->ReceivePdu(
+                    NrMacSapUser::ReceivePduParameters(oooPdcpPdu, srcRnti, 1));
+
+                // Inject out-of-order UL RLC AMD PDU with polling bit set to arm RLC reordering
+                // timer and set m_statusPduRequested = true.
+                Ptr<Packet> oooRlcPdu =
+                    BuildSyntheticUlSrb1RlcAmDataPdu(measSdu,
+                                                     static_cast<uint16_t>(curRxSn + 3),
+                                                     curRxSn + 4,
+                                                     0,
+                                                     NrRlcAmHeader::STATUS_REPORT_IS_REQUESTED);
+                srb1->m_rlc->GetNrMacSapUser()->ReceivePdu(
+                    NrMacSapUser::ReceivePduParameters(oooRlcPdu, srcRnti, 1));
+
+                // Clear observation logs immediately prior to RecvRrcConnectionRequest.
+                srb1MacSpy.ClearRecords();
+                spy0.connSetupCount = 0;
+                spy0.lastConnSetupDrbCount = 999;
+                spy0.setupUeCount = 0;
+                postResetMeasReportCount = 0;
+
+                NrRrcSap::RrcConnectionRequest reqMsg{};
+                reqMsg.ueIdentity = ueDev->GetImsi();
+                sat0Rrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(srcRnti, reqMsg);
+            });
+
+            // t = 300.002 ms: MemberNrGnbRrcSapProvider::RecvRrcConnectionRequest dispatches via
+            // Simulator::ScheduleNow; sample the immediate post-reset state right after it runs.
+            Simulator::Schedule(MilliSeconds(300) + MicroSeconds(2), [&, sat0Rrc]() {
+                if (srcRnti == 0 || !sat0Rrc->HasUeManager(srcRnti) || !srb1 || !srb1->m_rlc ||
+                    !srb1->m_pdcp)
+                {
+                    return;
+                }
+                Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(srcRnti);
+                stateRightAfterReset = mgr->GetState();
+                connSetupAfterReset = spy0.connSetupCount;
+                lastConnSetupDrbCount = spy0.lastConnSetupDrbCount;
+                setupUeAfterReset = spy0.setupUeCount;
+                pdcpStatusRightAfterReset = srb1->m_pdcp->GetStatus();
+                pdcpTxBufRightAfterReset =
+                    static_cast<uint32_t>(srb1->m_pdcp->GetBufferedTxSdus().size());
+                for (const auto& bsr : srb1MacSpy.bsrs)
+                {
+                    if (bsr.lcid == 1 && bsr.txQueueSize == 0 && bsr.retxQueueSize == 0 &&
+                        bsr.statusPduSize == 0)
+                    {
+                        zeroBsrEmittedOnReset = true;
+                        break;
+                    }
+                }
+            });
+
+            // t = 420 ms (120 ms quiet window > RLC PollRetransmit/Reordering/StatusProhibit/BSR
+            // timers and > PDCP ReorderingTimer = 80 ms): verify zero phantom transmissions or
+            // delayed MeasurementReport, then inject synthetic UL RrcConnectionSetupComplete with
+            // txEntityId=1 (< previous UE entity ID), RLC SN=0, PDCP SN=0.
+            Simulator::Schedule(MilliSeconds(420), [&, sat0Rrc]() {
+                if (srcRnti == 0 || !sat0Rrc->HasUeManager(srcRnti) || !srb1 || !srb1->m_rlc ||
+                    !srb1->m_pdcp)
+                {
+                    return;
+                }
+                quietWindowTxCount = static_cast<uint32_t>(srb1MacSpy.txPdus.size());
+                quietWindowMeasReports = postResetMeasReportCount;
+                quietWindowPdcpRxSn = srb1->m_pdcp->GetStatus().rxSn;
+
+                Ptr<NrUeManager> mgr = sat0Rrc->GetUeManager(srcRnti);
+                // Guard against NS_FATAL_ERROR on unpatched code where state is stuck in
+                // INITIAL_RANDOM_ACCESS; only inject SetupComplete once CONNECTION_SETUP is entered.
+                if (mgr->GetState() != NrUeManager::CONNECTION_SETUP)
+                {
+                    return;
+                }
+                injectedSetupComplete = true;
+                srb1MacSpy.ClearRecords();
+
+                NrRrcSap::RrcConnectionSetupCompleted setupCompleteMsg{};
+                setupCompleteMsg.rrcTransactionIdentifier = 0;
+                NrRrcConnectionSetupCompleteHeader setupCompleteHdr;
+                setupCompleteHdr.SetMessage(setupCompleteMsg);
+                Ptr<Packet> setupCompleteSdu = Create<Packet>();
+                setupCompleteSdu->AddHeader(setupCompleteHdr);
+
+                // txEntityId = 1 is strictly less than the previous UE SRB1 NrRlcAm entity ID
+                // (>= 2), so this PDU is accepted ONLY if m_peerRlcEntityId was explicitly reset
+                // to 0, m_vrR was reset to 0, and NrPdcp m_rxDeliv was reset to 0.
+                Ptr<Packet> ulPdu =
+                    BuildSyntheticUlSrb1RlcAmDataPdu(setupCompleteSdu,
+                                                     0,
+                                                     0,
+                                                     1,
+                                                     NrRlcAmHeader::STATUS_REPORT_NOT_REQUESTED);
+                srb1->m_rlc->GetNrMacSapUser()->ReceivePdu(
+                    NrMacSapUser::ReceivePduParameters(ulPdu, srcRnti, 1));
+            });
+
+            Simulator::Stop(MilliSeconds(540));
+            Simulator::Run();
+
+            if (injectedSetupComplete && srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti) && srb1 &&
+                srb1->m_pdcp)
+            {
+                stateAfterSetupComplete = sat0Rrc->GetUeManager(srcRnti)->GetState();
+                pdcpStatusAfterSetupComplete = srb1->m_pdcp->GetStatus();
+                for (const auto& rec : srb1MacSpy.txPdus)
+                {
+                    if (rec.isDataPdu)
+                    {
+                        foundPostResetDlData = true;
+                        firstPostResetTxEntityId = rec.txEntityId;
+                        firstPostResetRlcSn = rec.rlcSn;
+                        firstPostResetHasPdcpHdr = rec.hasPdcpHdr;
+                        firstPostResetPdcpSn = rec.pdcpSn;
+                        break;
+                    }
+                }
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach to Sat 0 initially");
+        NS_TEST_ASSERT_MSG_EQ(stateBeforeReset,
+                              NrUeManager::HANDOVER_LEAVING,
+                              tag + "Sat 0 must be in HANDOVER_LEAVING before reset");
+        NS_TEST_ASSERT_MSG_GT(txEntityIdBefore,
+                              0u,
+                              tag + "Sat 0 SRB1 must have transmitted HandoverCommand before "
+                                     "reset");
+        NS_TEST_ASSERT_MSG_GT(pdcpStatusBefore.txSn,
+                              1u,
+                              tag + "SRB1 PDCP TX SN must be > 1 before reset");
+        NS_TEST_ASSERT_MSG_GT(pdcpStatusBefore.rxSn,
+                              0u,
+                              tag + "SRB1 PDCP RX SN must be > 0 before reset");
+        NS_TEST_ASSERT_MSG_GT(pdcpTxBufBefore,
+                              0u,
+                              tag + "SRB1 PDCP TX SDU buffer must be populated before reset");
+
+        NS_TEST_EXPECT_MSG_EQ(stateRightAfterReset,
+                              NrUeManager::CONNECTION_SETUP,
+                              tag + "RecvRrcConnectionRequest must transition to CONNECTION_SETUP");
+        NS_TEST_EXPECT_MSG_EQ(connSetupAfterReset,
+                              1u,
+                              tag + "RecvRrcConnectionRequest must send RrcConnectionSetup");
+        NS_TEST_EXPECT_MSG_EQ(setupUeAfterReset,
+                              0u,
+                              tag + "Reset must NOT call DoSetupUe() in-place");
+        NS_TEST_EXPECT_MSG_EQ(lastConnSetupDrbCount,
+                              0u,
+                              tag + "RrcConnectionSetup must have empty drbToAddModList");
+        NS_TEST_EXPECT_MSG_EQ(pdcpStatusRightAfterReset.txSn,
+                              0u,
+                              tag + "SRB1 PDCP TX SN must be reset to 0");
+        NS_TEST_EXPECT_MSG_EQ(pdcpStatusRightAfterReset.rxSn,
+                              0u,
+                              tag + "SRB1 PDCP RX SN must be reset to 0");
+        NS_TEST_EXPECT_MSG_EQ(pdcpTxBufRightAfterReset,
+                              0u,
+                              tag + "SRB1 PDCP TX SDU buffer must be cleared on reset");
+        NS_TEST_EXPECT_MSG_EQ(zeroBsrEmittedOnReset,
+                              true,
+                              tag + "Resetting SRB1 NrRlcAm must report zeroed LCID 1 BSR "
+                                     "(tx=0, retx=0, status=0)");
+
+        NS_TEST_EXPECT_MSG_EQ(quietWindowTxCount,
+                              0u,
+                              tag + "No phantom SRB1 RLC retx or STATUS PDU may transmit during "
+                                     "quiet window after reset");
+        NS_TEST_EXPECT_MSG_EQ(quietWindowMeasReports,
+                              0u,
+                              tag + "Buffered out-of-order PDCP MeasurementReport must be "
+                                     "discarded and PDCP reordering timer cancelled on reset");
+        NS_TEST_EXPECT_MSG_EQ(quietWindowPdcpRxSn,
+                              0u,
+                              tag + "PDCP RX SN must remain 0 through quiet window after reset");
+
+        if (injectedSetupComplete)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                pdcpStatusAfterSetupComplete.rxSn,
+                1u,
+                tag + "SRB1 must accept fresh UL RrcConnectionSetupComplete (txEntityId=1, "
+                       "RLC SN=0, PDCP SN=0), proving m_peerRlcEntityId=0, m_vrR=0, m_rxDeliv=0");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAfterSetupComplete,
+                NrUeManager::CONNECTION_RECONFIGURATION,
+                tag + "Accepted RrcConnectionSetupComplete must drive EPC InitialContextSetup "
+                       "and enter CONNECTION_RECONFIGURATION");
+            NS_TEST_EXPECT_MSG_EQ(
+                foundPostResetDlData,
+                true,
+                tag + "gNB must transmit fresh DL RrcConnectionReconfiguration over SRB1");
+            NS_TEST_EXPECT_MSG_GT(firstPostResetTxEntityId,
+                                  txEntityIdBefore,
+                                  tag + "SRB1 NrRlcAm reset must bump local m_rlcEntityId");
+            NS_TEST_EXPECT_MSG_EQ(firstPostResetRlcSn,
+                                  0u,
+                                  tag + "Fresh DL SRB1 RLC-AM PDU after reset must start at SN=0");
+            NS_TEST_EXPECT_MSG_EQ(firstPostResetHasPdcpHdr,
+                                  true,
+                                  tag + "Fresh DL SRB1 RLC-AM PDU must carry PDCP header");
+            NS_TEST_EXPECT_MSG_EQ(firstPostResetPdcpSn,
+                                  0u,
+                                  tag + "Fresh DL SRB1 PDCP PDU after reset must start at SN=0");
+        }
+    }
+
+    /**
+     * @brief Sub-test F: Verify ConnectionSetupTimeout arming (no RNTI/SRS/bearer leak),
+     *        AdmitRrcConnectionRequest=false rejection + ConnectionRejectedTimeout cleanup, and
+     *        HANDOVER_JOINING regression guard (RecvRrcConnectionRequest still ignored in
+     *        HANDOVER_JOINING and cleaned up by HandoverJoiningTimeout).
+     */
+    void VerifyTimeoutsRejectAndHandoverJoiningGuard()
+    {
+        // Part F1: CONNECTED_NORMALLY -> RecvRrcConnectionRequest with no UE reply must enter
+        // CONNECTION_SETUP, send RrcConnectionSetup, arm ConnectionSetupTimeout, and remove the
+        // UE context once the timer expires (no permanent RNTI/SRS/bearer leak).
+        {
+            const std::string tag = "[Sub-test F1: ConnectionSetupTimeout cleanup] ";
+            uint16_t srcRnti = 0;
+            NrUeManager::State stateAfterReq = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t connSetupCount = 0;
+            uint32_t setupUeCount = 0;
+            uint32_t setupTimeoutCount = 0;
+            bool hasUeAfterTimeout = true;
+
+            {
+                SpyGnbRrcSapUser spy0;
+                SpyUeRrcSapUser ueSpy;
+                ConnReconnSimGuard cleanup;
+                cleanup.gnbRrcSpies.push_back(&spy0);
+                cleanup.ueRrcSpy = &ueSpy;
+
+                NtnChoScenario s = BuildNtnChoScenario(
+                    {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                    Vector(0.0, 0.0, 0.0),
+                    "CondEventT1",
+                    false,
+                    Seconds(2.0),
+                    52,
+                    50,
+                    40,
+                    true);
+                Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+                Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+                sat0Rrc->SetAttribute("ConnectionSetupTimeoutDuration",
+                                      TimeValue(MilliSeconds(150)));
+                spy0.Attach(sat0Rrc);
+                ueSpy.Attach(ueRrc);
+
+                sat0Rrc->TraceConnectWithoutContext(
+                    "RrcTimeout",
+                    MakeBoundCallback(
+                        +[](uint32_t* c, uint64_t, uint16_t, uint16_t, std::string cause) {
+                            if (cause == "ConnectionSetupTimeout")
+                            {
+                                ++(*c);
+                            }
+                        },
+                        &setupTimeoutCount));
+
+                Simulator::Schedule(MilliSeconds(220), [&, sat0Rrc, ueDev = s.ueDev]() {
+                    srcRnti = ueRrc->GetRnti();
+                    ueSpy.dropIdealContextRemove = true;
+                    ueRrc->ForceRadioLinkFailure();
+
+                    spy0.connSetupCount = 0;
+                    spy0.setupUeCount = 0;
+                    NrRrcSap::RrcConnectionRequest reqMsg{};
+                    reqMsg.ueIdentity = ueDev->GetImsi();
+                    sat0Rrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(srcRnti, reqMsg);
+                });
+
+                Simulator::Schedule(MilliSeconds(225), [&, sat0Rrc]() {
+                    if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                    {
+                        stateAfterReq = sat0Rrc->GetUeManager(srcRnti)->GetState();
+                    }
+                    connSetupCount = spy0.connSetupCount;
+                    setupUeCount = spy0.setupUeCount;
+                });
+
+                Simulator::Stop(MilliSeconds(450));
+                Simulator::Run();
+
+                hasUeAfterTimeout = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            }
+
+            NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach to Sat 0 initially");
+            NS_TEST_EXPECT_MSG_EQ(stateAfterReq,
+                                  NrUeManager::CONNECTION_SETUP,
+                                  tag + "Must transition to CONNECTION_SETUP (not stay stuck in "
+                                         "INITIAL_RANDOM_ACCESS)");
+            NS_TEST_EXPECT_MSG_EQ(connSetupCount,
+                                  1u,
+                                  tag + "Must send RrcConnectionSetup on reset");
+            NS_TEST_EXPECT_MSG_EQ(setupUeCount,
+                                  0u,
+                                  tag + "Must NOT call DoSetupUe() in-place");
+            NS_TEST_EXPECT_MSG_EQ(setupTimeoutCount,
+                                  1u,
+                                  tag + "ConnectionSetupTimeout must be armed and fire");
+            NS_TEST_EXPECT_MSG_EQ(hasUeAfterTimeout,
+                                  false,
+                                  tag + "UE context must be removed on ConnectionSetupTimeout "
+                                         "(no RNTI/SRS/bearer leak)");
+        }
+
+        // Part F2: AdmitRrcConnectionRequest=false from CONNECTED_NORMALLY must send
+        // RrcConnectionReject, enter CONNECTION_REJECTED, and remove UE context upon
+        // ConnectionRejectedTimeout expiration.
+        {
+            const std::string tag = "[Sub-test F2: AdmitRrcConnectionRequest=false reject] ";
+            uint16_t srcRnti = 0;
+            NrUeManager::State stateAfterReq = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t connSetupCount = 0;
+            uint32_t connRejectCount = 0;
+            uint32_t rejectTimeoutCount = 0;
+            bool hasUeAfterTimeout = true;
+
+            {
+                SpyGnbRrcSapUser spy0;
+                SpyUeRrcSapUser ueSpy;
+                ConnReconnSimGuard cleanup;
+                cleanup.gnbRrcSpies.push_back(&spy0);
+                cleanup.ueRrcSpy = &ueSpy;
+
+                NtnChoScenario s = BuildNtnChoScenario(
+                    {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                    Vector(0.0, 0.0, 0.0),
+                    "CondEventT1",
+                    false,
+                    Seconds(2.0),
+                    52,
+                    50,
+                    40,
+                    true);
+                Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+                Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+                spy0.Attach(sat0Rrc);
+                ueSpy.Attach(ueRrc);
+
+                sat0Rrc->TraceConnectWithoutContext(
+                    "RrcTimeout",
+                    MakeBoundCallback(
+                        +[](uint32_t* c, uint64_t, uint16_t, uint16_t, std::string cause) {
+                            if (cause == "ConnectionRejectedTimeout")
+                            {
+                                ++(*c);
+                            }
+                        },
+                        &rejectTimeoutCount));
+
+                Simulator::Schedule(MilliSeconds(220), [&, sat0Rrc, ueDev = s.ueDev]() {
+                    srcRnti = ueRrc->GetRnti();
+                    ueSpy.dropIdealContextRemove = true;
+                    ueRrc->ForceRadioLinkFailure();
+
+                    sat0Rrc->SetAttribute("AdmitRrcConnectionRequest", BooleanValue(false));
+                    spy0.connSetupCount = 0;
+                    spy0.connRejectCount = 0;
+
+                    NrRrcSap::RrcConnectionRequest reqMsg{};
+                    reqMsg.ueIdentity = ueDev->GetImsi();
+                    sat0Rrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(srcRnti, reqMsg);
+                });
+
+                Simulator::Schedule(MilliSeconds(225), [&, sat0Rrc]() {
+                    if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                    {
+                        stateAfterReq = sat0Rrc->GetUeManager(srcRnti)->GetState();
+                    }
+                    connSetupCount = spy0.connSetupCount;
+                    connRejectCount = spy0.connRejectCount;
+                });
+
+                Simulator::Stop(MilliSeconds(350));
+                Simulator::Run();
+
+                hasUeAfterTimeout = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            }
+
+            NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach to Sat 0 initially");
+            NS_TEST_EXPECT_MSG_EQ(stateAfterReq,
+                                  NrUeManager::CONNECTION_REJECTED,
+                                  tag + "Must transition to CONNECTION_REJECTED");
+            NS_TEST_EXPECT_MSG_EQ(connSetupCount,
+                                  0u,
+                                  tag + "Must not send RrcConnectionSetup when admission disabled");
+            NS_TEST_EXPECT_MSG_EQ(connRejectCount,
+                                  1u,
+                                  tag + "Must send RrcConnectionReject when admission disabled");
+            NS_TEST_EXPECT_MSG_EQ(rejectTimeoutCount,
+                                  1u,
+                                  tag + "ConnectionRejectedTimeout must fire");
+            NS_TEST_EXPECT_MSG_EQ(hasUeAfterTimeout,
+                                  false,
+                                  tag + "UE context must be removed on ConnectionRejectedTimeout");
+        }
+
+        // Part F3: Regression guard for HANDOVER_JOINING: RecvRrcConnectionRequest received on a
+        // target cell context in HANDOVER_JOINING must STILL be ignored (no RrcConnectionSetup or
+        // RrcConnectionReject sent; HandoverJoiningTimeout performs canonical cleanup).
+        {
+            const std::string tag = "[Sub-test F3: HANDOVER_JOINING ignore guard] ";
+            uint16_t joinRnti = 0;
+            NrUeManager::State joinStateBefore = NrUeManager::INITIAL_RANDOM_ACCESS;
+            NrUeManager::State joinStateAfter = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t sat1ConnSetupCount = 0;
+            uint32_t sat1ConnRejectCount = 0;
+            uint32_t hoFailureJoiningCount = 0;
+            bool sat1HasJoinAtEnd = true;
+
+            {
+                SpyGnbRrcSapUser spy1;
+                SpyUeRrcSapUser ueSpy;
+                ConnReconnSimGuard cleanup;
+                cleanup.gnbRrcSpies.push_back(&spy1);
+                cleanup.ueRrcSpy = &ueSpy;
+
+                NtnChoScenario s = BuildNtnChoScenario(
+                    {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                    Vector(0.0, 0.0, 0.0),
+                    "CondEventT1",
+                    false,
+                    Seconds(2.0),
+                    52,
+                    50,
+                    40,
+                    true);
+                const uint16_t cell1 = s.cellIds[1];
+                Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+                Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+                Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+                sat1Rrc->SetAttribute("HandoverJoiningTimeoutDuration",
+                                      TimeValue(MilliSeconds(150)));
+                spy1.Attach(sat1Rrc);
+                ueSpy.Attach(ueRrc);
+
+                sat1Rrc->TraceConnectWithoutContext(
+                    "HandoverFailureJoining",
+                    MakeBoundCallback(+[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                                      &hoFailureJoiningCount));
+
+                Simulator::Schedule(MilliSeconds(220), [&, sat0Rrc, cell1]() {
+                    const uint16_t rnti0 = ueRrc->GetRnti();
+                    ueSpy.dropIdealContextRemove = true;
+                    ueRrc->ForceRadioLinkFailure();
+                    if (rnti0 != 0)
+                    {
+                        sat0Rrc->SendHandoverRequest(rnti0, cell1);
+                    }
+                });
+
+                Simulator::Schedule(MilliSeconds(250), [&, sat1Rrc, ueDev = s.ueDev]() {
+                    if (sat1Rrc->GetUeMap().empty())
+                    {
+                        return;
+                    }
+                    joinRnti = sat1Rrc->GetUeMap().begin()->first;
+                    Ptr<NrUeManager> joinMgr = sat1Rrc->GetUeManager(joinRnti);
+                    joinStateBefore = joinMgr->GetState();
+                    spy1.connSetupCount = 0;
+                    spy1.connRejectCount = 0;
+
+                    NrRrcSap::RrcConnectionRequest reqMsg{};
+                    reqMsg.ueIdentity = ueDev->GetImsi();
+                    sat1Rrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(joinRnti, reqMsg);
+                });
+
+                Simulator::Schedule(MilliSeconds(260), [&, sat1Rrc]() {
+                    if (joinRnti != 0 && sat1Rrc->HasUeManager(joinRnti))
+                    {
+                        joinStateAfter = sat1Rrc->GetUeManager(joinRnti)->GetState();
+                    }
+                    sat1ConnSetupCount = spy1.connSetupCount;
+                    sat1ConnRejectCount = spy1.connRejectCount;
+                });
+
+                Simulator::Stop(MilliSeconds(450));
+                Simulator::Run();
+
+                sat1HasJoinAtEnd = (joinRnti != 0) && sat1Rrc->HasUeManager(joinRnti);
+            }
+
+            NS_TEST_ASSERT_MSG_NE(joinRnti,
+                                  0u,
+                                  tag + "Target Sat 1 must admit HANDOVER_JOINING context");
+            NS_TEST_ASSERT_MSG_EQ(joinStateBefore,
+                                  NrUeManager::HANDOVER_JOINING,
+                                  tag + "Target Sat 1 context must be in HANDOVER_JOINING");
+            NS_TEST_EXPECT_MSG_EQ(joinStateAfter,
+                                  NrUeManager::HANDOVER_JOINING,
+                                  tag + "RecvRrcConnectionRequest in HANDOVER_JOINING must stay "
+                                         "in HANDOVER_JOINING");
+            NS_TEST_EXPECT_MSG_EQ(sat1ConnSetupCount,
+                                  0u,
+                                  tag + "Must NOT send RrcConnectionSetup in HANDOVER_JOINING");
+            NS_TEST_EXPECT_MSG_EQ(sat1ConnRejectCount,
+                                  0u,
+                                  tag + "Must NOT send RrcConnectionReject in HANDOVER_JOINING");
+            NS_TEST_EXPECT_MSG_EQ(hoFailureJoiningCount,
+                                  1u,
+                                  tag + "HandoverJoiningTimeout must still fire");
+            NS_TEST_EXPECT_MSG_EQ(sat1HasJoinAtEnd,
+                                  false,
+                                  tag + "Target Sat 1 context must be removed by "
+                                         "HandoverJoiningTimeout");
+        }
+    }
+
+    /**
+     * @brief Sub-test G: Verify non-default primary BWP state (set via same-cell BWP switch on a
+     *        2-BWP TDD gNB) is reset back to m_componentCarrierId on RecvRrcConnectionRequest so
+     *        downlink scheduling and post-reconnection traffic do not leak onto the old BWP.
+     *
+     * @param useIdealRrc True for Ideal RRC, false for Real RRC + NrPdcp::EnableReordering=true.
+     */
+    void VerifyPrimaryBwpResetOnReconnection(bool useIdealRrc)
+    {
+        const std::string tag = useIdealRrc ? "[Sub-test G1: Ideal 2-BWP primary BWP reset] "
+                                            : "[Sub-test G2: Real 2-BWP primary BWP reset] ";
+
+        uint16_t srcRnti = 0;
+        uint16_t reuseRntiOnce = 0;
+        uint8_t ccIdInitial = 255;
+        uint8_t primaryBwpInitial = 255;
+        uint8_t primaryBwpAfterSwitch = 255;
+        uint8_t bwpIndexAfterSwitch = 255;
+        uint8_t primaryBwpAtConnSetup = 255;
+        uint8_t bwpIndexAtConnSetup = 255;
+        uint8_t primaryBwpFinal = 255;
+        uint8_t bwpIndexFinal = 255;
+        uint32_t connSetupAfterReset = 0;
+        uint32_t setupUeAfterReset = 0;
+        NrUeManager::State gnbFinalState = NrUeManager::INITIAL_RANDOM_ACCESS;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+        uint16_t ueFinalRnti = 0;
+        uint64_t dlRxBytes = 0;
+        uint64_t ulRxBytes = 0;
+
+        {
+            SpyGnbRrcSapUser spy0;
+            SpyUeRrcSapUser ueSpy;
+            ReuseRntiCmacSapUser cmacSpy0;
+            ReuseRntiCmacSapUser cmacSpy1;
+            ConnReconnSimGuard cleanup;
+            cleanup.gnbRrcSpies.push_back(&spy0);
+            cleanup.ueRrcSpy = &ueSpy;
+            cleanup.cmacSpies.push_back(&cmacSpy0);
+            cleanup.cmacSpies.push_back(&cmacSpy1);
+
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+            Config::SetDefault("ns3::NrUePhy::UeMeasurementsFilterPeriod", TimeValue(Seconds(2.0)));
+            Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(2.0)));
+            Config::SetDefault("ns3::NrGnbPhy::TxPower", DoubleValue(40.0));
+            Config::SetDefault("ns3::NrUePhy::TxPower", DoubleValue(23.0));
+            Config::SetDefault("ns3::NrUePhy::EnableUplinkPowerControl", BooleanValue(false));
+            if (!useIdealRrc)
+            {
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+                Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(2.0)));
+            }
+
+            Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+            Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+            nrHelper->SetEpcHelper(epcHelper);
+            nrHelper->SetAttribute("UseIdealRrc", BooleanValue(useIdealRrc));
+            nrHelper->SetUeAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
+            nrHelper->SetGnbAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
+
+            NodeContainer gnbNodes;
+            gnbNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<ConstantPositionMobilityModel> gnbMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            gnbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            gnbNodes.Get(0)->AggregateObject(gnbMob);
+            Ptr<ConstantPositionMobilityModel> ueMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(80.0, 0.0, 0.0));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+            chHelper->ConfigurePropagationFactory(FriisPropagationLossModel::GetTypeId());
+
+            CcBwpCreator ccBwpCreator;
+            OperationBandInfo bandA = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(2.8e9, 5e6, 1));
+            chHelper->AssignChannelsToBands({bandA});
+            BandwidthPartInfoPtrVector bwpsA = CcBwpCreator::GetAllBwps({bandA});
+
+            OperationBandInfo bandB = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(3.5e9, 5e6, 1));
+            chHelper->AssignChannelsToBands({bandB});
+            BandwidthPartInfoPtrVector bwpsB = CcBwpCreator::GetAllBwps({bandB});
+
+            NetDeviceContainer gnbDevs =
+                nrHelper->InstallGnbDevice(gnbNodes.Get(0), {bwpsA.front(), bwpsB.front()});
+            NetDeviceContainer ueDevs =
+                nrHelper->InstallUeDevice(ueNodes.Get(0), {bwpsA.front(), bwpsB.front()});
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+            gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(0));
+            gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(0));
+
+            NodeContainer remoteHostContainer;
+            remoteHostContainer.Create(1);
+            Ptr<Node> remoteHost = remoteHostContainer.Get(0);
+            InternetStackHelper internet;
+            internet.Install(remoteHostContainer);
+            internet.Install(ueNodes);
+
+            PointToPointHelper p2ph;
+            p2ph.SetDeviceAttribute("DataRate", DataRateValue(DataRate("100Gb/s")));
+            p2ph.SetDeviceAttribute("Mtu", UintegerValue(1500));
+            p2ph.SetChannelAttribute("Delay", TimeValue(MilliSeconds(1)));
+            NetDeviceContainer internetDevs = p2ph.Install(epcHelper->GetPgwNode(), remoteHost);
+            Ipv4AddressHelper ipv4h;
+            ipv4h.SetBase("1.0.0.0", "255.0.0.0");
+            Ipv4InterfaceContainer internetIfaces = ipv4h.Assign(internetDevs);
+            Ipv4Address remoteHostAddr = internetIfaces.GetAddress(1);
+            Ipv4InterfaceContainer ueIfaces = epcHelper->AssignUeIpv4Address(ueDevs);
+            Ipv4Address ueAddr = ueIfaces.GetAddress(0);
+
+            Ipv4StaticRoutingHelper routingHelper;
+            routingHelper.GetStaticRouting(remoteHost->GetObject<Ipv4>())
+                ->AddNetworkRouteTo(Ipv4Address("7.0.0.0"), Ipv4Mask("255.0.0.0"), 1);
+            routingHelper.GetStaticRouting(ueNodes.Get(0)->GetObject<Ipv4>())
+                ->SetDefaultRoute(epcHelper->GetUeDefaultGatewayAddress(), 1);
+
+            nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+            Ptr<NrGnbRrc> gnbRrc = gnbDev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = ueDev->GetRrc();
+            const uint16_t cell0 = gnbDev->GetCellId();
+
+            spy0.Attach(gnbRrc);
+            ueSpy.Attach(ueRrc);
+            cmacSpy0.Attach(gnbDev->GetMac(0), gnbRrc->GetNrGnbCmacSapUser(0), &reuseRntiOnce);
+            cmacSpy1.Attach(gnbDev->GetMac(1), gnbRrc->GetNrGnbCmacSapUser(1), &reuseRntiOnce);
+
+            constexpr uint16_t dlPort = 9121;
+            constexpr uint16_t ulPort = 9122;
+            PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+            ApplicationContainer dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+            dlSinkApps.Start(MilliSeconds(350));
+            dlSinkApps.Stop(MilliSeconds(750));
+            Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+            UdpClientHelper dlClient(ueAddr, dlPort);
+            dlClient.SetAttribute("MaxPackets", UintegerValue(25));
+            dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            dlClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer dlClientApps = dlClient.Install(remoteHost);
+            dlClientApps.Start(MilliSeconds(450));
+            dlClientApps.Stop(MilliSeconds(700));
+
+            PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            ApplicationContainer ulSinkApps = ulSinkHelper.Install(remoteHost);
+            ulSinkApps.Start(MilliSeconds(350));
+            ulSinkApps.Stop(MilliSeconds(750));
+            Ptr<PacketSink> ulSink = DynamicCast<PacketSink>(ulSinkApps.Get(0));
+
+            UdpClientHelper ulClient(remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(25));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer ulClientApps = ulClient.Install(ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(450));
+            ulClientApps.Stop(MilliSeconds(700));
+
+            // t = 215 ms: switch gNB primary BWP for srcRnti from default BWP 0 -> non-default
+            // BWP 1 (dispatched via Simulator::ScheduleNow).
+            Simulator::Schedule(MilliSeconds(215), [&, gnbRrc]() {
+                srcRnti = ueRrc->GetRnti();
+                if (srcRnti != 0 && gnbRrc->HasUeManager(srcRnti))
+                {
+                    Ptr<NrUeManager> mgr = gnbRrc->GetUeManager(srcRnti);
+                    ccIdInitial = mgr->GetComponentCarrierId();
+                    primaryBwpInitial = mgr->GetPrimaryBwp();
+                    gnbRrc->GetNrGnbRrcSapProvider()->RecvIdealBwpSwitchIndication(srcRnti, 1);
+                }
+            });
+
+            // t = 220 ms: verify primary BWP switch took effect, then silently drop the UE link
+            // so gNB retains primaryBwpId=1.
+            Simulator::Schedule(MilliSeconds(220), [&, gnbDev, gnbRrc]() {
+                if (srcRnti != 0 && gnbRrc->HasUeManager(srcRnti))
+                {
+                    Ptr<NrUeManager> mgr = gnbRrc->GetUeManager(srcRnti);
+                    primaryBwpAfterSwitch = mgr->GetPrimaryBwp();
+                    bwpIndexAfterSwitch = gnbDev->GetBwpManager()->PeekBwpIndex(srcRnti, 1);
+                }
+                ueSpy.dropIdealContextRemove = true;
+                ueRrc->ForceRadioLinkFailure();
+            });
+
+            // t = 240 ms: reconnect UE on default BWP 0 with the same srcRnti.
+            Simulator::Schedule(MilliSeconds(240), [&, gnbDev, gnbRrc, ueDev, cell0]() {
+                spy0.connSetupCount = 0;
+                spy0.setupUeCount = 0;
+                spy0.onConnSetup = [&, gnbDev, gnbRrc](uint16_t rnti,
+                                                       const NrRrcSap::RrcConnectionSetup&) {
+                    if (rnti == srcRnti && gnbRrc->HasUeManager(rnti))
+                    {
+                        primaryBwpAtConnSetup = gnbRrc->GetUeManager(rnti)->GetPrimaryBwp();
+                        bwpIndexAtConnSetup = gnbDev->GetBwpManager()->GetBwpIndex(rnti, 1);
+                    }
+                };
+                reuseRntiOnce = srcRnti;
+                ueDev->GetNas()->Connect(cell0, gnbDev->GetBwpArfcn(0));
+            });
+
+            Simulator::Stop(MilliSeconds(750));
+            Simulator::Run();
+
+            connSetupAfterReset = spy0.connSetupCount;
+            setupUeAfterReset = spy0.setupUeCount;
+            if (srcRnti != 0 && gnbRrc->HasUeManager(srcRnti))
+            {
+                Ptr<NrUeManager> mgr = gnbRrc->GetUeManager(srcRnti);
+                gnbFinalState = mgr->GetState();
+                primaryBwpFinal = mgr->GetPrimaryBwp();
+                bwpIndexFinal = gnbDev->GetBwpManager()->GetBwpIndex(srcRnti, 1);
+            }
+            ueFinalState = ueRrc->GetState();
+            ueFinalRnti = ueRrc->GetRnti();
+            dlRxBytes = dlSink->GetTotalRx();
+            ulRxBytes = ulSink->GetTotalRx();
+        }
+
+        NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach on default BWP 0 initially");
+        NS_TEST_ASSERT_MSG_EQ(+ccIdInitial, 0u, tag + "Initial CC ID must be 0");
+        NS_TEST_ASSERT_MSG_EQ(+primaryBwpInitial, 0u, tag + "Initial primary BWP must be 0");
+        NS_TEST_ASSERT_MSG_EQ(+primaryBwpAfterSwitch,
+                              1u,
+                              tag + "Primary BWP must switch to 1 before reconnection");
+        NS_TEST_ASSERT_MSG_EQ(+bwpIndexAfterSwitch,
+                              1u,
+                              tag + "BwpManagerGnb DL routing must point to BWP 1 before reset");
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(connSetupAfterReset,
+                              1u,
+                              tag + "gNB must send RrcConnectionSetup on reconnection");
+        NS_TEST_EXPECT_MSG_EQ(setupUeAfterReset,
+                              0u,
+                              tag + "Reset must NOT call DoSetupUe() in-place");
+        NS_TEST_EXPECT_MSG_EQ(+primaryBwpAtConnSetup,
+                              +ccIdInitial,
+                              tag + "m_primaryBwpId must be reset to m_componentCarrierId (0) on "
+                                     "RecvRrcConnectionRequest");
+        NS_TEST_EXPECT_MSG_EQ(+bwpIndexAtConnSetup,
+                              0u,
+                              tag + "BwpManagerGnb DL routing for SRB1 must reset to BWP 0");
+        NS_TEST_EXPECT_MSG_EQ(+primaryBwpFinal,
+                              +ccIdInitial,
+                              tag + "Final m_primaryBwpId must remain default BWP 0");
+        NS_TEST_EXPECT_MSG_EQ(+bwpIndexFinal,
+                              0u,
+                              tag + "Final BwpManagerGnb DL routing must remain on BWP 0");
+        NS_TEST_EXPECT_MSG_EQ(gnbFinalState,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              tag + "gNB UE manager must reach CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must reach CONNECTED_NORMALLY on default BWP 0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalRnti, srcRnti, tag + "UE must keep srcRnti");
+        NS_TEST_EXPECT_MSG_GT(dlRxBytes,
+                              0u,
+                              tag + "Post-reconnection DL UDP traffic must flow on BWP 0");
+        NS_TEST_EXPECT_MSG_GT(ulRxBytes,
+                              0u,
+                              tag + "Post-reconnection UL UDP traffic must flow on BWP 0");
+    }
+
+    /**
+     * @brief Sub-test G3: Verify FDD primary BWP reset clears per-UE override instead of installing
+     *        the UL-only m_componentCarrierId (BWP 1) as DL primary BWP after a prior DL BWP switch
+     *        indication on a paired FDD NTN cell (Real RRC + EPC + NrPdcp::EnableReordering=true).
+     */
+    void VerifyFddPrimaryBwpResetOnReconnection()
+    {
+        const std::string tag = "[Sub-test G3: Real FDD BWP reset] ";
+
+        uint16_t cell0 = 0;
+        uint16_t srcRnti = 0;
+        uint16_t reuseRntiOnce = 0;
+        uint8_t ccIdInitial = 255;
+        uint8_t primaryBwpAfterSwitch = 255;
+        uint8_t bwpIndexAtConnSetup = 255;
+        uint8_t bwpIndexFinal = 255;
+        uint32_t connSetupAfterReset = 0;
+        NrUeManager::State gnbFinalState = NrUeManager::INITIAL_RANDOM_ACCESS;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+        uint64_t dlRxBytes = 0;
+        uint64_t ulRxBytes = 0;
+
+        {
+            SpyGnbRrcSapUser spy0;
+            SpyUeRrcSapUser ueSpy;
+            ReuseRntiCmacSapUser cmacSpy0;
+            ReuseRntiCmacSapUser cmacSpy1;
+            ConnReconnSimGuard cleanup;
+            cleanup.gnbRrcSpies.push_back(&spy0);
+            cleanup.ueRrcSpy = &ueSpy;
+            cleanup.cmacSpies.push_back(&cmacSpy0);
+            cleanup.cmacSpies.push_back(&cmacSpy1);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                Seconds(2.0),
+                52,
+                50,
+                40,
+                false);
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(2.0)));
+
+            cell0 = s.cellIds[0];
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            ueRrc->SetAttribute("T300", TimeValue(Seconds(2.0)));
+
+            spy0.Attach(sat0Rrc);
+            ueSpy.Attach(ueRrc);
+            cmacSpy0.Attach(sat0Dev->GetMac(0), sat0Rrc->GetNrGnbCmacSapUser(0), &reuseRntiOnce);
+            cmacSpy1.Attach(sat0Dev->GetMac(1), sat0Rrc->GetNrGnbCmacSapUser(1), &reuseRntiOnce);
+
+            NodeContainer remoteHostContainer;
+            remoteHostContainer.Create(1);
+            Ptr<Node> remoteHost = remoteHostContainer.Get(0);
+            InternetStackHelper internet;
+            internet.Install(remoteHostContainer);
+
+            PointToPointHelper p2ph;
+            p2ph.SetDeviceAttribute("DataRate", DataRateValue(DataRate("100Gb/s")));
+            p2ph.SetDeviceAttribute("Mtu", UintegerValue(2500));
+            p2ph.SetChannelAttribute("Delay", TimeValue(MilliSeconds(1)));
+            NetDeviceContainer internetDevs = p2ph.Install(s.epcHelper->GetPgwNode(), remoteHost);
+            Ipv4AddressHelper ipv4h;
+            ipv4h.SetBase("1.0.0.0", "255.0.0.0");
+            Ipv4InterfaceContainer internetIfaces = ipv4h.Assign(internetDevs);
+            Ipv4Address remoteHostAddr = internetIfaces.GetAddress(1);
+            Ipv4Address ueAddr = s.ueNodes.Get(0)->GetObject<Ipv4>()->GetAddress(1, 0).GetLocal();
+
+            Ipv4StaticRoutingHelper routingHelper;
+            routingHelper.GetStaticRouting(remoteHost->GetObject<Ipv4>())
+                ->AddNetworkRouteTo(Ipv4Address("7.0.0.0"), Ipv4Mask("255.0.0.0"), 1);
+            routingHelper.GetStaticRouting(s.ueNodes.Get(0)->GetObject<Ipv4>())
+                ->SetDefaultRoute(s.epcHelper->GetUeDefaultGatewayAddress(), 1);
+
+            constexpr uint16_t dlPort = 9131;
+            constexpr uint16_t ulPort = 9132;
+            PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+            ApplicationContainer dlSinkApps = dlSinkHelper.Install(s.ueNodes.Get(0));
+            dlSinkApps.Start(MilliSeconds(450));
+            dlSinkApps.Stop(MilliSeconds(950));
+            Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+            UdpClientHelper dlClient(ueAddr, dlPort);
+            dlClient.SetAttribute("MaxPackets", UintegerValue(25));
+            dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            dlClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer dlClientApps = dlClient.Install(remoteHost);
+            dlClientApps.Start(MilliSeconds(550));
+            dlClientApps.Stop(MilliSeconds(900));
+
+            PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            ApplicationContainer ulSinkApps = ulSinkHelper.Install(remoteHost);
+            ulSinkApps.Start(MilliSeconds(450));
+            ulSinkApps.Stop(MilliSeconds(950));
+            Ptr<PacketSink> ulSink = DynamicCast<PacketSink>(ulSinkApps.Get(0));
+
+            UdpClientHelper ulClient(remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(25));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(200));
+            ApplicationContainer ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(550));
+            ulClientApps.Stop(MilliSeconds(900));
+
+            // t = 215 ms: UE sends ideal BWP switch to DL BWP 0 while m_componentCarrierId is
+            // UL-only BWP 1 in paired FDD.
+            Simulator::Schedule(MilliSeconds(215), [&, sat0Rrc]() {
+                srcRnti = ueRrc->GetRnti();
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    ccIdInitial = sat0Rrc->GetUeManager(srcRnti)->GetComponentCarrierId();
+                    sat0Rrc->GetNrGnbRrcSapProvider()->RecvIdealBwpSwitchIndication(srcRnti, 0);
+                }
+            });
+
+            // t = 220 ms: verify m_primaryBwpId became 0 (!= ccIdInitial == 1), then drop link.
+            Simulator::Schedule(MilliSeconds(220), [&, sat0Rrc]() {
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    primaryBwpAfterSwitch = sat0Rrc->GetUeManager(srcRnti)->GetPrimaryBwp();
+                }
+                ueSpy.dropIdealContextRemove = true;
+                ueRrc->ForceRadioLinkFailure();
+            });
+
+            // t = 240 ms: reconnect with same srcRnti; DL routing must stay on DL BWP 0, never
+            // overridden to UL-only BWP 1.
+            Simulator::Schedule(MilliSeconds(240), [&, sat0Dev, sat0Rrc, ueDev = s.ueDev]() {
+                spy0.connSetupCount = 0;
+                spy0.onConnSetup = [&, sat0Dev, sat0Rrc](uint16_t rnti,
+                                                         const NrRrcSap::RrcConnectionSetup&) {
+                    if (rnti == srcRnti && sat0Rrc->HasUeManager(rnti))
+                    {
+                        bwpIndexAtConnSetup = sat0Dev->GetBwpManager()->PeekBwpIndex(rnti, 1);
+                    }
+                };
+                reuseRntiOnce = srcRnti;
+                ueDev->GetNas()->Connect(cell0, sat0Dev->GetBwpArfcn(0));
+            });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            connSetupAfterReset = spy0.connSetupCount;
+            if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+            {
+                gnbFinalState = sat0Rrc->GetUeManager(srcRnti)->GetState();
+                bwpIndexFinal = sat0Dev->GetBwpManager()->PeekBwpIndex(srcRnti, 1);
+            }
+            ueFinalState = ueRrc->GetState();
+            dlRxBytes = dlSink->GetTotalRx();
+            ulRxBytes = ulSink->GetTotalRx();
+        }
+
+        NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach to FDD Sat 0 initially");
+        NS_TEST_ASSERT_MSG_EQ(+ccIdInitial,
+                              1u,
+                              tag + "Paired FDD RACH component carrier ID must be UL BWP 1");
+        NS_TEST_ASSERT_MSG_EQ(+primaryBwpAfterSwitch,
+                              0u,
+                              tag + "Primary BWP must become DL BWP 0 after switch indication");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(connSetupAfterReset,
+                                    1u,
+                                    tag + "gNB must send RrcConnectionSetup on reconnection");
+        NS_TEST_EXPECT_MSG_EQ(+bwpIndexAtConnSetup,
+                              0u,
+                              tag + "FDD reset must clear DL override to default DL BWP 0 (not "
+                                    "UL-only BWP 1)");
+        NS_TEST_EXPECT_MSG_EQ(+bwpIndexFinal,
+                              0u,
+                              tag + "Final FDD DL routing must remain on DL BWP 0");
+        NS_TEST_EXPECT_MSG_EQ(gnbFinalState,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              tag + "gNB UE manager must reach CONNECTED_NORMALLY in FDD");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must reach CONNECTED_NORMALLY in FDD");
+        NS_TEST_EXPECT_MSG_GT(dlRxBytes,
+                              0u,
+                              tag + "Post-reconnection DL UDP traffic must flow on FDD DL BWP 0");
+        NS_TEST_EXPECT_MSG_GT(ulRxBytes,
+                              0u,
+                              tag + "Post-reconnection UL UDP traffic must flow on FDD UL BWP 1");
+    }
+
+    void DoRun() override
+    {
+        VerifyReconnectFromConnectedNormally(true);
+        VerifyReconnectFromConnectedNormally(false);
+        VerifyReconnectFromHandoverLeaving(true);
+        VerifyReconnectFromHandoverLeaving(false);
+        VerifyDeepSrb1RlcAndPdcpReset();
+        VerifyTimeoutsRejectAndHandoverJoiningGuard();
+        VerifyPrimaryBwpResetOnReconnection(true);
+        VerifyPrimaryBwpResetOnReconnection(false);
+        VerifyFddPrimaryBwpResetOnReconnection();
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -6028,6 +8329,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnChoDynamicIslRemoveX2TestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoChoTaRetargetingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRealRrcConnectionReleaseGuardTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnGnbRrcConnRequestReconnectionTestCase(), Duration::QUICK);
     }
 };
 

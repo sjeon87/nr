@@ -1238,6 +1238,53 @@ NrRlcAm::IsInsideReceivingWindow(nr::SequenceNumber10 seqNumber)
 }
 
 void
+NrRlcAm::Reestablish()
+{
+    NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
+
+    // 3GPP TS 38.322 Sec. 5.1.2: discard all RLC SDUs, RLC SDU segments, and RLC PDUs,
+    // stop and reset all timers, and reset all state variables to their initial values.
+    m_pollRetransmitTimer.Cancel();
+    m_bsrTimer.Cancel();
+
+    m_txonBuffer.clear();
+    m_txonBufferSize = 0;
+    m_txedBuffer.assign(1024, RetxPdu{nullptr, 0, MilliSeconds(0)});
+    m_txedBufferSize = 0;
+    m_retxBuffer.assign(1024, RetxPdu{nullptr, 0, MilliSeconds(0)});
+    m_retxBufferSize = 0;
+
+    // Assign fresh SequenceNumber10 objects so modulus bases also reset to 0.
+    m_vtA = nr::SequenceNumber10(0);
+    m_vtMs = m_vtA + m_windowSize;
+    m_vtS = nr::SequenceNumber10(0);
+    m_pollSn = nr::SequenceNumber10(0);
+
+    m_pduWithoutPoll = 0;
+    m_byteWithoutPoll = 0;
+    m_pollRetransmitTimerJustExpired = false;
+    m_maxRetxReachedNotified = false;
+
+    ReestablishRxSide();
+    ResetEntityEpoch();
+
+    // Explicitly send an all-zero BSR so MAC/scheduler drops stale DL buffer state
+    // for this LCID (DoTransmitBufferStatusReport suppresses zero-sized reports).
+    if (m_macSapProvider != nullptr)
+    {
+        NrMacSapProvider::BufferStatusReportParameters r{};
+        r.rnti = m_rnti;
+        r.lcid = m_lcid;
+        r.txQueueSize = 0;
+        r.txQueueHolDelay = 0;
+        r.retxQueueSize = 0;
+        r.retxQueueHolDelay = 0;
+        r.statusPduSize = 0;
+        m_macSapProvider->BufferStatusReport(r);
+    }
+}
+
+void
 NrRlcAm::ReestablishRxSide()
 {
     NS_LOG_FUNCTION(this << m_rnti << (uint32_t)m_lcid);
@@ -1248,6 +1295,7 @@ NrRlcAm::ReestablishRxSide()
     m_reorderingTimer.Cancel();
     m_statusProhibitTimer.Cancel();
     m_rxonBuffer.clear();
+    m_sdusBuffer.clear();
     m_keepS0 = nullptr;
     m_reassemblingState = WAITING_S0_FULL;
     // Assign fresh SequenceNumber10 objects rather than raw values:

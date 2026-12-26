@@ -136,6 +136,15 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
     void ClearBufferedTxSdus();
 
     /**
+     * @brief Re-establish this PDCP entity (3GPP TS 38.323 Sec. 5.1.2).
+     *
+     * Cancels the reordering timer, discards all buffered TX SDUs and out-of-order
+     * RX SDUs, and resets TX/RX sequence numbers and reordering window state
+     * variables to 0.
+     */
+    void Reestablish();
+
+    /**
      *
      * @return the current status of the PDCP
      */

@@ -157,6 +157,19 @@ class NR_EXPORT NrCcmRrcSapProvider
     {
     }
 
+    /**
+     * @brief Clear any per-UE primary BWP override for a UE.
+     *
+     * Restores the component carrier manager's default 5QI-to-BWP routing for the UE
+     * (used on UE context reset for a fresh RRC connection). The default base
+     * implementation is a no-op for CCM algorithms without per-UE BWP overrides.
+     *
+     * @param rnti the C-RNTI of the UE
+     */
+    virtual void ClearUePrimaryBwp(uint16_t rnti)
+    {
+    }
+
 }; // end of class NrCcmRrcSapProvider
 
 /**
@@ -269,6 +282,7 @@ class MemberNrCcmRrcSapProvider : public NrCcmRrcSapProvider
                                         NrMacSapUser* rlcMacSapUser) override;
     void RegisterSignalBearer(uint16_t rnti, uint8_t lcid, NrMacSapUser* rlcMacSapUser) override;
     void SetUePrimaryBwp(uint16_t rnti, uint8_t bwpId) override;
+    void ClearUePrimaryBwp(uint16_t rnti) override;
 
   private:
     C* m_owner; ///< the owner class
@@ -349,6 +363,13 @@ void
 MemberNrCcmRrcSapProvider<C>::SetUePrimaryBwp(uint16_t rnti, uint8_t bwpId)
 {
     m_owner->DoSetUePrimaryBwp(rnti, bwpId);
+}
+
+template <class C>
+void
+MemberNrCcmRrcSapProvider<C>::ClearUePrimaryBwp(uint16_t rnti)
+{
+    m_owner->DoClearUePrimaryBwp(rnti);
 }
 
 /// MemberNrCcmRrcSapUser class

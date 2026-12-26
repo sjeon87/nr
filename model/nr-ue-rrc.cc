@@ -1561,16 +1561,12 @@ NrUeRrc::DoRecvRrcConnectionSetup(NrRrcSap::RrcConnectionSetup msg)
     break;
 
     default:
-        // Stale or duplicate RrcConnectionSetup: if the UE is already
-        // CONNECTED_NORMALLY, drop the message and log a warning.
-        // This can happen during handover when old SRB0 messages race
-        // with the completed connection.
-        if (m_state == CONNECTED_NORMALLY)
-        {
-            NS_LOG_WARN("RrcConnectionSetup received in CONNECTED_NORMALLY (stale/duplicate)");
-            break;
-        }
-        NS_FATAL_ERROR("method unexpected in state " << ToString(m_state));
+        // 3GPP TS 38.331 Sec. 5.3.3.4: RRCSetup is only processed while awaiting
+        // connection setup (IDLE_CONNECTING / T300 running). Drop stale or
+        // unsolicited RrcConnectionSetup arriving in any other state (e.g., after
+        // RLF, T300 expiry, or handover).
+        NS_LOG_WARN("Ignoring stale/unsolicited RrcConnectionSetup in state "
+                    << ToString(m_state));
         break;
     }
 }
@@ -1879,6 +1875,14 @@ void
 NrUeRrc::DoRecvRrcConnectionReject(NrRrcSap::RrcConnectionReject msg)
 {
     NS_LOG_FUNCTION(this);
+    if (m_state != IDLE_CONNECTING)
+    {
+        // 3GPP TS 38.331 Sec. 5.3.3.5: RRCReject applies only while awaiting
+        // connection setup (IDLE_CONNECTING).
+        NS_LOG_WARN("Ignoring stale/unsolicited RrcConnectionReject in state "
+                    << ToString(m_state));
+        return;
+    }
     m_connectionTimeout.Cancel();
     for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
     {

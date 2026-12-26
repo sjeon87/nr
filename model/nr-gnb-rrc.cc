@@ -1750,13 +1750,23 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
     switch (m_state)
     {
     case HANDOVER_PREPARATION:
-        NS_ASSERT(cellId == m_targetCellId);
+        if (cellId != m_targetCellId)
+        {
+            NS_LOG_INFO("ignoring stale HO preparation failure from cell "
+                        << cellId << " while preparing HO to cell " << m_targetCellId);
+            break;
+        }
         NS_LOG_INFO("target gNB sent HO preparation failure, aborting HO");
         m_handoverPreparationTimeout.Cancel();
         SwitchToState(CONNECTED_NORMALLY);
         break;
     case HANDOVER_LEAVING: // case added to tackle HO leaving timer expiration
-        NS_ASSERT(cellId == m_targetCellId);
+        if (cellId != m_targetCellId)
+        {
+            NS_LOG_INFO("ignoring stale HO preparation failure from cell "
+                        << cellId << " while leaving for cell " << m_targetCellId);
+            break;
+        }
         NS_LOG_INFO("target gNB sent HO preparation failure, aborting HO");
         m_handoverLeavingTimeout.Cancel();
         // SendRrcConnectionRelease(); // todo: not sure if we should remove or keep this
@@ -1764,8 +1774,14 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
 
     case CONNECTED_NORMALLY:
     case CONNECTION_RECONFIGURATION:
-        // A failure after the preparation timed out: the handover is over.
-        NS_LOG_INFO("ignoring a late HO preparation failure");
+    case CONNECTION_REESTABLISHMENT:
+    case INITIAL_RANDOM_ACCESS:
+    case CONNECTION_SETUP:
+    case CONNECTION_REJECTED:
+    case ATTACH_REQUEST:
+        // A failure after the preparation timed out or after the UE context was reset for a
+        // fresh connection: the handover is over.
+        NS_LOG_INFO("ignoring a late HO preparation failure in state " << ToString(m_state));
         break;
     default:
         NS_FATAL_ERROR("method unexpected in state " << ToString(m_state));
@@ -1859,45 +1875,116 @@ NrUeManager::CompleteSetupUe(NrGnbRrcSapProvider::CompleteSetupUeParameters para
 }
 
 void
+NrUeManager::ResetContextForFreshConnection()
+{
+    NS_LOG_FUNCTION(this << m_rnti);
+
+    CancelPendingEvents();
+    if (m_state == HANDOVER_LEAVING && m_targetCellId != 0 && m_targetX2apId != 0)
+    {
+        NrEpcX2Sap::HandoverCancelParams cancelMsg = BuildHoCancelMsg();
+        NS_LOG_INFO("Cancelling abandoned reactive HO target cell "
+                    << m_targetCellId << " (target RNTI " << m_targetX2apId
+                    << ") on context reset for RNTI " << m_rnti);
+        if (!m_rrc->HasCellId(m_targetCellId))
+        {
+            if (m_rrc->m_x2SapProvider != nullptr)
+            {
+                m_rrc->m_x2SapProvider->SendHandoverCancel(cancelMsg);
+            }
+        }
+        else
+        {
+            m_rrc->DoRecvHandoverCancel(cancelMsg);
+        }
+    }
+    CancelAllChoCandidates(0);
+    m_rrc->m_handoverTriggerTime.erase(m_imsi);
+
+    // Tear down stale DRBs locally without sending RRCConnectionReconfiguration over the
+    // air so RrcConnectionSetup carries an empty drbToAddModList and subsequent EPC
+    // InitialContextSetupRequest allocates fresh DRBs starting at DRBID 3 (QFI 1).
+    for (auto& [drbid, drbInfo] : m_drbMap)
+    {
+        const uint8_t lcid = nr::Drbid2Lcid(drbid);
+        EraseX2uTeid(drbInfo->m_gtpTeid);
+        std::vector<uint8_t> ccToRelease =
+            m_rrc->m_ccmRrcSapProvider->ReleaseDataRadioBearer(m_rnti, lcid);
+        for (uint8_t ccId : ccToRelease)
+        {
+            m_rrc->m_cmacSapProvider.at(ccId)->ReleaseLc(m_rnti, lcid);
+        }
+        if (drbInfo->m_pdcp)
+        {
+            drbInfo->m_pdcp->Dispose();
+        }
+        if (drbInfo->m_rlc)
+        {
+            drbInfo->m_rlc->Dispose();
+        }
+    }
+    m_drbMap.clear();
+    m_drbsToBeStarted.clear();
+    m_packetBuffer.clear();
+    m_lastAllocatedDrbid = 2;
+
+    // Release stale gNB-local S1-U tunnel mappings without signalling bearer deletion to MME.
+    if (m_rrc->m_s1SapProvider != nullptr)
+    {
+        m_rrc->m_s1SapProvider->UeContextRelease(m_rnti);
+    }
+
+    // 3GPP TS 38.331 Sec. 5.3.3.4: re-establish SRB1 PDCP and RLC-AM in-place rather than
+    // calling DoSetupUe(), which would clear NrGnbRrcProtocolIdeal's UE SAP provider map.
+    if (m_srb1)
+    {
+        if (m_srb1->m_pdcp)
+        {
+            m_srb1->m_pdcp->Reestablish();
+        }
+        if (m_srb1->m_rlc)
+        {
+            m_srb1->m_rlc->Reestablish();
+        }
+    }
+
+    // Reset primary BWP state back to m_componentCarrierId and erase any per-UE CCM
+    // override so both TDD (restoring 5QI-to-BWP routing) and FDD (where
+    // m_componentCarrierId is the UL-only carrier) revert cleanly to default DL routing.
+    ResetPrimaryBwp();
+
+    m_pendingRrcConnectionReconfiguration = false;
+    m_pendingStartDataRadioBearers = false;
+    m_needPhyMacConfiguration = false;
+    m_caSupportConfigured = false;
+    m_ueConnectedNotified = false;
+    m_sourceX2apId = 0;
+    m_targetX2apId = 0;
+    m_sourceCellId = 0;
+    m_targetCellId = 0;
+    m_pendingHandoverTargetCellId = 0;
+    m_connectedNormallyAt = Seconds(0);
+    m_lastRrcTransactionIdentifier = 0;
+    m_state = NrUeManager::INITIAL_RANDOM_ACCESS;
+}
+
+void
 NrUeManager::RecvRrcConnectionRequest(NrRrcSap::RrcConnectionRequest msg)
 {
     NS_LOG_FUNCTION(this);
     switch (m_state)
     {
-    case CONNECTED_NORMALLY: {
-        // UE context exists but UE attempts new connection (e.g., after RLF or
-        // handover failure). Reset context and treat as fresh connection.
-        NS_LOG_INFO("Resetting UE context from CONNECTED_NORMALLY for new RRC Connection Request");
-        CancelAllChoCandidates(0);
-        m_ueConnectedNotified = false;
-        m_state = NrUeManager::INITIAL_RANDOM_ACCESS;
-        // Fall through to handle as fresh connection
-    }
-    case HANDOVER_LEAVING: {
-        // Handover is in progress but UE attempts to reconnect to the source gNB.
-        // This can happen if the handover to the target gNB fails. Clean up the
-        // stale context and treat as a fresh connection.
-        NS_LOG_INFO("Cleaning up stale UE context in HANDOVER_LEAVING state for RNTI "
-                    << m_rnti << " — treating as fresh connection");
-        m_handoverLeavingTimeout.Cancel();
-        CancelAllChoCandidates(0);
-        m_ueConnectedNotified = false;
-        m_state = NrUeManager::INITIAL_RANDOM_ACCESS;
-        // Fall through to handle as fresh connection
-    }
-    case HANDOVER_JOINING:
-        // The target gNB is awaiting the incoming handover to complete, but the UE
-        // instead sends a fresh RRC Connection Request -- this happens when the UE
-        // declared RLF instead of joining (e.g. the TR 36.839 too-late handover
-        // model) and re-selected this cell during re-establishment. Re-attaching
-        // here would re-run the full S1 InitialContextSetup for an already-attached
-        // UE and drift the MME/RRC bearer (QFI) allocation. Instead ignore the
-        // request and let the already-scheduled handover-joining timeout perform the
-        // canonical failure cleanup (fire HO_FAIL_JOINING, notify the source over X2,
-        // release the UE context); the UE falls back to IDLE and re-attaches cleanly.
-        NS_LOG_INFO("Ignoring RRC Connection Request in HANDOVER_JOINING for RNTI "
-                    << m_rnti << "; handover join will be failed by its timeout");
-        break;
+    case CONNECTED_NORMALLY:
+    case HANDOVER_LEAVING:
+        // Existing UE context is still active or awaiting handover completion when the UE
+        // sends a fresh RRC Connection Request (e.g., after RLF or handover failure).
+        // Reset the stale context and re-establish SRB1 (3GPP TS 38.331 Sec. 5.3.3.3 /
+        // 5.3.3.4), then fall through directly to handle the request as a fresh connection.
+        NS_LOG_INFO("Resetting stale UE context from "
+                    << ToString(m_state) << " for new RRC Connection Request (RNTI " << m_rnti
+                    << ")");
+        ResetContextForFreshConnection();
+        [[fallthrough]];
 
     case INITIAL_RANDOM_ACCESS: {
         m_connectionRequestTimeout.Cancel();
@@ -1942,6 +2029,20 @@ NrUeManager::RecvRrcConnectionRequest(NrRrcSap::RrcConnectionRequest msg)
         }
     }
     break;
+
+    case HANDOVER_JOINING:
+        // The target gNB is awaiting the incoming handover to complete, but the UE
+        // instead sends a fresh RRC Connection Request -- this happens when the UE
+        // declared RLF instead of joining (e.g. the TR 36.839 too-late handover
+        // model) and re-selected this cell during re-establishment. Re-attaching
+        // here would re-run the full S1 InitialContextSetup for an already-attached
+        // UE and drift the MME/RRC bearer (QFI) allocation. Instead ignore the
+        // request and let the already-scheduled handover-joining timeout perform the
+        // canonical failure cleanup (fire HO_FAIL_JOINING, notify the source over X2,
+        // release the UE context); the UE falls back to IDLE and re-attaches cleanly.
+        NS_LOG_INFO("Ignoring RRC Connection Request in HANDOVER_JOINING for RNTI "
+                    << m_rnti << "; handover join will be failed by its timeout");
+        break;
 
     case CONNECTION_SETUP:
         // Duplicate RRC Connection Request: the gNB has already received msg3,
@@ -2279,6 +2380,17 @@ NrUeManager::SetPrimaryBwp(uint8_t bwpId)
     if (m_rrc->m_ccmRrcSapProvider != nullptr)
     {
         m_rrc->m_ccmRrcSapProvider->SetUePrimaryBwp(m_rnti, bwpId);
+    }
+}
+
+void
+NrUeManager::ResetPrimaryBwp()
+{
+    NS_LOG_FUNCTION(this << m_rnti);
+    m_primaryBwpId = m_componentCarrierId;
+    if (m_rrc->m_ccmRrcSapProvider != nullptr)
+    {
+        m_rrc->m_ccmRrcSapProvider->ClearUePrimaryBwp(m_rnti);
     }
 }
 
@@ -4606,24 +4718,18 @@ NrGnbRrc::DoRecvHandoverCancel(NrEpcX2SapUser::HandoverCancelParams params)
     if (rnti != 0 && HasUeManager(rnti))
     {
         Ptr<NrUeManager> ueManager = GetUeManager(rnti);
-        if (params.cause == NrEpcX2Sap::ConditionalHandover &&
-            ueManager->GetState() != NrUeManager::HANDOVER_JOINING)
+        if (ueManager->GetState() != NrUeManager::HANDOVER_JOINING ||
+            (params.sourceCellId != 0 && ueManager->GetSourceCellId() != params.sourceCellId) ||
+            (params.oldGnbUeX2apId != 0 && ueManager->GetSourceX2apId() != params.oldGnbUeX2apId))
         {
-            NS_LOG_INFO("Ignoring CHO HANDOVER CANCEL for RNTI "
+            NS_LOG_INFO("Ignoring stale HANDOVER CANCEL for RNTI "
                         << rnti << " already in state " << ToString(ueManager->GetState()));
             return;
         }
         ueManager->RecvHandoverCancel(params);
-        if (params.cause == NrEpcX2Sap::ConditionalHandover)
-        {
-            // CHO candidate cancellation only frees target-local reserved resources; it must not
-            // release the UE's active core-network bearers switched to the chosen target cell.
-            RemoveUe(rnti);
-        }
-        else
-        {
-            GetUeManager(rnti)->RecvIdealUeContextRemoveRequest(rnti);
-        }
+        // 3GPP TS 38.423 Sec. 8.2.4: HANDOVER CANCEL frees only target-local reserved
+        // resources and must not tear down active core-network bearers at MME/SGW/PGW.
+        RemoveUe(rnti);
     }
 }
 

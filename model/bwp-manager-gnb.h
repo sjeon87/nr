@@ -131,6 +131,21 @@ class NR_EXPORT BwpManagerGnb : public NrRrComponentCarrierManager
      */
     void DoSetUePrimaryBwp(uint16_t rnti, uint8_t bwpId) override;
 
+    /**
+     * @brief Clear any per-UE downlink primary-BWP override so routing reverts
+     *        to the configured 5QI-to-BWP algorithm.
+     *
+     * @param rnti the C-RNTI of the UE
+     */
+    void DoClearUePrimaryBwp(uint16_t rnti) override;
+
+    /**
+     * @brief Remove UE state including any per-UE primary-BWP override.
+     *
+     * @param rnti the C-RNTI of the UE
+     */
+    void DoRemoveUe(uint16_t rnti) override;
+
   protected:
     /*
      * @brief This function contains most of the BwpManager logic.
