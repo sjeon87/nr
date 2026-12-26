@@ -165,6 +165,7 @@ NrUeManager::NrUeManager(Ptr<NrGnbRrc> rrc, uint16_t rnti, State s, uint8_t comp
       m_pendingRrcConnectionReconfiguration(false),
       m_sourceX2apId(0),
       m_sourceCellId(0),
+      m_targetCellId(0),
       m_needPhyMacConfiguration(false),
       m_caSupportConfigured(false),
       m_pendingStartDataRadioBearers(false)
@@ -1140,6 +1141,8 @@ NrUeManager::CancelAllChoCandidates(uint16_t excludeTargetCellId)
     m_pendingChoRemoveIds.clear();
     m_pendingChoReconfiguration = false;
     m_deferredChoCandidates.clear();
+    m_deferredChoPrepEvent.Cancel();
+    m_sendChoReconfigEvent.Cancel();
     m_choDelivered = false;
 }
 
@@ -1524,6 +1527,10 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
             {
                 SendConditionalReconfigurationIfReady();
             }
+            else
+            {
+                m_pendingChoReconfiguration = false;
+            }
         }
         else
         {
@@ -1535,17 +1542,55 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
     if (m_state != HANDOVER_PREPARATION && m_state != HANDOVER_LEAVING &&
         choIt != m_choCandidates.end())
     {
-        NS_LOG_INFO("CHO candidate target cell " << cellId
-                                                 << " sent HO preparation failure, removing");
         if (choIt->second.deliveredToUe)
         {
-            m_pendingChoRemoveIds.insert(choIt->second.condReconfigId);
+            // Target cell reported execution failure (e.g. max RACH in HANDOVER_JOINING) after
+            // CHO was delivered to the UE. Per 3GPP TS 38.331 Sec. 5.3.5.8.3 and Sec. 5.3.5.13.5,
+            // the UE has already detached from the source cell and cleared VarConditionalReconfig,
+            // so do not transmit a follow-up RRCReconfiguration or enter
+            // CONNECTION_RECONFIGURATION. Per 3GPP TS 38.300 Sec. 9.2.3.4, cancel all sibling CHO
+            // candidates via X2 HANDOVER CANCEL (reclaiming their NC-RACH preambles) and release
+            // the departed source UE context.
+            NS_LOG_INFO("CHO target cell " << cellId
+                                           << " reported execution failure for RNTI " << m_rnti
+                                           << "; cancelling sibling CHO candidates and releasing "
+                                              "departed source UE context");
+            Ptr<NrUeManager> self(this);
+            const uint16_t rnti = m_rnti;
+            Ptr<NrGnbRrc> rrc = m_rrc;
+            CancelAllChoCandidates(cellId);
+            rrc->RemoveUe(rnti);
+            return;
         }
+        NS_LOG_INFO("Undelivered CHO candidate target cell "
+                    << cellId << " sent HO preparation failure, removing");
         m_choCandidates.erase(choIt);
         if (!m_choCandidates.empty() || !m_pendingChoRemoveIds.empty())
         {
             SendConditionalReconfigurationIfReady();
         }
+        else
+        {
+            m_pendingChoReconfiguration = false;
+        }
+        return;
+    }
+    if (m_state != HANDOVER_PREPARATION && m_state != HANDOVER_LEAVING && m_choDelivered &&
+        cellId != m_targetCellId)
+    {
+        // A delivered CHO candidate may have been dropped from m_choCandidates concurrently while
+        // the UE autonomously executed CHO to it and failed at that target before X2 HANDOVER
+        // CANCEL took effect. Cancel remaining candidates and release the departed source context.
+        NS_LOG_INFO("Delivered CHO target cell "
+                    << cellId << " (removed from candidate map) reported execution failure for "
+                    << "RNTI " << m_rnti
+                    << "; cancelling remaining CHO candidates and releasing departed source "
+                       "UE context");
+        Ptr<NrUeManager> self(this);
+        const uint16_t rnti = m_rnti;
+        Ptr<NrGnbRrc> rrc = m_rrc;
+        CancelAllChoCandidates(cellId);
+        rrc->RemoveUe(rnti);
         return;
     }
     switch (m_state)
@@ -1564,6 +1609,7 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
         break;
 
     case CONNECTED_NORMALLY:
+    case CONNECTION_RECONFIGURATION:
         // A failure after the preparation timed out: the handover is over.
         NS_LOG_INFO("ignoring a late HO preparation failure");
         break;
