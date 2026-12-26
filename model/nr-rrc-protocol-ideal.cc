@@ -217,9 +217,15 @@ NrUeRrcProtocolIdeal::SetGnbRrcSapProvider()
         }
     }
     NS_ASSERT_MSG(found, " Unable to find gNB with CellID =" << cellId);
-    m_gnbRrcSapProvider = gnbDev->GetRrc()->GetNrGnbRrcSapProvider();
     Ptr<NrGnbRrcProtocolIdeal> gnbRrcProtocolIdeal =
         gnbDev->GetRrc()->GetObject<NrGnbRrcProtocolIdeal>();
+    NS_ASSERT_MSG(gnbRrcProtocolIdeal != nullptr,
+                  "Unable to find NrGnbRrcProtocolIdeal on gNB with CellID = " << cellId);
+    m_gnbRrcSapProvider = gnbRrcProtocolIdeal->GetNrGnbRrcSapProvider();
+    if (m_gnbRrcSapProvider == nullptr)
+    {
+        m_gnbRrcSapProvider = gnbDev->GetRrc()->GetNrGnbRrcSapProvider();
+    }
     gnbRrcProtocolIdeal->SetUeRrcSapProvider(m_rnti, m_ueRrcSapProvider);
     gnbRrcProtocolIdeal->SetUeRrc(m_rnti, m_rrc);
 }
@@ -261,6 +267,12 @@ void
 NrGnbRrcProtocolIdeal::SetNrGnbRrcSapProvider(NrGnbRrcSapProvider* p)
 {
     m_gnbRrcSapProvider = p;
+}
+
+NrGnbRrcSapProvider*
+NrGnbRrcProtocolIdeal::GetNrGnbRrcSapProvider() const
+{
+    return m_gnbRrcSapProvider;
 }
 
 NrGnbRrcSapUser*

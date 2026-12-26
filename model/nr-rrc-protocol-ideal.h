@@ -130,6 +130,12 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
     static TypeId GetTypeId();
 
     void SetNrGnbRrcSapProvider(NrGnbRrcSapProvider* p);
+    /**
+     * @brief Get the configured gNB RRC SAP provider.
+     *
+     * @return Pointer to the gNB RRC SAP provider.
+     */
+    NrGnbRrcSapProvider* GetNrGnbRrcSapProvider() const;
     NrGnbRrcSapUser* GetNrGnbRrcSapUser();
 
     NrUeRrcSapProvider* GetUeRrcSapProvider(uint16_t rnti);
