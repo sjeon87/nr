@@ -303,6 +303,7 @@ UeRrcProtocolReal::SetGnbRrcSapProvider()
     Ptr<NrGnbRrcProtocolReal> gnbRrcProtocolReal =
         m_knownGnb.at(cellId)->GetRrc()->GetObject<NrGnbRrcProtocolReal>();
     gnbRrcProtocolReal->SetUeRrcSapProvider(m_rnti, m_ueRrcSapProvider);
+    gnbRrcProtocolReal->SetUeRrc(m_rnti, m_rrc);
 }
 
 void

@@ -24,6 +24,7 @@ namespace ns3
 
 class NrGnbRrcSapProvider;
 class NrGnbNetDevice;
+class NrUeRrc;
 
 namespace nr
 {
@@ -92,6 +93,14 @@ class NR_EXPORT NrGnbRrcProtocolReal : public Object
      * @param p NrUeRrcSapProvider *
      */
     void SetUeRrcSapProvider(uint16_t rnti, NrUeRrcSapProvider* p);
+    /**
+     * Associate a UE RRC instance with an RNTI for attachment verification
+     * before out-of-band RRC release delivery.
+     *
+     * @param rnti the C-RNTI assigned to the UE at this gNB
+     * @param ueRrc pointer to the UE RRC instance
+     */
+    void SetUeRrc(uint16_t rnti, Ptr<NrUeRrc> ueRrc);
 
   private:
     // methods forwarded from NrGnbRrcSapUser
@@ -210,12 +219,46 @@ class NR_EXPORT NrGnbRrcProtocolReal : public Object
      */
     void DoReceivePdcpPdu(uint16_t rnti, Ptr<Packet> p);
 
+    /**
+     * Resolve the UE RRC instance matching a UE RRC SAP provider when
+     * SetUeRrc has not been explicitly invoked.
+     *
+     * @param ueSap UE RRC SAP provider pointer to match.
+     * @return Matching UE RRC pointer, or nullptr if not found.
+     */
+    Ptr<NrUeRrc> FindUeRrcBySap(NrUeRrcSapProvider* ueSap) const;
+
+    /**
+     * Check whether a tracked UE is still attached to a cell of this gNB with
+     * the expected RNTI.
+     *
+     * @param rnti expected UE RNTI at this gNB
+     * @param ueRrc tracked UE RRC instance (may be null if untracked)
+     * @return true if the UE is still attached (or untracked); false if detached or moved
+     */
+    bool IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) const;
+
+    /**
+     * Deliver a scheduled RrcConnectionRelease if the UE is still attached to
+     * this gNB with the expected RNTI.
+     *
+     * @param rnti expected UE RNTI at this gNB
+     * @param ueSap UE RRC SAP provider to invoke
+     * @param ueRrc tracked UE RRC instance (may be null if untracked)
+     * @param msg RrcConnectionRelease message to deliver
+     */
+    void DeliverRrcConnectionRelease(uint16_t rnti,
+                                     NrUeRrcSapProvider* ueSap,
+                                     Ptr<NrUeRrc> ueRrc,
+                                     NrRrcSap::RrcConnectionRelease msg);
+
     uint16_t m_rnti;                                                ///< the RNTI
     uint16_t m_cellId;                                              ///< the cell ID
     bool m_useRealAirDelayForSib2{false};                           ///< Apply Tp air delay to SIB2
     NrGnbRrcSapProvider* m_gnbRrcSapProvider;                       ///< gNB RRC SAP provider
     NrGnbRrcSapUser* m_gnbRrcSapUser;                               ///< gNB RRC SAP user
     std::map<uint16_t, NrUeRrcSapProvider*> m_gnbRrcSapProviderMap; ///< gNB RRC SAP provider map
+    std::map<uint16_t, Ptr<NrUeRrc>> m_ueRrcMap;                    ///< Tracked UE RRC per RNTI
     std::map<uint16_t, NrGnbRrcSapUser::SetupUeParameters>
         m_setupUeParametersMap; ///< setup UE parameters map
     std::map<uint16_t, NrGnbRrcSapProvider::CompleteSetupUeParameters>
