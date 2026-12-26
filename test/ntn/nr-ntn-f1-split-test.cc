@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "ns3/aerospace-sgp4-mobility-model.h"
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
+#include "ns3/nr-epc-ue-nas.h"
+#include "ns3/nr-gnb-net-device.h"
+#include "ns3/nr-gnb-rrc.h"
+#include "ns3/nr-no-op-component-carrier-manager.h"
 #include "ns3/nr-ntn-f1-split.h"
 #include "ns3/nr-ntn-helper.h"
 #include "ns3/nr-ntn-kpi-collector.h"
@@ -11,15 +16,21 @@
 #include "ns3/nr-pdcp.h"
 #include "ns3/nr-rlc-sap.h"
 #include "ns3/nr-rlc.h"
-#include "ns3/aerospace-sgp4-mobility-model.h"
+#include "ns3/nr-rrc-protocol-ideal.h"
+#include "ns3/nr-rrc-protocol-real-gnb.h"
+#include "ns3/nr-ue-net-device.h"
+#include "ns3/nr-ue-rrc.h"
 #include "ns3/test.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <set>
+#include <string>
 #include <vector>
 
 using namespace ns3;
@@ -1515,6 +1526,1036 @@ class NrNtnF1UProxyInFlightSwitchCancellationTestCase : public TestCase
     }
 };
 
+/**
+ * @brief Time-varying F1-C delay provider simulating an approaching LEO satellite whose one-way
+ *        feeder delay shrinks from 15 ms (t <= 50 ms) to 5 ms (t > 50 ms).
+ *
+ * @return Simulated F1-C one-way propagation delay at the current simulation time.
+ */
+Time
+ShrinkingF1DelayProvider()
+{
+    return (Simulator::Now() <= MilliSeconds(50)) ? MilliSeconds(15) : MilliSeconds(5);
+}
+
+/**
+ * @ingroup tests
+ * @brief Spy NrGnbRrcSapUser tracking DU UE context lifetime, DL RRC ordering, and post-dispose
+ *        callbacks without dereferencing removed UE entries.
+ */
+class RecordingGnbRrcSapUser : public NrGnbRrcSapUser
+{
+  public:
+    void SetupUe(uint16_t rnti, SetupUeParameters /*params*/) override
+    {
+        ++m_orderSeq;
+        if (markDisposed)
+        {
+            ++callbacksAfterDispose;
+            return;
+        }
+        activeRntis.insert(rnti);
+        ++setupCount;
+        setupCountByRnti[rnti]++;
+    }
+
+    void RemoveUe(uint16_t rnti) override
+    {
+        ++m_orderSeq;
+        if (markDisposed)
+        {
+            ++callbacksAfterDispose;
+            return;
+        }
+        ++removeCount;
+        removeTime = Simulator::Now();
+        removeOrder = m_orderSeq;
+        activeRntis.erase(rnti);
+    }
+
+    void SendSystemInformation(uint16_t /*cellId*/, SystemInformation /*msg*/) override
+    {
+        ++m_orderSeq;
+        if (markDisposed)
+        {
+            ++callbacksAfterDispose;
+            return;
+        }
+        ++sysInfoCount;
+    }
+
+    void SendRrcConnectionSetup(uint16_t rnti, RrcConnectionSetup /*msg*/) override
+    {
+        RecordUeDlMessage(rnti, setupDlCount);
+    }
+
+    void SendRrcConnectionReconfiguration(uint16_t rnti,
+                                          RrcConnectionReconfiguration /*msg*/) override
+    {
+        RecordUeDlMessage(rnti, reconfDlCount);
+    }
+
+    void SendRrcConnectionReestablishment(uint16_t rnti,
+                                          RrcConnectionReestablishment /*msg*/) override
+    {
+        RecordUeDlMessage(rnti, reestDlCount);
+    }
+
+    void SendRrcConnectionReestablishmentReject(uint16_t rnti,
+                                                RrcConnectionReestablishmentReject /*msg*/) override
+    {
+        RecordUeDlMessage(rnti, reestRejectDlCount);
+    }
+
+    void SendRrcConnectionRelease(uint16_t rnti, RrcConnectionRelease /*msg*/) override
+    {
+        ++m_orderSeq;
+        if (markDisposed)
+        {
+            ++callbacksAfterDispose;
+            return;
+        }
+        ++releaseCount;
+        releaseTime = Simulator::Now();
+        releaseOrder = m_orderSeq;
+        if (activeRntis.find(rnti) == activeRntis.end())
+        {
+            ++dlAfterRemoveCount;
+        }
+        if (setupCountByRnti[rnti] >= 2)
+        {
+            ++releasesAfterSecondSetup;
+        }
+    }
+
+    void SendRrcConnectionReject(uint16_t rnti, RrcConnectionReject /*msg*/) override
+    {
+        RecordUeDlMessage(rnti, rejectDlCount);
+    }
+
+    Ptr<Packet> EncodeHandoverPreparationInformation(HandoverPreparationInfo /*msg*/) override
+    {
+        return Create<Packet>();
+    }
+
+    HandoverPreparationInfo DecodeHandoverPreparationInformation(Ptr<Packet> /*p*/) override
+    {
+        return HandoverPreparationInfo{};
+    }
+
+    Ptr<Packet> EncodeHandoverCommand(RrcConnectionReconfiguration /*msg*/) override
+    {
+        return Create<Packet>();
+    }
+
+    RrcConnectionReconfiguration DecodeHandoverCommand(Ptr<Packet> /*p*/) override
+    {
+        return RrcConnectionReconfiguration{};
+    }
+
+    std::set<uint16_t> activeRntis;            ///< RNTIs currently active at the DU
+    std::map<uint16_t, uint32_t> setupCountByRnti; ///< SetupUe invocations per RNTI
+    uint32_t setupCount{0};                    ///< Total SetupUe calls
+    uint32_t removeCount{0};                   ///< Total RemoveUe calls
+    uint32_t sysInfoCount{0};                  ///< Total SendSystemInformation calls
+    uint32_t setupDlCount{0};                  ///< Total SendRrcConnectionSetup calls
+    uint32_t reconfDlCount{0};                 ///< Total SendRrcConnectionReconfiguration calls
+    uint32_t reestDlCount{0};                  ///< Total SendRrcConnectionReestablishment calls
+    uint32_t reestRejectDlCount{0};            ///< Total SendRrcConnectionReestablishmentReject calls
+    uint32_t releaseCount{0};                  ///< Total SendRrcConnectionRelease calls
+    uint32_t rejectDlCount{0};                 ///< Total SendRrcConnectionReject calls
+    uint32_t dlAfterRemoveCount{0};            ///< UE DL RRC calls received after RemoveUe
+    uint32_t releasesAfterSecondSetup{0};      ///< Stale release calls delivered after RNTI reuse
+    uint32_t callbacksAfterDispose{0};         ///< Callbacks received after proxy DoDispose
+    bool markDisposed{false};                  ///< Set true once proxy Dispose() is called
+    Time releaseTime{Seconds(0)};              ///< Timestamp of last SendRrcConnectionRelease
+    Time removeTime{Seconds(0)};               ///< Timestamp of last RemoveUe
+    uint64_t releaseOrder{0};                  ///< Sequence number of last SendRrcConnectionRelease
+    uint64_t removeOrder{0};                   ///< Sequence number of last RemoveUe
+
+  private:
+    /**
+     * Record a UE-associated DL RRC message and flag delivery after DU context removal.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param counter Per-message counter to increment.
+     */
+    void RecordUeDlMessage(uint16_t rnti, uint32_t& counter)
+    {
+        ++m_orderSeq;
+        if (markDisposed)
+        {
+            ++callbacksAfterDispose;
+            return;
+        }
+        ++counter;
+        if (activeRntis.find(rnti) == activeRntis.end())
+        {
+            ++dlAfterRemoveCount;
+        }
+    }
+
+    uint64_t m_orderSeq{0}; ///< Monotonic callback order counter
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII cleanup guard detaching SAP pointers and disposing F1-C proxy unit-test objects
+ *        before stack-allocated spy mocks unwind.
+ */
+struct F1CProxyUnitCleanupGuard
+{
+    Ptr<NrNtnF1CProxy>& f1c;             ///< F1-C proxy under test
+    Ptr<NrGnbNetDevice>& gnbDev;         ///< Lightweight gNB device container
+    Ptr<NrGnbRrc>& gnbRrc;               ///< Lightweight gNB RRC instance
+    Ptr<nr::NrGnbRrcProtocolReal>& proto; ///< Aggregated RRC protocol instance
+
+    /**
+     * Detach raw SAPs, dispose objects, and destroy Simulator state cleanly.
+     */
+    ~F1CProxyUnitCleanupGuard()
+    {
+        if (f1c)
+        {
+            f1c->SetDelayProvider(NrNtnF1CProxy::DelayProviderCallback());
+            f1c->Dispose();
+            f1c = nullptr;
+        }
+        if (proto)
+        {
+            proto->SetNrGnbRrcSapProvider(nullptr);
+            proto = nullptr;
+        }
+        if (gnbRrc)
+        {
+            gnbRrc->SetNrGnbRrcSapUser(nullptr);
+        }
+        if (gnbDev)
+        {
+            gnbDev->Dispose();
+            gnbDev = nullptr;
+        }
+        gnbRrc = nullptr;
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.473 Sec. 8.3.3 & Sec. 8.4.1 F1-C RemoveUe ordering against delayed
+ *        DL RRC message transfers, shrinking feeder delay FIFO ordering, RNTI reuse safety, and
+ *        DoDispose() EventId cancellation.
+ */
+class NrNtnF1CProxyRemoveUeOrderingAndDisposeTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnF1CProxyRemoveUeOrderingAndDisposeTestCase()
+        : TestCase("NrNtnF1CProxy RemoveUe ordering with delayed DL RRC transfers, shrinking "
+                   "feeder delay, RNTI reuse, and DoDispose EventId cancellation")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // --- Sub-case 1A: SendRrcConnectionRelease followed synchronously by RemoveUe ---
+        {
+            Config::Reset();
+            RecordingGnbRrcSapUser spy;
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<NrGnbNetDevice>();
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrNtnF1CProxy> f1c = CreateObject<NrNtnF1CProxy>();
+            F1CProxyUnitCleanupGuard guard{f1c, gnbDev, gnbRrc, proto};
+
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+            gnbRrc->AggregateObject(proto);
+            gnbRrc->SetNrGnbRrcSapUser(&spy);
+            gnbDev->SetRrc(gnbRrc);
+
+            f1c->SetFixedOneWayDelay(MilliSeconds(10));
+            NS_TEST_ASSERT_MSG_EQ(f1c->Install(gnbDev),
+                                  true,
+                                  "NrNtnF1CProxy::Install must succeed with NrGnbRrcProtocolReal");
+
+            Simulator::Schedule(MilliSeconds(20), [f1c]() {
+                NrGnbRrcSapUser::SetupUeParameters params{};
+                f1c->SetupUe(1, params);
+            });
+            Simulator::Schedule(MilliSeconds(50), [f1c]() {
+                NrRrcSap::RrcConnectionRelease relMsg{};
+                relMsg.rrcTransactionIdentifier = 1;
+                f1c->SendRrcConnectionRelease(1, relMsg);
+                f1c->RemoveUe(1);
+            });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(spy.releaseCount,
+                                  1U,
+                                  "[1A] SendRrcConnectionRelease must reach DU once");
+            NS_TEST_EXPECT_MSG_EQ(spy.removeCount,
+                                  1U,
+                                  "[1A] RemoveUe must tear down DU UE context once");
+            NS_TEST_EXPECT_MSG_EQ(spy.releaseTime,
+                                  MilliSeconds(60),
+                                  "[1A] SendRrcConnectionRelease must incur 10 ms F1-C delay");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                spy.removeTime,
+                MilliSeconds(60),
+                "[1A] RemoveUe must not tear down DU UE context before F1-C feeder delay");
+            NS_TEST_EXPECT_MSG_LT(
+                spy.releaseOrder,
+                spy.removeOrder,
+                "[1A] SendRrcConnectionRelease must be delivered to DU strictly before RemoveUe");
+            NS_TEST_EXPECT_MSG_EQ(
+                spy.dlAfterRemoveCount,
+                0U,
+                "[1A] SendRrcConnectionRelease must observe active DU UE context");
+            NS_TEST_EXPECT_MSG_EQ(spy.activeRntis.empty(),
+                                  true,
+                                  "[1A] DU UE context must be removed after release delivery");
+        }
+
+        // --- Sub-case 1B: Shrinking dynamic F1-C delay (approaching LEO: 15 ms -> 5 ms) ---
+        {
+            Config::Reset();
+            RecordingGnbRrcSapUser spy;
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<NrGnbNetDevice>();
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrNtnF1CProxy> f1c = CreateObject<NrNtnF1CProxy>();
+            F1CProxyUnitCleanupGuard guard{f1c, gnbDev, gnbRrc, proto};
+
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+            gnbRrc->AggregateObject(proto);
+            gnbRrc->SetNrGnbRrcSapUser(&spy);
+            gnbDev->SetRrc(gnbRrc);
+
+            NS_TEST_ASSERT_MSG_EQ(
+                f1c->Install(gnbDev, MakeCallback(&ShrinkingF1DelayProvider)),
+                true,
+                "NrNtnF1CProxy::Install with dynamic delay provider must succeed");
+
+            Simulator::Schedule(MilliSeconds(20), [f1c]() {
+                NrGnbRrcSapUser::SetupUeParameters params{};
+                f1c->SetupUe(1, params);
+            });
+            Simulator::Schedule(MilliSeconds(50), [f1c]() {
+                NrRrcSap::RrcConnectionRelease relMsg{};
+                relMsg.rrcTransactionIdentifier = 2;
+                f1c->SendRrcConnectionRelease(1, relMsg);
+            });
+            Simulator::Schedule(MilliSeconds(51), [f1c]() { f1c->RemoveUe(1); });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(spy.releaseCount, 1U, "[1B] Release must reach DU once");
+            NS_TEST_EXPECT_MSG_EQ(spy.removeCount, 1U, "[1B] RemoveUe must reach DU once");
+            NS_TEST_EXPECT_MSG_EQ(spy.releaseTime,
+                                  MilliSeconds(65),
+                                  "[1B] Release must arrive at 50 + 15 ms");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                spy.removeTime,
+                MilliSeconds(65),
+                "[1B] RemoveUe must not overtake earlier in-flight release when delay shrinks");
+            NS_TEST_EXPECT_MSG_LT(
+                spy.releaseOrder,
+                spy.removeOrder,
+                "[1B] Release must execute before RemoveUe even under shrinking delay");
+            NS_TEST_EXPECT_MSG_EQ(spy.dlAfterRemoveCount,
+                                  0U,
+                                  "[1B] Release must not arrive after RemoveUe");
+            NS_TEST_EXPECT_MSG_EQ(spy.activeRntis.empty(),
+                                  true,
+                                  "[1B] DU UE context must be torn down after release");
+        }
+
+        // --- Sub-case 1C: In-flight Setup/Reconf/Reject/Reest/ReestReject on RemoveUe ---
+        {
+            Config::Reset();
+            RecordingGnbRrcSapUser spy;
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<NrGnbNetDevice>();
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrNtnF1CProxy> f1c = CreateObject<NrNtnF1CProxy>();
+            F1CProxyUnitCleanupGuard guard{f1c, gnbDev, gnbRrc, proto};
+
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+            gnbRrc->AggregateObject(proto);
+            gnbRrc->SetNrGnbRrcSapUser(&spy);
+            gnbDev->SetRrc(gnbRrc);
+
+            f1c->SetFixedOneWayDelay(MilliSeconds(20));
+            NS_TEST_ASSERT_MSG_EQ(f1c->Install(gnbDev), true, "F1-C proxy install must succeed");
+
+            Simulator::Schedule(MilliSeconds(10), [f1c]() {
+                NrGnbRrcSapUser::SetupUeParameters params{};
+                f1c->SetupUe(2, params);
+            });
+            Simulator::Schedule(MilliSeconds(20), [f1c]() {
+                f1c->SendRrcConnectionSetup(2, NrRrcSap::RrcConnectionSetup{});
+                f1c->SendRrcConnectionReconfiguration(2, NrRrcSap::RrcConnectionReconfiguration{});
+                f1c->SendRrcConnectionReject(2, NrRrcSap::RrcConnectionReject{});
+                f1c->SendRrcConnectionReestablishment(2, NrRrcSap::RrcConnectionReestablishment{});
+                f1c->SendRrcConnectionReestablishmentReject(
+                    2,
+                    NrRrcSap::RrcConnectionReestablishmentReject{});
+            });
+            Simulator::Schedule(MilliSeconds(25), [f1c]() { f1c->RemoveUe(2); });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                spy.dlAfterRemoveCount,
+                0U,
+                "[1C] No in-flight Setup/Reconfiguration/Reject/Reestablishment message may be "
+                "delivered to DU after RemoveUe tears down the UE context");
+            NS_TEST_EXPECT_MSG_EQ(spy.removeCount, 1U, "[1C] RemoveUe must clean up DU context");
+            NS_TEST_EXPECT_MSG_EQ(spy.activeRntis.empty(),
+                                  true,
+                                  "[1C] DU UE context must be empty after removal");
+        }
+
+        // --- Sub-case 1D: Same-RNTI reuse while old release/RemoveUe is still in flight ---
+        {
+            Config::Reset();
+            RecordingGnbRrcSapUser spy;
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<NrGnbNetDevice>();
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrNtnF1CProxy> f1c = CreateObject<NrNtnF1CProxy>();
+            F1CProxyUnitCleanupGuard guard{f1c, gnbDev, gnbRrc, proto};
+
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+            gnbRrc->AggregateObject(proto);
+            gnbRrc->SetNrGnbRrcSapUser(&spy);
+            gnbDev->SetRrc(gnbRrc);
+
+            f1c->SetFixedOneWayDelay(MilliSeconds(20));
+            NS_TEST_ASSERT_MSG_EQ(f1c->Install(gnbDev), true, "F1-C proxy install must succeed");
+
+            Simulator::Schedule(MilliSeconds(10), [f1c]() {
+                f1c->SetupUe(3, NrGnbRrcSapUser::SetupUeParameters{});
+            });
+            Simulator::Schedule(MilliSeconds(20), [f1c]() {
+                NrRrcSap::RrcConnectionRelease relMsg{};
+                relMsg.rrcTransactionIdentifier = 1;
+                f1c->SendRrcConnectionRelease(3, relMsg);
+                f1c->RemoveUe(3);
+            });
+            Simulator::Schedule(MilliSeconds(25), [f1c]() {
+                f1c->SetupUe(3, NrGnbRrcSapUser::SetupUeParameters{});
+            });
+
+            Simulator::Stop(MilliSeconds(80));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                spy.activeRntis.count(3),
+                1U,
+                "[1D] Stale delayed RemoveUe must not tear down a newly SetupUe-allocated RNTI");
+            NS_TEST_EXPECT_MSG_EQ(
+                spy.releasesAfterSecondSetup,
+                0U,
+                "[1D] Stale in-flight RrcConnectionRelease must not hit a reused RNTI");
+            NS_TEST_EXPECT_MSG_EQ(spy.dlAfterRemoveCount,
+                                  0U,
+                                  "[1D] No DL RRC message may be delivered after RemoveUe");
+        }
+
+        // --- Sub-case 1E: DoDispose() cancels all pending DL F1-C EventIds ---
+        {
+            Config::Reset();
+            RecordingGnbRrcSapUser spy;
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<NrGnbNetDevice>();
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrNtnF1CProxy> f1c = CreateObject<NrNtnF1CProxy>();
+            F1CProxyUnitCleanupGuard guard{f1c, gnbDev, gnbRrc, proto};
+
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+            gnbRrc->AggregateObject(proto);
+            gnbRrc->SetNrGnbRrcSapUser(&spy);
+            gnbDev->SetRrc(gnbRrc);
+
+            f1c->SetFixedOneWayDelay(MilliSeconds(20));
+            NS_TEST_ASSERT_MSG_EQ(f1c->Install(gnbDev), true, "F1-C proxy install must succeed");
+
+            Simulator::Schedule(MilliSeconds(10), [f1c]() {
+                f1c->SetupUe(4, NrGnbRrcSapUser::SetupUeParameters{});
+                f1c->SendSystemInformation(1, NrRrcSap::SystemInformation{});
+                f1c->SendRrcConnectionSetup(4, NrRrcSap::RrcConnectionSetup{});
+                f1c->SendRrcConnectionReconfiguration(4, NrRrcSap::RrcConnectionReconfiguration{});
+                f1c->SendRrcConnectionReestablishment(4, NrRrcSap::RrcConnectionReestablishment{});
+                f1c->SendRrcConnectionReestablishmentReject(
+                    4,
+                    NrRrcSap::RrcConnectionReestablishmentReject{});
+                f1c->SendRrcConnectionRelease(4, NrRrcSap::RrcConnectionRelease{});
+                f1c->SendRrcConnectionReject(4, NrRrcSap::RrcConnectionReject{});
+                f1c->RemoveUe(4);
+            });
+            Simulator::Schedule(MilliSeconds(15), [f1c, &spy]() {
+                f1c->Dispose();
+                spy.markDisposed = true;
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                spy.callbacksAfterDispose,
+                0U,
+                "[1E] NrNtnF1CProxy::DoDispose() must cancel all pending DL F1-C EventIds");
+        }
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Trace observer capturing UE/gNB establishment, release timing, and UL measurement report
+ *        delivery for live REGENERATIVE_DU F1-C tests.
+ */
+struct F1CReleaseLiveObserver
+{
+    Ptr<NrNtnF1CProxy> f1cProxy; ///< Active satellite F1-C proxy
+    Ptr<NrGnbRrc> gnbRrc;        ///< Satellite gNB RRC
+    Ptr<NrUeRrc> ueRrc;          ///< Ground UE RRC
+    Ptr<NrEpcUeNas> ueNas;       ///< Ground UE NAS
+
+    bool ueEstablished{false};           ///< True once UE ConnectionEstablished trace fires
+    bool gnbEstablished{false};          ///< True once gNB ConnectionEstablished trace fires
+    uint16_t attachedRnti{0};            ///< Assigned C-RNTI on gNB
+    Time ueEstablishedTime{Seconds(0)};  ///< Timestamp of UE ConnectionEstablished
+    Time gnbEstablishedTime{Seconds(0)}; ///< Timestamp of gNB ConnectionEstablished
+    Time feederDelayAtUeEst{Seconds(0)}; ///< Feeder one-way delay sampled at UE establishment
+
+    bool releaseTriggered{false};        ///< True once SendRrcConnectionRelease was triggered
+    bool ueConnectedAtTrigger{false};    ///< True if UE was CONNECTED_NORMALLY at trigger time
+    Time triggerTime{Seconds(0)};        ///< Timestamp when gNB initiated UE release
+    Time feederDelayAtRelease{Seconds(0)}; ///< Feeder one-way delay sampled at release trigger
+    uint64_t ulCountBeforeRelease{0};    ///< F1-C UL count right before release trigger
+    uint64_t dlCountBeforeRelease{0};    ///< F1-C DL count right before release trigger
+
+    bool ueReceivedRelease{false}; ///< True when UE entered RLF_CONNECTION_RELEASE after trigger
+    Time ueReleaseTime{Seconds(0)}; ///< Timestamp when UE received RrcConnectionRelease
+
+    bool postReleaseSampled{false}; ///< True once post-release state snapshot was captured
+    NrUeRrc::State ueStateAfterRelease{NrUeRrc::CONNECTED_NORMALLY}; ///< UE RRC state post-release
+    NrEpcUeNas::State ueNasStateAfterRelease{NrEpcUeNas::ACTIVE};    ///< UE NAS state post-release
+    bool gnbHasUeAfterRelease{true}; ///< Whether gNB still holds UeManager post-release
+
+    bool disposeTriggered{false};         ///< True once proxy Dispose() was invoked in UL test
+    uint32_t measReportsAfterDispose{0};  ///< UL measurement reports arriving after proxy Dispose
+    bool gnbHasUeAfterDisposeCheck{false}; ///< Whether gNB kept UE after disposed UL remove request
+
+    /**
+     * Record UE ConnectionEstablished trace timestamp and current feeder delay.
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned C-RNTI.
+     */
+    void OnUeConnectionEstablished(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t /*rnti*/)
+    {
+        if (!ueEstablished)
+        {
+            ueEstablished = true;
+            ueEstablishedTime = Simulator::Now();
+            if (f1cProxy)
+            {
+                feederDelayAtUeEst = f1cProxy->GetCurrentOneWayDelay();
+            }
+        }
+    }
+
+    /**
+     * Record gNB ConnectionEstablished trace and schedule a UE release check 50 ms later.
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned C-RNTI.
+     */
+    void OnGnbConnectionEstablishedScheduleRelease(uint64_t /*imsi*/,
+                                                   uint16_t /*cellId*/,
+                                                   uint16_t rnti)
+    {
+        if (!gnbEstablished)
+        {
+            gnbEstablished = true;
+            attachedRnti = rnti;
+            gnbEstablishedTime = Simulator::Now();
+            Simulator::Schedule(MilliSeconds(50), &F1CReleaseLiveObserver::TriggerUeRelease, this);
+        }
+    }
+
+    /**
+     * Record gNB ConnectionEstablished trace and schedule the UL DoDispose() cancellation test.
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned C-RNTI.
+     */
+    void OnGnbConnectionEstablishedScheduleUlDispose(uint64_t /*imsi*/,
+                                                     uint16_t /*cellId*/,
+                                                     uint16_t rnti)
+    {
+        if (!gnbEstablished)
+        {
+            gnbEstablished = true;
+            attachedRnti = rnti;
+            gnbEstablishedTime = Simulator::Now();
+            Simulator::Schedule(MilliSeconds(50),
+                                &F1CReleaseLiveObserver::EnqueuePendingUlThenDispose,
+                                this);
+        }
+    }
+
+    /**
+     * Record UE RLF_CONNECTION_RELEASE triggered by RrcConnectionRelease reception.
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti UE C-RNTI.
+     * @param oldState Previous UE RRC state.
+     * @param cause RLF cause string token.
+     * @param t310ElapsedMs Elapsed T310 duration in ms.
+     * @param msSinceLastHoSuccess Elapsed time since last HO in ms.
+     */
+    void OnUeRlfCause(uint64_t /*imsi*/,
+                      uint16_t /*cellId*/,
+                      uint16_t /*rnti*/,
+                      uint16_t /*oldState*/,
+                      std::string cause,
+                      int64_t /*t310ElapsedMs*/,
+                      int64_t /*msSinceLastHoSuccess*/)
+    {
+        if (releaseTriggered && !ueReceivedRelease && cause == "CONNECTION_RELEASE")
+        {
+            ueReceivedRelease = true;
+            ueReleaseTime = Simulator::Now();
+        }
+    }
+
+    /**
+     * Record UL measurement reports reaching NrGnbRrc after F1-C proxy disposal.
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti UE C-RNTI.
+     * @param msg Received measurement report.
+     */
+    void OnGnbRecvMeasurementReport(uint64_t /*imsi*/,
+                                    uint16_t /*cellId*/,
+                                    uint16_t /*rnti*/,
+                                    NrRrcSap::MeasurementReport /*msg*/)
+    {
+        if (disposeTriggered)
+        {
+            ++measReportsAfterDispose;
+        }
+    }
+
+    /**
+     * Trigger gNB-initiated UE release via NrUeManager::SendRrcConnectionRelease().
+     */
+    void TriggerUeRelease()
+    {
+        if (!gnbRrc || !ueRrc || !f1cProxy || !gnbRrc->HasUeManager(attachedRnti))
+        {
+            return;
+        }
+        releaseTriggered = true;
+        triggerTime = Simulator::Now();
+        ueConnectedAtTrigger = (ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+        feederDelayAtRelease = f1cProxy->GetCurrentOneWayDelay();
+        ulCountBeforeRelease = f1cProxy->GetUlF1cMessageCount();
+        dlCountBeforeRelease = f1cProxy->GetDlF1cMessageCount();
+
+        gnbRrc->GetUeManager(attachedRnti)->SendRrcConnectionRelease();
+        Simulator::Schedule(MilliSeconds(80), &F1CReleaseLiveObserver::SamplePostRelease, this);
+    }
+
+    /**
+     * Snapshot UE RRC, UE NAS, and gNB UE context state after release propagation.
+     */
+    void SamplePostRelease()
+    {
+        postReleaseSampled = true;
+        if (ueRrc)
+        {
+            ueStateAfterRelease = ueRrc->GetState();
+        }
+        if (ueNas)
+        {
+            ueNasStateAfterRelease = ueNas->GetState();
+        }
+        if (gnbRrc)
+        {
+            gnbHasUeAfterRelease = gnbRrc->HasUeManager(attachedRnti);
+        }
+    }
+
+    /**
+     * Enqueue delayed UL F1-C messages on the active proxy and dispose it before delivery.
+     */
+    void EnqueuePendingUlThenDispose()
+    {
+        if (!f1cProxy || !gnbRrc || !gnbRrc->HasUeManager(attachedRnti))
+        {
+            return;
+        }
+        f1cProxy->SetDelayProvider(MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(40)));
+        NrRrcSap::MeasurementReport mr{};
+        mr.measResults.measId = 1;
+        mr.measResults.haveMeasResultNeighCells = false;
+        f1cProxy->RecvMeasurementReport(attachedRnti, mr);
+        f1cProxy->RecvIdealUeContextRemoveRequest(attachedRnti);
+
+        Simulator::Schedule(MilliSeconds(10), &F1CReleaseLiveObserver::DisposeProxy, this);
+        Simulator::Schedule(MilliSeconds(60), &F1CReleaseLiveObserver::SamplePostDispose, this);
+    }
+
+    /**
+     * Dispose the F1-C proxy while UL events remain pending in Simulator.
+     */
+    void DisposeProxy()
+    {
+        disposeTriggered = true;
+        if (f1cProxy)
+        {
+            f1cProxy->Dispose();
+        }
+    }
+
+    /**
+     * Verify whether pending UL events bypassed DoDispose() cancellation.
+     */
+    void SamplePostDispose()
+    {
+        if (gnbRrc)
+        {
+            gnbHasUeAfterDisposeCheck = gnbRrc->HasUeManager(attachedRnti);
+        }
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII guard releasing observer smart pointers and destroying Simulator state before the
+ *        stack-allocated observer unwinds.
+ */
+struct F1CLiveCleanupGuard
+{
+    F1CReleaseLiveObserver& obs; ///< Observer holding live ns-3 pointers
+
+    /**
+     * Dispose F1-C proxy, release observer pointers, and destroy Simulator state cleanly.
+     */
+    ~F1CLiveCleanupGuard()
+    {
+        if (obs.f1cProxy)
+        {
+            obs.f1cProxy->Dispose();
+            obs.f1cProxy = nullptr;
+        }
+        obs.gnbRrc = nullptr;
+        obs.ueRrc = nullptr;
+        obs.ueNas = nullptr;
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify end-to-end REGENERATIVE_DU UE release under Real RRC (NrNtnHelper default) and
+ *        UL F1-C EventId cancellation on NrNtnF1CProxy::DoDispose().
+ */
+class NrNtnF1CProxyUeReleaseRealRrcTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnF1CProxyUeReleaseRealRrcTestCase()
+        : TestCase("REGENERATIVE_DU Real RRC UE release delivers RrcConnectionRelease across F1-C "
+                   "before RemoveUe teardown and DoDispose cancels pending UL EventIds")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // --- Sub-case 2A: Live REGENERATIVE_DU Real RRC UE release ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1CReleaseLiveObserver obs;
+            F1CLiveCleanupGuard simGuard{obs};
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+            ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+            ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+            ntnHelper->SetUseIdealRrc(false);
+
+            NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+            NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                                  1U,
+                                  "[2A] REGENERATIVE_DU must install NrNtnF1SplitManager");
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+            obs.f1cProxy = res.f1SplitManagers[0]->GetF1CProxy();
+            obs.gnbRrc = gnbDev->GetRrc();
+            obs.ueRrc = ueDev->GetRrc();
+            obs.ueNas = ueDev->GetNas();
+
+            NS_TEST_ASSERT_MSG_NE(obs.f1cProxy, nullptr, "[2A] F1-C proxy must be installed");
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeCallback(&F1CReleaseLiveObserver::OnGnbConnectionEstablishedScheduleRelease,
+                             &obs));
+            obs.ueRrc->TraceConnectWithoutContext(
+                "RadioLinkFailureCause",
+                MakeCallback(&F1CReleaseLiveObserver::OnUeRlfCause, &obs));
+
+            Simulator::Stop(Seconds(0.8));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.gnbEstablished,
+                                  true,
+                                  "[2A] Real RRC UE must complete initial attach in REGENERATIVE_DU");
+            NS_TEST_EXPECT_MSG_EQ(obs.releaseTriggered,
+                                  true,
+                                  "[2A] UE release trigger must execute");
+            NS_TEST_EXPECT_MSG_EQ(obs.ueConnectedAtTrigger,
+                                  true,
+                                  "[2A] UE must be in CONNECTED_NORMALLY before release");
+            NS_TEST_EXPECT_MSG_GT(obs.feederDelayAtRelease,
+                                  MilliSeconds(1),
+                                  "[2A] LEO 600 km F1-C feeder delay must exceed 1 ms");
+            NS_TEST_EXPECT_MSG_GT(obs.f1cProxy->GetDlF1cMessageCount(),
+                                  obs.dlCountBeforeRelease,
+                                  "[2A] SendRrcConnectionRelease must traverse F1-C proxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.ueReceivedRelease,
+                true,
+                "[2A] Real RRC UE must receive RrcConnectionRelease instead of dropping or "
+                "crashing after synchronous RemoveUe");
+            if (obs.ueReceivedRelease)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    obs.ueReleaseTime,
+                    obs.triggerTime + obs.feederDelayAtRelease,
+                    "[2A] UE RrcConnectionRelease reception must incur F1-C feeder delay");
+            }
+            NS_TEST_EXPECT_MSG_EQ(obs.postReleaseSampled,
+                                  true,
+                                  "[2A] Post-release state snapshot must execute");
+            NS_TEST_EXPECT_MSG_NE(obs.ueStateAfterRelease,
+                                  NrUeRrc::CONNECTED_NORMALLY,
+                                  "[2A] Real RRC UE must not remain stranded in CONNECTED_NORMALLY");
+            NS_TEST_EXPECT_MSG_EQ(obs.ueNasStateAfterRelease,
+                                  NrEpcUeNas::OFF,
+                                  "[2A] UE NAS must transition to OFF on connection release");
+            NS_TEST_EXPECT_MSG_EQ(obs.gnbHasUeAfterRelease,
+                                  false,
+                                  "[2A] gNB must remove UE context after release");
+        }
+
+        // --- Sub-case 2B: NrNtnF1CProxy::DoDispose() cancels pending UL F1-C EventIds ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1CReleaseLiveObserver obs;
+            F1CLiveCleanupGuard simGuard{obs};
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+            ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+            ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+            ntnHelper->SetUseIdealRrc(false);
+
+            NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+            NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                                  1U,
+                                  "[2B] REGENERATIVE_DU must install NrNtnF1SplitManager");
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            obs.f1cProxy = res.f1SplitManagers[0]->GetF1CProxy();
+            obs.gnbRrc = gnbDev->GetRrc();
+
+            NS_TEST_ASSERT_MSG_NE(obs.f1cProxy, nullptr, "[2B] F1-C proxy must be installed");
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeCallback(&F1CReleaseLiveObserver::OnGnbConnectionEstablishedScheduleUlDispose,
+                             &obs));
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "RecvMeasurementReport",
+                MakeCallback(&F1CReleaseLiveObserver::OnGnbRecvMeasurementReport, &obs));
+
+            Simulator::Stop(Seconds(0.8));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.gnbEstablished,
+                                  true,
+                                  "[2B] UE must establish RRC connection before UL dispose check");
+            NS_TEST_EXPECT_MSG_EQ(obs.disposeTriggered,
+                                  true,
+                                  "[2B] F1-C proxy Dispose() must have been invoked");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.measReportsAfterDispose,
+                0U,
+                "[2B] Pending UL RecvMeasurementReport must be cancelled by DoDispose()");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.gnbHasUeAfterDisposeCheck,
+                true,
+                "[2B] Pending UL RecvIdealUeContextRemoveRequest must be cancelled by DoDispose()");
+        }
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify Ideal RRC mode in REGENERATIVE_DU routes all UL RRC messages through
+ *        NrNtnF1CProxy with F1-C feeder delay and delivers RrcConnectionRelease before RemoveUe.
+ */
+class NrNtnF1CProxyIdealRrcUlAndReleaseTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnF1CProxyIdealRrcUlAndReleaseTestCase()
+        : TestCase("REGENERATIVE_DU Ideal RRC routes UL RRC messages through NrNtnF1CProxy with "
+                   "feeder delay and delivers RrcConnectionRelease before DU RemoveUe")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        F1CReleaseLiveObserver obs;
+        F1CLiveCleanupGuard simGuard{obs};
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+
+        Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+        ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+        ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+        ntnHelper->SetUseIdealRrc(true);
+
+        NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+        NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                              1U,
+                              "[Ideal] REGENERATIVE_DU must install NrNtnF1SplitManager");
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        obs.f1cProxy = res.f1SplitManagers[0]->GetF1CProxy();
+        obs.gnbRrc = gnbDev->GetRrc();
+        obs.ueRrc = ueDev->GetRrc();
+        obs.ueNas = ueDev->GetNas();
+
+        NS_TEST_ASSERT_MSG_NE(obs.f1cProxy, nullptr, "[Ideal] F1-C proxy must be installed");
+        obs.ueRrc->TraceConnectWithoutContext(
+            "ConnectionEstablished",
+            MakeCallback(&F1CReleaseLiveObserver::OnUeConnectionEstablished, &obs));
+        obs.gnbRrc->TraceConnectWithoutContext(
+            "ConnectionEstablished",
+            MakeCallback(&F1CReleaseLiveObserver::OnGnbConnectionEstablishedScheduleRelease, &obs));
+        obs.ueRrc->TraceConnectWithoutContext(
+            "RadioLinkFailureCause",
+            MakeCallback(&F1CReleaseLiveObserver::OnUeRlfCause, &obs));
+
+        Simulator::Stop(Seconds(0.8));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(obs.ueEstablished,
+                              true,
+                              "[Ideal] UE must complete RRC connection setup");
+        NS_TEST_EXPECT_MSG_EQ(obs.gnbEstablished,
+                              true,
+                              "[Ideal] gNB must receive RrcConnectionSetupCompleted");
+        NS_TEST_EXPECT_MSG_GT(obs.feederDelayAtUeEst,
+                              MilliSeconds(1),
+                              "[Ideal] LEO 600 km feeder delay must exceed 1 ms");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            obs.ulCountBeforeRelease,
+            3U,
+            "[Ideal] NrUeRrcProtocolIdeal must route UL RRC messages (Request, SetupCompleted, "
+            "ReconfigurationCompleted) through NrNtnF1CProxy instead of bypassing it");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            obs.gnbEstablishedTime,
+            obs.ueEstablishedTime + obs.feederDelayAtUeEst,
+            "[Ideal] UL RrcConnectionSetupCompleted must incur F1-C feeder delay, not 0 ms bypass");
+        NS_TEST_EXPECT_MSG_GT(obs.f1cProxy->GetDlF1cMessageCount(),
+                              obs.dlCountBeforeRelease,
+                              "[Ideal] SendRrcConnectionRelease must traverse F1-C proxy");
+        NS_TEST_EXPECT_MSG_EQ(
+            obs.ueReceivedRelease,
+            true,
+            "[Ideal] Ideal RRC UE must receive RrcConnectionRelease rather than dropping it");
+        if (obs.ueReceivedRelease)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                obs.ueReleaseTime,
+                obs.triggerTime + obs.feederDelayAtRelease,
+                "[Ideal] Ideal RRC release must incur F1-C feeder delay");
+        }
+        NS_TEST_EXPECT_MSG_GT(
+            obs.f1cProxy->GetUlF1cMessageCount(),
+            obs.ulCountBeforeRelease,
+            "[Ideal] UE IdealUeContextRemoveRequest after release must traverse NrNtnF1CProxy");
+        NS_TEST_EXPECT_MSG_EQ(obs.postReleaseSampled,
+                              true,
+                              "[Ideal] Post-release state snapshot must execute");
+        NS_TEST_EXPECT_MSG_NE(obs.ueStateAfterRelease,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "[Ideal] Ideal RRC UE must not remain stranded in CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_EQ(obs.ueNasStateAfterRelease,
+                              NrEpcUeNas::OFF,
+                              "[Ideal] Ideal RRC UE NAS must transition to OFF after release");
+        NS_TEST_EXPECT_MSG_EQ(obs.gnbHasUeAfterRelease,
+                              false,
+                              "[Ideal] gNB must remove UE context after release");
+    }
+};
+
 class NrNtnF1SplitTestSuite : public TestSuite
 {
   public:
@@ -1525,6 +2566,9 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrNtnHelperPresetsKpiTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1UProxyBufferedTxSduForwardingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1UProxyInFlightSwitchCancellationTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1CProxyRemoveUeOrderingAndDisposeTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1CProxyUeReleaseRealRrcTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1CProxyIdealRrcUlAndReleaseTestCase(), Duration::QUICK);
     }
 };
 
