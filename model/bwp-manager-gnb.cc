@@ -156,7 +156,13 @@ BwpManagerGnb::PeekBwpIndex(uint16_t rnti, uint8_t lcid) const
 
     // Force a conversion between the uint8_t type that comes from the LcInfo
     // struct (yeah, using the NrQosFlow::FiveQi type was too hard ...)
-    return m_algorithm->GetBwpForQosFlow(static_cast<NrQosFlow::FiveQi>(fiveQi));
+    uint8_t dataBwpId = m_algorithm->GetBwpForQosFlow(static_cast<NrQosFlow::FiveQi>(fiveQi));
+    // If BWP associated to bearer is not set, use the default BWP
+    if (dataBwpId == BwpManagerAlgorithm::NO_BWP_ASSIGNED)
+    {
+        dataBwpId = 0;
+    }
+    return dataBwpId;
 }
 
 uint32_t
