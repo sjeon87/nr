@@ -3962,6 +3962,906 @@ class NrNtnHelperChannelChainIsolationTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify multi-satellite Transparent (bent-pipe) payload mode resolves each
+ *        transmitting/receiving satellite's own feeder-link SNR rather than overwriting every
+ *        UE's feeder SNR callback with the last satellite relay
+ *        (3GPP TR 38.821 Sec. 5.1, Sec. 6.1.1).
+ */
+class NrNtnMultiSatTransparentFeederSnrTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnMultiSatTransparentFeederSnrTestCase()
+        : TestCase("Multi-satellite transparent feeder SNR isolation across NrNtnHelper, "
+                   "NrNtnTransparentRelay, multi-UE, and handover")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard destroying simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Per-window decoded DL PDSCH TB and SINR telemetry accumulator.
+     */
+    struct DlTbStats
+    {
+        Time start{Seconds(0)};  ///< Inclusive audit window start
+        Time end{Seconds(100)};  ///< Exclusive audit window end
+        uint32_t tbTotal{0};     ///< Total decoded PDSCH TBs in window
+        uint32_t tbCorrupt{0};   ///< Corrupted PDSCH TBs in window
+        double sinrDbSum{0.0};   ///< Sum of decoded post-EQ SINR [dB]
+        uint32_t sinrCount{0};   ///< Number of positive SINR samples
+
+        /**
+         * Record one RxPacketTraceUe sample if timestamp lies in [start, end).
+         *
+         * @param now Current simulation time.
+         * @param p Received packet trace parameters.
+         */
+        void Record(Time now, const RxPacketTraceParams& p)
+        {
+            if (now < start || now >= end)
+            {
+                return;
+            }
+            ++tbTotal;
+            if (p.m_corrupt)
+            {
+                ++tbCorrupt;
+            }
+            if (p.m_sinr > 0.0)
+            {
+                sinrDbSum += 10.0 * std::log10(p.m_sinr);
+                ++sinrCount;
+            }
+        }
+
+        /**
+         * @return Mean decoded DL SINR [dB] across recorded positive samples.
+         */
+        double MeanSinrDb() const
+        {
+            return sinrCount > 0 ? (sinrDbSum / static_cast<double>(sinrCount)) : -999.0;
+        }
+
+        /**
+         * @return Transport block error rate across recorded TBs.
+         */
+        double Bler() const
+        {
+            return tbTotal > 0 ? (static_cast<double>(tbCorrupt) / static_cast<double>(tbTotal))
+                               : 1.0;
+        }
+    };
+
+    /**
+     * Outcome of a two-satellite, two-UE asymmetric transparent feeder-SNR run.
+     */
+    struct TwoSatTwoUeResult
+    {
+        DlTbStats ue0Stats;        ///< UE 0 steady-state DL TB stats (served by Sat 0)
+        DlTbStats ue1Stats;        ///< UE 1 steady-state DL TB stats (served by Sat 1)
+        uint64_t ue0RxBytes{0};    ///< UE 0 received DL UDP bytes
+        uint64_t ue1RxBytes{0};    ///< UE 1 received DL UDP bytes
+        double feeder0Db{0.0};     ///< Sat 0 configured feeder SNR [dB]
+        double feeder1Db{0.0};     ///< Sat 1 configured feeder SNR [dB]
+        uint16_t ue0CellId{0};     ///< UE 0 serving cell ID
+        uint16_t ue1CellId{0};     ///< UE 1 serving cell ID
+        uint16_t sat0CellId{0};    ///< Sat 0 gNB cell ID
+        uint16_t sat1CellId{0};    ///< Sat 1 gNB cell ID
+    };
+
+    /**
+     * Verify effective DL and UL NrSpectrumPhy feeder-SNR resolution (matching
+     * NrSpectrumPhy::StartRx RX-first with TX fallback) yields @p expectedLinear for
+     * the specific (sat, ue) link and never leaks another satellite's feeder SNR.
+     *
+     * @param gnb Satellite gNB NetDevice.
+     * @param satMob Satellite mobility model.
+     * @param ue UE NetDevice.
+     * @param ueMob UE mobility model.
+     * @param expectedLinear Expected feeder SNR in linear scale for @p gnb.
+     * @param label Context label for assertion messages.
+     */
+    void VerifyPerLinkFeederSnrResolution(Ptr<NrGnbNetDevice> gnb,
+                                          Ptr<const MobilityModel> satMob,
+                                          Ptr<NrUeNetDevice> ue,
+                                          Ptr<const MobilityModel> ueMob,
+                                          double expectedLinear,
+                                          const std::string& label)
+    {
+        const double tol = std::max(1e-12, 1e-6 * expectedLinear);
+
+        // DL BWP (cc = 0): RX is UE, TX is gNB
+        Ptr<NrSpectrumPhy> ueDlSpec = ue->GetPhy(0)->GetSpectrumPhy();
+        Ptr<NrSpectrumPhy> gnbDlSpec = gnb->GetPhy(0)->GetSpectrumPhy();
+        const double ueDlVal = ueDlSpec->GetFeederSnrLinear(satMob, ueMob);
+        const double gnbDlVal = gnbDlSpec->GetFeederSnrLinear(satMob, ueMob);
+        const double resolvedDl = (ueDlVal > 0.0) ? ueDlVal : gnbDlVal;
+
+        const bool ueDlIsolated =
+            (ueDlVal <= 0.0) || (std::abs(ueDlVal - expectedLinear) <= tol);
+        NS_TEST_EXPECT_MSG_EQ(ueDlIsolated,
+                              true,
+                              label << ": UE DL GetFeederSnrLinear must return <= 0 (allowing "
+                                       "txSpecPhy fallback) or this satellite's feeder SNR "
+                                       "(got="
+                                    << ueDlVal << ", expected=0 or " << expectedLinear << ")");
+        NS_TEST_EXPECT_MSG_EQ_TOL(resolvedDl,
+                                  expectedLinear,
+                                  tol,
+                                  label << ": Effective DL feeder SNR must match transmitting "
+                                           "satellite's feeder controller");
+
+        // UL BWP (cc = 1): RX is gNB, TX is UE
+        Ptr<NrSpectrumPhy> gnbUlSpec = gnb->GetPhy(1)->GetSpectrumPhy();
+        Ptr<NrSpectrumPhy> ueUlSpec = ue->GetPhy(1)->GetSpectrumPhy();
+        const double gnbUlVal = gnbUlSpec->GetFeederSnrLinear(ueMob, satMob);
+        const double ueUlVal = ueUlSpec->GetFeederSnrLinear(ueMob, satMob);
+        const double resolvedUl = (gnbUlVal > 0.0) ? gnbUlVal : ueUlVal;
+
+        const bool ueUlIsolated =
+            (ueUlVal <= 0.0) || (std::abs(ueUlVal - expectedLinear) <= tol);
+        NS_TEST_EXPECT_MSG_EQ(ueUlIsolated,
+                              true,
+                              label << ": UE UL GetFeederSnrLinear must return <= 0 or this "
+                                       "satellite's feeder SNR (got="
+                                    << ueUlVal << ", expected=0 or " << expectedLinear << ")");
+        NS_TEST_EXPECT_MSG_EQ_TOL(resolvedUl,
+                                  expectedLinear,
+                                  tol,
+                                  label << ": Effective UL feeder SNR must match receiving "
+                                           "satellite's feeder controller");
+    }
+
+    /**
+     * Sub-test 1: Default 3-satellite LEO-600 Transparent constellation via NrNtnHelper
+     * (anomalies 0 / 15 / 30 deg where Sat 2 is below the 5 deg GW horizon at -50 dB feeder SNR).
+     * UE attached to overhead Sat 0 (90 deg elev, ~+56.5 dB feeder SNR) must receive clean DL
+     * SINR and DL/UL UDP delivery rather than suffering 100% DL blackout (-50 dB).
+     */
+    void VerifyThreeSatLeoConstellationNoBlackout()
+    {
+        DlTbStats dlStats{MilliSeconds(200), MilliSeconds(800)};
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(3);
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(10.0);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, NodeContainer(), true);
+        NS_TEST_ASSERT_MSG_EQ(res.relays.size(),
+                              3u,
+                              "3-satellite Transparent scenario must create 3 relays");
+        NS_TEST_ASSERT_MSG_EQ(res.feederControllers.size(),
+                              3u,
+                              "3-satellite Transparent scenario must create 3 feeder controllers");
+
+        const double feeder0Db = res.feederControllers[0]->ComputeFeederSnrDb();
+        const double feeder1Db = res.feederControllers[1]->ComputeFeederSnrDb();
+        const double feeder2Db = res.feederControllers[2]->ComputeFeederSnrDb();
+        NS_TEST_ASSERT_MSG_EQ(res.feederControllers[0]->IsVisible(),
+                              true,
+                              "Overhead Sat 0 must be visible to gateway");
+        NS_TEST_ASSERT_MSG_GT(feeder0Db,
+                              50.0,
+                              "Overhead Sat 0 feeder SNR must be > +50 dB");
+        NS_TEST_ASSERT_MSG_EQ(res.feederControllers[1]->IsVisible(),
+                              true,
+                              "Mid-elevation Sat 1 (15 deg anomaly) must be visible to gateway");
+        NS_TEST_ASSERT_MSG_GT(feeder1Db,
+                              30.0,
+                              "Mid-elevation Sat 1 feeder SNR must be > +30 dB");
+        NS_TEST_ASSERT_MSG_EQ(res.feederControllers[2]->IsVisible(),
+                              false,
+                              "Below-horizon Sat 2 (30 deg anomaly) must be in feeder blackout");
+        NS_TEST_ASSERT_MSG_EQ_TOL(feeder2Db,
+                                  -50.0,
+                                  1e-6,
+                                  "Below-horizon Sat 2 feeder SNR must be -50 dB");
+
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<MobilityModel> ue0Mob = ueNodes.Get(0)->GetObject<MobilityModel>();
+        for (uint32_t s = 0; s < 3; ++s)
+        {
+            Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(s));
+            Ptr<MobilityModel> satMob = satNodes.Get(s)->GetObject<MobilityModel>();
+            VerifyPerLinkFeederSnrResolution(gnb,
+                                             satMob,
+                                             ue0,
+                                             ue0Mob,
+                                             res.feederControllers[s]->ComputeFeederSnrLinear(),
+                                             "3-sat LEO-600 sat " + std::to_string(s));
+        }
+
+        ue0->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](DlTbStats* st, RxPacketTraceParams p) { st->Record(Simulator::Now(), p); },
+                &dlStats));
+
+        const uint16_t dlPort = 9450;
+        const uint16_t ulPort = 9451;
+        PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+        auto ulSinkApps = ulSinkHelper.Install(res.remoteHost);
+        dlSinkApps.Start(Seconds(0.05));
+        dlSinkApps.Stop(Seconds(0.80));
+        ulSinkApps.Start(Seconds(0.05));
+        ulSinkApps.Stop(Seconds(0.80));
+
+        UdpClientHelper dlClient(res.ueIpIfaces.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(40));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(300));
+        auto dlClientApps = dlClient.Install(res.remoteHost);
+        dlClientApps.Start(Seconds(0.25));
+        dlClientApps.Stop(Seconds(0.75));
+
+        UdpClientHelper ulClient(res.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(30));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(15)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(200));
+        auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.25));
+        ulClientApps.Stop(Seconds(0.75));
+
+        Simulator::Stop(Seconds(0.80));
+        Simulator::Run();
+
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        const uint64_t dlRxBytes = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRxBytes = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+
+        NS_TEST_EXPECT_MSG_EQ(ue0->GetRrc()->GetCellId(),
+                              gnb0->GetCellId(),
+                              "UE must attach to overhead Sat 0");
+        NS_TEST_ASSERT_MSG_GT(dlStats.tbTotal,
+                              0u,
+                              "UE attached to overhead Sat 0 must receive DL PDSCH TBs");
+        NS_TEST_ASSERT_MSG_GT(dlStats.sinrCount,
+                              0u,
+                              "UE attached to overhead Sat 0 must record positive DL SINR samples");
+        NS_TEST_EXPECT_MSG_GT(dlStats.MeanSinrDb(),
+                              10.0,
+                              "Overhead Sat 0 DL SINR must remain high (> +10 dB) and must not be "
+                              "crushed to below-horizon Sat 2's -50 dB feeder SNR (meanSinrDb="
+                                  << dlStats.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_LT(dlStats.Bler(),
+                              0.25,
+                              "Overhead Sat 0 DL BLER must stay low rather than 100% blackout "
+                              "(bler="
+                                  << dlStats.Bler() << ")");
+        NS_TEST_EXPECT_MSG_GT(dlRxBytes,
+                              3000u,
+                              "UE on overhead Sat 0 must deliver > 3 kB DL UDP traffic without "
+                              "blackout");
+        NS_TEST_EXPECT_MSG_GT(ulRxBytes,
+                              1000u,
+                              "UE on overhead Sat 0 must deliver > 1 kB UL UDP traffic");
+    }
+
+    /**
+     * Sub-test 2: Direct NrNtnTransparentRelay multi-satellite isolation. Calling
+     * relay1->AttachUeDevice(ue0) for a below-horizon satellite after relay0->AttachUeDevice(ue0)
+     * must not overwrite UE 0's effective feeder SNR for Sat 0 or poison live Sat 0 DL reception,
+     * and relay0->SwitchGateway() must update only Sat 0's feeder SNR.
+     */
+    void VerifyDirectRelayMultiSatAttachIsolation()
+    {
+        DlTbStats dlStats{MilliSeconds(0), MilliSeconds(700)};
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(sat0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat1Mob->SetGeographicPosition(Vector(0.0, 35.0, 600000.0));
+        satNodes.Get(1)->AggregateObject(sat1Mob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ue0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> gw0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+
+        Ptr<GeocentricEcefMobilityModel> gwAltMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwAltMob->SetGeographicPosition(Vector(0.0, 10.0, 0.0));
+
+        Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay =
+            CreateObject<AerospaceTwoHopPropagationDelayModel>();
+        twoHopDelay->SetTransponderProcessingDelay(MicroSeconds(20));
+        twoHopDelay->SetGatewayForSatellite(sat0Mob, gw0Mob);
+        twoHopDelay->SetGatewayForSatellite(sat1Mob, gw0Mob);
+
+        const Time oneWay = twoHopDelay->GetDelay(sat0Mob, ue0Mob);
+        const uint32_t kOffset =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(oneWay * 4, MilliSeconds(1), 6);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.0e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.9e9, 10e6, 1));
+
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(twoHopDelay);
+        chHelper->AssignChannelsToBands({bandDl, bandUl});
+        auto allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+        const double maxSlantRangeM =
+            NrNtnTerminalPresets::ComputeMaxSlantRangeM(600.0, 0.0) * 1.2;
+        for (auto& bwpRef : allBwps)
+        {
+            Ptr<SpectrumChannel> ch = bwpRef.get()->GetChannel();
+            Ptr<AerospaceVisibilityFilter> visFilter = CreateObject<AerospaceVisibilityFilter>();
+            visFilter->SetAttribute("MinElevationDeg", DoubleValue(10.0));
+            visFilter->SetAttribute("MaxSlantRangeM", DoubleValue(maxSlantRangeM));
+            ch->AddSpectrumTransmitFilter(visFilter);
+        }
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(Seconds(1)));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffset + 32));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+
+        NrNtnTerminalPreset preset =
+            NrNtnTerminalPresets::GetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        preset.satAntennaGainDb += 5.0;
+        preset.ueAntennaGainDb += 5.0;
+        NrNtnTerminalPresets::ConfigureSatAntenna(nrHelper, preset);
+        NrNtnTerminalPresets::ConfigureUeAntenna(nrHelper, preset);
+
+        auto gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        auto ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(1));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        for (uint32_t g = 0; g < 2; ++g)
+        {
+            Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(g));
+            gnb->GetPhy(0)->SetAttribute("Numerology", UintegerValue(0));
+            gnb->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+            gnb->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            gnb->GetPhy(0)->SetTxPower(preset.satTxPowerDbm);
+            gnb->GetPhy(0)->SetNoiseFigure(preset.satNoiseFigureDb);
+            gnb->GetPhy(1)->SetAttribute("Numerology", UintegerValue(0));
+            gnb->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+            gnb->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            gnb->GetPhy(1)->SetNoiseFigure(preset.satNoiseFigureDb);
+        }
+        ue0->GetPhy(0)->SetTxPower(preset.ueTxPowerDbm);
+        ue0->GetPhy(0)->SetNoiseFigure(preset.ueNoiseFigureDb);
+        ue0->GetPhy(1)->SetTxPower(preset.ueTxPowerDbm);
+        ue0->GetPhy(1)->SetNoiseFigure(preset.ueNoiseFigureDb);
+
+        Ptr<AerospaceFeederLinkController> feeder0 = CreateObject<AerospaceFeederLinkController>();
+        feeder0->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
+        Ptr<AerospaceFeederLinkController> feeder1 = CreateObject<AerospaceFeederLinkController>();
+        feeder1->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
+
+        Ptr<NrNtnTransparentRelay> relay0 = CreateObject<NrNtnTransparentRelay>();
+        relay0->Configure(gnb0, sat0Mob, gw0Mob, twoHopDelay, feeder0);
+        Ptr<NrNtnTransparentRelay> relay1 = CreateObject<NrNtnTransparentRelay>();
+        relay1->Configure(gnb1, sat1Mob, gw0Mob, twoHopDelay, feeder1);
+
+        // Attach the same UE to both relays in sequence (last relay is in feeder blackout)
+        relay0->AttachUeDevice(ue0);
+        relay1->AttachUeDevice(ue0);
+
+        NS_TEST_ASSERT_MSG_GT(feeder0->ComputeFeederSnrDb(),
+                              50.0,
+                              "Direct relay Sat 0 feeder SNR must be > +50 dB");
+        NS_TEST_ASSERT_MSG_EQ_TOL(feeder1->ComputeFeederSnrDb(),
+                                  -50.0,
+                                  1e-6,
+                                  "Direct relay Sat 1 (35 deg offset) must be in feeder blackout");
+
+        VerifyPerLinkFeederSnrResolution(gnb0,
+                                         sat0Mob,
+                                         ue0,
+                                         ue0Mob,
+                                         feeder0->ComputeFeederSnrLinear(),
+                                         "Direct relay Sat 0 after relay1->AttachUeDevice");
+        VerifyPerLinkFeederSnrResolution(gnb1,
+                                         sat1Mob,
+                                         ue0,
+                                         ue0Mob,
+                                         feeder1->ComputeFeederSnrLinear(),
+                                         "Direct relay Sat 1 after relay1->AttachUeDevice");
+
+        // Verify gateway switchover on relay0 updates only Sat 0 without affecting Sat 1
+        const double sat0BeforeSwitch = feeder0->ComputeFeederSnrLinear();
+        relay0->SwitchGateway(gwAltMob);
+        const double sat0AfterSwitch = feeder0->ComputeFeederSnrLinear();
+        NS_TEST_ASSERT_MSG_LT(sat0AfterSwitch,
+                              sat0BeforeSwitch * 0.5,
+                              "Switching Sat 0 to farther GW must reduce Sat 0 feeder SNR");
+        VerifyPerLinkFeederSnrResolution(gnb0,
+                                         sat0Mob,
+                                         ue0,
+                                         ue0Mob,
+                                         sat0AfterSwitch,
+                                         "Direct relay Sat 0 after SwitchGateway");
+        VerifyPerLinkFeederSnrResolution(gnb1,
+                                         sat1Mob,
+                                         ue0,
+                                         ue0Mob,
+                                         feeder1->ComputeFeederSnrLinear(),
+                                         "Direct relay Sat 1 unaffected by Sat 0 SwitchGateway");
+        relay0->SwitchGateway(gw0Mob);
+
+        relay0->Start(MilliSeconds(80));
+        relay1->Start(MilliSeconds(80));
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ue0Mob);
+        ueTa->SetSatelliteMobility(sat0Mob);
+        ueTa->SetPropagationDelayModel(twoHopDelay);
+        ue0->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ue0->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        auto ueIp = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        ue0->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](DlTbStats* st, RxPacketTraceParams p) { st->Record(Simulator::Now(), p); },
+                &dlStats));
+
+        const uint16_t port = 9452;
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), port));
+        auto sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.05));
+        sinkApps.Stop(Seconds(0.70));
+
+        UdpClientHelper client(ueIp.GetAddress(0), port);
+        client.SetAttribute("MaxPackets", UintegerValue(40));
+        client.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        client.SetAttribute("PacketSize", UintegerValue(300));
+        auto clientApps = client.Install(remoteHost);
+        clientApps.Start(Seconds(0.22));
+        clientApps.Stop(Seconds(0.65));
+
+        Simulator::Stop(Seconds(0.70));
+        Simulator::Run();
+
+        const uint64_t rxBytes = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+        NS_TEST_ASSERT_MSG_GT(dlStats.tbTotal,
+                              0u,
+                              "Direct relay Sat 0 must deliver DL PDSCH TBs to UE 0");
+        NS_TEST_EXPECT_MSG_GT(dlStats.MeanSinrDb(),
+                              10.0,
+                              "Direct relay Sat 0 DL SINR must remain high (> +10 dB) after "
+                              "relay1->AttachUeDevice(ue0) (meanSinrDb="
+                                  << dlStats.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_LT(dlStats.Bler(),
+                              0.25,
+                              "Direct relay Sat 0 DL BLER must stay low (bler=" << dlStats.Bler()
+                                                                                << ")");
+        NS_TEST_EXPECT_MSG_GT(rxBytes,
+                              3000u,
+                              "Direct relay Sat 0 must deliver > 3 kB DL UDP bytes");
+    }
+
+    /**
+     * Run a 2-satellite, 2-UE horizon-isolated Transparent scenario via NrNtnHelper with
+     * distinct per-satellite gateway EIRPs (and therefore distinct feeder SNRs).
+     *
+     * @param sat0EirpDbw Gateway EIRP [dBW] configured on Sat 0's feeder controller.
+     * @param sat1EirpDbw Gateway EIRP [dBW] configured on Sat 1's feeder controller.
+     * @return Collected per-UE decoded SINR and UDP delivery metrics.
+     */
+    TwoSatTwoUeResult RunTwoSatTwoUeAsymmetricFeeder(double sat0EirpDbw, double sat1EirpDbw)
+    {
+        TwoSatTwoUeResult out;
+        out.ue0Stats.start = MilliSeconds(250);
+        out.ue0Stats.end = MilliSeconds(750);
+        out.ue1Stats.start = MilliSeconds(250);
+        out.ue1Stats.end = MilliSeconds(750);
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        // Two horizon-separated 600 km LEO satellites (40 deg lon > 23.9 deg horizon angle)
+        NodeContainer satNodes;
+        satNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(sat0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat1Mob->SetGeographicPosition(Vector(0.0, 40.0, 600000.0));
+        satNodes.Get(1)->AggregateObject(sat1Mob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> ue0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> ue1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue1Mob->SetGeographicPosition(Vector(0.0, 40.0, 0.0));
+        ueNodes.Get(1)->AggregateObject(ue1Mob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> gw0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gw0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> gw1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw1Mob->SetGeographicPosition(Vector(0.0, 40.0, 0.0));
+        gwNodes.Get(1)->AggregateObject(gw1Mob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(20.0);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        res.feederControllers[0]->SetAttribute("GatewayEirpDbw", DoubleValue(sat0EirpDbw));
+        res.feederControllers[1]->SetAttribute("GatewayEirpDbw", DoubleValue(sat1EirpDbw));
+        out.feeder0Db = res.feederControllers[0]->ComputeFeederSnrDb();
+        out.feeder1Db = res.feederControllers[1]->ComputeFeederSnrDb();
+
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<NrUeNetDevice> ue1 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(1));
+        out.sat0CellId = gnb0->GetCellId();
+        out.sat1CellId = gnb1->GetCellId();
+
+        VerifyPerLinkFeederSnrResolution(gnb0,
+                                         sat0Mob,
+                                         ue0,
+                                         ue0Mob,
+                                         res.feederControllers[0]->ComputeFeederSnrLinear(),
+                                         "2-sat/2-UE (Sat 0, UE 0)");
+        VerifyPerLinkFeederSnrResolution(gnb1,
+                                         sat1Mob,
+                                         ue1,
+                                         ue1Mob,
+                                         res.feederControllers[1]->ComputeFeederSnrLinear(),
+                                         "2-sat/2-UE (Sat 1, UE 1)");
+        VerifyPerLinkFeederSnrResolution(gnb0,
+                                         sat0Mob,
+                                         ue1,
+                                         ue1Mob,
+                                         res.feederControllers[0]->ComputeFeederSnrLinear(),
+                                         "2-sat/2-UE cross (Sat 0, UE 1)");
+        VerifyPerLinkFeederSnrResolution(gnb1,
+                                         sat1Mob,
+                                         ue0,
+                                         ue0Mob,
+                                         res.feederControllers[1]->ComputeFeederSnrLinear(),
+                                         "2-sat/2-UE cross (Sat 1, UE 0)");
+
+        ue0->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](DlTbStats* st, RxPacketTraceParams p) { st->Record(Simulator::Now(), p); },
+                &out.ue0Stats));
+        ue1->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](DlTbStats* st, RxPacketTraceParams p) { st->Record(Simulator::Now(), p); },
+                &out.ue1Stats));
+
+        const uint16_t port0 = 9460;
+        const uint16_t port1 = 9461;
+        PacketSinkHelper sinkHelper0("ns3::UdpSocketFactory",
+                                     InetSocketAddress(Ipv4Address::GetAny(), port0));
+        PacketSinkHelper sinkHelper1("ns3::UdpSocketFactory",
+                                     InetSocketAddress(Ipv4Address::GetAny(), port1));
+        auto sinkApps0 = sinkHelper0.Install(ueNodes.Get(0));
+        auto sinkApps1 = sinkHelper1.Install(ueNodes.Get(1));
+        sinkApps0.Start(Seconds(0.05));
+        sinkApps0.Stop(Seconds(0.75));
+        sinkApps1.Start(Seconds(0.05));
+        sinkApps1.Stop(Seconds(0.75));
+
+        UdpClientHelper client0(res.ueIpIfaces.GetAddress(0), port0);
+        client0.SetAttribute("MaxPackets", UintegerValue(40));
+        client0.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        client0.SetAttribute("PacketSize", UintegerValue(300));
+        auto clientApps0 = client0.Install(res.remoteHost);
+        clientApps0.Start(Seconds(0.22));
+        clientApps0.Stop(Seconds(0.70));
+
+        UdpClientHelper client1(res.ueIpIfaces.GetAddress(1), port1);
+        client1.SetAttribute("MaxPackets", UintegerValue(40));
+        client1.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        client1.SetAttribute("PacketSize", UintegerValue(300));
+        auto clientApps1 = client1.Install(res.remoteHost);
+        clientApps1.Start(Seconds(0.22));
+        clientApps1.Stop(Seconds(0.70));
+
+        Simulator::Stop(Seconds(0.75));
+        Simulator::Run();
+
+        out.ue0CellId = ue0->GetRrc()->GetCellId();
+        out.ue1CellId = ue1->GetRrc()->GetCellId();
+        out.ue0RxBytes = DynamicCast<PacketSink>(sinkApps0.Get(0))->GetTotalRx();
+        out.ue1RxBytes = DynamicCast<PacketSink>(sinkApps1.Get(0))->GetTotalRx();
+        return out;
+    }
+
+    /**
+     * Sub-test 3: Multi-UE asymmetric feeder-SNR isolation in both orderings (Sat 0 constrained /
+     * Sat 1 clear AND Sat 0 clear / Sat 1 constrained), proving every UE experiences its own
+     * serving satellite's cascaded feeder SNR and neither leaks nor disables the cascade.
+     */
+    void VerifyMultiUeAsymmetricSatelliteFeederSnrIsolation()
+    {
+        // Ordering A: Sat 0 constrained (~4 dB), Sat 1 clear-sky (~+56.5 dB)
+        const TwoSatTwoUeResult ordA = RunTwoSatTwoUeAsymmetricFeeder(22.5, 75.0);
+        NS_TEST_ASSERT_MSG_EQ(ordA.ue0CellId, ordA.sat0CellId, "Ord A: UE 0 must attach to Sat 0");
+        NS_TEST_ASSERT_MSG_EQ(ordA.ue1CellId, ordA.sat1CellId, "Ord A: UE 1 must attach to Sat 1");
+        NS_TEST_ASSERT_MSG_GT(ordA.feeder0Db, 2.5, "Ord A: Sat 0 feeder SNR must be ~4 dB");
+        NS_TEST_ASSERT_MSG_LT(ordA.feeder0Db, 5.5, "Ord A: Sat 0 feeder SNR must be ~4 dB");
+        NS_TEST_ASSERT_MSG_GT(ordA.feeder1Db, 50.0, "Ord A: Sat 1 feeder SNR must be > +50 dB");
+        NS_TEST_ASSERT_MSG_GT(ordA.ue0Stats.sinrCount, 0u, "Ord A: UE 0 must record DL TBs");
+        NS_TEST_ASSERT_MSG_GT(ordA.ue1Stats.sinrCount, 0u, "Ord A: UE 1 must record DL TBs");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(ordA.ue0Stats.MeanSinrDb(),
+                                    ordA.feeder0Db + 0.5,
+                                    "Ord A: UE 0 DL SINR must be capped by Sat 0's ~4 dB feeder "
+                                    "(not masked by Sat 1's +56.5 dB feeder; meanSinrDb="
+                                        << ordA.ue0Stats.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_GT(ordA.ue1Stats.MeanSinrDb(),
+                              12.0,
+                              "Ord A: UE 1 DL SINR on clear Sat 1 must remain > +12 dB "
+                              "(meanSinrDb="
+                                  << ordA.ue1Stats.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_GT(ordA.ue1Stats.MeanSinrDb() - ordA.ue0Stats.MeanSinrDb(),
+                              8.0,
+                              "Ord A: Clear Sat 1 UE 1 SINR must exceed constrained Sat 0 UE 0 "
+                              "SINR by > 8 dB");
+        NS_TEST_EXPECT_MSG_GT(ordA.ue0RxBytes, 0u, "Ord A: UE 0 must deliver DL UDP bytes");
+        NS_TEST_EXPECT_MSG_GT(ordA.ue1RxBytes, 3000u, "Ord A: UE 1 must deliver > 3 kB DL UDP");
+
+        // Ordering B: Sat 0 clear-sky (~+56.5 dB), Sat 1 constrained (~4 dB)
+        const TwoSatTwoUeResult ordB = RunTwoSatTwoUeAsymmetricFeeder(75.0, 22.5);
+        NS_TEST_ASSERT_MSG_EQ(ordB.ue0CellId, ordB.sat0CellId, "Ord B: UE 0 must attach to Sat 0");
+        NS_TEST_ASSERT_MSG_EQ(ordB.ue1CellId, ordB.sat1CellId, "Ord B: UE 1 must attach to Sat 1");
+        NS_TEST_ASSERT_MSG_GT(ordB.feeder0Db, 50.0, "Ord B: Sat 0 feeder SNR must be > +50 dB");
+        NS_TEST_ASSERT_MSG_GT(ordB.feeder1Db, 2.5, "Ord B: Sat 1 feeder SNR must be ~4 dB");
+        NS_TEST_ASSERT_MSG_LT(ordB.feeder1Db, 5.5, "Ord B: Sat 1 feeder SNR must be ~4 dB");
+        NS_TEST_ASSERT_MSG_GT(ordB.ue0Stats.sinrCount, 0u, "Ord B: UE 0 must record DL TBs");
+        NS_TEST_ASSERT_MSG_GT(ordB.ue1Stats.sinrCount, 0u, "Ord B: UE 1 must record DL TBs");
+        NS_TEST_EXPECT_MSG_GT(ordB.ue0Stats.MeanSinrDb(),
+                              12.0,
+                              "Ord B: UE 0 DL SINR on clear Sat 0 must remain > +12 dB and must "
+                              "not be capped by Sat 1's ~4 dB feeder (meanSinrDb="
+                                  << ordB.ue0Stats.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(ordB.ue1Stats.MeanSinrDb(),
+                                    ordB.feeder1Db + 0.5,
+                                    "Ord B: UE 1 DL SINR must be capped by Sat 1's ~4 dB feeder "
+                                    "(meanSinrDb="
+                                        << ordB.ue1Stats.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_GT(ordB.ue0Stats.MeanSinrDb() - ordB.ue1Stats.MeanSinrDb(),
+                              8.0,
+                              "Ord B: Clear Sat 0 UE 0 SINR must exceed constrained Sat 1 UE 1 "
+                              "SINR by > 8 dB");
+        NS_TEST_EXPECT_MSG_GT(ordB.ue0RxBytes, 3000u, "Ord B: UE 0 must deliver > 3 kB DL UDP");
+        NS_TEST_EXPECT_MSG_GT(ordB.ue1RxBytes, 0u, "Ord B: UE 1 must deliver DL UDP bytes");
+    }
+
+    /**
+     * Sub-test 4: Dynamic post-handover feeder-SNR transition. A UE initially served by clear-sky
+     * Sat 0 (~+56.5 dB feeder) hands over via X2 to constrained Sat 1 (~4 dB feeder). Pre-HO
+     * decoded DL SINR must reflect Sat 0 (> +12 dB), and post-HO decoded DL SINR must follow
+     * target Sat 1 (<= feeder1Db + 0.5 dB), proving the UE is not permanently pinned to its
+     * initial satellite's feeder controller.
+     */
+    void VerifyPostHandoverFeederSnrSwitchesToTargetSatellite()
+    {
+        DlTbStats preHo{MilliSeconds(220), MilliSeconds(440)};
+        DlTbStats postHo{MilliSeconds(620), MilliSeconds(940)};
+        uint32_t hoEndOkCount = 0;
+        uint16_t hoTargetCellId = 0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(sat0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat1Mob->SetGeographicPosition(Vector(0.0, 0.05, 600000.0));
+        satNodes.Get(1)->AggregateObject(sat1Mob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ue0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gw0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gw0Mob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(10.0);
+        helper->SetUseIdealRrc(true);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        res.nrHelper->AddX2Interface(satNodes);
+
+        // Sat 0 clear-sky (+56.5 dB), Sat 1 constrained (~4 dB)
+        res.feederControllers[0]->SetAttribute("GatewayEirpDbw", DoubleValue(75.0));
+        res.feederControllers[1]->SetAttribute("GatewayEirpDbw", DoubleValue(22.5));
+        const double feeder0Db = res.feederControllers[0]->ComputeFeederSnrDb();
+        const double feeder1Db = res.feederControllers[1]->ComputeFeederSnrDb();
+        NS_TEST_ASSERT_MSG_GT(feeder0Db, 50.0, "HO source Sat 0 feeder SNR must be > +50 dB");
+        NS_TEST_ASSERT_MSG_GT(feeder1Db, 2.5, "HO target Sat 1 feeder SNR must be ~4 dB");
+        NS_TEST_ASSERT_MSG_LT(feeder1Db, 5.5, "HO target Sat 1 feeder SNR must be ~4 dB");
+
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "HandoverEndOk",
+            MakeBoundCallback(
+                +[](uint32_t* cnt, uint16_t* cidOut, uint64_t, uint16_t cid, uint16_t) {
+                    ++(*cnt);
+                    *cidOut = cid;
+                },
+                &hoEndOkCount,
+                &hoTargetCellId));
+
+        ue0->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](DlTbStats* pre, DlTbStats* post, RxPacketTraceParams p) {
+                    const Time now = Simulator::Now();
+                    pre->Record(now, p);
+                    post->Record(now, p);
+                },
+                &preHo,
+                &postHo));
+
+        const uint16_t port = 9470;
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), port));
+        auto sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.05));
+        sinkApps.Stop(Seconds(0.95));
+
+        UdpClientHelper client(res.ueIpIfaces.GetAddress(0), port);
+        client.SetAttribute("MaxPackets", UintegerValue(80));
+        client.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        client.SetAttribute("PacketSize", UintegerValue(300));
+        auto clientApps = client.Install(res.remoteHost);
+        clientApps.Start(Seconds(0.18));
+        clientApps.Stop(Seconds(0.92));
+
+        res.nrHelper->HandoverRequest(MilliSeconds(450), ue0, gnb0, gnb1);
+
+        Simulator::Stop(Seconds(0.95));
+        Simulator::Run();
+
+        const uint64_t rxBytes = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+        NS_TEST_ASSERT_MSG_EQ(hoEndOkCount, 1u, "X2 handover from Sat 0 to Sat 1 must complete");
+        NS_TEST_ASSERT_MSG_EQ(hoTargetCellId,
+                              gnb1->GetCellId(),
+                              "HandoverEndOk target cell must be Sat 1");
+        NS_TEST_ASSERT_MSG_EQ(ue0->GetRrc()->GetCellId(),
+                              gnb1->GetCellId(),
+                              "UE serving cell after HO must be Sat 1");
+        NS_TEST_ASSERT_MSG_GT(preHo.sinrCount,
+                              0u,
+                              "Pre-HO window on Sat 0 must record DL PDSCH TBs");
+        NS_TEST_ASSERT_MSG_GT(postHo.sinrCount,
+                              0u,
+                              "Post-HO window on Sat 1 must record DL PDSCH TBs");
+        NS_TEST_EXPECT_MSG_GT(preHo.MeanSinrDb(),
+                              12.0,
+                              "Pre-HO DL SINR on clear Sat 0 must be > +12 dB (meanSinrDb="
+                                  << preHo.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(postHo.MeanSinrDb(),
+                                    feeder1Db + 0.5,
+                                    "Post-HO DL SINR on constrained Sat 1 must be capped by "
+                                    "Sat 1's ~4 dB feeder SNR (meanSinrDb="
+                                        << postHo.MeanSinrDb() << ")");
+        NS_TEST_EXPECT_MSG_GT(preHo.MeanSinrDb() - postHo.MeanSinrDb(),
+                              8.0,
+                              "Handover from clear Sat 0 to constrained Sat 1 must drop DL SINR "
+                              "by > 8 dB");
+        NS_TEST_EXPECT_MSG_GT(rxBytes,
+                              3000u,
+                              "DL UDP flow must deliver > 3 kB across transparent X2 handover");
+    }
+
+    void DoRun() override
+    {
+        VerifyThreeSatLeoConstellationNoBlackout();
+        VerifyDirectRelayMultiSatAttachIsolation();
+        VerifyMultiUeAsymmetricSatelliteFeederSnrIsolation();
+        VerifyPostHandoverFeederSnrSwitchesToTargetSatellite();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -3974,6 +4874,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnTransparentMimoCsiCascadeTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnEpcGnbUpdateS1uEndpointTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperChannelChainIsolationTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnMultiSatTransparentFeederSnrTestCase(), Duration::QUICK);
     }
 };
 

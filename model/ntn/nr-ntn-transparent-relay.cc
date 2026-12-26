@@ -2,12 +2,13 @@
 
 #include "nr-ntn-transparent-relay.h"
 
+#include "ns3/aerospace-common.h"
 #include "ns3/log.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-spectrum-phy.h"
-#include "ns3/nr-ue-phy.h"
-#include "ns3/aerospace-common.h"
 #include "ns3/simulator.h"
+
+#include <algorithm>
 
 namespace ns3
 {
@@ -30,12 +31,14 @@ NrNtnTransparentRelay::NrNtnTransparentRelay() = default;
 NrNtnTransparentRelay::~NrNtnTransparentRelay()
 {
     Stop();
+    DetachGnbFeederSnrCallbacks();
 }
 
 void
 NrNtnTransparentRelay::DoDispose()
 {
     Stop();
+    DetachGnbFeederSnrCallbacks();
     m_gnbDev = nullptr;
     m_satMob = nullptr;
     m_gwMob = nullptr;
@@ -46,12 +49,34 @@ NrNtnTransparentRelay::DoDispose()
 }
 
 void
+NrNtnTransparentRelay::DetachGnbFeederSnrCallbacks()
+{
+    if (!m_gnbDev)
+    {
+        return;
+    }
+    for (uint32_t i = 0; i < m_gnbDev->GetCcMapSize(); ++i)
+    {
+        Ptr<NrGnbPhy> phy = m_gnbDev->GetPhy(i);
+        if (phy && phy->GetSpectrumPhy())
+        {
+            phy->GetSpectrumPhy()->SetFeederSnrCallback(
+                MakeNullCallback<double, Ptr<const MobilityModel>, Ptr<const MobilityModel>>());
+        }
+    }
+}
+
+void
 NrNtnTransparentRelay::Configure(Ptr<NrGnbNetDevice> gnbDev,
                                  Ptr<const MobilityModel> satMob,
                                  Ptr<const MobilityModel> gwMob,
                                  Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay,
                                  Ptr<AerospaceFeederLinkController> feederController)
 {
+    if (m_gnbDev && m_gnbDev != gnbDev)
+    {
+        DetachGnbFeederSnrCallbacks();
+    }
     m_gnbDev = gnbDev;
     m_satMob = satMob;
     m_gwMob = gwMob;
@@ -91,16 +116,13 @@ NrNtnTransparentRelay::AttachUeDevice(Ptr<NrUeNetDevice> ueDev)
     {
         return;
     }
-    m_ueDevs.push_back(ueDev);
-    for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+    if (std::find(m_ueDevs.begin(), m_ueDevs.end(), ueDev) == m_ueDevs.end())
     {
-        Ptr<NrUePhy> phy = ueDev->GetPhy(i);
-        if (phy && phy->GetSpectrumPhy())
-        {
-            phy->GetSpectrumPhy()->SetFeederSnrCallback(
-                MakeCallback(&NrNtnTransparentRelay::QueryFeederSnrLinear, this));
-        }
+        m_ueDevs.push_back(ueDev);
     }
+    // Feeder-link SNR callbacks stay bound to each satellite gNB's SpectrumPHYs so
+    // NrSpectrumPhy::StartRx resolves the transmitting satellite on DL via txSpecPhy
+    // and the receiving satellite on UL directly (3GPP TR 38.821 Sec. 5.1, Sec. 6.1.1).
 }
 
 void
@@ -203,10 +225,14 @@ NrNtnTransparentRelay::RefreshSib19AndDelay()
 }
 
 double
-NrNtnTransparentRelay::QueryFeederSnrLinear(Ptr<const MobilityModel> /*a*/,
-                                            Ptr<const MobilityModel> /*b*/) const
+NrNtnTransparentRelay::QueryFeederSnrLinear(Ptr<const MobilityModel> a,
+                                            Ptr<const MobilityModel> b) const
 {
     if (!m_feederController)
+    {
+        return 0.0;
+    }
+    if (m_satMob && (a || b) && a != m_satMob && b != m_satMob)
     {
         return 0.0;
     }

@@ -705,10 +705,6 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         {
             Ptr<NrNtnTransparentRelay> relay = CreateObject<NrNtnTransparentRelay>();
             relay->Configure(gnb, satMob, gwMob, res.twoHopDelayModel, feederCtrl);
-            for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
-            {
-                relay->AttachUeDevice(DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u)));
-            }
             relay->Start(m_sib19Periodicity);
             res.relays.push_back(relay);
         }
@@ -812,6 +808,11 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         ue->GetPhy(0)->SetNtnTimingAdvance(ta);
         ue->GetPhy(1)->SetNtnTimingAdvance(ta);
         res.ueTimingAdvances.push_back(ta);
+
+        if (isTransparent && bestSatIdx < res.relays.size() && res.relays[bestSatIdx])
+        {
+            res.relays[bestSatIdx]->AttachUeDevice(ue);
+        }
 
         if (attachUes)
         {

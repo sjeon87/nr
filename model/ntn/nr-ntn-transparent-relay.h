@@ -51,8 +51,14 @@ class NR_EXPORT NrNtnTransparentRelay : public Object
                    Ptr<AerospaceFeederLinkController> feederController);
 
     /**
-     * @brief Register UE devices whose DL NrSpectrumPhy should receive the transparent
-     *        feeder-link SNR cascade callback.
+     * @brief Register a UE device associated with this satellite relay.
+     *
+     * Transparent feeder-link SNR callbacks remain bound to each satellite gNB's SpectrumPHYs
+     * rather than overwriting per-UE callbacks, so multi-satellite constellations and handovers
+     * resolve each link's own transmitting or receiving satellite feeder controller
+     * (3GPP TR 38.821 Sec. 5.1, Sec. 6.1.1).
+     *
+     * @param ueDev UE net device associated with this relay.
      */
     void AttachUeDevice(Ptr<NrUeNetDevice> ueDev);
 
@@ -72,7 +78,21 @@ class NR_EXPORT NrNtnTransparentRelay : public Object
     Time GetCurrentCommonTa() const;
 
   private:
+    /**
+     * Resolve this satellite's instantaneous feeder-link SNR for a link between @p a and @p b.
+     *
+     * @param a First endpoint mobility model (typically TX mobility).
+     * @param b Second endpoint mobility model (typically RX mobility).
+     * @return Instantaneous feeder-link SNR in linear scale, or 0.0 when non-null endpoints do not
+     *         include this relay's satellite mobility model.
+     */
     double QueryFeederSnrLinear(Ptr<const MobilityModel> a, Ptr<const MobilityModel> b) const;
+
+    /**
+     * Detach this relay's feeder-link SNR callback from all SpectrumPHYs of the bound gNB.
+     */
+    void DetachGnbFeederSnrCallbacks();
+
     void PeriodicRefresh();
 
     Ptr<NrGnbNetDevice> m_gnbDev;
