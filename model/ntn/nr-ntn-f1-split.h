@@ -18,7 +18,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace ns3
@@ -283,7 +285,116 @@ class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, publi
     RrcConnectionReconfiguration DecodeHandoverCommand(Ptr<Packet> p) override;
 
   private:
+    /**
+     * Per-UE DL F1-C ordering and pending event tracking state.
+     */
+    struct UeDlContextState
+    {
+        Time lastDlDeliveryTime{Seconds(0)};          ///< Latest scheduled DL delivery timestamp
+        Time lastReleaseDeliveryTime{Seconds(0)};     ///< Latest scheduled RRCRelease timestamp
+        bool removePending{false};                    ///< True while UE CONTEXT RELEASE is pending
+        uint64_t removeEventId{0};                    ///< Tracking ID of pending RemoveUe event
+        std::set<uint64_t> pendingNonReleaseEventIds; ///< Pending non-release DL RRC event IDs
+        std::set<uint64_t> pendingReleaseEventIds;    ///< Pending RRCRelease DL event IDs
+    };
+
     Time QueryDelay();
+
+    /**
+     * Cancel and remove a single tracked F1-C simulator event.
+     *
+     * @param eventId Monotonic tracking identifier of the scheduled event.
+     */
+    void CancelEvent(uint64_t eventId);
+
+    /**
+     * Cancel all pending UL and DL F1-C simulator events and clear tracking state.
+     */
+    void CancelAllPendingEvents();
+
+    /**
+     * Cancel all pending non-release DL RRC events for a UE context.
+     *
+     * @param state Per-UE DL F1-C tracking state.
+     */
+    void CancelUePendingNonReleaseDlEvents(UeDlContextState& state);
+
+    /**
+     * Cancel all pending DL events (non-release, release, and RemoveUe) for a UE context.
+     *
+     * @param state Per-UE DL F1-C tracking state.
+     */
+    void CancelUeAllPendingDlEvents(UeDlContextState& state);
+
+    /**
+     * Cancel all pending UL F1-C events for a UE context and clear its UL FIFO timestamp.
+     *
+     * @param rnti Target UE C-RNTI.
+     */
+    void CancelUePendingUlEvents(uint16_t rnti);
+
+    /**
+     * Schedule an ordered UL F1-C transfer (DU -> CU) and track its EventId per RNTI.
+     *
+     * @param rnti UE C-RNTI associated with the UL signaling message.
+     * @param requiresActiveContext True if CU NrGnbRrc requires an active UE context for @p rnti;
+     *        transfers arriving after RemoveUe() and before SetupUe() are dropped when true.
+     * @param fn Callback invoking the target NrGnbRrcSapProvider method.
+     */
+    void ScheduleUlTransfer(uint16_t rnti,
+                            bool requiresActiveContext,
+                            std::function<void(NrGnbRrcSapProvider*)> fn);
+
+    /**
+     * Execute a scheduled UL F1-C transfer if the proxy has not been disposed.
+     *
+     * @param rnti UE C-RNTI associated with the UL signaling message.
+     * @param eventId Tracking identifier for this event.
+     * @param fn Callback invoking the target NrGnbRrcSapProvider method.
+     */
+    void ExecuteUlTransfer(uint16_t rnti,
+                           uint64_t eventId,
+                           std::function<void(NrGnbRrcSapProvider*)> fn);
+
+    /**
+     * Execute a scheduled cell-wide DL F1-C transfer if the proxy has not been disposed.
+     *
+     * @param eventId Tracking identifier for this event.
+     * @param fn Callback invoking the target NrGnbRrcSapUser method.
+     */
+    void ExecuteCellDlTransfer(uint64_t eventId, std::function<void(NrGnbRrcSapUser*)> fn);
+
+    /**
+     * Schedule an ordered UE-associated DL F1-C transfer (CU -> DU) and track its EventId.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param isRelease True for RrcConnectionRelease; false for all other UE DL RRC transfers.
+     * @param fn Callback invoking the target NrGnbRrcSapUser method.
+     */
+    void ScheduleUeDlTransfer(uint16_t rnti,
+                              bool isRelease,
+                              std::function<void(NrGnbRrcSapUser*)> fn);
+
+    /**
+     * Execute a scheduled UE-associated DL F1-C transfer if the proxy has not been disposed.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param eventId Tracking identifier for this event.
+     * @param isRelease True for RrcConnectionRelease; false for all other UE DL RRC transfers.
+     * @param fn Callback invoking the target NrGnbRrcSapUser method.
+     */
+    void ExecuteUeDlTransfer(uint16_t rnti,
+                             uint64_t eventId,
+                             bool isRelease,
+                             std::function<void(NrGnbRrcSapUser*)> fn);
+
+    /**
+     * Execute a scheduled F1-C UE CONTEXT RELEASE COMMAND (DU RemoveUe) for @p rnti.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param eventId Tracking identifier for this RemoveUe event.
+     */
+    void ExecuteRemoveUe(uint16_t rnti, uint64_t eventId);
 
     NrGnbRrcSapProvider* m_realProvider{nullptr};
     NrGnbRrcSapUser* m_realUser{nullptr};
@@ -293,6 +404,14 @@ class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, publi
     uint64_t m_ulCount{0};
     uint64_t m_dlCount{0};
     Time m_lastDelay{Seconds(0)};
+    bool m_disposed{false};                           ///< True once DoDispose() has executed
+    uint64_t m_nextEventId{0};                        ///< Monotonic ID for pending F1-C events
+    std::map<uint64_t, EventId> m_pendingEvents;      ///< All pending UL and DL F1-C events
+    std::map<uint16_t, UeDlContextState> m_ueDlState; ///< Per-RNTI DL F1-C ordering state
+    std::map<uint16_t, std::set<uint64_t>>
+        m_pendingUlEventsByRnti;                   ///< Pending UL F1-C event IDs per RNTI
+    std::map<uint16_t, Time> m_lastUlDeliveryTime; ///< Per-RNTI latest UL delivery timestamp
+    std::set<uint16_t> m_releasedRntis;            ///< RNTIs removed at CU awaiting SetupUe()
 };
 
 /**
