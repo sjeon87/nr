@@ -5960,6 +5960,747 @@ class NrNtnUeSideHdFddTaDivergenceTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Standalone NR conformance test for MIMO CSI feedback (MimoSignalChunk) feeder-link SNR
+ *        cascade across PDSCH MIMO, TX-only feeder config, CSI-RS/CSI-IM combinations,
+ *        AlphaCovMat averaging, and the non-PmSearch TriggerDlCqiGeneration fallback path.
+ *
+ * References: 3GPP TR 38.811 Sec. 6.1.2, TR 38.821 Sec. 6.1.1, TS 38.214 Sec. 5.2.2.1.
+ */
+class NrNtnMimoCsiFeederCascadeTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnMimoCsiFeederCascadeTestCase()
+        : TestCase("Standalone NR MIMO CSI feeder-link SNR cascade across all feedback modes")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard destroying simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Where fixed feeder SNR is attached in standalone tests.
+     */
+    enum class FeederAttachPoint
+    {
+        NONE,    ///< Regenerative / no feeder cascade
+        UE_RX,   ///< UE DL NrSpectrumPhy::SetFixedFeederSnrLinear
+        GNB_TX   ///< gNB DL NrSpectrumPhy::SetFixedFeederSnrLinear only
+    };
+
+    /**
+     * Steady-state telemetry collected for one standalone MIMO CSI run.
+     */
+    struct RunMetrics
+    {
+        uint32_t cqiCount{0};          ///< Steady-state CqiFeedbackTrace samples
+        double wbCqiSum{0.0};          ///< Sum of reported wideband CQI indices
+        uint32_t tbTotal{0};           ///< Steady-state decoded DL TBs
+        uint32_t initTbTotal{0};       ///< Steady-state initial-TX (rv == 0) TBs
+        uint32_t initTbCorrupt{0};     ///< Steady-state corrupted initial-TX TBs
+        double schedMcsSum{0.0};       ///< Sum of gNB-scheduled MCS across TBs
+        double tblerSum{0.0};          ///< Sum of error-model TBLER across TBs
+        double decodedSinrDbSum{0.0};  ///< Sum of decoded post-EQ SINR [dB]
+        uint32_t decodedSinrCount{0};  ///< Count of positive decoded SINR samples
+        double csiSinrDbSum{0.0};      ///< Sum of active-RB CSI SINR [dB] (no-PmSearch path)
+        uint32_t csiSinrCount{0};      ///< Count of paired CSI SINR samples
+        uint64_t steadyRxBytes{0};     ///< UDP payload bytes delivered during audit window
+        uint32_t numRbs{52};           ///< DL BWP RB count
+        bool pmSearchIsNull{false};    ///< True when NrUePhy::GetPmSearch() is nullptr
+
+        /**
+         * @return Mean reported wideband CQI index.
+         */
+        double AvgWbCqi() const
+        {
+            return (cqiCount > 0) ? (wbCqiSum / static_cast<double>(cqiCount)) : -1.0;
+        }
+
+        /**
+         * @return Mean gNB-scheduled DL MCS.
+         */
+        double AvgSchedMcs() const
+        {
+            return (tbTotal > 0) ? (schedMcsSum / static_cast<double>(tbTotal)) : -1.0;
+        }
+
+        /**
+         * @return Mean error-model TBLER.
+         */
+        double AvgTbler() const
+        {
+            return (tbTotal > 0) ? (tblerSum / static_cast<double>(tbTotal)) : 1.0;
+        }
+
+        /**
+         * @return Empirical initial-TX (rv == 0) BLER.
+         */
+        double InitTxBler() const
+        {
+            return (initTbTotal > 0)
+                       ? (static_cast<double>(initTbCorrupt) / static_cast<double>(initTbTotal))
+                       : 1.0;
+        }
+
+        /**
+         * @return Mean decoded post-EQ SINR [dB].
+         */
+        double AvgDecodedSinrDb() const
+        {
+            return (decodedSinrCount > 0)
+                       ? (decodedSinrDbSum / static_cast<double>(decodedSinrCount))
+                       : -999.0;
+        }
+
+        /**
+         * @return Mean active-RB CSI SINR [dB] for the non-PmSearch path.
+         */
+        double AvgCsiSinrDb() const
+        {
+            return (csiSinrCount > 0) ? (csiSinrDbSum / static_cast<double>(csiSinrCount)) : -999.0;
+        }
+    };
+
+    /**
+     * Compute TS 38.214 Table 5.2.2.1-2 (NrEesmIrT1) reference wideband CQI and MCS for flat
+     * single-layer linear SINR.
+     *
+     * @param linearSinr Flat per-RB linear SINR.
+     * @param numRbs Number of resource blocks.
+     * @return Pair of (wbCqi, mcs).
+     */
+    static std::pair<uint8_t, uint8_t> ComputeRefCqiMcs(double linearSinr, size_t numRbs)
+    {
+        Ptr<NrAmc> amc = CreateObject<NrAmc>();
+        amc->SetDlMode();
+        amc->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        NrSinrMatrix sinrMat(1, numRbs);
+        for (size_t rb = 0; rb < numRbs; ++rb)
+        {
+            sinrMat(0, rb) = linearSinr;
+        }
+        const auto mcsParams = amc->GetMaxMcsParams(sinrMat, 4);
+        return {mcsParams.wbCqi, mcsParams.mcs};
+    }
+
+    /**
+     * Run a standalone 600 km LEO FDD NTN MIMO link (no contrib/aerospace dependency).
+     *
+     * @param csiFeedbackFlags Bitmask of CsiFeedbackFlag values.
+     * @param attachPoint Where to attach fixed feeder SNR.
+     * @param feederSnrLinear Linear feeder SNR (0 = disabled).
+     * @param dualPol2x2 True for 2-port dual-polarized antennas, false for 1x1 single-port.
+     * @param rankLimit Maximum MIMO rank limit.
+     * @param alphaCovMat NrUePhy::AlphaCovMat moving average factor.
+     * @param bypassPmSearch True to leave NrUePhy::m_pmSearch null on 1x1 MIMO chunks.
+     * @param satElementGainDb Satellite antenna element gain [dBi].
+     * @param ueElementGainDb UE antenna element gain [dBi].
+     * @param uniformBwPower True to use UniformPowerAllocBw (constant per-RB PSD).
+     * @return Collected steady-state CSI, BLER, SINR, and UDP delivery metrics.
+     */
+    RunMetrics RunStandaloneMimoLink(uint8_t csiFeedbackFlags,
+                                     FeederAttachPoint attachPoint,
+                                     double feederSnrLinear,
+                                     bool dualPol2x2,
+                                     uint8_t rankLimit = 2,
+                                     double alphaCovMat = 1.0,
+                                     bool bypassPmSearch = false,
+                                     double satElementGainDb = 45.0,
+                                     double ueElementGainDb = 35.0,
+                                     bool uniformBwPower = false)
+    {
+        const Time auditStart = MilliSeconds(350);
+        const Time simStop = MilliSeconds(800);
+
+        RunMetrics m;
+        uint64_t rxAtAuditStart = 0;
+        Time lastDlDataSinrTime = Time::Min();
+        double lastDlDataSinrRaw = 0.0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        const double satAltM = 600000.0;
+        const double approxRttSec = 2.0 * satAltM / nr_ntn::SPEED_OF_LIGHT_MPS;
+        const uint32_t kOffset = NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(
+            Seconds(approxRttSec * 1.25),
+            MilliSeconds(1),
+            4);
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(Seconds(1)));
+
+        NodeContainer gnbNodes;
+        gnbNodes.Create(1);
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(satAltM / 1000.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        gnbNodes.Get(0)->AggregateObject(satMob);
+        satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        const Vector satGeo = satMob->GetGeographicPosition();
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.0e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.9e9, 10e6, 1));
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(delayModel);
+        chHelper->AssignChannelsToBands({bandDl, bandUl});
+        auto allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetAttribute("CsiFeedbackFlags", UintegerValue(csiFeedbackFlags));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(false));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffset + 32));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbPhyAttribute("CsiRsPeriodicity", UintegerValue(10));
+        nrHelper->SetUePhyAttribute("AlphaCovMat", DoubleValue(alphaCovMat));
+        nrHelper->SetUePhyAttribute("WbPmiUpdateInterval", TimeValue(MilliSeconds(10)));
+        nrHelper->SetUePhyAttribute("SbPmiUpdateInterval", TimeValue(MilliSeconds(2)));
+
+        if (!bypassPmSearch)
+        {
+            NrHelper::MimoPmiParams mimoParams;
+            mimoParams.pmSearchMethod = "ns3::NrPmSearchFull";
+            mimoParams.fullSearchCb = "ns3::NrCbTwoPort";
+            mimoParams.rankLimit = rankLimit;
+            mimoParams.subbandSize = 4;
+            nrHelper->SetupMimoPmi(mimoParams);
+        }
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(dualPol2x2));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumHorizontalPorts", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute("NumVerticalPorts", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(CreateObjectWithAttributes<IsotropicAntennaModel>(
+                "Gain",
+                DoubleValue(satElementGainDb))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(dualPol2x2));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumHorizontalPorts", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute("NumVerticalPorts", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(CreateObjectWithAttributes<IsotropicAntennaModel>(
+                "Gain",
+                DoubleValue(ueElementGainDb))));
+
+        auto gnbDevs = nrHelper->InstallGnbDevice(gnbNodes, allBwps);
+        auto ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(0));
+        gnbDev->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        gnbDev->GetPhy(0)->SetTxPower(46.0);
+        if (uniformBwPower)
+        {
+            gnbDev->GetPhy(0)->SetPowerAllocationType(
+                NrSpectrumValueHelper::UNIFORM_POWER_ALLOCATION_BW);
+        }
+        gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(0));
+        gnbDev->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        ueDev->GetPhy(0)->SetTxPower(45.0);
+        ueDev->GetPhy(1)->SetTxPower(45.0);
+
+        if (attachPoint == FeederAttachPoint::UE_RX && feederSnrLinear > 0.0)
+        {
+            ueDev->GetPhy(0)->GetSpectrumPhy()->SetFixedFeederSnrLinear(feederSnrLinear);
+        }
+        else if (attachPoint == FeederAttachPoint::GNB_TX && feederSnrLinear > 0.0)
+        {
+            gnbDev->GetPhy(0)->GetSpectrumPhy()->SetFixedFeederSnrLinear(feederSnrLinear);
+        }
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(satMob);
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        auto ueIp = epcHelper->AssignUeIpv4Address(ueDevs);
+
+        if (bypassPmSearch)
+        {
+            // Keep MIMO chunk callbacks already wired during InstallUeDevice, while preventing
+            // RegisterUeAtGnb() from attaching an NrPmSearch so TriggerDlCqiGeneration() runs
+            // its non-PmSearch fallback branch.
+            nrHelper->SetAttribute("CsiFeedbackFlags", UintegerValue(CQI_PDSCH_SISO));
+        }
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        m.pmSearchIsNull = (ueDev->GetPhy(0)->GetPmSearch() == nullptr);
+
+        ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "CqiFeedbackTrace",
+            MakeBoundCallback(
+                +[](RunMetrics* out,
+                    Time startT,
+                    uint16_t,
+                    uint8_t wbCqi,
+                    uint8_t,
+                    uint8_t) {
+                    if (Simulator::Now() < startT)
+                    {
+                        return;
+                    }
+                    ++out->cqiCount;
+                    out->wbCqiSum += static_cast<double>(wbCqi);
+                },
+                &m,
+                auditStart));
+
+        ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "DlDataSinr",
+            MakeBoundCallback(
+                +[](Time* lastT,
+                    double* lastSinr,
+                    uint16_t,
+                    uint16_t,
+                    double avgSinr,
+                    uint16_t) {
+                    *lastT = Simulator::Now();
+                    *lastSinr = avgSinr;
+                },
+                &lastDlDataSinrTime,
+                &lastDlDataSinrRaw));
+
+        ueDev->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](RunMetrics* out,
+                    Time startT,
+                    Time* lastSinrT,
+                    double* lastSinrRaw,
+                    RxPacketTraceParams p) {
+                    const Time now = Simulator::Now();
+                    if (now < startT)
+                    {
+                        return;
+                    }
+                    ++out->tbTotal;
+                    if (p.m_rv == 0)
+                    {
+                        ++out->initTbTotal;
+                        if (p.m_corrupt)
+                        {
+                            ++out->initTbCorrupt;
+                        }
+                    }
+                    out->schedMcsSum += static_cast<double>(p.m_mcs);
+                    out->tblerSum += p.m_tbler;
+                    if (p.m_sinr > 0.0)
+                    {
+                        out->decodedSinrDbSum += 10.0 * std::log10(p.m_sinr);
+                        ++out->decodedSinrCount;
+                    }
+                    if (*lastSinrT == now && *lastSinrRaw > 0.0 && p.m_rbAssignedNum > 0 &&
+                        out->numRbs > 0)
+                    {
+                        const double activeRbSinr =
+                            (*lastSinrRaw) *
+                            (static_cast<double>(out->numRbs) /
+                             static_cast<double>(p.m_rbAssignedNum));
+                        out->csiSinrDbSum += 10.0 * std::log10(activeRbSinr);
+                        ++out->csiSinrCount;
+                    }
+                },
+                &m,
+                auditStart,
+                &lastDlDataSinrTime,
+                &lastDlDataSinrRaw));
+
+        const uint16_t port = 9450;
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), port));
+        auto sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.1));
+        sinkApps.Stop(simStop);
+        Ptr<PacketSink> sink = DynamicCast<PacketSink>(sinkApps.Get(0));
+
+        UdpClientHelper client(ueIp.GetAddress(0), port);
+        client.SetAttribute("MaxPackets", UintegerValue(500));
+        client.SetAttribute("Interval", TimeValue(MilliSeconds(4)));
+        client.SetAttribute("PacketSize", UintegerValue(500));
+        auto clientApps = client.Install(remoteHost);
+        clientApps.Start(MilliSeconds(180));
+        clientApps.Stop(MilliSeconds(760));
+
+        Simulator::Schedule(MilliSeconds(10), [&m, gnbDev]() {
+            m.numRbs = gnbDev->GetPhy(0)->GetRbNum();
+        });
+        Simulator::Schedule(auditStart, [&rxAtAuditStart, sink]() {
+            rxAtAuditStart = sink->GetTotalRx();
+        });
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        if (m.numRbs == 0)
+        {
+            m.numRbs = gnbDev->GetPhy(0)->GetRbNum();
+        }
+        const uint64_t totalRx = sink->GetTotalRx();
+        m.steadyRxBytes = (totalRx >= rxAtAuditStart) ? (totalRx - rxAtAuditStart) : 0;
+        return m;
+    }
+
+    /**
+     * Sub-test 1: Standalone CQI_PDSCH_MIMO across regenerative, 12 dB, and 4 dB feeder SNR
+     *             (including Rank-1 single-vs-double-cascade accuracy check).
+     */
+    void RunPdschMimoMultiSnrCascade()
+    {
+        const double feeder12DbLin = std::pow(10.0, 12.0 / 10.0);
+        const RunMetrics regen =
+            RunStandaloneMimoLink(CQI_PDSCH_MIMO, FeederAttachPoint::NONE, 0.0, true, 2);
+        const RunMetrics med12Db =
+            RunStandaloneMimoLink(CQI_PDSCH_MIMO, FeederAttachPoint::UE_RX, feeder12DbLin, true, 2);
+        const RunMetrics low4Db =
+            RunStandaloneMimoLink(CQI_PDSCH_MIMO, FeederAttachPoint::UE_RX, 2.5, true, 2);
+
+        NS_TEST_ASSERT_MSG_GT(regen.cqiCount, 5u, "Regenerative MIMO must report CQI");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(regen.AvgWbCqi(),
+                                    12.0,
+                                    "Regenerative 2x2 MIMO link must report high CQI");
+        NS_TEST_ASSERT_MSG_GT(med12Db.cqiCount, 5u, "12 dB feeder MIMO must report CQI");
+        NS_TEST_ASSERT_MSG_GT(low4Db.cqiCount, 5u, "4 dB feeder MIMO must report CQI");
+
+        NS_TEST_ASSERT_MSG_GT(med12Db.numRbs, 0u, "DL BWP must have positive RB count");
+        const auto [refCqi12, refMcs12] = ComputeRefCqiMcs(feeder12DbLin, med12Db.numRbs);
+        const auto [refCqi4, refMcs4] = ComputeRefCqiMcs(2.5, low4Db.numRbs);
+        NS_TEST_ASSERT_MSG_GT(refCqi4, 0u, "Reference CQI at 4 dB feeder SNR must be > 0");
+        NS_TEST_ASSERT_MSG_GT(refCqi12, refCqi4, "Reference CQI at 12 dB must exceed 4 dB");
+
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(med12Db.AvgWbCqi(),
+                                    static_cast<double>(refCqi12) + 1.0,
+                                    "12 dB feeder SNR must cap PDSCH MIMO CQI");
+        NS_TEST_ASSERT_MSG_LT(med12Db.AvgWbCqi(),
+                              regen.AvgWbCqi() - 1.0,
+                              "12 dB feeder SNR must reduce CQI below regenerative baseline");
+        NS_TEST_ASSERT_MSG_GT(med12Db.AvgWbCqi(),
+                              low4Db.AvgWbCqi() + 1.0,
+                              "12 dB feeder SNR must yield higher CQI than 4 dB feeder SNR");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(med12Db.InitTxBler(),
+                                    0.25,
+                                    "12 dB feeder PDSCH MIMO must maintain low DL BLER");
+        NS_TEST_ASSERT_MSG_GT(med12Db.steadyRxBytes,
+                              8000u,
+                              "12 dB feeder PDSCH MIMO must deliver steady-state DL bytes");
+
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(low4Db.AvgWbCqi(),
+                                    static_cast<double>(refCqi4) + 1.0,
+                                    "4 dB feeder SNR must cap PDSCH MIMO CQI (avgWbCqi="
+                                        << low4Db.AvgWbCqi() << ", refCqi4=" << +refCqi4 << ")");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(low4Db.AvgWbCqi(),
+                                    1.0,
+                                    "4 dB feeder PDSCH MIMO CQI must remain >= 1");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(low4Db.AvgSchedMcs(),
+                                    static_cast<double>(refMcs4) + 2.0,
+                                    "4 dB feeder scheduled DL MCS must not overshoot");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(low4Db.InitTxBler(),
+                                    0.25,
+                                    "4 dB feeder PDSCH MIMO must not collapse to 100% DL BLER");
+        NS_TEST_ASSERT_MSG_GT(low4Db.steadyRxBytes,
+                              8000u,
+                              "4 dB feeder PDSCH MIMO must deliver steady-state DL UDP bytes");
+        (void)refMcs12;
+
+        // Rank-1 single-cascade precision check at 10 dB feeder SNR: catches 3 dB double-counting
+        const RunMetrics r1At10Db =
+            RunStandaloneMimoLink(CQI_PDSCH_MIMO, FeederAttachPoint::UE_RX, 10.0, false, 1);
+        const auto [refCqi10R1, refMcs10R1] = ComputeRefCqiMcs(10.0, r1At10Db.numRbs);
+        (void)refMcs10R1;
+        NS_TEST_ASSERT_MSG_GT(r1At10Db.cqiCount, 5u, "Rank-1 10 dB feeder run must emit CQI");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(r1At10Db.AvgWbCqi(),
+                                    static_cast<double>(refCqi10R1) + 1.0,
+                                    "Rank-1 10 dB feeder CQI must not overshoot");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(r1At10Db.AvgWbCqi(),
+                                    static_cast<double>(refCqi10R1) - 1.0,
+                                    "Rank-1 10 dB feeder CQI must not double-count feeder SNR "
+                                    "(avgWbCqi="
+                                        << r1At10Db.AvgWbCqi()
+                                        << ", refCqi10=" << +refCqi10R1 << ")");
+    }
+
+    /**
+     * Sub-test 2: TX-side-only feeder SNR on gNB DL NrSpectrumPhy must propagate through
+     *             NrInterference MimoSignalChunk into UE PDSCH MIMO CSI feedback.
+     */
+    void RunTxSideOnlyFeederSnrPdschMimo()
+    {
+        const RunMetrics txOnly =
+            RunStandaloneMimoLink(CQI_PDSCH_MIMO, FeederAttachPoint::GNB_TX, 2.5, true, 2);
+        const auto [refCqi4, refMcs4] = ComputeRefCqiMcs(2.5, txOnly.numRbs);
+
+        NS_TEST_ASSERT_MSG_GT(txOnly.cqiCount, 5u, "TX-side-only feeder MIMO must emit CQI");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(txOnly.AvgWbCqi(),
+                                    static_cast<double>(refCqi4) + 1.0,
+                                    "TX-side-only feeder SNR must cascade into MimoSignalChunk "
+                                    "CQI (avgWbCqi="
+                                        << txOnly.AvgWbCqi() << ", refCqi4=" << +refCqi4 << ")");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(txOnly.AvgSchedMcs(),
+                                    static_cast<double>(refMcs4) + 2.0,
+                                    "TX-side-only feeder SNR must prevent DL MCS overshoot");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(txOnly.InitTxBler(),
+                                    0.25,
+                                    "TX-side-only feeder SNR must prevent 100% DL BLER collapse");
+        NS_TEST_ASSERT_MSG_GT(txOnly.steadyRxBytes,
+                              8000u,
+                              "TX-side-only feeder SNR must sustain steady-state DL UDP delivery");
+    }
+
+    /**
+     * Sub-test 3: All CSI-RS / CSI-IM MIMO feedback combinations (CQI_CSI_RS, CQI_CSI_RS|CQI_CSI_IM,
+     *             and CQI_PDSCH_MIMO|CQI_CSI_RS with AlphaCovMat < 1) including double-count check.
+     */
+    void RunAllCsiRsImCombinations()
+    {
+        // A. Pure CQI_CSI_RS (CsiRsReceived -> GenerateCsiRsCqi)
+        const RunMetrics csiRsOnly =
+            RunStandaloneMimoLink(CQI_CSI_RS, FeederAttachPoint::UE_RX, 2.5, true, 2);
+        const auto [refCqi4, refMcs4] = ComputeRefCqiMcs(2.5, csiRsOnly.numRbs);
+        NS_TEST_ASSERT_MSG_GT(csiRsOnly.cqiCount, 5u, "CQI_CSI_RS must emit steady-state CQI");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(csiRsOnly.AvgWbCqi(),
+                                    static_cast<double>(refCqi4) + 1.0,
+                                    "CQI_CSI_RS must apply feeder SNR cascade (avgWbCqi="
+                                        << csiRsOnly.AvgWbCqi() << ", refCqi4=" << +refCqi4 << ")");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(csiRsOnly.AvgWbCqi(),
+                                    1.0,
+                                    "CQI_CSI_RS at 4 dB feeder SNR must remain >= 1");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(csiRsOnly.AvgSchedMcs(),
+                                    static_cast<double>(refMcs4) + 2.0,
+                                    "CQI_CSI_RS scheduled MCS must not overshoot");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(csiRsOnly.InitTxBler(),
+                                    0.25,
+                                    "CQI_CSI_RS must not collapse to 100% DL BLER");
+        NS_TEST_ASSERT_MSG_GT(csiRsOnly.steadyRxBytes,
+                              8000u,
+                              "CQI_CSI_RS must sustain steady-state DL UDP delivery");
+
+        // B. CQI_CSI_RS | CQI_CSI_IM (CsiRsReceived + CsiImEnded)
+        const RunMetrics csiRsIm =
+            RunStandaloneMimoLink(CQI_CSI_RS | CQI_CSI_IM, FeederAttachPoint::UE_RX, 2.5, true, 2);
+        NS_TEST_ASSERT_MSG_GT(csiRsIm.cqiCount,
+                              5u,
+                              "CQI_CSI_RS|CQI_CSI_IM must emit steady-state CQI");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(csiRsIm.AvgWbCqi(),
+                                    static_cast<double>(refCqi4) + 1.0,
+                                    "CQI_CSI_RS|CQI_CSI_IM must apply feeder SNR cascade "
+                                    "(avgWbCqi="
+                                        << csiRsIm.AvgWbCqi() << ", refCqi4=" << +refCqi4 << ")");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(csiRsIm.AvgWbCqi(),
+                                    1.0,
+                                    "CQI_CSI_RS|CQI_CSI_IM CQI at 4 dB feeder SNR must stay >= 1");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(csiRsIm.InitTxBler(),
+                                    0.25,
+                                    "CQI_CSI_RS|CQI_CSI_IM must not collapse to 100% DL BLER");
+        NS_TEST_ASSERT_MSG_GT(csiRsIm.steadyRxBytes,
+                              8000u,
+                              "CQI_CSI_RS|CQI_CSI_IM must sustain steady-state DL UDP delivery");
+
+        // C. CQI_PDSCH_MIMO | CQI_CSI_RS with AlphaCovMat = 0.5 at 4 dB and 10 dB (no overshoot
+        //    and no double-counting across combined PDSCH + CSI-RS + CalcAvgIntCovMat)
+        const RunMetrics combined4Db = RunStandaloneMimoLink(CQI_PDSCH_MIMO | CQI_CSI_RS,
+                                                             FeederAttachPoint::UE_RX,
+                                                             2.5,
+                                                             false,
+                                                             1,
+                                                             0.5);
+        NS_TEST_ASSERT_MSG_GT(combined4Db.cqiCount,
+                              5u,
+                              "CQI_PDSCH_MIMO|CQI_CSI_RS must emit steady-state CQI");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(combined4Db.AvgWbCqi(),
+                                    static_cast<double>(refCqi4) + 1.0,
+                                    "CQI_PDSCH_MIMO|CQI_CSI_RS must apply feeder SNR cascade");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(combined4Db.InitTxBler(),
+                                    0.25,
+                                    "CQI_PDSCH_MIMO|CQI_CSI_RS must not collapse to 100% DL BLER");
+        NS_TEST_ASSERT_MSG_GT(combined4Db.steadyRxBytes,
+                              8000u,
+                              "CQI_PDSCH_MIMO|CQI_CSI_RS must sustain DL UDP delivery");
+
+        const RunMetrics combined10Db = RunStandaloneMimoLink(CQI_PDSCH_MIMO | CQI_CSI_RS,
+                                                              FeederAttachPoint::UE_RX,
+                                                              10.0,
+                                                              false,
+                                                              1,
+                                                              0.5);
+        const auto [refCqi10, refMcs10] = ComputeRefCqiMcs(10.0, combined10Db.numRbs);
+        (void)refMcs10;
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(combined10Db.AvgWbCqi(),
+                                    static_cast<double>(refCqi10) + 1.0,
+                                    "CQI_PDSCH_MIMO|CQI_CSI_RS at 10 dB must not overshoot");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(combined10Db.AvgWbCqi(),
+                                    static_cast<double>(refCqi10) - 1.0,
+                                    "CQI_PDSCH_MIMO|CQI_CSI_RS must not double-count feeder SNR "
+                                    "(avgWbCqi="
+                                        << combined10Db.AvgWbCqi()
+                                        << ", refCqi10=" << +refCqi10 << ")");
+    }
+
+    /**
+     * Sub-test 4: Exact 3GPP TR 38.811 Sec. 6.1.2 harmonic SINR cascade check via
+     *             NrUePhy::TriggerDlCqiGeneration() non-PmSearch fallback (m_pmSearch == nullptr).
+     */
+    void RunTriggerDlCqiNoPmSearchFallback()
+    {
+        // Moderate ~11-15 dB service-link SNR with constant per-RB PSD (UniformPowerAllocBw)
+        // so harmonic cascade 1/(1/S_svc + 1/S_feeder) is distinctly lower than min(S_svc, S_f)
+        // and distinctly higher than a double-counted cascade 1/(1/S_svc + 2/S_feeder).
+        const RunMetrics base = RunStandaloneMimoLink(CQI_PDSCH_MIMO,
+                                                      FeederAttachPoint::NONE,
+                                                      0.0,
+                                                      false,
+                                                      1,
+                                                      1.0,
+                                                      true,
+                                                      7.0,
+                                                      5.0,
+                                                      true);
+        const RunMetrics f10 = RunStandaloneMimoLink(CQI_PDSCH_MIMO,
+                                                     FeederAttachPoint::UE_RX,
+                                                     10.0,
+                                                     false,
+                                                     1,
+                                                     1.0,
+                                                     true,
+                                                     7.0,
+                                                     5.0,
+                                                     true);
+        const RunMetrics f2p5 = RunStandaloneMimoLink(CQI_PDSCH_MIMO,
+                                                      FeederAttachPoint::UE_RX,
+                                                      2.5,
+                                                      false,
+                                                      1,
+                                                      1.0,
+                                                      true,
+                                                      7.0,
+                                                      5.0,
+                                                      true);
+
+        NS_TEST_ASSERT_MSG_EQ(base.pmSearchIsNull,
+                              true,
+                              "Bypass mode must keep NrUePhy::m_pmSearch null (baseline)");
+        NS_TEST_ASSERT_MSG_EQ(f10.pmSearchIsNull,
+                              true,
+                              "Bypass mode must keep NrUePhy::m_pmSearch null (10 dB)");
+        NS_TEST_ASSERT_MSG_EQ(f2p5.pmSearchIsNull,
+                              true,
+                              "Bypass mode must keep NrUePhy::m_pmSearch null (4 dB)");
+        NS_TEST_ASSERT_MSG_GT(base.csiSinrCount,
+                              5u,
+                              "No-PmSearch baseline must emit paired DlDataSinr samples");
+        NS_TEST_ASSERT_MSG_GT(f10.csiSinrCount,
+                              5u,
+                              "No-PmSearch 10 dB feeder run must emit paired DlDataSinr samples");
+        NS_TEST_ASSERT_MSG_GT(f2p5.csiSinrCount,
+                              5u,
+                              "No-PmSearch 4 dB feeder run must emit paired DlDataSinr samples");
+
+        NS_TEST_ASSERT_MSG_EQ_TOL(base.AvgCsiSinrDb(),
+                                  base.AvgDecodedSinrDb(),
+                                  0.25,
+                                  "Baseline active-RB CSI SINR must match decoded PDSCH SINR");
+        NS_TEST_ASSERT_MSG_GT(base.AvgDecodedSinrDb(),
+                              9.0,
+                              "Moderate baseline service-link SINR should exceed 9 dB");
+        NS_TEST_ASSERT_MSG_LT(f10.AvgDecodedSinrDb(),
+                              9.5,
+                              "10 dB feeder cascade over moderate service link must sit strictly "
+                              "below 9.5 dB (separating harmonic cascade from min(S_svc, 10 dB))");
+
+        NS_TEST_ASSERT_MSG_EQ_TOL(f10.AvgCsiSinrDb(),
+                                  f10.AvgDecodedSinrDb(),
+                                  0.3,
+                                  "Non-PmSearch MIMO CSI SINR at 10 dB feeder must match single "
+                                  "harmonic cascade 1/(1/S_svc + 1/S_feeder)");
+        NS_TEST_ASSERT_MSG_EQ_TOL(f2p5.AvgCsiSinrDb(),
+                                  f2p5.AvgDecodedSinrDb(),
+                                  0.3,
+                                  "Non-PmSearch MIMO CSI SINR at 4 dB feeder must match single "
+                                  "harmonic cascade 1/(1/S_svc + 1/S_feeder)");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(f2p5.InitTxBler(),
+                                    0.25,
+                                    "Non-PmSearch MIMO CSI fallback must prevent DL BLER collapse");
+        NS_TEST_ASSERT_MSG_GT(f2p5.steadyRxBytes,
+                              8000u,
+                              "Non-PmSearch MIMO CSI fallback must sustain DL UDP delivery");
+    }
+
+    void DoRun() override
+    {
+        RunPdschMimoMultiSnrCascade();
+        RunTxSideOnlyFeederSnrPdschMimo();
+        RunAllCsiRsImCombinations();
+        RunTriggerDlCqiNoPmSearchFallback();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -5976,6 +6717,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnPartialHarqDisablingPidCollisionTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnBlindHarqCombiningAndDedupTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeSideHdFddTaDivergenceTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnMimoCsiFeederCascadeTestCase(), Duration::QUICK);
     }
 };
 

@@ -8,8 +8,10 @@
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
+#include "ns3/nr-amc.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-control-messages.h"
+#include "ns3/nr-eesm-ir-t1.h"
 #include "ns3/nr-epc-gnb-application.h"
 #include "ns3/nr-epc-mme-application.h"
 #include "ns3/nr-epc-sgw-application.h"
@@ -24,6 +26,7 @@
 #include "ns3/nr-ntn-s1ap-socket-proxy.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-ntn-transparent-relay.h"
+#include "ns3/nr-phy-mac-common.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-ue-net-device.h"
@@ -916,6 +919,784 @@ class NrNtnHelperHdFddWiringTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify MIMO CSI feedback (MimoSignalChunk) applies the transparent-payload
+ *        feeder-link SNR cascade across PDSCH MIMO, dynamic fade/recovery, and CSI-RS/CSI-IM
+ *        modes per 3GPP TR 38.811 Sec. 6.1.2, TR 38.821 Sec. 6.1.1, and TS 38.214 Sec. 5.2.2.1.
+ */
+class NrNtnTransparentMimoCsiCascadeTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnTransparentMimoCsiCascadeTestCase()
+        : TestCase("Transparent payload MIMO CSI feeder-link SNR cascade for CQI, MCS, and BLER")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard destroying simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Per-window CSI feedback and DL PDSCH decoding telemetry.
+     */
+    struct WindowStats
+    {
+        Time start{Seconds(0)};     ///< Inclusive audit window start
+        Time end{Seconds(100)};     ///< Exclusive audit window end
+        uint32_t cqiCount{0};       ///< Number of UE CqiFeedbackTrace samples
+        double wbCqiSum{0.0};       ///< Sum of reported wideband CQI indices
+        uint8_t maxWbCqi{0};        ///< Maximum reported wideband CQI index
+        double cqiMcsSum{0.0};      ///< Sum of UE-computed MCS values
+        uint32_t tbTotal{0};        ///< Total decoded PDSCH TBs in window
+        uint32_t tbCorrupt{0};      ///< Corrupted PDSCH TBs in window
+        uint32_t initTbTotal{0};    ///< Initial-transmission (rv == 0) TBs in window
+        uint32_t initTbCorrupt{0};  ///< Corrupted initial-transmission TBs in window
+        double schedMcsSum{0.0};    ///< Sum of gNB-scheduled MCS across TBs
+        double tblerSum{0.0};       ///< Sum of error-model TBLER across TBs
+        double decodedSinrDbSum{0.0}; ///< Sum of decoded post-EQ SINR [dB]
+        uint32_t sinrCount{0};      ///< Number of positive decoded SINR samples
+
+        /**
+         * Record one CqiFeedbackTrace sample if timestamp lies in [start, end).
+         *
+         * @param now Current simulation time.
+         * @param wbCqi Wideband CQI index (0..15).
+         * @param mcs Computed MCS index.
+         */
+        void RecordCqi(Time now, uint8_t wbCqi, uint8_t mcs)
+        {
+            if (now < start || now >= end)
+            {
+                return;
+            }
+            ++cqiCount;
+            wbCqiSum += static_cast<double>(wbCqi);
+            maxWbCqi = std::max(maxWbCqi, wbCqi);
+            cqiMcsSum += static_cast<double>(mcs);
+        }
+
+        /**
+         * Record one RxPacketTraceUe sample if timestamp lies in [start, end).
+         *
+         * @param now Current simulation time.
+         * @param p Received packet trace parameters.
+         */
+        void RecordTb(Time now, const RxPacketTraceParams& p)
+        {
+            if (now < start || now >= end)
+            {
+                return;
+            }
+            ++tbTotal;
+            if (p.m_corrupt)
+            {
+                ++tbCorrupt;
+            }
+            if (p.m_rv == 0)
+            {
+                ++initTbTotal;
+                if (p.m_corrupt)
+                {
+                    ++initTbCorrupt;
+                }
+            }
+            schedMcsSum += static_cast<double>(p.m_mcs);
+            tblerSum += p.m_tbler;
+            if (p.m_sinr > 0.0)
+            {
+                decodedSinrDbSum += 10.0 * std::log10(p.m_sinr);
+                ++sinrCount;
+            }
+        }
+
+        /**
+         * @return Mean reported wideband CQI in this window.
+         */
+        double AvgWbCqi() const
+        {
+            return (cqiCount > 0) ? (wbCqiSum / static_cast<double>(cqiCount)) : -1.0;
+        }
+
+        /**
+         * @return Mean gNB-scheduled MCS in this window.
+         */
+        double AvgSchedMcs() const
+        {
+            return (tbTotal > 0) ? (schedMcsSum / static_cast<double>(tbTotal)) : -1.0;
+        }
+
+        /**
+         * @return Mean error-model TBLER in this window.
+         */
+        double AvgTbler() const
+        {
+            return (tbTotal > 0) ? (tblerSum / static_cast<double>(tbTotal)) : 1.0;
+        }
+
+        /**
+         * @return Empirical initial-TX (rv == 0) TB corruption ratio.
+         */
+        double InitTxBler() const
+        {
+            return (initTbTotal > 0)
+                       ? (static_cast<double>(initTbCorrupt) / static_cast<double>(initTbTotal))
+                       : 1.0;
+        }
+
+        /**
+         * @return Mean decoded post-equalization SINR [dB].
+         */
+        double AvgDecodedSinrDb() const
+        {
+            return (sinrCount > 0) ? (decodedSinrDbSum / static_cast<double>(sinrCount)) : -999.0;
+        }
+    };
+
+    /**
+     * Compute reference TS 38.214 Table 5.2.2.1-2 (NrEesmIrT1) wideband CQI and MCS for a flat
+     * single-layer linear SINR across numRbs resource blocks.
+     *
+     * @param linearSinr Flat per-RB linear SINR.
+     * @param numRbs Number of resource blocks.
+     * @return Pair of (wbCqi, mcs).
+     */
+    static std::pair<uint8_t, uint8_t> ComputeRefCqiMcs(double linearSinr, size_t numRbs)
+    {
+        Ptr<NrAmc> amc = CreateObject<NrAmc>();
+        amc->SetDlMode();
+        amc->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        NrSinrMatrix sinrMat(1, numRbs);
+        for (size_t rb = 0; rb < numRbs; ++rb)
+        {
+            sinrMat(0, rb) = linearSinr;
+        }
+        const auto mcsParams = amc->GetMaxMcsParams(sinrMat, 4);
+        return {mcsParams.wbCqi, mcsParams.mcs};
+    }
+
+    /**
+     * Outcome of a transparent-vs-regenerative 2x2 MIMO NTN simulation run.
+     */
+    struct RunResult
+    {
+        WindowStats stats;          ///< Primary steady-state audit window stats
+        uint64_t steadyRxBytes{0};  ///< UDP payload bytes delivered during audit window
+        double feederSnrDb{100.0};  ///< Configured transparent feeder SNR [dB]
+        uint32_t numRbs{52};        ///< DL BWP RB count
+    };
+
+    /**
+     * Run a 600 km LEO 2-hop bent-pipe (or regenerative) 2x2 dual-polarized MIMO DL link with
+     * adaptive MCS and NrEesmIrT1.
+     *
+     * @param csiFeedbackFlags Bitmask of CsiFeedbackFlag values.
+     * @param enableTransparentRelay True to attach NrNtnTransparentRelay feeder SNR cascade.
+     * @param gatewayEirpDbw Gateway EIRP [dBW] driving AerospaceFeederLinkController SNR.
+     * @param rankLimit Maximum MIMO rank limit.
+     * @return Collected steady-state CSI, BLER, and UDP throughput metrics.
+     */
+    RunResult RunMimoLink(uint8_t csiFeedbackFlags,
+                          bool enableTransparentRelay,
+                          double gatewayEirpDbw,
+                          uint8_t rankLimit = 2)
+    {
+        const Time auditStart = MilliSeconds(380);
+        const Time simStop = MilliSeconds(900);
+
+        RunResult out;
+        out.stats.start = auditStart;
+        out.stats.end = simStop;
+        uint64_t rxAtAuditStart = 0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<AerospaceSgp4MobilityModel> satMob = CreateObject<AerospaceSgp4MobilityModel>();
+        satMob->SetCircularOrbit(600.0, 53.0, 0.0, 0.0);
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        const Vector satGeo = satMob->GetGeographicPosition();
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<GeocentricConstantPositionMobilityModel> gwMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+
+        Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay =
+            CreateObject<AerospaceTwoHopPropagationDelayModel>();
+        twoHopDelay->SetTransponderProcessingDelay(MicroSeconds(20));
+        twoHopDelay->SetGatewayForSatellite(satMob, gwMob);
+
+        const Time maxOneWay = twoHopDelay->GetDelay(satMob, ueMob);
+        const uint32_t kOffset =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxOneWay * 4, MilliSeconds(1), 6);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.0e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.9e9, 10e6, 1));
+
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(twoHopDelay);
+        chHelper->AssignChannelsToBands({bandDl, bandUl});
+        auto allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(Seconds(1)));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetAttribute("CsiFeedbackFlags", UintegerValue(csiFeedbackFlags));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(false));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffset + 32));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbPhyAttribute("CsiRsPeriodicity", UintegerValue(10));
+        nrHelper->SetUePhyAttribute("WbPmiUpdateInterval", TimeValue(MilliSeconds(10)));
+        nrHelper->SetUePhyAttribute("SbPmiUpdateInterval", TimeValue(MilliSeconds(2)));
+
+        NrHelper::MimoPmiParams mimoParams;
+        mimoParams.pmSearchMethod = "ns3::NrPmSearchFull";
+        mimoParams.fullSearchCb = "ns3::NrCbTwoPort";
+        mimoParams.rankLimit = rankLimit;
+        mimoParams.subbandSize = 4;
+        nrHelper->SetupMimoPmi(mimoParams);
+
+        // 2-port dual-polarized satellite and UE arrays with strong >25 dB service link
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumHorizontalPorts", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute("NumVerticalPorts", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumHorizontalPorts", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute("NumVerticalPorts", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        auto gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        auto ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(0));
+        gnbDev->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        gnbDev->GetPhy(0)->SetTxPower(46.0);
+        gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(0));
+        gnbDev->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        ueDev->GetPhy(0)->SetTxPower(45.0);
+        ueDev->GetPhy(1)->SetTxPower(45.0);
+
+        Ptr<NrNtnTransparentRelay> relay;
+        if (enableTransparentRelay)
+        {
+            Ptr<AerospaceFeederLinkController> feederCtrl =
+                CreateObject<AerospaceFeederLinkController>();
+            feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
+            feederCtrl->SetAttribute("GatewayEirpDbw", DoubleValue(gatewayEirpDbw));
+            relay = CreateObject<NrNtnTransparentRelay>();
+            relay->Configure(gnbDev, satMob, gwMob, twoHopDelay, feederCtrl);
+            relay->AttachUeDevice(ueDev);
+            relay->Start(MilliSeconds(40));
+            out.feederSnrDb = feederCtrl->ComputeFeederSnrDb();
+        }
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(satMob);
+        ueTa->SetPropagationDelayModel(twoHopDelay);
+        ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        auto ueIp = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "CqiFeedbackTrace",
+            MakeBoundCallback(
+                +[](WindowStats* st, uint16_t, uint8_t wbCqi, uint8_t mcs, uint8_t) {
+                    st->RecordCqi(Simulator::Now(), wbCqi, mcs);
+                },
+                &out.stats));
+
+        ueDev->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](WindowStats* st, RxPacketTraceParams p) {
+                    st->RecordTb(Simulator::Now(), p);
+                },
+                &out.stats));
+
+        const uint16_t port = 9400;
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), port));
+        auto sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.1));
+        sinkApps.Stop(simStop);
+        Ptr<PacketSink> sink = DynamicCast<PacketSink>(sinkApps.Get(0));
+
+        UdpClientHelper client(ueIp.GetAddress(0), port);
+        client.SetAttribute("MaxPackets", UintegerValue(500));
+        client.SetAttribute("Interval", TimeValue(MilliSeconds(4)));
+        client.SetAttribute("PacketSize", UintegerValue(500));
+        auto clientApps = client.Install(remoteHost);
+        clientApps.Start(MilliSeconds(200));
+        clientApps.Stop(MilliSeconds(860));
+
+        Simulator::Schedule(auditStart, [&rxAtAuditStart, sink]() {
+            rxAtAuditStart = sink->GetTotalRx();
+        });
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        out.numRbs = gnbDev->GetPhy(0)->GetRbNum();
+        const uint64_t totalRx = sink->GetTotalRx();
+        out.steadyRxBytes = (totalRx >= rxAtAuditStart) ? (totalRx - rxAtAuditStart) : 0;
+        return out;
+    }
+
+    /**
+     * Sub-test 1: Transparent bent-pipe PDSCH MIMO under ~4 dB feeder SNR vs regenerative baseline.
+     */
+    void RunPdschMimoConstrainedVsRegenerative()
+    {
+        // Regenerative baseline (no feeder SNR cascade): strong >25 dB service link
+        const RunResult regen = RunMimoLink(CQI_PDSCH_MIMO, false, 72.0, 2);
+        NS_TEST_ASSERT_MSG_GT(regen.stats.cqiCount,
+                              5u,
+                              "Regenerative MIMO baseline must emit steady-state CQI feedback");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(regen.stats.AvgWbCqi(),
+                                    12.0,
+                                    "Regenerative >25 dB MIMO link must report high wideband CQI");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(regen.stats.InitTxBler(),
+                                    0.20,
+                                    "Regenerative MIMO link must maintain low DL BLER");
+        NS_TEST_ASSERT_MSG_GT(regen.steadyRxBytes,
+                              20000u,
+                              "Regenerative MIMO link must deliver steady-state DL UDP bytes");
+
+        // Transparent bent-pipe (~4 dB Ka-band feeder SNR at 600 km nadir: 22.5 - 18.47 ~= 4.0 dB)
+        const RunResult transp = RunMimoLink(CQI_PDSCH_MIMO, true, 22.5, 2);
+        NS_TEST_ASSERT_MSG_GT(transp.feederSnrDb,
+                              2.5,
+                              "Feeder link controller must yield positive constrained SNR");
+        NS_TEST_ASSERT_MSG_LT(transp.feederSnrDb,
+                              5.5,
+                              "Feeder link controller must yield ~4 dB constrained SNR");
+        NS_TEST_ASSERT_MSG_GT(transp.stats.cqiCount,
+                              5u,
+                              "Transparent MIMO link must emit steady-state CQI feedback");
+        NS_TEST_ASSERT_MSG_GT(transp.stats.initTbTotal,
+                              10u,
+                              "Transparent MIMO link must schedule steady-state DL TBs");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(transp.stats.AvgDecodedSinrDb(),
+                                    transp.feederSnrDb + 0.5,
+                                    "Decoded PDSCH SINR must be capped by transparent feeder SNR");
+
+        NS_TEST_ASSERT_MSG_GT(transp.numRbs, 0u, "DL BWP must have positive RB count");
+        const double feederLinear = std::pow(10.0, transp.feederSnrDb / 10.0);
+        const auto [refCqiMax, refMcsMax] = ComputeRefCqiMcs(feederLinear, transp.numRbs);
+        NS_TEST_ASSERT_MSG_GT(refCqiMax, 0u, "Reference CQI at ~4 dB feeder SNR must be > 0");
+
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(transp.stats.AvgWbCqi(),
+                                    static_cast<double>(refCqiMax) + 1.0,
+                                    "Transparent PDSCH MIMO CQI must reflect cascaded feeder SNR "
+                                    "(avgWbCqi="
+                                        << transp.stats.AvgWbCqi() << ", refCqiMax=" << +refCqiMax
+                                        << ", feederSnrDb=" << transp.feederSnrDb << ")");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(transp.stats.AvgWbCqi(),
+                                    regen.stats.AvgWbCqi() - 4.0,
+                                    "Transparent 4 dB feeder SNR must reduce MIMO CQI well below "
+                                    "regenerative service-link CQI");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(transp.stats.AvgWbCqi(),
+                                    1.0,
+                                    "Transparent 4 dB feeder SNR must remain above CQI 0");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(transp.stats.AvgSchedMcs(),
+                                    static_cast<double>(refMcsMax) + 2.0,
+                                    "gNB scheduled DL MCS must not overshoot feeder-cascaded SNR "
+                                    "(avgMcs="
+                                        << transp.stats.AvgSchedMcs()
+                                        << ", refMcsMax=" << +refMcsMax << ")");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(transp.stats.InitTxBler(),
+                                    0.25,
+                                    "Transparent PDSCH MIMO must not collapse to 100% DL BLER "
+                                    "(initTxBler="
+                                        << transp.stats.InitTxBler()
+                                        << ", avgTbler=" << transp.stats.AvgTbler() << ")");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(transp.stats.AvgTbler(),
+                                    0.25,
+                                    "Transparent PDSCH MIMO average error-model TBLER must stay "
+                                    "near 3GPP TS 38.214 10% target");
+        NS_TEST_ASSERT_MSG_GT(transp.steadyRxBytes,
+                              8000u,
+                              "Transparent PDSCH MIMO must sustain DL UDP delivery without BLER "
+                              "collapse");
+    }
+
+    /**
+     * Sub-test 2: Dynamic transparent feeder-link rain fade and recovery under live PDSCH MIMO.
+     */
+    void RunDynamicFeederFadeAndRecovery()
+    {
+        const Time fadeStart = MilliSeconds(460);
+        const Time recoverStart = MilliSeconds(860);
+        const Time simStop = MilliSeconds(1180);
+
+        WindowStats preFade{MilliSeconds(280), MilliSeconds(450)};
+        WindowStats inFade{MilliSeconds(560), MilliSeconds(850)};
+        WindowStats postRecover{MilliSeconds(960), simStop};
+        uint64_t rxAtInFadeStart = 0;
+        uint64_t rxAtInFadeEnd = 0;
+        double fadedFeederSnrDb = 100.0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<AerospaceSgp4MobilityModel> satMob = CreateObject<AerospaceSgp4MobilityModel>();
+        satMob->SetCircularOrbit(600.0, 53.0, 0.0, 0.0);
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        const Vector satGeo = satMob->GetGeographicPosition();
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<GeocentricConstantPositionMobilityModel> gwMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+
+        Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay =
+            CreateObject<AerospaceTwoHopPropagationDelayModel>();
+        twoHopDelay->SetTransponderProcessingDelay(MicroSeconds(20));
+        twoHopDelay->SetGatewayForSatellite(satMob, gwMob);
+
+        const Time maxOneWay = twoHopDelay->GetDelay(satMob, ueMob);
+        const uint32_t kOffset =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxOneWay * 4, MilliSeconds(1), 6);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.0e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.9e9, 10e6, 1));
+
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(twoHopDelay);
+        chHelper->AssignChannelsToBands({bandDl, bandUl});
+        auto allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(Seconds(1)));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetAttribute("CsiFeedbackFlags", UintegerValue(CQI_PDSCH_MIMO));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(false));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffset + 32));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUePhyAttribute("WbPmiUpdateInterval", TimeValue(MilliSeconds(10)));
+        nrHelper->SetUePhyAttribute("SbPmiUpdateInterval", TimeValue(MilliSeconds(2)));
+
+        NrHelper::MimoPmiParams mimoParams;
+        mimoParams.pmSearchMethod = "ns3::NrPmSearchFull";
+        mimoParams.fullSearchCb = "ns3::NrCbTwoPort";
+        mimoParams.rankLimit = 2;
+        mimoParams.subbandSize = 4;
+        nrHelper->SetupMimoPmi(mimoParams);
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumHorizontalPorts", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute("NumVerticalPorts", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumHorizontalPorts", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute("NumVerticalPorts", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        auto gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        auto ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+        gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(0));
+        gnbDev->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        gnbDev->GetPhy(0)->SetTxPower(46.0);
+        gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(0));
+        gnbDev->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        ueDev->GetPhy(0)->SetTxPower(45.0);
+        ueDev->GetPhy(1)->SetTxPower(45.0);
+
+        // Start in clear sky (feeder SNR > 25 dB), fade to ~4 dB at fadeStart, then recover
+        Ptr<AerospaceFeederLinkController> feederCtrl =
+            CreateObject<AerospaceFeederLinkController>();
+        feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
+        feederCtrl->SetAttribute("GatewayEirpDbw", DoubleValue(52.0));
+        Ptr<NrNtnTransparentRelay> relay = CreateObject<NrNtnTransparentRelay>();
+        relay->Configure(gnbDev, satMob, gwMob, twoHopDelay, feederCtrl);
+        relay->AttachUeDevice(ueDev);
+        relay->Start(MilliSeconds(40));
+
+        Simulator::Schedule(fadeStart, [feederCtrl, &fadedFeederSnrDb]() {
+            feederCtrl->SetAttribute("GatewayEirpDbw", DoubleValue(22.5));
+            fadedFeederSnrDb = feederCtrl->ComputeFeederSnrDb();
+        });
+        Simulator::Schedule(recoverStart, [feederCtrl]() {
+            feederCtrl->SetAttribute("GatewayEirpDbw", DoubleValue(52.0));
+        });
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(satMob);
+        ueTa->SetPropagationDelayModel(twoHopDelay);
+        ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        auto ueIp = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "CqiFeedbackTrace",
+            MakeBoundCallback(
+                +[](WindowStats* w1,
+                    WindowStats* w2,
+                    WindowStats* w3,
+                    uint16_t,
+                    uint8_t wbCqi,
+                    uint8_t mcs,
+                    uint8_t) {
+                    const Time now = Simulator::Now();
+                    w1->RecordCqi(now, wbCqi, mcs);
+                    w2->RecordCqi(now, wbCqi, mcs);
+                    w3->RecordCqi(now, wbCqi, mcs);
+                },
+                &preFade,
+                &inFade,
+                &postRecover));
+
+        ueDev->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](WindowStats* w1, WindowStats* w2, WindowStats* w3, RxPacketTraceParams p) {
+                    const Time now = Simulator::Now();
+                    w1->RecordTb(now, p);
+                    w2->RecordTb(now, p);
+                    w3->RecordTb(now, p);
+                },
+                &preFade,
+                &inFade,
+                &postRecover));
+
+        const uint16_t port = 9401;
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), port));
+        auto sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.1));
+        sinkApps.Stop(simStop);
+        Ptr<PacketSink> sink = DynamicCast<PacketSink>(sinkApps.Get(0));
+
+        UdpClientHelper client(ueIp.GetAddress(0), port);
+        client.SetAttribute("MaxPackets", UintegerValue(600));
+        client.SetAttribute("Interval", TimeValue(MilliSeconds(4)));
+        client.SetAttribute("PacketSize", UintegerValue(500));
+        auto clientApps = client.Install(remoteHost);
+        clientApps.Start(MilliSeconds(200));
+        clientApps.Stop(MilliSeconds(1140));
+
+        Simulator::Schedule(inFade.start, [&rxAtInFadeStart, sink]() {
+            rxAtInFadeStart = sink->GetTotalRx();
+        });
+        Simulator::Schedule(inFade.end, [&rxAtInFadeEnd, sink]() {
+            rxAtInFadeEnd = sink->GetTotalRx();
+        });
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        const uint32_t numRbs = gnbDev->GetPhy(0)->GetRbNum();
+        NS_TEST_ASSERT_MSG_GT(numRbs, 0u, "DL BWP must have positive RB count");
+        const double fadedLinear = std::pow(10.0, fadedFeederSnrDb / 10.0);
+        const auto [refCqiFade, refMcsFade] = ComputeRefCqiMcs(fadedLinear, numRbs);
+        NS_TEST_ASSERT_MSG_GT(refCqiFade, 0u, "Reference CQI during ~4 dB fade must be > 0");
+        const uint64_t fadeRxBytes =
+            (rxAtInFadeEnd >= rxAtInFadeStart) ? (rxAtInFadeEnd - rxAtInFadeStart) : 0;
+
+        NS_TEST_ASSERT_MSG_GT(preFade.cqiCount, 3u, "Pre-fade window must record CQI feedback");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(preFade.AvgWbCqi(),
+                                    12.0,
+                                    "Clear-sky transparent MIMO link must report high CQI");
+        NS_TEST_ASSERT_MSG_GT(inFade.cqiCount, 3u, "In-fade window must record CQI feedback");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(inFade.AvgWbCqi(),
+                                    static_cast<double>(refCqiFade) + 1.0,
+                                    "Dynamic feeder fade must drop MIMO CQI to cascaded ceiling "
+                                    "(inFadeAvgWbCqi="
+                                        << inFade.AvgWbCqi() << ", refCqiFade=" << +refCqiFade
+                                        << ")");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(inFade.AvgSchedMcs(),
+                                    static_cast<double>(refMcsFade) + 2.0,
+                                    "Dynamic feeder fade must adapt gNB DL MCS downward");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(inFade.InitTxBler(),
+                                    0.25,
+                                    "Dynamic feeder fade must not collapse DL BLER to 100%");
+        NS_TEST_ASSERT_MSG_GT(fadeRxBytes,
+                              4000u,
+                              "Live MIMO link must continue delivering DL UDP bytes during fade");
+        NS_TEST_ASSERT_MSG_GT(postRecover.cqiCount,
+                              3u,
+                              "Post-recovery window must record CQI feedback");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(postRecover.AvgWbCqi(),
+                                    inFade.AvgWbCqi() + 3.0,
+                                    "MIMO CQI must recover once transparent feeder link clears");
+    }
+
+    /**
+     * Sub-test 3: Transparent bent-pipe CSI-RS + CSI-IM feedback under constrained ~4 dB feeder.
+     */
+    void RunCsiRsAndCsiImTransparentLink()
+    {
+        const RunResult res = RunMimoLink(CQI_CSI_RS | CQI_CSI_IM, true, 22.5, 2);
+        NS_TEST_ASSERT_MSG_GT(res.stats.cqiCount,
+                              5u,
+                              "Transparent CSI-RS|CSI-IM link must emit steady-state CQI feedback");
+        NS_TEST_ASSERT_MSG_GT(res.stats.initTbTotal,
+                              10u,
+                              "Transparent CSI-RS|CSI-IM link must schedule steady-state DL TBs");
+
+        const double feederLinear = std::pow(10.0, res.feederSnrDb / 10.0);
+        const auto [refCqiMax, refMcsMax] = ComputeRefCqiMcs(feederLinear, res.numRbs);
+
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(res.stats.AvgWbCqi(),
+                                    static_cast<double>(refCqiMax) + 1.0,
+                                    "Transparent CSI-RS|CSI-IM CQI must reflect cascaded feeder "
+                                    "SNR (avgWbCqi="
+                                        << res.stats.AvgWbCqi() << ", refCqiMax=" << +refCqiMax
+                                        << ")");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(res.stats.AvgWbCqi(),
+                                    1.0,
+                                    "Transparent CSI-RS|CSI-IM CQI at 4 dB feeder SNR must stay "
+                                    ">= 1");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(res.stats.AvgSchedMcs(),
+                                    static_cast<double>(refMcsMax) + 2.0,
+                                    "Transparent CSI-RS|CSI-IM scheduled MCS must not overshoot");
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(res.stats.InitTxBler(),
+                                    0.25,
+                                    "Transparent CSI-RS|CSI-IM must not collapse to 100% DL BLER "
+                                    "(initTxBler="
+                                        << res.stats.InitTxBler() << ")");
+        NS_TEST_ASSERT_MSG_GT(res.steadyRxBytes,
+                              8000u,
+                              "Transparent CSI-RS|CSI-IM must sustain steady-state DL UDP "
+                              "delivery");
+    }
+
+    void DoRun() override
+    {
+        RunPdschMimoConstrainedVsRegenerative();
+        RunDynamicFeederFadeAndRecovery();
+        RunCsiRsAndCsiImTransparentLink();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -925,6 +1706,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnTransparentPayloadTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRegenerativeAndIslTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperHdFddWiringTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnTransparentMimoCsiCascadeTestCase(), Duration::QUICK);
     }
 };
 
