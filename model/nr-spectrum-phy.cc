@@ -1488,6 +1488,10 @@ NrSpectrumPhy::StartRxData(const Ptr<NrSpectrumSignalParametersDataFrame>& param
             {
                 NS_LOG_DEBUG(
                     "HD-FDD UE RF switch in UL TX/guard; ignoring overlapping DL DATA signal");
+                if (m_hasRnti && params->cellId == GetCellId() && params->rnti == m_rnti)
+                {
+                    m_transportBlocks.erase(m_rnti);
+                }
                 return;
             }
             if (!m_hasRnti || params->cellId != GetCellId() || params->rnti != m_rnti ||
@@ -2419,6 +2423,33 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
     }
 
     NS_ASSERT(m_state == RX_DATA);
+
+    if (!m_isGnb)
+    {
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            const Time rxEnd =
+                endSignalsEarly ? Simulator::Now() : (m_firstRxStart + m_firstRxDuration);
+            if (uePhy->HasHdFddUlTxConflict(m_firstRxStart, rxEnd))
+            {
+                NS_LOG_DEBUG("HD-FDD UE aborting DL DATA reception ["
+                             << m_firstRxStart.As(Time::US) << ", " << rxEnd.As(Time::US)
+                             << "] due to overlapping UL TX or switching guard violation");
+                m_rxPacketBurstList.clear();
+                m_rxControlMessageList.clear();
+                m_transportBlocks.clear();
+                if (m_unlicensedMode)
+                {
+                    MaybeCcaBusy();
+                }
+                else
+                {
+                    ChangeState(IDLE, Seconds(0));
+                }
+                return;
+            }
+        }
+    }
 
     // check if transport blocks are corrupted
     CheckTransportBlockCorruptionStatus();
