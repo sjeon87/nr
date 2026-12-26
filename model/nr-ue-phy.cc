@@ -633,7 +633,10 @@ NrUePhy::InsertAllocation(const std::shared_ptr<DciInfoElementTdma>& dci)
     {
         const Time rxStart = m_lastSlotStart + GetSymbolPeriod() * dci->m_symStart;
         const Time rxEnd = rxStart + GetSymbolPeriod() * dci->m_numSym;
-        RecordHdFddDlRx(rxStart, rxEnd);
+        if (!HasHdFddUlTxConflict(rxStart, rxEnd))
+        {
+            RecordHdFddDlRx(rxStart, rxEnd);
+        }
     }
 
     VarTtiAllocInfo varTtiInfo(dci);
@@ -1254,6 +1257,26 @@ NrUePhy::UlSrs(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
 
+    Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
+
+    if (m_halfDuplexFdd)
+    {
+        const Time txStart = Simulator::Now();
+        const Time txEnd = txStart + varTtiDuration - NanoSeconds(1);
+        if (HasHdFddDlRxConflict(txStart, txEnd))
+        {
+            NS_LOG_WARN("HD-FDD UE" << m_rnti << " dropping UL SRS in slot " << m_currentSlot
+                                    << " due to DL RX or switching guard conflict");
+            if (m_inFlightVarTti == dci)
+            {
+                m_inFlightVarTti.reset();
+            }
+            ChannelAccessDenied();
+            return varTtiDuration;
+        }
+        RecordHdFddUlTx(txStart, txEnd);
+    }
+
     std::vector<int> channelRbs(GetRbNum());
     std::iota(channelRbs.begin(), channelRbs.end(), 0);
 
@@ -1267,12 +1290,6 @@ NrUePhy::UlSrs(const std::shared_ptr<DciInfoElementTdma>& dci)
     Ptr<NrSrsMessage> srs = Create<NrSrsMessage>();
     srs->SetSourceBwpArfcn(DoGetArfcn());
     srsMsg.emplace_back(srs);
-    Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
-
-    if (m_halfDuplexFdd)
-    {
-        RecordHdFddUlTx(Simulator::Now(), Simulator::Now() + varTtiDuration - NanoSeconds(1));
-    }
 
     m_phyTxedCtrlMsgsTrace(m_currentSlot, GetCellId(), dci->m_rnti, GetBwpId(), *srsMsg.begin());
     m_spectrumPhy->StartTxUlControlFrames(srsMsg, varTtiDuration - NanoSeconds(1.0));
@@ -1432,14 +1449,26 @@ NrUePhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
         return varTtiDuration;
     }
 
-    m_receptionEnabled = true;
-    NS_ASSERT(dci->m_rnti == m_rnti);
     if (m_halfDuplexFdd)
     {
         const Time schedStart = m_lastSlotStart + GetSymbolPeriod() * dci->m_symStart;
         const Time rxStart = std::max(Simulator::Now(), schedStart);
-        RecordHdFddDlRx(rxStart, rxStart + varTtiDuration);
+        const Time rxEnd = rxStart + varTtiDuration;
+        if (HasHdFddUlTxConflict(rxStart, rxEnd))
+        {
+            NS_LOG_DEBUG("HD-FDD UE" << m_rnti << " suppressing DL DATA in slot " << m_currentSlot
+                                     << " due to UL TX or switching guard conflict");
+            if (m_inFlightVarTti == dci)
+            {
+                m_inFlightVarTti.reset();
+            }
+            return varTtiDuration;
+        }
+        RecordHdFddDlRx(rxStart, rxEnd);
     }
+
+    m_receptionEnabled = true;
+    NS_ASSERT(dci->m_rnti == m_rnti);
     m_spectrumPhy->AddExpectedTb({dci->m_ndi,
                                   dci->m_tbSize,
                                   dci->m_mcs,
@@ -1472,12 +1501,6 @@ NrUePhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
     {
         return varTtiDuration;
     }
-    if (m_enableUplinkPowerControl)
-    {
-        m_txPower = m_powerControl->GetPuschTxPower(
-            (FromRBGBitmaskToRBAssignment(dci->m_rbgBitmask)).size());
-    }
-    SetSubChannelsForTransmission(FromRBGBitmaskToRBAssignment(dci->m_rbgBitmask), dci->m_numSym);
     std::list<Ptr<NrControlMessage>> ctrlMsg;
     Ptr<PacketBurst> pktBurst = GetPacketBurst(m_currentSlot, dci->m_symStart, dci->m_rnti);
     if (pktBurst && pktBurst->GetNPackets() > 0)
@@ -1504,13 +1527,33 @@ NrUePhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
             return varTtiDuration;
         }
     }
-    m_reportUlTbSize(m_netDevice->GetObject<NrUeNetDevice>()->GetImsi(), dci->m_tbSize);
 
     if (m_halfDuplexFdd)
     {
-        RecordHdFddUlTx(Simulator::Now() + NanoSeconds(1),
-                        Simulator::Now() + varTtiDuration - NanoSeconds(1));
+        const Time txStart = Simulator::Now() + NanoSeconds(1);
+        const Time txEnd = Simulator::Now() + varTtiDuration - NanoSeconds(1);
+        if (HasHdFddDlRxConflict(txStart, txEnd))
+        {
+            NS_LOG_WARN("HD-FDD UE" << m_rnti << " dropping UL "
+                                    << (dci->m_type == DciInfoElementTdma::MSG3 ? "MSG3" : "DATA")
+                                    << " in slot " << m_currentSlot
+                                    << " due to DL RX or switching guard conflict");
+            if (m_inFlightVarTti == dci)
+            {
+                m_inFlightVarTti.reset();
+            }
+            return varTtiDuration;
+        }
+        RecordHdFddUlTx(txStart, txEnd);
     }
+
+    if (m_enableUplinkPowerControl)
+    {
+        m_txPower = m_powerControl->GetPuschTxPower(
+            (FromRBGBitmaskToRBAssignment(dci->m_rbgBitmask)).size());
+    }
+    SetSubChannelsForTransmission(FromRBGBitmaskToRBAssignment(dci->m_rbgBitmask), dci->m_numSym);
+    m_reportUlTbSize(m_netDevice->GetObject<NrUeNetDevice>()->GetImsi(), dci->m_tbSize);
 
     NS_LOG_DEBUG("UE" << m_rnti << " TXing UL DATA frame for"
                       << " symbols " << +dci->m_symStart << "-"
@@ -3004,8 +3047,15 @@ NrUePhy::RecordHdFddUlTx(Time start, Time end)
     {
         return;
     }
+    for (const auto& [s, e] : m_hdFddRfState->recentUlTx)
+    {
+        if (s == start && e == end)
+        {
+            return;
+        }
+    }
     m_hdFddRfState->recentUlTx.emplace_back(start, end);
-    while (m_hdFddRfState->recentUlTx.size() > 16)
+    while (m_hdFddRfState->recentUlTx.size() > 32)
     {
         m_hdFddRfState->recentUlTx.pop_front();
     }
@@ -3026,7 +3076,7 @@ NrUePhy::RecordHdFddDlRx(Time start, Time end)
         }
     }
     m_hdFddRfState->recentDlRx.emplace_back(start, end);
-    while (m_hdFddRfState->recentDlRx.size() > 16)
+    while (m_hdFddRfState->recentDlRx.size() > 32)
     {
         m_hdFddRfState->recentDlRx.pop_front();
     }
@@ -3044,34 +3094,6 @@ NrUePhy::HasHdFddUlTxConflict(Time rxStart, Time rxEnd) const
         if (rxStart - m_hdFddSwitchGuard < txEnd && txStart - m_hdFddSwitchGuard < rxEnd)
         {
             return true;
-        }
-    }
-    Ptr<const NrUePhy> ulPhy = HasUlSlot() ? Ptr<const NrUePhy>(this) : GetPairedUlPhy();
-    if (ulPhy && !ulPhy->GetSymbolPeriod().IsZero())
-    {
-        const Time symPeriod = ulPhy->GetSymbolPeriod();
-        auto conflictsWithUlTx = [&](const std::shared_ptr<DciInfoElementTdma>& dci) {
-            if (!dci || dci->m_format != DciInfoElementTdma::UL ||
-                (dci->m_type != DciInfoElementTdma::DATA &&
-                 dci->m_type != DciInfoElementTdma::MSG3 &&
-                 dci->m_type != DciInfoElementTdma::SRS))
-            {
-                return false;
-            }
-            const Time txStart = ulPhy->m_lastSlotStart + symPeriod * dci->m_symStart;
-            const Time txEnd = txStart + symPeriod * dci->m_numSym;
-            return rxStart - m_hdFddSwitchGuard < txEnd && txStart - m_hdFddSwitchGuard < rxEnd;
-        };
-        if (conflictsWithUlTx(ulPhy->m_inFlightVarTti))
-        {
-            return true;
-        }
-        for (const auto& alloc : ulPhy->m_currSlotAllocInfo.m_varTtiAllocInfo)
-        {
-            if (conflictsWithUlTx(alloc.m_dci))
-            {
-                return true;
-            }
         }
     }
     return false;
