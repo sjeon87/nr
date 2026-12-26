@@ -70,7 +70,8 @@ NrX2CellInfo::operator=(const NrX2CellInfo& value)
 NS_OBJECT_ENSURE_REGISTERED(NrEpcX2);
 
 NrEpcX2::NrEpcX2()
-    : m_x2cUdpPort(4444),
+    : m_x2SapUser(nullptr),
+      m_x2cUdpPort(4444),
       m_x2uUdpPort(2152)
 {
     NS_LOG_FUNCTION(this);
@@ -88,9 +89,28 @@ NrEpcX2::DoDispose()
 {
     NS_LOG_FUNCTION(this);
 
+    for (auto& [cellId, ifaceInfo] : m_x2InterfaceSockets)
+    {
+        if (ifaceInfo)
+        {
+            if (ifaceInfo->m_localCtrlPlaneSocket)
+            {
+                ifaceInfo->m_localCtrlPlaneSocket->SetRecvCallback(
+                    MakeNullCallback<void, Ptr<Socket>>());
+                ifaceInfo->m_localCtrlPlaneSocket->Close();
+            }
+            if (ifaceInfo->m_localUserPlaneSocket)
+            {
+                ifaceInfo->m_localUserPlaneSocket->SetRecvCallback(
+                    MakeNullCallback<void, Ptr<Socket>>());
+                ifaceInfo->m_localUserPlaneSocket->Close();
+            }
+        }
+    }
     m_x2InterfaceSockets.clear();
     m_x2InterfaceCellIds.clear();
     delete m_x2SapProvider;
+    m_x2SapProvider = nullptr;
 }
 
 TypeId
@@ -168,11 +188,13 @@ NrEpcX2::RemoveX2Interface(uint16_t remoteCellId)
     }
     if (it->second->m_localCtrlPlaneSocket)
     {
+        it->second->m_localCtrlPlaneSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
         it->second->m_localCtrlPlaneSocket->Close();
         m_x2InterfaceCellIds.erase(it->second->m_localCtrlPlaneSocket);
     }
     if (it->second->m_localUserPlaneSocket)
     {
+        it->second->m_localUserPlaneSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
         it->second->m_localUserPlaneSocket->Close();
         m_x2InterfaceCellIds.erase(it->second->m_localUserPlaneSocket);
     }
@@ -203,11 +225,24 @@ NrEpcX2::RecvFromX2cSocket(Ptr<Socket> socket)
 
     NS_LOG_LOGIC("Recv X2 message: from Socket");
     Ptr<Packet> packet = socket->Recv();
+    if (!packet)
+    {
+        return;
+    }
     NS_LOG_LOGIC("packetLen = " << packet->GetSize());
 
-    NS_ASSERT_MSG(m_x2InterfaceCellIds.find(socket) != m_x2InterfaceCellIds.end(),
-                  "Missing infos of local and remote CellId");
-    Ptr<NrX2CellInfo> cellsInfo = m_x2InterfaceCellIds[socket];
+    auto cellIt = m_x2InterfaceCellIds.find(socket);
+    if (cellIt == m_x2InterfaceCellIds.end())
+    {
+        NS_LOG_WARN("Dropping X2-C packet on removed or unknown socket " << socket);
+        return;
+    }
+    if (m_x2SapUser == nullptr)
+    {
+        NS_LOG_WARN("Dropping X2-C packet because X2 SAP user is not set");
+        return;
+    }
+    Ptr<NrX2CellInfo> cellsInfo = cellIt->second;
 
     NrEpcX2Header x2Header;
     packet->RemoveHeader(x2Header);
@@ -408,8 +443,8 @@ NrEpcX2::RecvFromX2cSocket(Ptr<Socket> socket)
             NrEpcX2SapUser::HandoverCancelParams params;
             params.oldGnbUeX2apId = x2HoCancelHeader.GetOldGnbUeX2apId();
             params.newGnbUeX2apId = x2HoCancelHeader.GetNewGnbUeX2apId();
-            params.sourceCellId = cellsInfo->m_localCellId;
-            params.targetCellId = cellsInfo->m_remoteCellId;
+            params.sourceCellId = cellsInfo->m_remoteCellId;
+            params.targetCellId = cellsInfo->m_localCellId;
             params.cause = x2HoCancelHeader.GetCause();
 
             NS_LOG_LOGIC("oldGnbUeX2apId = " << params.oldGnbUeX2apId);
@@ -434,11 +469,24 @@ NrEpcX2::RecvFromX2uSocket(Ptr<Socket> socket)
 
     NS_LOG_LOGIC("Recv UE DATA through X2-U interface from Socket");
     Ptr<Packet> packet = socket->Recv();
+    if (!packet)
+    {
+        return;
+    }
     NS_LOG_LOGIC("packetLen = " << packet->GetSize());
 
-    NS_ASSERT_MSG(m_x2InterfaceCellIds.find(socket) != m_x2InterfaceCellIds.end(),
-                  "Missing infos of local and remote CellId");
-    Ptr<NrX2CellInfo> cellsInfo = m_x2InterfaceCellIds[socket];
+    auto cellIt = m_x2InterfaceCellIds.find(socket);
+    if (cellIt == m_x2InterfaceCellIds.end())
+    {
+        NS_LOG_WARN("Dropping X2-U packet on removed or unknown socket " << socket);
+        return;
+    }
+    if (m_x2SapUser == nullptr)
+    {
+        NS_LOG_WARN("Dropping X2-U packet because X2 SAP user is not set");
+        return;
+    }
+    Ptr<NrX2CellInfo> cellsInfo = cellIt->second;
 
     NrGtpuHeader gtpu;
     packet->RemoveHeader(gtpu);
@@ -467,9 +515,14 @@ NrEpcX2::DoSendHandoverRequest(NrEpcX2SapProvider::HandoverRequestParams params)
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
     NS_LOG_LOGIC("mmeUeS1apId  = " << params.mmeUeS1apId);
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.targetCellId) != m_x2InterfaceSockets.end(),
-                  "Missing infos for targetCellId = " << params.targetCellId);
-    Ptr<NrX2IfaceInfo> socketInfo = m_x2InterfaceSockets[params.targetCellId];
+    auto it = m_x2InterfaceSockets.find(params.targetCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for targetCellId = "
+                    << params.targetCellId << "; dropping HANDOVER REQUEST");
+        return;
+    }
+    Ptr<NrX2IfaceInfo> socketInfo = it->second;
     Ptr<Socket> sourceSocket = socketInfo->m_localCtrlPlaneSocket;
     Ipv4Address targetIpAddr = socketInfo->m_remoteIpAddr;
 
@@ -517,11 +570,16 @@ NrEpcX2::DoSendHandoverRequestAck(NrEpcX2SapProvider::HandoverRequestAckParams p
     NS_LOG_LOGIC("sourceCellId = " << params.sourceCellId);
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.sourceCellId) != m_x2InterfaceSockets.end(),
-                  "Socket infos not defined for sourceCellId = " << params.sourceCellId);
+    auto it = m_x2InterfaceSockets.find(params.sourceCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for sourceCellId = "
+                    << params.sourceCellId << "; dropping HANDOVER REQUEST ACK");
+        return;
+    }
 
-    Ptr<Socket> localSocket = m_x2InterfaceSockets[params.sourceCellId]->m_localCtrlPlaneSocket;
-    Ipv4Address remoteIpAddr = m_x2InterfaceSockets[params.sourceCellId]->m_remoteIpAddr;
+    Ptr<Socket> localSocket = it->second->m_localCtrlPlaneSocket;
+    Ipv4Address remoteIpAddr = it->second->m_remoteIpAddr;
 
     NS_LOG_LOGIC("localSocket = " << localSocket);
     NS_LOG_LOGIC("remoteIpAddr = " << remoteIpAddr);
@@ -567,11 +625,16 @@ NrEpcX2::DoSendHandoverPreparationFailure(
     NS_LOG_LOGIC("cause = " << params.cause);
     NS_LOG_LOGIC("criticalityDiagnostics = " << params.criticalityDiagnostics);
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.sourceCellId) != m_x2InterfaceSockets.end(),
-                  "Socket infos not defined for sourceCellId = " << params.sourceCellId);
+    auto it = m_x2InterfaceSockets.find(params.sourceCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for sourceCellId = "
+                    << params.sourceCellId << "; dropping HANDOVER PREPARATION FAILURE");
+        return;
+    }
 
-    Ptr<Socket> localSocket = m_x2InterfaceSockets[params.sourceCellId]->m_localCtrlPlaneSocket;
-    Ipv4Address remoteIpAddr = m_x2InterfaceSockets[params.sourceCellId]->m_remoteIpAddr;
+    Ptr<Socket> localSocket = it->second->m_localCtrlPlaneSocket;
+    Ipv4Address remoteIpAddr = it->second->m_remoteIpAddr;
 
     NS_LOG_LOGIC("localSocket = " << localSocket);
     NS_LOG_LOGIC("remoteIpAddr = " << remoteIpAddr);
@@ -614,11 +677,16 @@ NrEpcX2::DoSendSnStatusTransfer(NrEpcX2SapProvider::SnStatusTransferParams param
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
     NS_LOG_LOGIC("erabsList size = " << params.erabsSubjectToStatusTransferList.size());
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.targetCellId) != m_x2InterfaceSockets.end(),
-                  "Socket infos not defined for targetCellId = " << params.targetCellId);
+    auto it = m_x2InterfaceSockets.find(params.targetCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for targetCellId = "
+                    << params.targetCellId << "; dropping SN STATUS TRANSFER");
+        return;
+    }
 
-    Ptr<Socket> localSocket = m_x2InterfaceSockets[params.targetCellId]->m_localCtrlPlaneSocket;
-    Ipv4Address remoteIpAddr = m_x2InterfaceSockets[params.targetCellId]->m_remoteIpAddr;
+    Ptr<Socket> localSocket = it->second->m_localCtrlPlaneSocket;
+    Ipv4Address remoteIpAddr = it->second->m_remoteIpAddr;
 
     NS_LOG_LOGIC("localSocket = " << localSocket);
     NS_LOG_LOGIC("remoteIpAddr = " << remoteIpAddr);
@@ -660,11 +728,16 @@ NrEpcX2::DoSendUeContextRelease(NrEpcX2SapProvider::UeContextReleaseParams param
     NS_LOG_LOGIC("newGnbUeX2apId = " << params.newGnbUeX2apId);
     NS_LOG_LOGIC("sourceCellId = " << params.sourceCellId);
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.sourceCellId) != m_x2InterfaceSockets.end(),
-                  "Socket infos not defined for sourceCellId = " << params.sourceCellId);
+    auto it = m_x2InterfaceSockets.find(params.sourceCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for sourceCellId = "
+                    << params.sourceCellId << "; dropping UE CONTEXT RELEASE");
+        return;
+    }
 
-    Ptr<Socket> localSocket = m_x2InterfaceSockets[params.sourceCellId]->m_localCtrlPlaneSocket;
-    Ipv4Address remoteIpAddr = m_x2InterfaceSockets[params.sourceCellId]->m_remoteIpAddr;
+    Ptr<Socket> localSocket = it->second->m_localCtrlPlaneSocket;
+    Ipv4Address remoteIpAddr = it->second->m_remoteIpAddr;
 
     NS_LOG_LOGIC("localSocket = " << localSocket);
     NS_LOG_LOGIC("remoteIpAddr = " << remoteIpAddr);
@@ -703,9 +776,14 @@ NrEpcX2::DoSendLoadInformation(NrEpcX2SapProvider::LoadInformationParams params)
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
     NS_LOG_LOGIC("cellInformationList size = " << params.cellInformationList.size());
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.targetCellId) != m_x2InterfaceSockets.end(),
-                  "Missing infos for targetCellId = " << params.targetCellId);
-    Ptr<NrX2IfaceInfo> socketInfo = m_x2InterfaceSockets[params.targetCellId];
+    auto it = m_x2InterfaceSockets.find(params.targetCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for targetCellId = "
+                    << params.targetCellId << "; dropping LOAD INFORMATION");
+        return;
+    }
+    Ptr<NrX2IfaceInfo> socketInfo = it->second;
     Ptr<Socket> sourceSocket = socketInfo->m_localCtrlPlaneSocket;
     Ipv4Address targetIpAddr = socketInfo->m_remoteIpAddr;
 
@@ -747,9 +825,14 @@ NrEpcX2::DoSendResourceStatusUpdate(NrEpcX2SapProvider::ResourceStatusUpdatePara
     NS_LOG_LOGIC("gnb2MeasurementId = " << params.gnb2MeasurementId);
     NS_LOG_LOGIC("cellMeasurementResultList size = " << params.cellMeasurementResultList.size());
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.targetCellId) != m_x2InterfaceSockets.end(),
-                  "Missing infos for targetCellId = " << params.targetCellId);
-    Ptr<NrX2IfaceInfo> socketInfo = m_x2InterfaceSockets[params.targetCellId];
+    auto it = m_x2InterfaceSockets.find(params.targetCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for targetCellId = "
+                    << params.targetCellId << "; dropping RESOURCE STATUS UPDATE");
+        return;
+    }
+    Ptr<NrX2IfaceInfo> socketInfo = it->second;
     Ptr<Socket> sourceSocket = socketInfo->m_localCtrlPlaneSocket;
     Ipv4Address targetIpAddr = socketInfo->m_remoteIpAddr;
 
@@ -792,9 +875,14 @@ NrEpcX2::DoSendUeData(NrEpcX2SapProvider::UeDataParams params)
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
     NS_LOG_LOGIC("gtpTeid = " << params.gtpTeid);
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.targetCellId) != m_x2InterfaceSockets.end(),
-                  "Missing infos for targetCellId = " << params.targetCellId);
-    Ptr<NrX2IfaceInfo> socketInfo = m_x2InterfaceSockets[params.targetCellId];
+    auto it = m_x2InterfaceSockets.find(params.targetCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for targetCellId = "
+                    << params.targetCellId << "; dropping forwarded UE DATA");
+        return;
+    }
+    Ptr<NrX2IfaceInfo> socketInfo = it->second;
     Ptr<Socket> sourceSocket = socketInfo->m_localUserPlaneSocket;
     Ipv4Address targetIpAddr = socketInfo->m_remoteIpAddr;
 
@@ -824,11 +912,16 @@ NrEpcX2::DoSendHandoverCancel(NrEpcX2SapProvider::HandoverCancelParams params)
     NS_LOG_LOGIC("sourceCellId = " << params.sourceCellId);
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
 
-    NS_ASSERT_MSG(m_x2InterfaceSockets.find(params.targetCellId) != m_x2InterfaceSockets.end(),
-                  "Socket infos not defined for targetCellId = " << params.targetCellId);
+    auto it = m_x2InterfaceSockets.find(params.targetCellId);
+    if (it == m_x2InterfaceSockets.end())
+    {
+        NS_LOG_WARN("X2 interface not available for targetCellId = "
+                    << params.targetCellId << "; dropping HANDOVER CANCEL");
+        return;
+    }
 
-    Ptr<Socket> localSocket = m_x2InterfaceSockets[params.targetCellId]->m_localCtrlPlaneSocket;
-    Ipv4Address remoteIpAddr = m_x2InterfaceSockets[params.targetCellId]->m_remoteIpAddr;
+    Ptr<Socket> localSocket = it->second->m_localCtrlPlaneSocket;
+    Ipv4Address remoteIpAddr = it->second->m_remoteIpAddr;
 
     NS_LOG_LOGIC("localSocket = " << localSocket);
     NS_LOG_LOGIC("remoteIpAddr = " << remoteIpAddr);

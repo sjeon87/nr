@@ -131,6 +131,16 @@ class NR_EXPORT NrUeManager : public Object
     uint16_t GetSourceCellId() const;
 
     /**
+     * @return the source gNB UE X2AP ID (source RNTI) when this context joined via handover
+     */
+    uint16_t GetSourceX2apId() const;
+
+    /**
+     * @return the target cell ID for an active legacy handover (0 if none)
+     */
+    uint16_t GetTargetCellId() const;
+
+    /**
      * Set the IMSI
      *
      * @param imsi the IMSI
@@ -236,6 +246,23 @@ class NR_EXPORT NrUeManager : public Object
      * @param excludeTargetCellId Cell ID to exclude from cancellation (0 cancels all).
      */
     void CancelAllChoCandidates(uint16_t excludeTargetCellId = 0);
+
+    /**
+     * @brief Handle per-candidate TRELOCprep expiration (3GPP TS 38.423 Sec. 8.2.1.3) for a
+     *        CHO preparation that received neither ACK nor preparation failure in time.
+     *
+     * @param targetCellId Candidate target physical cell ID whose preparation timed out.
+     */
+    void HandleChoPreparationTimeout(uint16_t targetCellId);
+
+    /**
+     * @brief Return true if the given target cell was previously delivered to the UE in a CHO
+     *        conditionalReconfiguration.
+     *
+     * @param targetCellId Candidate target physical cell ID to query.
+     * @return True when targetCellId was delivered to the UE as a CHO candidate.
+     */
+    bool HasDeliveredChoCandidate(uint16_t targetCellId) const;
 
     /**
      * take the necessary actions in response to the reception of an X2 HANDOVER REQUEST ACK message
@@ -758,6 +785,7 @@ class NR_EXPORT NrUeManager : public Object
         bool ackReceived{false};    ///< True once X2 HANDOVER REQUEST ACK is received
         bool deliveredToUe{false};  ///< True once delivered to the UE in conditionalReconfiguration
         bool dirty{true};           ///< True when candidate must be sent in condReconfigToAddModList
+        EventId prepTimeout;        ///< Per-candidate TRELOCprep timer (TS 38.423 Sec. 8.2.1.2/3)
         std::vector<NrRrcSap::CondTriggerConfig>
             condExecutionCond; ///< Configured CHO execution conditions
         NrRrcSap::RrcConnectionReconfiguration
@@ -799,6 +827,8 @@ class NR_EXPORT NrUeManager : public Object
 
     std::map<uint16_t, ChoCandidateState>
         m_choCandidates;                   ///< Prepared CHO candidates keyed by target cell ID
+    std::set<uint16_t>
+        m_deliveredChoCells;               ///< Target cell IDs delivered to the UE in CHO
     std::set<uint8_t> m_pendingChoRemoveIds; ///< Removed condReconfigIds queued for UE removal
     bool m_pendingChoReconfiguration{false}; ///< True when CHO RRCReconfig waits for CONNECTED_NORMALLY
     bool m_choDelivered{false};              ///< True while UE may hold a delivered CHO config
@@ -1259,6 +1289,16 @@ class NR_EXPORT NrGnbRrc : public Object
      * @param rnti The RNTI of the UE.
      */
     void HandoverPreparationTimeout(uint16_t rnti);
+
+    /**
+     * Cancel a single CHO candidate still in preparation after
+     * `HandoverPreparationTimeoutDuration` (TRELOCprep, 3GPP TS 38.423 Sec. 8.2.1.3):
+     * the candidate target cell did not answer the CHO handover request in time.
+     *
+     * @param rnti The RNTI of the UE on the source cell.
+     * @param targetCellId The unresponsive candidate target cell ID.
+     */
+    void ChoHandoverPreparationTimeout(uint16_t rnti, uint16_t targetCellId);
 
     /**
      * Send a HandoverRequest through the X2 SAP interface. This method will
@@ -2205,7 +2245,8 @@ class NR_EXPORT NrGnbRrc : public Object
      *        CHO preparation context.
      *
      * @param oldRnti Source gNB UE X2AP ID (source RNTI).
-     * @param targetX2apId Target gNB UE X2AP ID (target RNTI).
+     * @param targetX2apId Target gNB UE X2AP ID (target RNTI, or 0 if not yet received before
+     *        TRELOCprep expiry per 3GPP TS 38.423 Sec. 8.2.1.3 / Sec. 9.1.1.7).
      * @param sourceCellId Source physical cell ID.
      * @param targetCellId Target physical cell ID.
      */
@@ -2215,19 +2256,36 @@ class NR_EXPORT NrGnbRrc : public Object
                                uint16_t targetCellId);
 
     /**
-     * @brief Check whether any CHO X2 HANDOVER REQUEST is still in flight for the given source RNTI.
+     * @brief Move an in-flight CHO X2 preparation entry from active tracking to timed-out
+     *        tracking so any late ACK arriving after TRELOCprep expiry or candidate drop is
+     *        cancelled via X2 HANDOVER CANCEL.
+     *
+     * @param rnti Source RNTI of the UE.
+     * @param targetCellId Candidate target physical cell ID.
+     */
+    void MovePendingChoPrepToTimedOut(uint16_t rnti, uint16_t targetCellId);
+
+    /**
+     * @brief Check whether any CHO X2 HANDOVER REQUEST is still in flight (active or timed out)
+     *        for the given source RNTI.
      *
      * @param rnti Source RNTI to query.
-     * @return True if at least one CHO preparation request is still awaiting ACK/Failure.
+     * @return True if at least one CHO preparation request may still produce a response.
      */
     bool HasPendingChoPrepForRnti(uint16_t rnti) const;
 
     /**
-     * @brief Count of in-flight CHO X2 HANDOVER REQUESTs keyed by (source RNTI, target cell ID)
-     *        so late orphaned ACKs arriving after UE removal or candidate cancellation can be
-     *        cancelled cleanly without leaking target resources or affecting legacy HO timeouts.
+     * @brief Count of active in-flight CHO X2 HANDOVER REQUESTs keyed by (source RNTI, target
+     *        cell ID).
      */
     std::map<std::pair<uint16_t, uint16_t>, uint32_t> m_pendingChoPreps;
+
+    /**
+     * @brief Count of timed-out or cancelled in-flight CHO X2 HANDOVER REQUESTs keyed by
+     *        (source RNTI, target cell ID) so late orphaned ACKs arriving after TRELOCprep
+     *        expiry are cancelled via X2 HANDOVER CANCEL without leaking target contexts.
+     */
+    std::map<std::pair<uint16_t, uint16_t>, uint32_t> m_timedOutChoPreps;
 
 }; // end of `class NrGnbRrc`
 
