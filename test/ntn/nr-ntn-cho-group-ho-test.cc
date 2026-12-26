@@ -3,11 +3,14 @@
 #include "ns3/applications-module.h"
 #include "ns3/cc-bwp-helper.h"
 #include "ns3/core-module.h"
+#include "ns3/error-model.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-epc-x2-sap.h"
+#include "ns3/nr-epc-x2.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
@@ -20,6 +23,7 @@
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
+#include "ns3/point-to-point-module.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
 
@@ -28,6 +32,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace ns3;
@@ -2320,6 +2325,1280 @@ class NrNtnChoTargetExecutionFailureCleanupTestCase : public TestCase
 
 /**
  * @ingroup tests
+ * @brief Find the point-to-point X2 NetDevice on localNode connected to remoteNode.
+ *
+ * @param localNode Local gNB node owning the device.
+ * @param remoteNode Peer gNB node at the opposite end of the X2 link.
+ * @return Matching PointToPointNetDevice, or nullptr if none connects the two nodes.
+ */
+Ptr<PointToPointNetDevice>
+FindX2P2pDevice(Ptr<Node> localNode, Ptr<Node> remoteNode)
+{
+    for (uint32_t i = 0; i < localNode->GetNDevices(); ++i)
+    {
+        Ptr<PointToPointNetDevice> p2pDev =
+            DynamicCast<PointToPointNetDevice>(localNode->GetDevice(i));
+        if (!p2pDev)
+        {
+            continue;
+        }
+        Ptr<Channel> ch = p2pDev->GetChannel();
+        if (!ch)
+        {
+            continue;
+        }
+        for (std::size_t j = 0; j < ch->GetNDevices(); ++j)
+        {
+            if (ch->GetDevice(j)->GetNode() == remoteNode)
+            {
+                return p2pDev;
+            }
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrEpcX2SapUser spy counting received X2 control and user-plane primitives.
+ */
+class SpyEpcX2SapUser : public NrEpcX2SapUser
+{
+  public:
+    void RecvHandoverRequest(HandoverRequestParams params) override
+    {
+        ++hoReqCount;
+        lastHoReqSourceCell = params.sourceCellId;
+        lastHoReqTargetCell = params.targetCellId;
+    }
+
+    void RecvHandoverRequestAck(HandoverRequestAckParams) override
+    {
+        ++hoReqAckCount;
+    }
+
+    void RecvHandoverPreparationFailure(HandoverPreparationFailureParams) override
+    {
+        ++hoPrepFailCount;
+    }
+
+    void RecvSnStatusTransfer(SnStatusTransferParams) override
+    {
+        ++snStatusCount;
+    }
+
+    void RecvUeContextRelease(UeContextReleaseParams) override
+    {
+        ++ueCtxRelCount;
+    }
+
+    void RecvLoadInformation(LoadInformationParams) override
+    {
+        ++loadInfoCount;
+    }
+
+    void RecvResourceStatusUpdate(ResourceStatusUpdateParams) override
+    {
+        ++resStatusCount;
+    }
+
+    void RecvUeData(UeDataParams) override
+    {
+        ++ueDataCount;
+    }
+
+    void RecvHandoverCancel(HandoverCancelParams) override
+    {
+        ++hoCancelCount;
+    }
+
+    uint32_t hoReqCount{0};          ///< Count of received X2 HANDOVER REQUEST messages
+    uint32_t hoReqAckCount{0};       ///< Count of received X2 HANDOVER REQUEST ACK messages
+    uint32_t hoPrepFailCount{0};     ///< Count of received X2 HANDOVER PREPARATION FAILURE messages
+    uint32_t snStatusCount{0};       ///< Count of received X2 SN STATUS TRANSFER messages
+    uint32_t ueCtxRelCount{0};       ///< Count of received X2 UE CONTEXT RELEASE messages
+    uint32_t loadInfoCount{0};       ///< Count of received X2 LOAD INFORMATION messages
+    uint32_t resStatusCount{0};      ///< Count of received X2 RESOURCE STATUS UPDATE messages
+    uint32_t ueDataCount{0};         ///< Count of received X2-U forwarded data packets
+    uint32_t hoCancelCount{0};       ///< Count of received X2 HANDOVER CANCEL messages
+    uint16_t lastHoReqSourceCell{0}; ///< Source cell ID of latest HANDOVER REQUEST
+    uint16_t lastHoReqTargetCell{0}; ///< Target cell ID of latest HANDOVER REQUEST
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII guard detaching NrEpcX2SapUser pointers before Simulator::Destroy() unwinds.
+ */
+struct X2SapUserCleanupGuard
+{
+    /**
+     * @brief Register NrEpcX2 instances whose SAP user must be cleared on scope exit.
+     *
+     * @param x2List List of NrEpcX2 entities to detach before destruction.
+     */
+    explicit X2SapUserCleanupGuard(std::vector<Ptr<NrEpcX2>> x2List)
+        : entities(std::move(x2List))
+    {
+    }
+
+    /**
+     * @brief Detach SAP user callbacks and destroy simulator state.
+     */
+    ~X2SapUserCleanupGuard()
+    {
+        for (auto& x2 : entities)
+        {
+            if (x2)
+            {
+                x2->SetEpcX2SapUser(nullptr);
+            }
+        }
+        entities.clear();
+        Simulator::Destroy();
+    }
+
+    std::vector<Ptr<NrEpcX2>> entities; ///< Observed NrEpcX2 instances
+};
+
+// -----------------------------------------------------------------------------
+// Case 8: CHO X2 Preparation Head-of-Line Deadlock & TRELOCprep Conformance
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.423 Sec. 8.2.1.2, Sec. 8.2.1.3, and TS 38.300 Sec. 9.2.3.4 for
+ *        CHO X2 preparation supervision (TRELOCprep):
+ *        (A) Unresponsive CHO candidate (lost X2 HANDOVER REQUEST) must time out after
+ *            HandoverPreparationTimeoutDuration (TRELOCprep), fire HandoverFailurePreparation,
+ *            and unblock delivery of surviving admitted sibling candidate Sat 2 so the UE
+ *            completes autonomous CHO without head-of-line deadlock;
+ *        (B) Timed-out CHO candidate must be evicted from m_choCandidates on TRELOCprep expiry
+ *            so subsequent CHO evaluation re-prepares that candidate once X2 recovers;
+ *        (C) Late CHO X2 HANDOVER REQUEST ACK arriving after TRELOCprep expiry must be cancelled
+ *            via X2 HANDOVER CANCEL so the target does not permanently leak its HANDOVER_JOINING
+ *            context (which has no HandoverJoiningTimeout armed for CHO).
+ */
+class NrNtnChoX2PrepTimeoutHolTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnChoX2PrepTimeoutHolTestCase()
+        : TestCase("CHO X2 preparation TRELOCprep breaks head-of-line deadlock, allows retry, "
+                   "and cancels late ACK")
+    {
+    }
+
+  private:
+    void VerifyLostCandidatePrepUnblocksSiblingViaTrelocPrep()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell2 = 0;
+        bool sat0ConnectedAt200 = false;
+        uint32_t nonHoReconfigsBeforePrep = 0;
+        uint32_t prepFailCount = 0;
+        Time prepFailTime = Seconds(0);
+        uint16_t prepFailCell = 0;
+        uint32_t prepFailBeforeTimeout = 999;
+        uint32_t sat1UeAt300 = 999;
+        uint32_t sat2UeAt300 = 0;
+        uint32_t prepFailAfterTimeout = 0;
+        uint32_t nonHoReconfigsAfterTimeout = 0;
+        bool sat0HasUeAfterTimeout = false;
+        NrUeManager::State sat0StateAfterTimeout = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t sat1UeAfterTimeout = 999;
+        uint32_t sat2UeAfterTimeout = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sat0UeCountAtEnd = 999;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, -2.6, 600000.0),
+                                                    Vector(0.0, 2.6, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventD1");
+            cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            sat0Rrc->SetAttribute("HandoverPreparationTimeoutDuration",
+                                  TimeValue(MilliSeconds(150)));
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            // Drop all X2 messages arriving at Sat 1 from Sat 0 so Sat 1 never answers CHO prep.
+            Ptr<PointToPointNetDevice> sat1X2Dev =
+                FindX2P2pDevice(s.satNodes.Get(1), s.satNodes.Get(0));
+            NS_TEST_ASSERT_MSG_NE(sat1X2Dev,
+                                  nullptr,
+                                  "Sat 1 X2 point-to-point device to Sat 0 must exist");
+            Ptr<RateErrorModel> dropSat1Rx = CreateObject<RateErrorModel>();
+            dropSat1Rx->SetUnit(RateErrorModel::ERROR_UNIT_PACKET);
+            dropSat1Rx->SetRate(1.0);
+            sat1X2Dev->SetReceiveErrorModel(dropSat1Rx);
+
+            sat0Rrc->TraceConnectWithoutContext(
+                "HandoverFailurePreparation",
+                MakeBoundCallback(
+                    +[](std::tuple<uint32_t*, Time*, uint16_t*> out,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t cid) {
+                        ++(*std::get<0>(out));
+                        *std::get<1>(out) = Simulator::Now();
+                        *std::get<2>(out) = cid;
+                    },
+                    std::make_tuple(&prepFailCount, &prepFailTime, &prepFailCell)));
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            // Trigger CHO preparation at exact t = 200ms after initial attach completes.
+            Simulator::Schedule(MilliSeconds(200), [&, cell1]() {
+                const uint16_t ueRnti = s.ueDev->GetRrc()->GetRnti();
+                sat0ConnectedAt200 =
+                    sat0Rrc->HasUeManager(ueRnti) &&
+                    (sat0Rrc->GetUeManager(ueRnti)->GetState() == NrUeManager::CONNECTED_NORMALLY);
+                nonHoReconfigsBeforePrep = spy.nonHoReconfigCount;
+
+                NrNtnChoAlgorithm::CellNtnContext servCtx;
+                servCtx.cellId = cell0;
+                servCtx.satMob = s.satMobs[0];
+                servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+                s.srcChoAlg->RegisterServingCell(servCtx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+                neigh1Ctx.cellId = cell1;
+                neigh1Ctx.satMob = s.satMobs[1];
+                neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, -2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh2Ctx;
+                neigh2Ctx.cellId = cell2;
+                neigh2Ctx.satMob = s.satMobs[2];
+                neigh2Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh2Ctx);
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 300ms (100ms < 150ms TRELOCprep): must not time out prematurely.
+            Simulator::Schedule(MilliSeconds(300), [&]() {
+                prepFailBeforeTimeout = prepFailCount;
+                sat1UeAt300 = sat1Rrc->GetUeMap().size();
+                sat2UeAt300 = sat2Rrc->GetUeMap().size();
+            });
+
+            // t = 420ms (220ms > 150ms TRELOCprep): Sat 1 must have timed out and surviving
+            // Sat 2 must be delivered to the UE; sever source Uu RRC DL.
+            Simulator::Schedule(MilliSeconds(420), [&]() {
+                prepFailAfterTimeout = prepFailCount;
+                nonHoReconfigsAfterTimeout = spy.nonHoReconfigCount;
+                const uint16_t ueRnti = s.ueDev->GetRrc()->GetRnti();
+                sat0HasUeAfterTimeout = sat0Rrc->HasUeManager(ueRnti);
+                if (sat0HasUeAfterTimeout)
+                {
+                    sat0StateAfterTimeout = sat0Rrc->GetUeManager(ueRnti)->GetState();
+                }
+                sat1UeAfterTimeout = sat1Rrc->GetUeMap().size();
+                sat2UeAfterTimeout = sat2Rrc->GetUeMap().size();
+                spy.dropAllReconfigs = true;
+            });
+
+            // t = 450ms: move UE East toward surviving candidate Sat 2.
+            Simulator::Schedule(MilliSeconds(450), [mob = s.ueMob]() {
+                mob->SetGeographicPosition(Vector(0.0, 2.10, 0.0));
+            });
+
+            Simulator::Stop(MilliSeconds(1000));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat0ConnectedAt200,
+                              true,
+                              "UE must reach CONNECTED_NORMALLY on Sat 0 before CHO prep");
+        NS_TEST_EXPECT_MSG_EQ(prepFailBeforeTimeout,
+                              0u,
+                              "CHO TRELOCprep must not expire before 150ms duration");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAt300,
+                              0u,
+                              "Unreachable Sat 1 must hold zero contexts when request is lost");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeAt300,
+                              1u,
+                              "Reachable sibling Sat 2 must admit CHO preparation promptly");
+        NS_TEST_EXPECT_MSG_EQ(prepFailAfterTimeout,
+                              1u,
+                              "Unresponsive CHO candidate Sat 1 must trigger TRELOCprep "
+                              "HandoverFailurePreparation once (TS 38.423 Sec. 8.2.1.3)");
+        if (prepFailAfterTimeout > 0)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(prepFailTime,
+                                        MilliSeconds(350),
+                                        "CHO TRELOCprep must expire at or after t_prep + 150ms");
+            NS_TEST_EXPECT_MSG_EQ(prepFailCell,
+                                  cell0,
+                                  "HandoverFailurePreparation must report source cell0");
+        }
+        NS_TEST_EXPECT_MSG_GT(nonHoReconfigsAfterTimeout,
+                              nonHoReconfigsBeforePrep,
+                              "Surviving admitted candidate Sat 2 must be delivered in "
+                              "conditionalReconfiguration (no head-of-line deadlock)");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasUeAfterTimeout,
+                              true,
+                              "Source Sat 0 must retain UE context after CHO TRELOCprep expiry");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAfterTimeout,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Source Sat 0 must return to CONNECTED_NORMALLY after delivering "
+                              "surviving candidate Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAfterTimeout, 0u, "Timed-out Sat 1 must hold zero contexts");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeAfterTimeout,
+                              1u,
+                              "Surviving sibling Sat 2 must remain prepared after Sat 1 timeout");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              "UE must autonomously execute CHO to surviving Sat 2 despite "
+                              "severed source RRC DL");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              "Autonomous CHO to surviving Sat 2 must complete");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell2, "UE must hand over to surviving sibling Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell2, "UE serving cell must be Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              0u,
+                              "Source Sat 0 must release UE context upon CHO completion");
+        NS_TEST_EXPECT_MSG_EQ(prepFailCount,
+                              1u,
+                              "Admitted candidate Sat 2 must cancel its TRELOCprep timer on ACK "
+                              "(TS 38.423 Sec. 8.2.1.2)");
+    }
+
+    void VerifyTimedOutCandidateEvictedAndRePreparedAfterLinkRecovery()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint32_t nonHoReconfigsBeforePrep = 0;
+        uint32_t prepFailCount = 0;
+        uint32_t prepFailAfterFirstTimeout = 0;
+        uint32_t sat1UeAfterFirstTimeout = 999;
+        uint32_t sat1UeAfterRetry = 0;
+        uint32_t nonHoReconfigsAfterRetry = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, 0.0, 600000.0), Vector(0.0, 2.6, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventD1");
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            sat0Rrc->SetAttribute("HandoverPreparationTimeoutDuration",
+                                  TimeValue(MilliSeconds(150)));
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            Ptr<PointToPointNetDevice> sat1X2Dev =
+                FindX2P2pDevice(s.satNodes.Get(1), s.satNodes.Get(0));
+            NS_TEST_ASSERT_MSG_NE(sat1X2Dev,
+                                  nullptr,
+                                  "Sat 1 X2 point-to-point device to Sat 0 must exist");
+            Ptr<RateErrorModel> dropSat1Rx = CreateObject<RateErrorModel>();
+            dropSat1Rx->SetUnit(RateErrorModel::ERROR_UNIT_PACKET);
+            dropSat1Rx->SetRate(1.0);
+            sat1X2Dev->SetReceiveErrorModel(dropSat1Rx);
+
+            sat0Rrc->TraceConnectWithoutContext(
+                "HandoverFailurePreparation",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &prepFailCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            // t = 200ms: first CHO preparation attempt to Sat 1 fails silently on the wire.
+            Simulator::Schedule(MilliSeconds(200), [&]() {
+                nonHoReconfigsBeforePrep = spy.nonHoReconfigCount;
+
+                NrNtnChoAlgorithm::CellNtnContext servCtx;
+                servCtx.cellId = cell0;
+                servCtx.satMob = s.satMobs[0];
+                servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+                s.srcChoAlg->RegisterServingCell(servCtx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+                neigh1Ctx.cellId = cell1;
+                neigh1Ctx.satMob = s.satMobs[1];
+                neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 380ms (after 150ms TRELOCprep): restore X2 link and retry CHO preparation.
+            Simulator::Schedule(MilliSeconds(380), [&, dropSat1Rx]() {
+                prepFailAfterFirstTimeout = prepFailCount;
+                sat1UeAfterFirstTimeout = sat1Rrc->GetUeMap().size();
+                dropSat1Rx->Disable();
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 480ms: Sat 1 must now be prepared and delivered; sever source RRC DL.
+            Simulator::Schedule(MilliSeconds(480), [&]() {
+                sat1UeAfterRetry = sat1Rrc->GetUeMap().size();
+                nonHoReconfigsAfterRetry = spy.nonHoReconfigCount;
+                spy.dropAllReconfigs = true;
+            });
+
+            // t = 500ms: move UE East toward Sat 1 to execute autonomous CHO.
+            Simulator::Schedule(MilliSeconds(500), [mob = s.ueMob]() {
+                mob->SetGeographicPosition(Vector(0.0, 2.10, 0.0));
+            });
+
+            Simulator::Stop(MilliSeconds(1050));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(prepFailAfterFirstTimeout,
+                              1u,
+                              "First unanswered CHO preparation must expire via TRELOCprep");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAfterFirstTimeout,
+                              0u,
+                              "Sat 1 must hold zero contexts while X2 request was dropped");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAfterRetry,
+                              1u,
+                              "TRELOCprep expiry must evict timed-out candidate from "
+                              "m_choCandidates so retry re-prepares Sat 1 once X2 recovers");
+        NS_TEST_EXPECT_MSG_GT(nonHoReconfigsAfterRetry,
+                              nonHoReconfigsBeforePrep,
+                              "Re-prepared candidate Sat 1 must be delivered to the UE");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              "UE must autonomously execute CHO to re-prepared Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "CHO to re-prepared Sat 1 must complete");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell1, "UE must hand over to re-prepared Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, "UE serving cell must be Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(prepFailCount,
+                              1u,
+                              "Second successful preparation must stop its TRELOCprep timer");
+    }
+
+    void VerifyLateChoAckAfterTrelocPrepCancelsTargetContext()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell2 = 0;
+        uint32_t nonHoReconfigsBeforePrep = 0;
+        uint32_t prepFailCount = 0;
+        uint32_t prepFailAt400 = 0;
+        uint32_t sat1UeAt400 = 0;
+        uint32_t sat2UeAt400 = 0;
+        uint32_t nonHoReconfigsAt400 = 0;
+        uint32_t sat1UeAt620 = 999;
+        uint32_t sat2UeAt620 = 0;
+        uint32_t nonHoReconfigsAt620 = 999;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sat0UeCountAtEnd = 999;
+        uint32_t sat1UeCountAtEnd = 999;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, -2.6, 600000.0),
+                                                    Vector(0.0, 2.6, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventD1");
+            cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            sat0Rrc->SetAttribute("HandoverPreparationTimeoutDuration",
+                                  TimeValue(MilliSeconds(150)));
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            // Configure Sat 0 <-> Sat 1 X2 one-way delay = 120ms (240ms RTT > 150ms TRELOCprep)
+            // while Sat 0 <-> Sat 2 remains 0ms. Sat 1 admits at t=320ms, TRELOCprep expires at
+            // t=350ms, late ACK arrives at Sat 0 at t=440ms, and cancel reaches Sat 1 at t=560ms.
+            Ptr<PointToPointNetDevice> sat0ToSat1Dev =
+                FindX2P2pDevice(s.satNodes.Get(0), s.satNodes.Get(1));
+            NS_TEST_ASSERT_MSG_NE(sat0ToSat1Dev,
+                                  nullptr,
+                                  "Sat 0 X2 point-to-point device to Sat 1 must exist");
+            Ptr<PointToPointChannel> sat0Sat1Ch =
+                DynamicCast<PointToPointChannel>(sat0ToSat1Dev->GetChannel());
+            NS_TEST_ASSERT_MSG_NE(sat0Sat1Ch, nullptr, "Sat 0 <-> Sat 1 X2 channel must exist");
+            sat0Sat1Ch->SetAttribute("Delay", TimeValue(MilliSeconds(120)));
+
+            sat0Rrc->TraceConnectWithoutContext(
+                "HandoverFailurePreparation",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &prepFailCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            Simulator::Schedule(MilliSeconds(200), [&, cell1]() {
+                nonHoReconfigsBeforePrep = spy.nonHoReconfigCount;
+
+                NrNtnChoAlgorithm::CellNtnContext servCtx;
+                servCtx.cellId = cell0;
+                servCtx.satMob = s.satMobs[0];
+                servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+                s.srcChoAlg->RegisterServingCell(servCtx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+                neigh1Ctx.cellId = cell1;
+                neigh1Ctx.satMob = s.satMobs[1];
+                neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, -2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh2Ctx;
+                neigh2Ctx.cellId = cell2;
+                neigh2Ctx.satMob = s.satMobs[2];
+                neigh2Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh2Ctx);
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 400ms (after 350ms TRELOCprep, before 440ms late ACK).
+            Simulator::Schedule(MilliSeconds(400), [&]() {
+                prepFailAt400 = prepFailCount;
+                sat1UeAt400 = sat1Rrc->GetUeMap().size();
+                sat2UeAt400 = sat2Rrc->GetUeMap().size();
+                nonHoReconfigsAt400 = spy.nonHoReconfigCount;
+            });
+
+            // t = 620ms (after 440ms late ACK + 120ms X2 HANDOVER CANCEL delivery = 560ms).
+            Simulator::Schedule(MilliSeconds(620), [&]() {
+                sat1UeAt620 = sat1Rrc->GetUeMap().size();
+                sat2UeAt620 = sat2Rrc->GetUeMap().size();
+                nonHoReconfigsAt620 = spy.nonHoReconfigCount;
+                spy.dropAllReconfigs = true;
+            });
+
+            // t = 640ms: move UE East toward surviving Sat 2.
+            Simulator::Schedule(MilliSeconds(640), [mob = s.ueMob]() {
+                mob->SetGeographicPosition(Vector(0.0, 2.10, 0.0));
+            });
+
+            Simulator::Stop(MilliSeconds(1200));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+            sat1UeCountAtEnd = sat1Rrc->GetUeMap().size();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAt400,
+                              1u,
+                              "Slow X2 HANDOVER REQUEST must have created a HANDOVER_JOINING "
+                              "context on Sat 1 before TRELOCprep expiry");
+        NS_TEST_EXPECT_MSG_EQ(prepFailAt400,
+                              1u,
+                              "Slow Sat 1 preparation exceeding TRELOCprep must time out once");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeAt400, 1u, "Fast sibling Sat 2 must remain prepared");
+        NS_TEST_EXPECT_MSG_GT(nonHoReconfigsAt400,
+                              nonHoReconfigsBeforePrep,
+                              "Surviving Sat 2 must be delivered after slow Sat 1 times out");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAt620,
+                              0u,
+                              "Late CHO X2 HANDOVER REQUEST ACK arriving after TRELOCprep expiry "
+                              "must be cancelled via X2 HANDOVER CANCEL so Sat 1 does not leak "
+                              "its HANDOVER_JOINING context (TS 38.423 Sec. 8.2.1.3)");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeAt620,
+                              1u,
+                              "Cancelling late Sat 1 ACK must preserve surviving sibling Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(nonHoReconfigsAt620,
+                              nonHoReconfigsAt400,
+                              "Late timed-out Sat 1 ACK must not trigger a new CHO delivery");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              "UE must autonomously execute CHO to surviving Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "CHO to surviving Sat 2 must complete");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell2, "UE must complete CHO on Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell2, "UE serving cell must be Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              0u,
+                              "Source Sat 0 must release UE context upon CHO completion");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAtEnd,
+                              0u,
+                              "Sat 1 must retain zero leaked UE contexts at end of simulation");
+    }
+
+    void DoRun() override
+    {
+        VerifyLostCandidatePrepUnblocksSiblingViaTrelocPrep();
+        VerifyTimedOutCandidateEvictedAndRePreparedAfterLinkRecovery();
+        VerifyLateChoAckAfterTrelocPrepCancelsTargetContext();
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Case 9: Dynamic ISL NrEpcX2::RemoveX2Interface Safety (No NS_ASSERT Crash)
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Verify dynamic NTN ISL teardown via NrEpcX2::RemoveX2Interface():
+ *        (A) All 9 NrEpcX2SapProvider send primitives targeting a removed remote cell ID drop
+ *            gracefully without hitting unconditional NS_ASSERT_MSG aborts, in-flight X2-C and
+ *            X2-U packets arriving after removal do not crash, and re-adding the ISL restores
+ *            live X2 messaging;
+ *        (B) Removing Sat 0 <-> Sat 1 ISL before CHO preparation does not crash
+ *            DoSendHandoverRequest and still allows surviving sibling Sat 2 to be delivered and
+ *            executed autonomously;
+ *        (C) Removing Sat 0 <-> Sat 1 ISL after multi-candidate CHO preparation does not crash
+ *            DoSendHandoverCancel when CHO completes to Sat 2;
+ *        (D) Removing Sat 0 <-> Sat 1 ISL after CHO delivery does not crash
+ *            DoSendUeContextRelease when UE completes autonomous CHO on target Sat 1.
+ */
+class NrNtnChoDynamicIslRemoveX2TestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnChoDynamicIslRemoveX2TestCase()
+        : TestCase("Dynamic ISL NrEpcX2::RemoveX2Interface drops sends gracefully without "
+                   "NS_ASSERT crash")
+    {
+    }
+
+  private:
+    void VerifyAllX2SendPrimitivesSurviveRemoveX2Interface()
+    {
+        SpyEpcX2SapUser spyA;
+        SpyEpcX2SapUser spyB;
+        constexpr uint16_t cellA = 11;
+        constexpr uint16_t cellB = 22;
+        bool hasBeforeRemove = false;
+        bool hasAfterRemove = true;
+        bool hasAfterReadd = false;
+        uint32_t spyAHoReqAfterInflight = 999;
+        uint32_t spyAUeDataAfterInflight = 999;
+
+        {
+            Config::Reset();
+            NodeContainer nodes;
+            nodes.Create(2);
+            InternetStackHelper internet;
+            internet.Install(nodes);
+
+            PointToPointHelper p2p;
+            p2p.SetDeviceAttribute("DataRate", StringValue("10Gbps"));
+            p2p.SetChannelAttribute("Delay", TimeValue(MilliSeconds(5)));
+            NetDeviceContainer devs = p2p.Install(nodes);
+
+            Ipv4AddressHelper ipv4;
+            ipv4.SetBase("10.88.0.0", "255.255.255.0");
+            Ipv4InterfaceContainer ifaces = ipv4.Assign(devs);
+            const Ipv4Address addrA = ifaces.GetAddress(0);
+            const Ipv4Address addrB = ifaces.GetAddress(1);
+
+            Ptr<NrEpcX2> x2A = CreateObject<NrEpcX2>();
+            Ptr<NrEpcX2> x2B = CreateObject<NrEpcX2>();
+            nodes.Get(0)->AggregateObject(x2A);
+            nodes.Get(1)->AggregateObject(x2B);
+            x2A->SetEpcX2SapUser(&spyA);
+            x2B->SetEpcX2SapUser(&spyB);
+
+            X2SapUserCleanupGuard cleanup({x2A, x2B});
+
+            x2A->AddX2Interface(cellA, addrA, cellB, addrB);
+            x2B->AddX2Interface(cellB, addrB, cellA, addrA);
+            hasBeforeRemove = x2A->HasX2Interface(cellB);
+
+            // t = 1ms: peer B transmits X2-C and X2-U packets toward A (arrive at t = 6ms).
+            Simulator::Schedule(MilliSeconds(1), [x2B]() {
+                NrEpcX2SapProvider::HandoverRequestParams hoReq{};
+                hoReq.oldGnbUeX2apId = 7;
+                hoReq.cause = NrEpcX2Sap::ConditionalHandover;
+                hoReq.sourceCellId = cellB;
+                hoReq.targetCellId = cellA;
+                hoReq.mmeUeS1apId = 100;
+                hoReq.ueAggregateMaxBitRateDownlink = 100000;
+                hoReq.ueAggregateMaxBitRateUplink = 50000;
+                hoReq.rrcContext = Create<Packet>(16);
+                x2B->GetEpcX2SapProvider()->SendHandoverRequest(hoReq);
+
+                NrEpcX2SapProvider::UeDataParams ueData{};
+                ueData.sourceCellId = cellB;
+                ueData.targetCellId = cellA;
+                ueData.gtpTeid = 77;
+                ueData.ueData = Create<Packet>(64);
+                x2B->GetEpcX2SapProvider()->SendUeData(ueData);
+            });
+
+            // t = 3ms: tear down ISL on A while B's X2-C/X2-U packets are in flight.
+            Simulator::Schedule(MilliSeconds(3), [&, x2A]() {
+                x2A->RemoveX2Interface(cellB);
+                x2A->RemoveX2Interface(cellB); // Idempotent second removal must be safe.
+                hasAfterRemove = x2A->HasX2Interface(cellB);
+            });
+
+            // t = 4ms: exercise ALL 9 X2 SAP send primitives targeting removed peer cellB.
+            Simulator::Schedule(MilliSeconds(4), [x2A]() {
+                NrEpcX2SapProvider* sap = x2A->GetEpcX2SapProvider();
+
+                NrEpcX2SapProvider::HandoverRequestParams hoReq{};
+                hoReq.oldGnbUeX2apId = 1;
+                hoReq.cause = NrEpcX2Sap::ConditionalHandover;
+                hoReq.sourceCellId = cellA;
+                hoReq.targetCellId = cellB;
+                hoReq.mmeUeS1apId = 1;
+                hoReq.ueAggregateMaxBitRateDownlink = 100000;
+                hoReq.ueAggregateMaxBitRateUplink = 50000;
+                hoReq.rrcContext = Create<Packet>(16);
+                sap->SendHandoverRequest(hoReq);
+
+                NrEpcX2SapProvider::HandoverRequestAckParams hoAck{};
+                hoAck.oldGnbUeX2apId = 1;
+                hoAck.newGnbUeX2apId = 2;
+                hoAck.sourceCellId = cellB;
+                hoAck.targetCellId = cellA;
+                hoAck.rrcContext = Create<Packet>(16);
+                sap->SendHandoverRequestAck(hoAck);
+
+                NrEpcX2SapProvider::HandoverPreparationFailureParams prepFail{};
+                prepFail.oldGnbUeX2apId = 1;
+                prepFail.sourceCellId = cellB;
+                prepFail.targetCellId = cellA;
+                prepFail.cause = 0;
+                prepFail.criticalityDiagnostics = 0;
+                sap->SendHandoverPreparationFailure(prepFail);
+
+                NrEpcX2SapProvider::SnStatusTransferParams snStatus{};
+                snStatus.oldGnbUeX2apId = 1;
+                snStatus.newGnbUeX2apId = 2;
+                snStatus.sourceCellId = cellA;
+                snStatus.targetCellId = cellB;
+                sap->SendSnStatusTransfer(snStatus);
+
+                NrEpcX2SapProvider::UeContextReleaseParams ctxRel{};
+                ctxRel.oldGnbUeX2apId = 1;
+                ctxRel.newGnbUeX2apId = 2;
+                ctxRel.sourceCellId = cellB;
+                ctxRel.targetCellId = cellA;
+                sap->SendUeContextRelease(ctxRel);
+
+                NrEpcX2SapProvider::LoadInformationParams loadInfo{};
+                loadInfo.targetCellId = cellB;
+                sap->SendLoadInformation(loadInfo);
+
+                NrEpcX2SapProvider::ResourceStatusUpdateParams resStatus{};
+                resStatus.targetCellId = cellB;
+                resStatus.gnb1MeasurementId = 1;
+                resStatus.gnb2MeasurementId = 2;
+                sap->SendResourceStatusUpdate(resStatus);
+
+                NrEpcX2SapProvider::UeDataParams ueData{};
+                ueData.sourceCellId = cellA;
+                ueData.targetCellId = cellB;
+                ueData.gtpTeid = 42;
+                ueData.ueData = Create<Packet>(64);
+                sap->SendUeData(ueData);
+
+                NrEpcX2SapProvider::HandoverCancelParams hoCancel{};
+                hoCancel.oldGnbUeX2apId = 1;
+                hoCancel.newGnbUeX2apId = 2;
+                hoCancel.sourceCellId = cellA;
+                hoCancel.targetCellId = cellB;
+                hoCancel.cause = NrEpcX2Sap::ConditionalHandover;
+                sap->SendHandoverCancel(hoCancel);
+            });
+
+            // t = 12ms: confirm in-flight packets arriving at t = 6ms were dropped cleanly.
+            Simulator::Schedule(MilliSeconds(12), [&]() {
+                spyAHoReqAfterInflight = spyA.hoReqCount;
+                spyAUeDataAfterInflight = spyA.ueDataCount;
+            });
+
+            // t = 15ms: re-establish ISL on A and confirm live X2 delivery to B resumes.
+            Simulator::Schedule(MilliSeconds(15), [&, x2A, addrA, addrB]() {
+                x2A->AddX2Interface(cellA, addrA, cellB, addrB);
+                hasAfterReadd = x2A->HasX2Interface(cellB);
+
+                NrEpcX2SapProvider::HandoverRequestParams hoReq{};
+                hoReq.oldGnbUeX2apId = 9;
+                hoReq.cause = NrEpcX2Sap::ConditionalHandover;
+                hoReq.sourceCellId = cellA;
+                hoReq.targetCellId = cellB;
+                hoReq.mmeUeS1apId = 200;
+                hoReq.ueAggregateMaxBitRateDownlink = 100000;
+                hoReq.ueAggregateMaxBitRateUplink = 50000;
+                hoReq.rrcContext = Create<Packet>(16);
+                x2A->GetEpcX2SapProvider()->SendHandoverRequest(hoReq);
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(hasBeforeRemove, true, "X2 interface to cellB must start active");
+        NS_TEST_EXPECT_MSG_EQ(hasAfterRemove,
+                              false,
+                              "RemoveX2Interface must remove cellB mapping");
+        NS_TEST_EXPECT_MSG_EQ(spyAHoReqAfterInflight,
+                              0u,
+                              "In-flight X2-C message must not be delivered after removal");
+        NS_TEST_EXPECT_MSG_EQ(spyAUeDataAfterInflight,
+                              0u,
+                              "In-flight X2-U packet must not be delivered after removal");
+        NS_TEST_EXPECT_MSG_EQ(hasAfterReadd,
+                              true,
+                              "Re-adding dynamic ISL via AddX2Interface must succeed");
+        NS_TEST_EXPECT_MSG_EQ(spyB.hoReqCount,
+                              1u,
+                              "Peer B must receive only the post-recovery X2 HANDOVER REQUEST");
+        NS_TEST_EXPECT_MSG_EQ(spyB.lastHoReqSourceCell,
+                              cellA,
+                              "Post-recovery X2 HANDOVER REQUEST must carry source cellA");
+        NS_TEST_EXPECT_MSG_EQ(spyB.lastHoReqTargetCell,
+                              cellB,
+                              "Post-recovery X2 HANDOVER REQUEST must carry target cellB");
+    }
+
+    void VerifyChoPrepSurvivesDynamicIslRemovalBeforePreparation()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell0 = 0;
+        uint16_t cell2 = 0;
+        bool hasSat1X2AfterRemoval = true;
+        bool hasSat2X2AfterRemoval = false;
+        uint32_t nonHoReconfigsBeforePrep = 0;
+        uint32_t nonHoReconfigsAfterTimeout = 0;
+        bool sat0HasUeAfterTimeout = false;
+        NrUeManager::State sat0StateAfterTimeout = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t sat1UeAfterTimeout = 999;
+        uint32_t sat2UeAfterTimeout = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sat0UeCountAtEnd = 999;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, -2.6, 600000.0),
+                                                    Vector(0.0, 2.6, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventD1");
+            cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+            NS_TEST_ASSERT_MSG_NE(sat0X2, nullptr, "Sat 0 must have NrEpcX2 aggregated");
+            NS_TEST_ASSERT_MSG_NE(sat1X2, nullptr, "Sat 1 must have NrEpcX2 aggregated");
+
+            sat0Rrc->SetAttribute("HandoverPreparationTimeoutDuration",
+                                  TimeValue(MilliSeconds(150)));
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            // t = 180ms: dynamically shut down Sat 0 <-> Sat 1 ISL prior to CHO preparation.
+            Simulator::Schedule(MilliSeconds(180), [&, sat0X2, sat1X2, cell1]() {
+                sat0X2->RemoveX2Interface(cell1);
+                sat1X2->RemoveX2Interface(cell0);
+                hasSat1X2AfterRemoval = sat0X2->HasX2Interface(cell1);
+                hasSat2X2AfterRemoval = sat0X2->HasX2Interface(cell2);
+            });
+
+            // t = 200ms: CHO preparation attempts both Sat 1 (removed ISL) and Sat 2 (live ISL).
+            Simulator::Schedule(MilliSeconds(200), [&, cell1]() {
+                nonHoReconfigsBeforePrep = spy.nonHoReconfigCount;
+
+                NrNtnChoAlgorithm::CellNtnContext servCtx;
+                servCtx.cellId = cell0;
+                servCtx.satMob = s.satMobs[0];
+                servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+                s.srcChoAlg->RegisterServingCell(servCtx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+                neigh1Ctx.cellId = cell1;
+                neigh1Ctx.satMob = s.satMobs[1];
+                neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, -2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh2Ctx;
+                neigh2Ctx.cellId = cell2;
+                neigh2Ctx.satMob = s.satMobs[2];
+                neigh2Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh2Ctx);
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 420ms: Sat 2 must be delivered to UE despite Sat 1 ISL teardown; sever RRC DL.
+            Simulator::Schedule(MilliSeconds(420), [&]() {
+                nonHoReconfigsAfterTimeout = spy.nonHoReconfigCount;
+                const uint16_t ueRnti = s.ueDev->GetRrc()->GetRnti();
+                sat0HasUeAfterTimeout = sat0Rrc->HasUeManager(ueRnti);
+                if (sat0HasUeAfterTimeout)
+                {
+                    sat0StateAfterTimeout = sat0Rrc->GetUeManager(ueRnti)->GetState();
+                }
+                sat1UeAfterTimeout = sat1Rrc->GetUeMap().size();
+                sat2UeAfterTimeout = sat2Rrc->GetUeMap().size();
+                spy.dropAllReconfigs = true;
+            });
+
+            Simulator::Schedule(MilliSeconds(450), [mob = s.ueMob]() {
+                mob->SetGeographicPosition(Vector(0.0, 2.10, 0.0));
+            });
+
+            Simulator::Stop(MilliSeconds(1000));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(hasSat1X2AfterRemoval,
+                              false,
+                              "Sat 0 X2 interface to Sat 1 must be removed");
+        NS_TEST_EXPECT_MSG_EQ(hasSat2X2AfterRemoval,
+                              true,
+                              "Sat 0 X2 interface to Sat 2 must remain active");
+        NS_TEST_EXPECT_MSG_GT(nonHoReconfigsAfterTimeout,
+                              nonHoReconfigsBeforePrep,
+                              "Surviving sibling Sat 2 must be delivered after Sat 1 ISL removal");
+        NS_TEST_EXPECT_MSG_EQ(sat0HasUeAfterTimeout,
+                              true,
+                              "Source Sat 0 must keep UE connected after Sat 1 ISL removal");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAfterTimeout,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Source Sat 0 must remain CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAfterTimeout,
+                              0u,
+                              "Removed-ISL Sat 1 must hold zero prepared UE contexts");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeAfterTimeout,
+                              1u,
+                              "Surviving sibling Sat 2 must hold prepared UE context");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              "UE must autonomously execute CHO to surviving Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, "CHO to surviving Sat 2 must complete");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell2, "UE must complete CHO on Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell2, "UE serving cell must be Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              0u,
+                              "Source Sat 0 must release UE context upon CHO completion");
+    }
+
+    void VerifyChoCancelSurvivesDynamicIslRemovalAfterPreparation()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell2 = 0;
+        uint32_t sat1UeAtPrep = 0;
+        uint32_t sat2UeAtPrep = 0;
+        uint32_t nonHoReconfigsAtPrep = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sat0UeCountAtEnd = 999;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, -2.6, 600000.0),
+                                                    Vector(0.0, 2.6, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventD1");
+            const uint16_t cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+            neigh1Ctx.cellId = cell1;
+            neigh1Ctx.satMob = s.satMobs[1];
+            neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, -2.6, 0.0);
+            s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh2Ctx;
+            neigh2Ctx.cellId = cell2;
+            neigh2Ctx.satMob = s.satMobs[2];
+            neigh2Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+            s.srcChoAlg->RegisterNeighborCell(neigh2Ctx);
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            Simulator::Schedule(MilliSeconds(200), [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            // t = 350ms: both candidates prepared; remove Sat 0 <-> Sat 1 ISL before CHO to Sat 2
+            // so Sat 0's CancelAllChoCandidates(cell2) calls DoSendHandoverCancel on removed cell1.
+            Simulator::Schedule(MilliSeconds(350), [&, sat0X2, sat1X2, cell0, cell1]() {
+                sat1UeAtPrep = sat1Rrc->GetUeMap().size();
+                sat2UeAtPrep = sat2Rrc->GetUeMap().size();
+                nonHoReconfigsAtPrep = spy.nonHoReconfigCount;
+                spy.dropAllReconfigs = true;
+                sat0X2->RemoveX2Interface(cell1);
+                sat1X2->RemoveX2Interface(cell0);
+            });
+
+            Simulator::Schedule(MilliSeconds(400), [mob = s.ueMob]() {
+                mob->SetGeographicPosition(Vector(0.0, 2.10, 0.0));
+            });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAtPrep, 1u, "Sat 1 must be prepared prior to ISL teardown");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeAtPrep, 1u, "Sat 2 must be prepared prior to ISL teardown");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(nonHoReconfigsAtPrep,
+                                    2u,
+                                    "CHO config must be delivered prior to ISL teardown");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount, 1u, "UE must execute autonomous CHO to Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              "CHO to Sat 2 must complete without crashing on sibling cancel");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell2, "UE must complete CHO on Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell2, "UE serving cell must be Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              0u,
+                              "Source Sat 0 must release UE context cleanly despite removed Sat 1 "
+                              "ISL during CancelAllChoCandidates");
+    }
+
+    void VerifyChoUeContextReleaseSurvivesDynamicIslRemovalAfterDelivery()
+    {
+        SpyGnbRrcSapUser spy;
+        uint16_t cell1 = 0;
+        uint32_t sat1UeAtPrep = 0;
+        uint32_t nonHoReconfigsAtPrep = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+            const uint16_t cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrEpcX2> sat1X2 = s.satNodes.Get(1)->GetObject<NrEpcX2>();
+            spy.Attach(sat0Rrc);
+
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(750);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            Simulator::Schedule(MilliSeconds(200), [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            // t = 350ms (before t1Threshold = 550ms): sever source RRC DL AND tear down Sat 0 <->
+            // Sat 1 ISL so target Sat 1 calls DoSendUeContextRelease on removed cell0 upon CHO.
+            Simulator::Schedule(MilliSeconds(350), [&, sat0X2, sat1X2, cell0]() {
+                sat1UeAtPrep = sat1Rrc->GetUeMap().size();
+                nonHoReconfigsAtPrep = spy.nonHoReconfigCount;
+                spy.dropAllReconfigs = true;
+                sat0X2->RemoveX2Interface(cell1);
+                sat1X2->RemoveX2Interface(cell0);
+            });
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            ueFinalState = s.ueDev->GetRrc()->GetState();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAtPrep, 1u, "Sat 1 must be prepared prior to ISL teardown");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(nonHoReconfigsAtPrep,
+                                    2u,
+                                    "CHO config must be delivered prior to ISL teardown");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount, 1u, "UE must autonomously execute T1 CHO to Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              "Target Sat 1 must complete CHO without NS_ASSERT crash on "
+                              "DoSendUeContextRelease after RemoveX2Interface");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell1, "UE must complete CHO on Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, "UE serving cell must be Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must reach CONNECTED_NORMALLY on target Sat 1");
+    }
+
+    void DoRun() override
+    {
+        VerifyAllX2SendPrimitivesSurviveRemoveX2Interface();
+        VerifyChoPrepSurvivesDynamicIslRemovalBeforePreparation();
+        VerifyChoCancelSurvivesDynamicIslRemovalAfterPreparation();
+        VerifyChoUeContextReleaseSurvivesDynamicIslRemovalAfterDelivery();
+    }
+};
+
+/**
+ * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
  */
 class NrNtnChoGroupHoTestSuite : public TestSuite
@@ -2338,6 +3617,8 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnChoMultiCandidatePreparationTestCase(), Duration::QUICK);
         AddTestCase(new NrNtn50UeRachLessGroupHoTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnChoTargetExecutionFailureCleanupTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnChoX2PrepTimeoutHolTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnChoDynamicIslRemoveX2TestCase(), Duration::QUICK);
     }
 };
 
