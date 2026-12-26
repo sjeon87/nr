@@ -1750,13 +1750,23 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
     switch (m_state)
     {
     case HANDOVER_PREPARATION:
-        NS_ASSERT(cellId == m_targetCellId);
+        if (cellId != m_targetCellId)
+        {
+            NS_LOG_INFO("ignoring stale HO preparation failure from cell "
+                        << cellId << " while preparing HO to cell " << m_targetCellId);
+            break;
+        }
         NS_LOG_INFO("target gNB sent HO preparation failure, aborting HO");
         m_handoverPreparationTimeout.Cancel();
         SwitchToState(CONNECTED_NORMALLY);
         break;
     case HANDOVER_LEAVING: // case added to tackle HO leaving timer expiration
-        NS_ASSERT(cellId == m_targetCellId);
+        if (cellId != m_targetCellId)
+        {
+            NS_LOG_INFO("ignoring stale HO preparation failure from cell "
+                        << cellId << " while leaving for cell " << m_targetCellId);
+            break;
+        }
         NS_LOG_INFO("target gNB sent HO preparation failure, aborting HO");
         m_handoverLeavingTimeout.Cancel();
         // SendRrcConnectionRelease(); // todo: not sure if we should remove or keep this
@@ -1764,6 +1774,7 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
 
     case CONNECTED_NORMALLY:
     case CONNECTION_RECONFIGURATION:
+    case CONNECTION_REESTABLISHMENT:
     case INITIAL_RANDOM_ACCESS:
     case CONNECTION_SETUP:
     case CONNECTION_REJECTED:
@@ -1869,6 +1880,24 @@ NrUeManager::ResetContextForFreshConnection()
     NS_LOG_FUNCTION(this << m_rnti);
 
     CancelPendingEvents();
+    if (m_state == HANDOVER_LEAVING && m_targetCellId != 0 && m_targetX2apId != 0)
+    {
+        NrEpcX2Sap::HandoverCancelParams cancelMsg = BuildHoCancelMsg();
+        NS_LOG_INFO("Cancelling abandoned reactive HO target cell "
+                    << m_targetCellId << " (target RNTI " << m_targetX2apId
+                    << ") on context reset for RNTI " << m_rnti);
+        if (!m_rrc->HasCellId(m_targetCellId))
+        {
+            if (m_rrc->m_x2SapProvider != nullptr)
+            {
+                m_rrc->m_x2SapProvider->SendHandoverCancel(cancelMsg);
+            }
+        }
+        else
+        {
+            m_rrc->DoRecvHandoverCancel(cancelMsg);
+        }
+    }
     CancelAllChoCandidates(0);
     m_rrc->m_handoverTriggerTime.erase(m_imsi);
 
@@ -1919,22 +1948,16 @@ NrUeManager::ResetContextForFreshConnection()
         }
     }
 
-    // Reset non-default primary BWP state from the previous connection back to the default
-    // component carrier. Guarded against m_primaryBwpId == m_componentCarrierId so FDD cells
-    // (where m_componentCarrierId is the UL-only carrier and no per-UE DL override exists)
-    // do not install a DL override pointing to the UL-only BWP.
-    if (m_primaryBwpId != m_componentCarrierId)
-    {
-        SetPrimaryBwp(m_componentCarrierId);
-    }
+    // Reset primary BWP state back to m_componentCarrierId and erase any per-UE CCM
+    // override so both TDD (restoring 5QI-to-BWP routing) and FDD (where
+    // m_componentCarrierId is the UL-only carrier) revert cleanly to default DL routing.
+    ResetPrimaryBwp();
 
     m_pendingRrcConnectionReconfiguration = false;
     m_pendingStartDataRadioBearers = false;
     m_needPhyMacConfiguration = false;
     m_caSupportConfigured = false;
-    // Preserve m_ueConnectedNotified so resetting a UE context does not unsolicitedly
-    // re-prepare cancelled CHO candidates upon RRCReconfigurationComplete; subsequent
-    // CHO preparation is driven by RRM evaluation or UE measurement reports.
+    m_ueConnectedNotified = false;
     m_sourceX2apId = 0;
     m_targetX2apId = 0;
     m_sourceCellId = 0;
@@ -2357,6 +2380,17 @@ NrUeManager::SetPrimaryBwp(uint8_t bwpId)
     if (m_rrc->m_ccmRrcSapProvider != nullptr)
     {
         m_rrc->m_ccmRrcSapProvider->SetUePrimaryBwp(m_rnti, bwpId);
+    }
+}
+
+void
+NrUeManager::ResetPrimaryBwp()
+{
+    NS_LOG_FUNCTION(this << m_rnti);
+    m_primaryBwpId = m_componentCarrierId;
+    if (m_rrc->m_ccmRrcSapProvider != nullptr)
+    {
+        m_rrc->m_ccmRrcSapProvider->ClearUePrimaryBwp(m_rnti);
     }
 }
 
@@ -4684,24 +4718,18 @@ NrGnbRrc::DoRecvHandoverCancel(NrEpcX2SapUser::HandoverCancelParams params)
     if (rnti != 0 && HasUeManager(rnti))
     {
         Ptr<NrUeManager> ueManager = GetUeManager(rnti);
-        if (params.cause == NrEpcX2Sap::ConditionalHandover &&
-            ueManager->GetState() != NrUeManager::HANDOVER_JOINING)
+        if (ueManager->GetState() != NrUeManager::HANDOVER_JOINING ||
+            (params.sourceCellId != 0 && ueManager->GetSourceCellId() != params.sourceCellId) ||
+            (params.oldGnbUeX2apId != 0 && ueManager->GetSourceX2apId() != params.oldGnbUeX2apId))
         {
-            NS_LOG_INFO("Ignoring CHO HANDOVER CANCEL for RNTI "
+            NS_LOG_INFO("Ignoring stale HANDOVER CANCEL for RNTI "
                         << rnti << " already in state " << ToString(ueManager->GetState()));
             return;
         }
         ueManager->RecvHandoverCancel(params);
-        if (params.cause == NrEpcX2Sap::ConditionalHandover)
-        {
-            // CHO candidate cancellation only frees target-local reserved resources; it must not
-            // release the UE's active core-network bearers switched to the chosen target cell.
-            RemoveUe(rnti);
-        }
-        else
-        {
-            GetUeManager(rnti)->RecvIdealUeContextRemoveRequest(rnti);
-        }
+        // 3GPP TS 38.423 Sec. 8.2.4: HANDOVER CANCEL frees only target-local reserved
+        // resources and must not tear down active core-network bearers at MME/SGW/PGW.
+        RemoveUe(rnti);
     }
 }
 

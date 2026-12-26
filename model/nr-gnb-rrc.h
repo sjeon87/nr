@@ -452,6 +452,12 @@ class NR_EXPORT NrUeManager : public Object
     void SetPrimaryBwp(uint8_t bwpId);
 
     /**
+     * @brief Reset the UE's primary BWP back to #m_componentCarrierId and clear
+     *        any per-UE downlink override in the component carrier manager.
+     */
+    void ResetPrimaryBwp();
+
+    /**
      * @return the UE's current primary (serving) BWP/CC index.
      */
     uint8_t GetPrimaryBwp() const;
@@ -648,10 +654,11 @@ class NR_EXPORT NrUeManager : public Object
      * @brief Reset an active or handover-leaving UE context for a fresh RRC connection
      *        (3GPP TS 38.331 Sec. 5.3.3.3 / 5.3.3.4).
      *
-     * Cancels pending timers and CHO preparations, tears down stale DRBs and local S1-U
-     * tunnel mappings, re-establishes SRB1 PDCP and RLC-AM in-place (without calling
-     * DoSetupUe), restores any non-default primary BWP to #m_componentCarrierId, and
-     * resets per-connection state back to INITIAL_RANDOM_ACCESS.
+     * Cancels pending timers, abandoned reactive HO targets, and CHO preparations,
+     * tears down stale DRBs and local S1-U tunnel mappings, re-establishes SRB1
+     * PDCP and RLC-AM in-place (without calling DoSetupUe), resets primary BWP
+     * state and clears any per-UE CCM BWP override, and resets per-connection state
+     * back to INITIAL_RANDOM_ACCESS.
      */
     void ResetContextForFreshConnection();
 

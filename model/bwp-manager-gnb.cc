@@ -117,6 +117,24 @@ BwpManagerGnb::DoSetUePrimaryBwp(uint16_t rnti, uint8_t bwpId)
     m_uePrimaryBwp[rnti] = bwpId;
 }
 
+void
+BwpManagerGnb::DoClearUePrimaryBwp(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    if (m_uePrimaryBwp.erase(rnti) > 0)
+    {
+        NS_LOG_INFO("UE " << rnti << " primary DL BWP override cleared");
+    }
+}
+
+void
+BwpManagerGnb::DoRemoveUe(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    m_uePrimaryBwp.erase(rnti);
+    NrRrComponentCarrierManager::DoRemoveUe(rnti);
+}
+
 uint8_t
 BwpManagerGnb::PeekBwpIndex(uint16_t rnti, uint8_t lcid) const
 {

@@ -310,6 +310,13 @@ NrNoOpComponentCarrierManager::DoSetUePrimaryBwp(uint16_t rnti, uint8_t bwpId)
 }
 
 void
+NrNoOpComponentCarrierManager::DoClearUePrimaryBwp(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    // No-op: the plain no-op manager has no per-UE BWP override.
+}
+
+void
 NrNoOpComponentCarrierManager::DoNotifyPrbOccupancy(double prbOccupancy, uint8_t componentCarrierId)
 {
     NS_LOG_FUNCTION(this);
