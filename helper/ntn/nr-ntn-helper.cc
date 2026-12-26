@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <set>
 
 namespace ns3
 {
@@ -463,40 +464,51 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     res.channelHelper->SetPropagationDelayModel(res.delayModel);
     res.channelHelper->AssignChannelsToBands({res.bandDl, res.bandUl});
 
-    // Visibility filter & optional atmospheric / BEL impairment model
-    res.visibilityFilter = CreateObject<AerospaceVisibilityFilter>();
-    res.visibilityFilter->SetAttribute("MinElevationDeg", DoubleValue(minElevDeg));
-    res.visibilityFilter->SetAttribute(
-        "MaxSlantRangeM",
-        DoubleValue(NrNtnTerminalPresets::ComputeMaxSlantRangeM(m_orbitPreset.altitudeKm, 0.0) *
-                    1.2));
-
-    if (m_rainRateMmHr > 0.0 || m_belEnabled)
+    // SpectrumChannel chains transmit filters and propagation loss models via intrusive
+    // m_next pointers, so each distinct channel must receive dedicated instances at its
+    // own carrier frequency (3GPP TR 38.811 Sec. 6.6.1-6.6.4).
+    const double maxSlantRangeM =
+        NrNtnTerminalPresets::ComputeMaxSlantRangeM(m_orbitPreset.altitudeKm, 0.0) * 1.2;
+    const bool enableImpairment = (m_rainRateMmHr > 0.0 || m_belEnabled);
+    AerospaceImpairmentPropagationLossModel::BuildingType buildingType =
+        AerospaceImpairmentPropagationLossModel::OUTDOOR;
+    if (m_belEnabled)
     {
-        res.impairmentModel = CreateObject<AerospaceImpairmentPropagationLossModel>();
-        res.impairmentModel->SetAttribute("Frequency", DoubleValue(m_terminalPreset.dlCarrierFreqHz));
-        res.impairmentModel->SetAttribute("RainRateMmHr", DoubleValue(m_rainRateMmHr));
-        AerospaceImpairmentPropagationLossModel::BuildingType bt =
-            AerospaceImpairmentPropagationLossModel::OUTDOOR;
-        if (m_belEnabled)
-        {
-            bt = m_belThermallyEfficient
-                     ? AerospaceImpairmentPropagationLossModel::THERMALLY_EFFICIENT
-                     : AerospaceImpairmentPropagationLossModel::TRADITIONAL;
-        }
-        res.impairmentModel->SetAttribute("BuildingType", EnumValue(bt));
+        buildingType = m_belThermallyEfficient
+                           ? AerospaceImpairmentPropagationLossModel::THERMALLY_EFFICIENT
+                           : AerospaceImpairmentPropagationLossModel::TRADITIONAL;
     }
 
     auto allBwps = CcBwpCreator::GetAllBwps({res.bandDl, res.bandUl});
+    std::set<SpectrumChannel*> configuredChannels;
     for (auto& bwpRef : allBwps)
     {
         Ptr<SpectrumChannel> ch = bwpRef.get()->GetChannel();
-        if (ch)
+        if (!ch || !configuredChannels.insert(PeekPointer(ch)).second)
         {
-            ch->AddSpectrumTransmitFilter(res.visibilityFilter);
-            if (res.impairmentModel)
+            continue;
+        }
+
+        Ptr<AerospaceVisibilityFilter> visFilter = CreateObject<AerospaceVisibilityFilter>();
+        visFilter->SetAttribute("MinElevationDeg", DoubleValue(minElevDeg));
+        visFilter->SetAttribute("MaxSlantRangeM", DoubleValue(maxSlantRangeM));
+        ch->AddSpectrumTransmitFilter(visFilter);
+        if (!res.visibilityFilter)
+        {
+            res.visibilityFilter = visFilter;
+        }
+
+        if (enableImpairment)
+        {
+            Ptr<AerospaceImpairmentPropagationLossModel> impModel =
+                CreateObject<AerospaceImpairmentPropagationLossModel>();
+            impModel->SetAttribute("Frequency", DoubleValue(bwpRef.get()->m_centralFrequency));
+            impModel->SetAttribute("RainRateMmHr", DoubleValue(m_rainRateMmHr));
+            impModel->SetAttribute("BuildingType", EnumValue(buildingType));
+            ch->AddPropagationLossModel(impModel);
+            if (!res.impairmentModel)
             {
-                ch->AddPropagationLossModel(res.impairmentModel);
+                res.impairmentModel = impModel;
             }
         }
     }
@@ -673,11 +685,19 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         Ptr<MobilityModel> gwMob = gwNodes.Get(g % gwNodes.GetN())->GetObject<MobilityModel>();
 
         Ptr<AerospaceFeederLinkController> feederCtrl = CreateObject<AerospaceFeederLinkController>();
-        feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
+        constexpr double feederCarrierFreqHz = 30.0e9;
+        feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(feederCarrierFreqHz));
         feederCtrl->Configure(satMob, gwMob);
-        if (res.impairmentModel)
+        if (m_rainRateMmHr > 0.0)
         {
-            feederCtrl->SetImpairmentModel(res.impairmentModel);
+            Ptr<AerospaceImpairmentPropagationLossModel> feederImpairment =
+                CreateObject<AerospaceImpairmentPropagationLossModel>();
+            feederImpairment->SetAttribute("Frequency", DoubleValue(feederCarrierFreqHz));
+            feederImpairment->SetAttribute("RainRateMmHr", DoubleValue(m_rainRateMmHr));
+            feederImpairment->SetAttribute(
+                "BuildingType",
+                EnumValue(AerospaceImpairmentPropagationLossModel::OUTDOOR));
+            feederCtrl->SetImpairmentModel(feederImpairment);
         }
         res.feederControllers.push_back(feederCtrl);
 
