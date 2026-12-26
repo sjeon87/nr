@@ -252,17 +252,26 @@ class NR_EXPORT NrUeManager : public Object
      *        CHO preparation that received neither ACK nor preparation failure in time.
      *
      * @param targetCellId Candidate target physical cell ID whose preparation timed out.
+     * @param sourceX2apId Unique per-preparation Source gNB UE X2AP ID of the timed-out request.
      */
-    void HandleChoPreparationTimeout(uint16_t targetCellId);
+    void HandleChoPreparationTimeout(uint16_t targetCellId, uint16_t sourceX2apId);
 
     /**
-     * @brief Return true if the given target cell was previously delivered to the UE in a CHO
-     *        conditionalReconfiguration.
+     * @brief Handle X2 HANDOVER PREPARATION FAILURE for an active/undelivered CHO preparation.
      *
-     * @param targetCellId Candidate target physical cell ID to query.
-     * @return True when targetCellId was delivered to the UE as a CHO candidate.
+     * @param cellId Candidate target physical cell ID that rejected CHO preparation.
+     * @param sourceX2apId Unique per-preparation Source gNB UE X2AP ID echoed by the target.
      */
-    bool HasDeliveredChoCandidate(uint16_t targetCellId) const;
+    void RecvChoPreparationFailure(uint16_t cellId, uint16_t sourceX2apId);
+
+    /**
+     * @brief Handle target-reported execution failure (e.g. max RACH in HANDOVER_JOINING) for
+     *        a delivered CHO candidate, cancelling all sibling candidates and releasing the
+     *        departed source UE context per 3GPP TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.8.3.
+     *
+     * @param cellId Target physical cell ID where CHO execution failed.
+     */
+    void HandleChoExecutionFailure(uint16_t cellId);
 
     /**
      * take the necessary actions in response to the reception of an X2 HANDOVER REQUEST ACK message
@@ -781,6 +790,7 @@ class NR_EXPORT NrUeManager : public Object
     {
         uint8_t condReconfigId{0};  ///< Assigned conditional reconfiguration ID (1..8)
         uint16_t targetCellId{0};   ///< Candidate target physical cell ID
+        uint16_t sourceX2apId{0};   ///< Unique per-preparation Source gNB UE X2AP ID
         uint16_t targetX2apId{0};   ///< Target gNB UE X2AP ID (allocated RNTI at target)
         bool ackReceived{false};    ///< True once X2 HANDOVER REQUEST ACK is received
         bool deliveredToUe{false};  ///< True once delivered to the UE in conditionalReconfiguration
@@ -814,10 +824,13 @@ class NR_EXPORT NrUeManager : public Object
      *
      * @param cellId Target cell ID.
      * @param cause X2 handover cause (NrEpcX2Sap::IdCause).
+     * @param oldGnbUeX2apId Optional Source gNB UE X2AP ID (0 defaults to m_rnti for legacy HO).
      * @return Populated HandoverRequestParams ready for SendHandoverRequest().
      */
-    NrEpcX2SapProvider::HandoverRequestParams BuildHandoverRequestParams(uint16_t cellId,
-                                                                         uint16_t cause);
+    NrEpcX2SapProvider::HandoverRequestParams BuildHandoverRequestParams(
+        uint16_t cellId,
+        uint16_t cause,
+        uint16_t oldGnbUeX2apId = 0);
 
     /**
      * @brief Deliver conditionalReconfiguration (haveMobilityControlInfo=false) to the UE
@@ -826,10 +839,12 @@ class NR_EXPORT NrUeManager : public Object
     void SendConditionalReconfigurationIfReady();
 
     std::map<uint16_t, ChoCandidateState>
-        m_choCandidates;                   ///< Prepared CHO candidates keyed by target cell ID
-    std::set<uint16_t>
-        m_deliveredChoCells;               ///< Target cell IDs delivered to the UE in CHO
+        m_choCandidates;                     ///< Prepared CHO candidates keyed by target cell ID
     std::set<uint8_t> m_pendingChoRemoveIds; ///< Removed condReconfigIds queued for UE removal
+    std::set<uint16_t>
+        m_pendingChoRemoveX2apIds; ///< Removed CHO sourceX2apIds queued for UE removal delivery
+    std::set<uint16_t>
+        m_inFlightChoRemoveX2apIds; ///< Removed CHO sourceX2apIds awaiting UE ReconfigComplete ack
     bool m_pendingChoReconfiguration{false}; ///< True when CHO RRCReconfig waits for CONNECTED_NORMALLY
     bool m_choDelivered{false};              ///< True while UE may hold a delivered CHO config
     bool m_ueConnectedNotified{false};       ///< True once HO algorithm was notified of UE attach
@@ -1297,8 +1312,9 @@ class NR_EXPORT NrGnbRrc : public Object
      *
      * @param rnti The RNTI of the UE on the source cell.
      * @param targetCellId The unresponsive candidate target cell ID.
+     * @param sourceX2apId The unique per-preparation Source gNB UE X2AP ID.
      */
-    void ChoHandoverPreparationTimeout(uint16_t rnti, uint16_t targetCellId);
+    void ChoHandoverPreparationTimeout(uint16_t rnti, uint16_t targetCellId, uint16_t sourceX2apId);
 
     /**
      * Send a HandoverRequest through the X2 SAP interface. This method will
@@ -2241,51 +2257,87 @@ class NR_EXPORT NrGnbRrc : public Object
         m_ulCarrierPairing; ///< DL carrier ARFCN -> paired UL carrier ARFCN, advertised to UEs
 
     /**
+     * @brief Lifecycle state of a single CHO X2 preparation transaction keyed by its unique
+     *        per-preparation Source gNB UE X2AP ID (3GPP TS 38.423 Sec. 8.2.1.2 / 9.2.3.16).
+     */
+    enum class ChoPrepState : uint8_t
+    {
+        ACTIVE_PREP = 0,          ///< X2 HANDOVER REQUEST in flight awaiting ACK or Failure
+        PREPARED = 1,             ///< X2 HANDOVER REQUEST ACK received, pending delivery to UE
+        DELIVERED = 2,            ///< Delivered to UE in conditionalReconfiguration
+        REMOVAL_PENDING = 3,      ///< Dropped from source, condReconfigToRemoveList unacknowledged
+        CANCELLED_OR_TIMED_OUT = 4 ///< Timed out (TRELOCprep) or cancelled; late ACK cancelled
+    };
+
+    /**
+     * @brief Per-preparation CHO X2 transaction record indexed by unique sourceX2apId.
+     */
+    struct ChoPrepTransaction
+    {
+        uint16_t rnti{0};                              ///< Source cell C-RNTI of the UE
+        uint16_t targetCellId{0};                      ///< Candidate target physical cell ID
+        ChoPrepState state{ChoPrepState::ACTIVE_PREP}; ///< Current transaction lifecycle state
+        EventId cleanupEvent; ///< Bounded expiry timer for CANCELLED_OR_TIMED_OUT entries
+    };
+
+    /**
+     * @brief Allocate a unique per-preparation Source gNB UE X2AP ID disjoint from active RNTIs,
+     *        reserved RNTIs, and live CHO transaction IDs (3GPP TS 38.423 Sec. 9.2.3.16).
+     *
+     * @return Newly allocated non-zero Source gNB UE X2AP ID.
+     */
+    uint16_t AllocateChoSourceX2apId();
+
+    /**
+     * @brief Transition a CHO transaction to CANCELLED_OR_TIMED_OUT and arm its bounded cleanup
+     *        timer so late ACKs are cancelled while lost requests never leak entries indefinitely.
+     *
+     * @param sourceX2apId Unique per-preparation Source gNB UE X2AP ID.
+     */
+    void MarkChoPrepTransactionCancelled(uint16_t sourceX2apId);
+
+    /**
+     * @brief Erase a CHO transaction entry and cancel its cleanup timer.
+     *
+     * @param sourceX2apId Unique per-preparation Source gNB UE X2AP ID.
+     */
+    void EraseChoPrepTransaction(uint16_t sourceX2apId);
+
+    /**
      * @brief Send X2 HANDOVER CANCEL with ConditionalHandover cause to release a target-side
      *        CHO preparation context.
      *
-     * @param oldRnti Source gNB UE X2AP ID (source RNTI).
+     * @param sourceX2apId Per-preparation Source gNB UE X2AP ID.
      * @param targetX2apId Target gNB UE X2AP ID (target RNTI, or 0 if not yet received before
      *        TRELOCprep expiry per 3GPP TS 38.423 Sec. 8.2.1.3 / Sec. 9.1.1.7).
      * @param sourceCellId Source physical cell ID.
      * @param targetCellId Target physical cell ID.
      */
-    void SendChoHandoverCancel(uint16_t oldRnti,
+    void SendChoHandoverCancel(uint16_t sourceX2apId,
                                uint16_t targetX2apId,
                                uint16_t sourceCellId,
                                uint16_t targetCellId);
 
     /**
-     * @brief Move an in-flight CHO X2 preparation entry from active tracking to timed-out
-     *        tracking so any late ACK arriving after TRELOCprep expiry or candidate drop is
-     *        cancelled via X2 HANDOVER CANCEL.
-     *
-     * @param rnti Source RNTI of the UE.
-     * @param targetCellId Candidate target physical cell ID.
-     */
-    void MovePendingChoPrepToTimedOut(uint16_t rnti, uint16_t targetCellId);
-
-    /**
-     * @brief Check whether any CHO X2 HANDOVER REQUEST is still in flight (active or timed out)
-     *        for the given source RNTI.
+     * @brief Check whether any CHO X2 preparation transaction still exists for the given source
+     *        RNTI.
      *
      * @param rnti Source RNTI to query.
-     * @return True if at least one CHO preparation request may still produce a response.
+     * @return True if at least one CHO transaction references rnti.
      */
     bool HasPendingChoPrepForRnti(uint16_t rnti) const;
 
     /**
-     * @brief Count of active in-flight CHO X2 HANDOVER REQUESTs keyed by (source RNTI, target
-     *        cell ID).
+     * @brief Active and recently timed-out/cancelled CHO X2 preparation transactions keyed by
+     *        their unique per-preparation Source gNB UE X2AP ID.
      */
-    std::map<std::pair<uint16_t, uint16_t>, uint32_t> m_pendingChoPreps;
+    std::map<uint16_t, ChoPrepTransaction> m_choPrepTransactions;
 
     /**
-     * @brief Count of timed-out or cancelled in-flight CHO X2 HANDOVER REQUESTs keyed by
-     *        (source RNTI, target cell ID) so late orphaned ACKs arriving after TRELOCprep
-     *        expiry are cancelled via X2 HANDOVER CANCEL without leaking target contexts.
+     * @brief Monotonic allocation cursor for unique CHO Source gNB UE X2AP IDs (starts at 0x8000
+     *        to stay separated from low-numbered C-RNTIs).
      */
-    std::map<std::pair<uint16_t, uint16_t>, uint32_t> m_timedOutChoPreps;
+    uint16_t m_lastAllocatedChoX2apId{0x8000};
 
 }; // end of `class NrGnbRrc`
 
