@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "ns3/aerospace-common.h"
+#include "ns3/aerospace-feeder-link-channel.h"
+#include "ns3/aerospace-isl-topology.h"
+#include "ns3/aerospace-propagation-loss-model.h"
+#include "ns3/aerospace-satellite-attitude.h"
+#include "ns3/aerospace-sgp4-mobility-model.h"
+#include "ns3/aerospace-two-hop-propagation-delay-model.h"
+#include "ns3/aerospace-visibility-filter.h"
 #include "ns3/applications-module.h"
 #include "ns3/cc-bwp-helper.h"
+#include "ns3/channel-condition-model.h"
 #include "ns3/core-module.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
@@ -11,6 +20,7 @@
 #include "ns3/nr-amc.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-control-messages.h"
+#include "ns3/nr-csi-rs-filter.h"
 #include "ns3/nr-eesm-ir-t1.h"
 #include "ns3/nr-epc-gnb-application.h"
 #include "ns3/nr-epc-gnb-s1-sap.h"
@@ -33,22 +43,22 @@
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-qos-flow-tag.h"
 #include "ns3/nr-spectrum-phy.h"
+#include "ns3/nr-spectrum-signal-parameters.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
-#include "ns3/aerospace-common.h"
-#include "ns3/aerospace-feeder-link-channel.h"
-#include "ns3/aerospace-isl-topology.h"
-#include "ns3/aerospace-propagation-loss-model.h"
-#include "ns3/aerospace-sgp4-mobility-model.h"
-#include "ns3/aerospace-two-hop-propagation-delay-model.h"
 #include "ns3/packet-socket-address.h"
 #include "ns3/packet-socket-helper.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/point-to-point-net-device.h"
+#include "ns3/propagation-loss-model.h"
 #include "ns3/simple-net-device-helper.h"
+#include "ns3/spectrum-channel.h"
+#include "ns3/spectrum-transmit-filter.h"
 #include "ns3/test.h"
+#include "ns3/three-gpp-propagation-loss-model.h"
 
+#include <algorithm>
 #include <cmath>
 #include <set>
 #include <sstream>
@@ -2843,6 +2853,1115 @@ class NrNtnEpcGnbUpdateS1uEndpointTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify NrNtnHelper creates isolated per-channel PropagationLossModel and
+ *        SpectrumTransmitFilter chains across DL and UL SpectrumChannels without corrupting
+ *        intrusive m_next pointers or replacing DL pathloss with UL pathloss
+ *        (3GPP TR 38.811 Sec. 6.6.1-6.6.4).
+ */
+class NrNtnHelperChannelChainIsolationTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnHelperChannelChainIsolationTestCase()
+        : TestCase("NrNtnHelper DL and UL PropagationLossModel and SpectrumTransmitFilter "
+                   "chain isolation")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard destroying simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Per-channel live SpectrumChannel Gain trace audit accumulator.
+     */
+    struct GainAuditState
+    {
+        uint32_t samples{0};   ///< Number of Gain trace invocations recorded
+        double maxAbsErrDb{0}; ///< Maximum absolute error vs 3GPP/ITU-R reference [dB]
+        double sumLossDb{0};   ///< Accumulated observed propagation loss [dB]
+    };
+
+    /**
+     * Walk an intrusive SpectrumTransmitFilter m_next chain with cycle detection.
+     *
+     * @param head Head of the transmit filter chain.
+     * @param hasCycle Set to true if a cycle or excessive length is detected.
+     * @return Ordered list of filter nodes visited from head to tail.
+     */
+    static std::vector<Ptr<const SpectrumTransmitFilter>> CollectFilterChain(
+        Ptr<const SpectrumTransmitFilter> head,
+        bool& hasCycle)
+    {
+        hasCycle = false;
+        std::vector<Ptr<const SpectrumTransmitFilter>> chain;
+        std::set<const SpectrumTransmitFilter*> seen;
+        constexpr std::size_t maxHops = 32;
+        for (Ptr<const SpectrumTransmitFilter> cur = head; cur; cur = cur->GetNext())
+        {
+            if (seen.contains(PeekPointer(cur)) || chain.size() >= maxHops)
+            {
+                hasCycle = true;
+                break;
+            }
+            seen.insert(PeekPointer(cur));
+            chain.push_back(cur);
+        }
+        return chain;
+    }
+
+    /**
+     * Walk an intrusive PropagationLossModel m_next chain with cycle detection.
+     *
+     * @param head Head of the propagation loss model chain.
+     * @param hasCycle Set to true if a cycle or excessive length is detected.
+     * @return Ordered list of loss model nodes visited from head to tail.
+     */
+    static std::vector<Ptr<PropagationLossModel>> CollectLossChain(Ptr<PropagationLossModel> head,
+                                                                   bool& hasCycle)
+    {
+        hasCycle = false;
+        std::vector<Ptr<PropagationLossModel>> chain;
+        std::set<const PropagationLossModel*> seen;
+        constexpr std::size_t maxHops = 32;
+        for (Ptr<PropagationLossModel> cur = head; cur; cur = cur->GetNext())
+        {
+            if (seen.contains(PeekPointer(cur)) || chain.size() >= maxHops)
+            {
+                hasCycle = true;
+                break;
+            }
+            seen.insert(PeekPointer(cur));
+            chain.push_back(cur);
+        }
+        return chain;
+    }
+
+    /**
+     * Verify DL and UL SpectrumChannels have completely disjoint, acyclic transmit filter chains
+     * with per-channel AerospaceVisibilityFilter and preserved NrCsiRsFilter instances.
+     *
+     * @param chDl Downlink SpectrumChannel.
+     * @param chUl Uplink SpectrumChannel.
+     * @param expectedMinElevDeg Expected minimum elevation cutoff [deg].
+     * @param expectedMaxSlantRangeM Expected maximum slant range cutoff [m].
+     * @param dlVisOut Output pointer to the DL AerospaceVisibilityFilter.
+     * @param ulVisOut Output pointer to the UL AerospaceVisibilityFilter.
+     * @param dlCsiRsOut Output pointer to the DL NrCsiRsFilter.
+     * @param ulCsiRsOut Output pointer to the UL NrCsiRsFilter.
+     */
+    void VerifyDisjointTransmitFilterChains(Ptr<SpectrumChannel> chDl,
+                                            Ptr<SpectrumChannel> chUl,
+                                            double expectedMinElevDeg,
+                                            double expectedMaxSlantRangeM,
+                                            Ptr<AerospaceVisibilityFilter>& dlVisOut,
+                                            Ptr<AerospaceVisibilityFilter>& ulVisOut,
+                                            Ptr<const NrCsiRsFilter>& dlCsiRsOut,
+                                            Ptr<const NrCsiRsFilter>& ulCsiRsOut)
+    {
+        dlVisOut = nullptr;
+        ulVisOut = nullptr;
+        dlCsiRsOut = nullptr;
+        ulCsiRsOut = nullptr;
+
+        NS_TEST_ASSERT_MSG_NE(chDl, nullptr, "DL SpectrumChannel must exist");
+        NS_TEST_ASSERT_MSG_NE(chUl, nullptr, "UL SpectrumChannel must exist");
+        NS_TEST_ASSERT_MSG_NE(chDl, chUl, "DL and UL must use distinct SpectrumChannels");
+
+        bool dlCycle = false;
+        bool ulCycle = false;
+        auto dlChain = CollectFilterChain(chDl->GetSpectrumTransmitFilter(), dlCycle);
+        auto ulChain = CollectFilterChain(chUl->GetSpectrumTransmitFilter(), ulCycle);
+
+        NS_TEST_EXPECT_MSG_EQ(dlCycle,
+                              false,
+                              "DL SpectrumTransmitFilter chain must be acyclic");
+        NS_TEST_EXPECT_MSG_EQ(ulCycle,
+                              false,
+                              "UL SpectrumTransmitFilter chain must be acyclic");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(dlChain.size(),
+                                    2u,
+                                    "DL SpectrumTransmitFilter chain must retain both "
+                                    "AerospaceVisibilityFilter and NrCsiRsFilter");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(ulChain.size(),
+                                    2u,
+                                    "UL SpectrumTransmitFilter chain must retain both "
+                                    "AerospaceVisibilityFilter and NrCsiRsFilter");
+
+        std::set<const SpectrumTransmitFilter*> dlPtrs;
+        for (const auto& f : dlChain)
+        {
+            dlPtrs.insert(PeekPointer(f));
+            if (auto vis = DynamicCast<const AerospaceVisibilityFilter>(f))
+            {
+                dlVisOut = ConstCast<AerospaceVisibilityFilter>(vis);
+            }
+            if (auto csi = DynamicCast<const NrCsiRsFilter>(f))
+            {
+                dlCsiRsOut = csi;
+            }
+        }
+
+        uint32_t sharedFilterNodes = 0;
+        for (const auto& f : ulChain)
+        {
+            if (dlPtrs.contains(PeekPointer(f)))
+            {
+                ++sharedFilterNodes;
+            }
+            if (auto vis = DynamicCast<const AerospaceVisibilityFilter>(f))
+            {
+                ulVisOut = ConstCast<AerospaceVisibilityFilter>(vis);
+            }
+            if (auto csi = DynamicCast<const NrCsiRsFilter>(f))
+            {
+                ulCsiRsOut = csi;
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sharedFilterNodes,
+                              0u,
+                              "DL and UL SpectrumTransmitFilter chains must not share any "
+                              "filter instances across intrusive m_next lists");
+        NS_TEST_ASSERT_MSG_NE(dlVisOut,
+                              nullptr,
+                              "DL SpectrumChannel must contain an AerospaceVisibilityFilter");
+        NS_TEST_ASSERT_MSG_NE(ulVisOut,
+                              nullptr,
+                              "UL SpectrumChannel must contain an AerospaceVisibilityFilter");
+        NS_TEST_EXPECT_MSG_NE(dlVisOut,
+                              ulVisOut,
+                              "DL and UL SpectrumChannels must have distinct "
+                              "AerospaceVisibilityFilter instances");
+        NS_TEST_ASSERT_MSG_NE(dlCsiRsOut,
+                              nullptr,
+                              "DL SpectrumChannel must preserve its NrCsiRsFilter");
+        NS_TEST_ASSERT_MSG_NE(ulCsiRsOut,
+                              nullptr,
+                              "UL SpectrumChannel must preserve its NrCsiRsFilter");
+        NS_TEST_EXPECT_MSG_NE(dlCsiRsOut,
+                              ulCsiRsOut,
+                              "DL and UL SpectrumChannels must preserve distinct "
+                              "NrCsiRsFilter instances (DL m_next must not be overwritten by UL)");
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(dlVisOut->GetMinElevationDeg(),
+                                  expectedMinElevDeg,
+                                  1e-9,
+                                  "DL AerospaceVisibilityFilter MinElevationDeg mismatch");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ulVisOut->GetMinElevationDeg(),
+                                  expectedMinElevDeg,
+                                  1e-9,
+                                  "UL AerospaceVisibilityFilter MinElevationDeg mismatch");
+        NS_TEST_EXPECT_MSG_EQ_TOL(dlVisOut->GetMaxSlantRangeM(),
+                                  expectedMaxSlantRangeM,
+                                  1e-3,
+                                  "DL AerospaceVisibilityFilter MaxSlantRangeM mismatch");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ulVisOut->GetMaxSlantRangeM(),
+                                  expectedMaxSlantRangeM,
+                                  1e-3,
+                                  "UL AerospaceVisibilityFilter MaxSlantRangeM mismatch");
+    }
+
+    /**
+     * Verify DL and UL SpectrumChannels have completely disjoint, acyclic PropagationLossModel
+     * chains containing per-channel AerospaceImpairmentPropagationLossModel and
+     * ThreeGppNTNPropagationLossModel instances.
+     *
+     * @param chDl Downlink SpectrumChannel.
+     * @param chUl Uplink SpectrumChannel.
+     * @param dlImpOut Output pointer to the DL AerospaceImpairmentPropagationLossModel.
+     * @param ulImpOut Output pointer to the UL AerospaceImpairmentPropagationLossModel.
+     * @param dl3gppOut Output pointer to the DL ThreeGppNTNPropagationLossModel.
+     * @param ul3gppOut Output pointer to the UL ThreeGppNTNPropagationLossModel.
+     */
+    void VerifyDisjointImpairedLossChains(Ptr<SpectrumChannel> chDl,
+                                          Ptr<SpectrumChannel> chUl,
+                                          Ptr<AerospaceImpairmentPropagationLossModel>& dlImpOut,
+                                          Ptr<AerospaceImpairmentPropagationLossModel>& ulImpOut,
+                                          Ptr<ThreeGppNTNPropagationLossModel>& dl3gppOut,
+                                          Ptr<ThreeGppNTNPropagationLossModel>& ul3gppOut)
+    {
+        dlImpOut = nullptr;
+        ulImpOut = nullptr;
+        dl3gppOut = nullptr;
+        ul3gppOut = nullptr;
+
+        bool dlCycle = false;
+        bool ulCycle = false;
+        auto dlChain = CollectLossChain(chDl->GetPropagationLossModel(), dlCycle);
+        auto ulChain = CollectLossChain(chUl->GetPropagationLossModel(), ulCycle);
+
+        NS_TEST_EXPECT_MSG_EQ(dlCycle, false, "DL PropagationLossModel chain must be acyclic");
+        NS_TEST_EXPECT_MSG_EQ(ulCycle, false, "UL PropagationLossModel chain must be acyclic");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(dlChain.size(),
+                                    2u,
+                                    "DL PropagationLossModel chain must contain both impairment "
+                                    "and 3GPP NTN pathloss models");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(ulChain.size(),
+                                    2u,
+                                    "UL PropagationLossModel chain must contain both impairment "
+                                    "and 3GPP NTN pathloss models");
+
+        std::set<const PropagationLossModel*> dlPtrs;
+        for (const auto& m : dlChain)
+        {
+            dlPtrs.insert(PeekPointer(m));
+            if (auto imp = DynamicCast<AerospaceImpairmentPropagationLossModel>(m))
+            {
+                dlImpOut = imp;
+            }
+            if (auto tg = DynamicCast<ThreeGppNTNPropagationLossModel>(m))
+            {
+                dl3gppOut = tg;
+            }
+        }
+
+        uint32_t sharedLossNodes = 0;
+        for (const auto& m : ulChain)
+        {
+            if (dlPtrs.contains(PeekPointer(m)))
+            {
+                ++sharedLossNodes;
+            }
+            if (auto imp = DynamicCast<AerospaceImpairmentPropagationLossModel>(m))
+            {
+                ulImpOut = imp;
+            }
+            if (auto tg = DynamicCast<ThreeGppNTNPropagationLossModel>(m))
+            {
+                ul3gppOut = tg;
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sharedLossNodes,
+                              0u,
+                              "DL and UL PropagationLossModel chains must not share any loss "
+                              "model instances across intrusive m_next lists");
+        NS_TEST_ASSERT_MSG_NE(dlImpOut,
+                              nullptr,
+                              "DL SpectrumChannel must contain an "
+                              "AerospaceImpairmentPropagationLossModel");
+        NS_TEST_ASSERT_MSG_NE(ulImpOut,
+                              nullptr,
+                              "UL SpectrumChannel must contain an "
+                              "AerospaceImpairmentPropagationLossModel");
+        NS_TEST_EXPECT_MSG_NE(dlImpOut,
+                              ulImpOut,
+                              "DL and UL SpectrumChannels must have distinct "
+                              "AerospaceImpairmentPropagationLossModel instances");
+        NS_TEST_ASSERT_MSG_NE(dl3gppOut,
+                              nullptr,
+                              "DL SpectrumChannel must retain its "
+                              "ThreeGppNTNPropagationLossModel");
+        NS_TEST_ASSERT_MSG_NE(ul3gppOut,
+                              nullptr,
+                              "UL SpectrumChannel must retain its "
+                              "ThreeGppNTNPropagationLossModel");
+        NS_TEST_EXPECT_MSG_NE(dl3gppOut,
+                              ul3gppOut,
+                              "DL and UL SpectrumChannels must retain distinct "
+                              "ThreeGppNTNPropagationLossModel instances");
+        NS_TEST_ASSERT_MSG_NE(dl3gppOut->GetChannelConditionModel(),
+                              nullptr,
+                              "DL 3GPP pathloss model must retain its ChannelConditionModel");
+        NS_TEST_ASSERT_MSG_NE(ul3gppOut->GetChannelConditionModel(),
+                              nullptr,
+                              "UL 3GPP pathloss model must retain its ChannelConditionModel");
+        NS_TEST_EXPECT_MSG_NE(dl3gppOut->GetChannelConditionModel(),
+                              ul3gppOut->GetChannelConditionModel(),
+                              "DL and UL 3GPP pathloss models must not alias the same "
+                              "ChannelConditionModel");
+    }
+
+    /**
+     * Sub-test 1: Clear-sky mode still attaches AerospaceVisibilityFilter to DL and UL channels;
+     * verify distinct filter chains, preserved per-channel NrCsiRsFilter, counter/attribute
+     * isolation, and Dispose() isolation.
+     */
+    void VerifyClearSkyTransmitFilterChainIsolation()
+    {
+        SimDestroyGuard simGuard;
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<AerospaceSgp4MobilityModel> satMob = CreateObject<AerospaceSgp4MobilityModel>();
+        satMob->SetCircularOrbit(600.0, 53.0, 0.0, 0.0);
+        satNodes.Get(0)->AggregateObject(satMob);
+        const Vector satGeo = satMob->GetGeographicPosition();
+
+        NodeContainer ueNodes;
+        ueNodes.Create(2);
+        // UE 0 at nadir (elevation ~90 deg >= 25 deg), UE 1 at ~15 deg central angle (~11 deg < 25)
+        Ptr<GeocentricEcefMobilityModel> ue0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue0Mob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> ue1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue1Mob->SetGeographicPosition(Vector(std::clamp(satGeo.x + 15.0, -89.0, 89.0),
+                                             satGeo.y,
+                                             0.0));
+        ueNodes.Get(1)->AggregateObject(ue1Mob);
+
+        const double ue0Elev = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(
+            aerospace::GetEcefPosition(ue0Mob),
+            aerospace::GetEcefPosition(satMob));
+        const double ue1Elev = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(
+            aerospace::GetEcefPosition(ue1Mob),
+            aerospace::GetEcefPosition(satMob));
+        NS_TEST_ASSERT_MSG_GT(ue0Elev, 80.0, "Nadir UE 0 must be well above 25 deg cutoff");
+        NS_TEST_ASSERT_MSG_LT(ue1Elev, 25.0, "Low-elevation UE 1 must be below 25 deg cutoff");
+
+        const double customMinElevDeg = 25.0;
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        helper->SetMinElevationDeg(customMinElevDeg);
+        helper->SetRainRateMmHr(0.0);
+        helper->SetBuildingEntryLossEnabled(false);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+        NS_TEST_EXPECT_MSG_NE(res.visibilityFilter,
+                              nullptr,
+                              "NrNtnScenarioResult::visibilityFilter must be populated");
+        NS_TEST_EXPECT_MSG_EQ(res.impairmentModel,
+                              nullptr,
+                              "Clear-sky outdoor scenario must not create impairmentModel");
+
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<NrUeNetDevice> ue1 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(1));
+        Ptr<SpectrumChannel> chDl = res.bandDl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+        Ptr<SpectrumChannel> chUl = res.bandUl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+        NS_TEST_EXPECT_MSG_EQ(chDl,
+                              gnb->GetPhy(0)->GetSpectrumPhy()->GetSpectrumChannel(),
+                              "gNB BWP 0 must attach to DL SpectrumChannel");
+        NS_TEST_EXPECT_MSG_EQ(chUl,
+                              gnb->GetPhy(1)->GetSpectrumPhy()->GetSpectrumChannel(),
+                              "gNB BWP 1 must attach to UL SpectrumChannel");
+
+        const double expectedMaxRangeM =
+            NrNtnTerminalPresets::ComputeMaxSlantRangeM(600.0, 0.0) * 1.2;
+        Ptr<AerospaceVisibilityFilter> dlVis;
+        Ptr<AerospaceVisibilityFilter> ulVis;
+        Ptr<const NrCsiRsFilter> dlCsiRs;
+        Ptr<const NrCsiRsFilter> ulCsiRs;
+        VerifyDisjointTransmitFilterChains(chDl,
+                                           chUl,
+                                           customMinElevDeg,
+                                           expectedMaxRangeM,
+                                           dlVis,
+                                           ulVis,
+                                           dlCsiRs,
+                                           ulCsiRs);
+
+        // Clear-sky propagation loss models must remain single-node, distinct, at DL/UL frequencies.
+        auto dl3gpp = DynamicCast<ThreeGppNTNRuralPropagationLossModel>(
+            chDl->GetPropagationLossModel());
+        auto ul3gpp = DynamicCast<ThreeGppNTNRuralPropagationLossModel>(
+            chUl->GetPropagationLossModel());
+        NS_TEST_ASSERT_MSG_NE(dl3gpp,
+                              nullptr,
+                              "Clear-sky DL channel must have ThreeGppNTNRuralPropagationLossModel");
+        NS_TEST_ASSERT_MSG_NE(ul3gpp,
+                              nullptr,
+                              "Clear-sky UL channel must have ThreeGppNTNRuralPropagationLossModel");
+        NS_TEST_EXPECT_MSG_NE(dl3gpp, ul3gpp, "Clear-sky DL/UL pathloss models must be distinct");
+        NS_TEST_EXPECT_MSG_EQ(dl3gpp->GetNext(),
+                              nullptr,
+                              "Clear-sky DL pathloss must have no chained impairment");
+        NS_TEST_EXPECT_MSG_EQ(ul3gpp->GetNext(),
+                              nullptr,
+                              "Clear-sky UL pathloss must have no chained impairment");
+        NS_TEST_EXPECT_MSG_EQ_TOL(dl3gpp->GetFrequency(),
+                                  2.0e9,
+                                  1.0,
+                                  "Clear-sky DL 3GPP pathloss frequency must be 2.0 GHz");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ul3gpp->GetFrequency(),
+                                  1.9e9,
+                                  1.0,
+                                  "Clear-sky UL 3GPP pathloss frequency must be 1.9 GHz");
+
+        // Verify per-channel filter execution, counter isolation, and downstream NrCsiRsFilter.
+        dlVis->ResetStats();
+        ulVis->ResetStats();
+
+        Ptr<SpectrumSignalParameters> dlSig = Create<SpectrumSignalParameters>();
+        dlSig->txPhy = gnb->GetPhy(0)->GetSpectrumPhy();
+        NS_TEST_EXPECT_MSG_EQ(
+            chDl->GetSpectrumTransmitFilter()->Filter(dlSig, ue0->GetPhy(0)->GetSpectrumPhy()),
+            false,
+            "Visible nadir UE 0 DL signal must pass DL transmit filter chain");
+        NS_TEST_EXPECT_MSG_EQ(
+            chDl->GetSpectrumTransmitFilter()->Filter(dlSig, ue1->GetPhy(0)->GetSpectrumPhy()),
+            true,
+            "Low-elevation UE 1 DL signal must be pruned by DL AerospaceVisibilityFilter");
+
+        Ptr<NrSpectrumSignalParametersCsiRs> otherCellCsiRs =
+            Create<NrSpectrumSignalParametersCsiRs>();
+        otherCellCsiRs->txPhy = gnb->GetPhy(0)->GetSpectrumPhy();
+        otherCellCsiRs->cellId = 9999;
+        otherCellCsiRs->rnti = 9999;
+        NS_TEST_EXPECT_MSG_EQ(
+            chDl->GetSpectrumTransmitFilter()->Filter(otherCellCsiRs,
+                                                      ue0->GetPhy(0)->GetSpectrumPhy()),
+            true,
+            "Mismatched-cell CSI-RS on visible DL link must still be filtered by downstream "
+            "DL NrCsiRsFilter");
+
+        NS_TEST_EXPECT_MSG_EQ(dlVis->GetPassedCount(),
+                              2u,
+                              "DL visibility filter must count 2 passed nadir evaluations");
+        NS_TEST_EXPECT_MSG_EQ(dlVis->GetFilteredCount(),
+                              1u,
+                              "DL visibility filter must count 1 filtered low-elevation link");
+        NS_TEST_EXPECT_MSG_EQ(ulVis->GetPassedCount(),
+                              0u,
+                              "DL filtering must not increment UL visibility filter passed count");
+        NS_TEST_EXPECT_MSG_EQ(ulVis->GetFilteredCount(),
+                              0u,
+                              "DL filtering must not increment UL visibility filter filtered count");
+
+        Ptr<SpectrumSignalParameters> ulSig = Create<SpectrumSignalParameters>();
+        ulSig->txPhy = ue0->GetPhy(1)->GetSpectrumPhy();
+        NS_TEST_EXPECT_MSG_EQ(
+            chUl->GetSpectrumTransmitFilter()->Filter(ulSig, gnb->GetPhy(1)->GetSpectrumPhy()),
+            false,
+            "Visible nadir UE 0 UL signal must pass UL transmit filter chain");
+        NS_TEST_EXPECT_MSG_EQ(ulVis->GetPassedCount(),
+                              1u,
+                              "UL visibility filter must count 1 passed evaluation");
+        NS_TEST_EXPECT_MSG_EQ(dlVis->GetPassedCount(),
+                              2u,
+                              "UL filtering must not mutate DL visibility filter passed count");
+
+        // Attribute mutation and Dispose() on DL filter must not corrupt UL filter chain.
+        dlVis->SetMinElevationDeg(89.9);
+        NS_TEST_EXPECT_MSG_EQ_TOL(ulVis->GetMinElevationDeg(),
+                                  customMinElevDeg,
+                                  1e-9,
+                                  "Mutating DL visibility filter MinElevationDeg must not affect "
+                                  "UL visibility filter");
+
+        dlVis->Dispose();
+        NS_TEST_EXPECT_MSG_EQ(ulVis->GetNext(),
+                              Ptr<const SpectrumTransmitFilter>(ulCsiRs),
+                              "Disposing DL visibility filter must not clear UL filter m_next");
+        NS_TEST_EXPECT_MSG_EQ(
+            chUl->GetSpectrumTransmitFilter()->Filter(ulSig, gnb->GetPhy(1)->GetSpectrumPhy()),
+            false,
+            "UL filter chain must remain operational after disposing DL filter");
+    }
+
+    /**
+     * Sub-test 2: Ka-band VSAT (20 GHz DL / 30 GHz UL) with ITU-R P.618 rain attenuation
+     * (3GPP TR 38.811 Sec. 6.6.1-6.6.4). Verifies DL pathloss is NOT replaced by 30 GHz UL
+     * pathloss, UL impairment uses 30 GHz rather than 20 GHz, CalcRxPower matches exact
+     * analytical 3GPP + ITU-R P.618 references, and mutating DL impairment does not affect UL.
+     */
+    void VerifyKaBandRainImpairmentChainIsolationAndPathloss()
+    {
+        SimDestroyGuard simGuard;
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<AerospaceSgp4MobilityModel> satMob = CreateObject<AerospaceSgp4MobilityModel>();
+        satMob->SetCircularOrbit(600.0, 53.0, 0.0, 0.0);
+        satNodes.Get(0)->AggregateObject(satMob);
+        const Vector satGeo = satMob->GetGeographicPosition();
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        const double rainRateMmHr = 10.0;
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_LEO);
+        helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        helper->SetScenario("NTN-Rural");
+        helper->SetCondition("LOS");
+        helper->SetShadowingEnabled(false);
+        helper->SetRainRateMmHr(rainRateMmHr);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+        NS_TEST_EXPECT_MSG_NE(res.visibilityFilter,
+                              nullptr,
+                              "NrNtnScenarioResult::visibilityFilter must be populated");
+        NS_TEST_EXPECT_MSG_NE(res.impairmentModel,
+                              nullptr,
+                              "Rain-impaired scenario must populate impairmentModel");
+
+        Ptr<SpectrumChannel> chDl = res.bandDl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+        Ptr<SpectrumChannel> chUl = res.bandUl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+
+        const double expectedMaxRangeM =
+            NrNtnTerminalPresets::ComputeMaxSlantRangeM(600.0, 0.0) * 1.2;
+        Ptr<AerospaceVisibilityFilter> dlVis;
+        Ptr<AerospaceVisibilityFilter> ulVis;
+        Ptr<const NrCsiRsFilter> dlCsiRs;
+        Ptr<const NrCsiRsFilter> ulCsiRs;
+        VerifyDisjointTransmitFilterChains(chDl,
+                                           chUl,
+                                           res.orbitPreset.minElevationDeg,
+                                           expectedMaxRangeM,
+                                           dlVis,
+                                           ulVis,
+                                           dlCsiRs,
+                                           ulCsiRs);
+
+        Ptr<AerospaceImpairmentPropagationLossModel> dlImp;
+        Ptr<AerospaceImpairmentPropagationLossModel> ulImp;
+        Ptr<ThreeGppNTNPropagationLossModel> dl3gpp;
+        Ptr<ThreeGppNTNPropagationLossModel> ul3gpp;
+        VerifyDisjointImpairedLossChains(chDl, chUl, dlImp, ulImp, dl3gpp, ul3gpp);
+
+        // Verify 3GPP NTN pathloss carrier frequencies (DL = 20 GHz, UL = 30 GHz).
+        NS_TEST_EXPECT_MSG_NE(DynamicCast<ThreeGppNTNRuralPropagationLossModel>(dl3gpp),
+                              nullptr,
+                              "DL 3GPP pathloss must be ThreeGppNTNRuralPropagationLossModel");
+        NS_TEST_EXPECT_MSG_NE(DynamicCast<ThreeGppNTNRuralPropagationLossModel>(ul3gpp),
+                              nullptr,
+                              "UL 3GPP pathloss must be ThreeGppNTNRuralPropagationLossModel");
+        NS_TEST_EXPECT_MSG_EQ_TOL(dl3gpp->GetFrequency(),
+                                  20.0e9,
+                                  1.0,
+                                  "DL ThreeGppNTNPropagationLossModel must remain at 20 GHz "
+                                  "(must not be replaced by 30 GHz UL pathloss)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ul3gpp->GetFrequency(),
+                                  30.0e9,
+                                  1.0,
+                                  "UL ThreeGppNTNPropagationLossModel must remain at 30 GHz");
+
+        // Verify per-channel impairment attributes (TR 38.811 Sec. 6.6.4 frequency dependence).
+        DoubleValue dlImpFreq;
+        DoubleValue ulImpFreq;
+        DoubleValue dlImpRain;
+        DoubleValue ulImpRain;
+        EnumValue<AerospaceImpairmentPropagationLossModel::BuildingType> dlImpBt;
+        EnumValue<AerospaceImpairmentPropagationLossModel::BuildingType> ulImpBt;
+        dlImp->GetAttribute("Frequency", dlImpFreq);
+        ulImp->GetAttribute("Frequency", ulImpFreq);
+        dlImp->GetAttribute("RainRateMmHr", dlImpRain);
+        ulImp->GetAttribute("RainRateMmHr", ulImpRain);
+        dlImp->GetAttribute("BuildingType", dlImpBt);
+        ulImp->GetAttribute("BuildingType", ulImpBt);
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(dlImpFreq.Get(),
+                                  20.0e9,
+                                  1.0,
+                                  "DL impairment model Frequency must match DL carrier (20 GHz)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ulImpFreq.Get(),
+                                  30.0e9,
+                                  1.0,
+                                  "UL impairment model Frequency must match UL carrier (30 GHz)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(dlImpRain.Get(),
+                                  rainRateMmHr,
+                                  1e-9,
+                                  "DL impairment model RainRateMmHr mismatch");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ulImpRain.Get(),
+                                  rainRateMmHr,
+                                  1e-9,
+                                  "UL impairment model RainRateMmHr mismatch");
+        NS_TEST_EXPECT_MSG_EQ(dlImpBt.Get(),
+                              AerospaceImpairmentPropagationLossModel::OUTDOOR,
+                              "Outdoor Ka-band DL impairment BuildingType must be OUTDOOR");
+        NS_TEST_EXPECT_MSG_EQ(ulImpBt.Get(),
+                              AerospaceImpairmentPropagationLossModel::OUTDOOR,
+                              "Outdoor Ka-band UL impairment BuildingType must be OUTDOOR");
+
+        // Exact quantitative CalcRxPower comparison vs standalone 3GPP + ITU-R P.618 references.
+        auto makeRef3gpp = [](double freqHz) {
+            auto m = CreateObject<ThreeGppNTNRuralPropagationLossModel>();
+            m->SetAttribute("Frequency", DoubleValue(freqHz));
+            m->SetAttribute("ShadowingEnabled", BooleanValue(false));
+            m->SetChannelConditionModel(CreateObject<AlwaysLosChannelConditionModel>());
+            return m;
+        };
+        auto makeRefImp = [rainRateMmHr](double freqHz) {
+            auto m = CreateObject<AerospaceImpairmentPropagationLossModel>();
+            m->SetAttribute("Frequency", DoubleValue(freqHz));
+            m->SetAttribute("RainRateMmHr", DoubleValue(rainRateMmHr));
+            m->SetAttribute("BuildingType",
+                            EnumValue(AerospaceImpairmentPropagationLossModel::OUTDOOR));
+            return m;
+        };
+
+        auto refDl3gpp = makeRef3gpp(20.0e9);
+        auto refUl3gpp = makeRef3gpp(30.0e9);
+        auto refDlImp = makeRefImp(20.0e9);
+        auto refUlImp = makeRefImp(30.0e9);
+
+        const double expectedDlLossDb = -refDl3gpp->CalcRxPower(0.0, satMob, ueMob) +
+                                        refDlImp->ComputeTotalImpairmentDb(satMob, ueMob);
+        const double expectedUlLossDb = -refUl3gpp->CalcRxPower(0.0, ueMob, satMob) +
+                                        refUlImp->ComputeTotalImpairmentDb(ueMob, satMob);
+
+        const double actualDlLossDb =
+            -chDl->GetPropagationLossModel()->CalcRxPower(0.0, satMob, ueMob);
+        const double actualUlLossDb =
+            -chUl->GetPropagationLossModel()->CalcRxPower(0.0, ueMob, satMob);
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(actualDlLossDb,
+                                  expectedDlLossDb,
+                                  1e-6,
+                                  "DL total propagation loss must match 20 GHz 3GPP NTN-Rural + "
+                                  "20 GHz ITU-R P.618 rain attenuation");
+        NS_TEST_EXPECT_MSG_EQ_TOL(actualUlLossDb,
+                                  expectedUlLossDb,
+                                  1e-6,
+                                  "UL total propagation loss must match 30 GHz 3GPP NTN-Rural + "
+                                  "30 GHz ITU-R P.618 rain attenuation");
+        NS_TEST_EXPECT_MSG_GT(actualUlLossDb - actualDlLossDb,
+                              5.0,
+                              "30 GHz UL total loss must exceed 20 GHz DL total loss by > 5 dB "
+                              "(FSPL +3.52 dB plus frequency-dependent atmospheric/rain loss)");
+
+        // Mutating DL impairment model must not affect UL channel loss evaluation.
+        dlImp->SetAttribute("RainRateMmHr", DoubleValue(35.0));
+        const double dlLossAfterMut =
+            -chDl->GetPropagationLossModel()->CalcRxPower(0.0, satMob, ueMob);
+        const double ulLossAfterMut =
+            -chUl->GetPropagationLossModel()->CalcRxPower(0.0, ueMob, satMob);
+        NS_TEST_EXPECT_MSG_GT(dlLossAfterMut,
+                              actualDlLossDb + 1.0,
+                              "Increasing DL RainRateMmHr must increase DL propagation loss");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ulLossAfterMut,
+                                  actualUlLossDb,
+                                  1e-9,
+                                  "Increasing DL RainRateMmHr must not alter UL propagation loss");
+    }
+
+    /**
+     * Sub-test 3: Handheld S-band (2.0 GHz DL > 1.9 GHz UL) with ITU-R P.2109 Building Entry
+     * Loss (BEL) enabled (both THERMALLY_EFFICIENT without rain, and TRADITIONAL + rain +
+     * shadowing enabled). Verifies opposite DL > UL frequency ordering is preserved and
+     * BEL + 3GPP NTN pathloss chains remain strictly isolated.
+     */
+    void VerifyHandheldBelImpairmentChainIsolationAndShadowing()
+    {
+        // Part A: BEL-only (rain = 0) thermally-efficient indoor handheld on NTN-Urban.
+        {
+            SimDestroyGuard simGuard;
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            Ptr<AerospaceSgp4MobilityModel> satMob = CreateObject<AerospaceSgp4MobilityModel>();
+            satMob->SetCircularOrbit(600.0, 53.0, 0.0, 0.0);
+            satNodes.Get(0)->AggregateObject(satMob);
+            const Vector satGeo = satMob->GetGeographicPosition();
+
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+            ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+            helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+            helper->SetScenario("NTN-Urban");
+            helper->SetCondition("LOS");
+            helper->SetShadowingEnabled(false);
+            helper->SetRainRateMmHr(0.0);
+            helper->SetBuildingEntryLossEnabled(true, true);
+
+            NrNtnScenarioResult res =
+                helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+            NS_TEST_EXPECT_MSG_NE(res.impairmentModel,
+                                  nullptr,
+                                  "BEL-enabled scenario must populate impairmentModel");
+
+            Ptr<SpectrumChannel> chDl = res.bandDl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+            Ptr<SpectrumChannel> chUl = res.bandUl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+
+            const double expectedMaxRangeM =
+                NrNtnTerminalPresets::ComputeMaxSlantRangeM(600.0, 0.0) * 1.2;
+            Ptr<AerospaceVisibilityFilter> dlVis;
+            Ptr<AerospaceVisibilityFilter> ulVis;
+            Ptr<const NrCsiRsFilter> dlCsiRs;
+            Ptr<const NrCsiRsFilter> ulCsiRs;
+            VerifyDisjointTransmitFilterChains(chDl,
+                                               chUl,
+                                               res.orbitPreset.minElevationDeg,
+                                               expectedMaxRangeM,
+                                               dlVis,
+                                               ulVis,
+                                               dlCsiRs,
+                                               ulCsiRs);
+
+            Ptr<AerospaceImpairmentPropagationLossModel> dlImp;
+            Ptr<AerospaceImpairmentPropagationLossModel> ulImp;
+            Ptr<ThreeGppNTNPropagationLossModel> dl3gpp;
+            Ptr<ThreeGppNTNPropagationLossModel> ul3gpp;
+            VerifyDisjointImpairedLossChains(chDl, chUl, dlImp, ulImp, dl3gpp, ul3gpp);
+
+            NS_TEST_EXPECT_MSG_NE(DynamicCast<ThreeGppNTNUrbanPropagationLossModel>(dl3gpp),
+                                  nullptr,
+                                  "DL 3GPP pathloss must be ThreeGppNTNUrbanPropagationLossModel");
+            NS_TEST_EXPECT_MSG_NE(DynamicCast<ThreeGppNTNUrbanPropagationLossModel>(ul3gpp),
+                                  nullptr,
+                                  "UL 3GPP pathloss must be ThreeGppNTNUrbanPropagationLossModel");
+            NS_TEST_EXPECT_MSG_EQ_TOL(dl3gpp->GetFrequency(),
+                                      2.0e9,
+                                      1.0,
+                                      "S-band DL 3GPP pathloss frequency must remain 2.0 GHz");
+            NS_TEST_EXPECT_MSG_EQ_TOL(ul3gpp->GetFrequency(),
+                                      1.9e9,
+                                      1.0,
+                                      "S-band UL 3GPP pathloss frequency must remain 1.9 GHz");
+
+            DoubleValue dlImpFreq;
+            DoubleValue ulImpFreq;
+            EnumValue<AerospaceImpairmentPropagationLossModel::BuildingType> dlImpBt;
+            EnumValue<AerospaceImpairmentPropagationLossModel::BuildingType> ulImpBt;
+            dlImp->GetAttribute("Frequency", dlImpFreq);
+            ulImp->GetAttribute("Frequency", ulImpFreq);
+            dlImp->GetAttribute("BuildingType", dlImpBt);
+            ulImp->GetAttribute("BuildingType", ulImpBt);
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlImpFreq.Get(),
+                                      2.0e9,
+                                      1.0,
+                                      "S-band DL BEL impairment frequency must be 2.0 GHz");
+            NS_TEST_EXPECT_MSG_EQ_TOL(ulImpFreq.Get(),
+                                      1.9e9,
+                                      1.0,
+                                      "S-band UL BEL impairment frequency must be 1.9 GHz");
+            NS_TEST_EXPECT_MSG_EQ(dlImpBt.Get(),
+                                  AerospaceImpairmentPropagationLossModel::THERMALLY_EFFICIENT,
+                                  "DL BEL BuildingType must be THERMALLY_EFFICIENT");
+            NS_TEST_EXPECT_MSG_EQ(ulImpBt.Get(),
+                                  AerospaceImpairmentPropagationLossModel::THERMALLY_EFFICIENT,
+                                  "UL BEL BuildingType must be THERMALLY_EFFICIENT");
+
+            auto makeRefUrban = [](double freqHz) {
+                auto m = CreateObject<ThreeGppNTNUrbanPropagationLossModel>();
+                m->SetAttribute("Frequency", DoubleValue(freqHz));
+                m->SetAttribute("ShadowingEnabled", BooleanValue(false));
+                m->SetChannelConditionModel(CreateObject<AlwaysLosChannelConditionModel>());
+                return m;
+            };
+            auto makeRefBel = [](double freqHz) {
+                auto m = CreateObject<AerospaceImpairmentPropagationLossModel>();
+                m->SetAttribute("Frequency", DoubleValue(freqHz));
+                m->SetAttribute("RainRateMmHr", DoubleValue(0.0));
+                m->SetAttribute(
+                    "BuildingType",
+                    EnumValue(AerospaceImpairmentPropagationLossModel::THERMALLY_EFFICIENT));
+                return m;
+            };
+
+            const double expectedDlLossDb = -makeRefUrban(2.0e9)->CalcRxPower(0.0, satMob, ueMob) +
+                                            makeRefBel(2.0e9)->ComputeTotalImpairmentDb(satMob,
+                                                                                        ueMob);
+            const double expectedUlLossDb = -makeRefUrban(1.9e9)->CalcRxPower(0.0, ueMob, satMob) +
+                                            makeRefBel(1.9e9)->ComputeTotalImpairmentDb(ueMob,
+                                                                                        satMob);
+
+            const double actualDlLossDb =
+                -chDl->GetPropagationLossModel()->CalcRxPower(0.0, satMob, ueMob);
+            const double actualUlLossDb =
+                -chUl->GetPropagationLossModel()->CalcRxPower(0.0, ueMob, satMob);
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(actualDlLossDb,
+                                      expectedDlLossDb,
+                                      1e-6,
+                                      "S-band DL loss must match 2.0 GHz NTN-Urban + 2.0 GHz BEL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(actualUlLossDb,
+                                      expectedUlLossDb,
+                                      1e-6,
+                                      "S-band UL loss must match 1.9 GHz NTN-Urban + 1.9 GHz BEL");
+            NS_TEST_EXPECT_MSG_GT(actualDlLossDb - actualUlLossDb,
+                                  0.25,
+                                  "2.0 GHz S-band DL total loss must exceed 1.9 GHz UL total loss");
+        }
+
+        // Part B: Traditional BEL + rain + shadowing enabled with default NTN condition model.
+        {
+            SimDestroyGuard simGuard;
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+            helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+            helper->SetScenario("NTN-Rural");
+            helper->SetCondition("Default");
+            helper->SetShadowingEnabled(true);
+            helper->SetRainRateMmHr(5.0);
+            helper->SetBuildingEntryLossEnabled(true, false);
+
+            NrNtnScenarioResult res =
+                helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+            Ptr<SpectrumChannel> chDl = res.bandDl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+            Ptr<SpectrumChannel> chUl = res.bandUl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+
+            Ptr<AerospaceImpairmentPropagationLossModel> dlImp;
+            Ptr<AerospaceImpairmentPropagationLossModel> ulImp;
+            Ptr<ThreeGppNTNPropagationLossModel> dl3gpp;
+            Ptr<ThreeGppNTNPropagationLossModel> ul3gpp;
+            VerifyDisjointImpairedLossChains(chDl, chUl, dlImp, ulImp, dl3gpp, ul3gpp);
+
+            BooleanValue dlShadow;
+            BooleanValue ulShadow;
+            dl3gpp->GetAttribute("ShadowingEnabled", dlShadow);
+            ul3gpp->GetAttribute("ShadowingEnabled", ulShadow);
+            NS_TEST_EXPECT_MSG_EQ(dlShadow.Get(),
+                                  true,
+                                  "DL 3GPP pathloss must keep ShadowingEnabled=true");
+            NS_TEST_EXPECT_MSG_EQ(ulShadow.Get(),
+                                  true,
+                                  "UL 3GPP pathloss must keep ShadowingEnabled=true");
+            NS_TEST_EXPECT_MSG_EQ_TOL(dl3gpp->GetFrequency(),
+                                      2.0e9,
+                                      1.0,
+                                      "DL 3GPP pathloss frequency must remain 2.0 GHz");
+            NS_TEST_EXPECT_MSG_EQ_TOL(ul3gpp->GetFrequency(),
+                                      1.9e9,
+                                      1.0,
+                                      "UL 3GPP pathloss frequency must remain 1.9 GHz");
+
+            DoubleValue dlImpFreq;
+            DoubleValue ulImpFreq;
+            EnumValue<AerospaceImpairmentPropagationLossModel::BuildingType> dlBt;
+            EnumValue<AerospaceImpairmentPropagationLossModel::BuildingType> ulBt;
+            DoubleValue dlRain;
+            DoubleValue ulRain;
+            dlImp->GetAttribute("Frequency", dlImpFreq);
+            ulImp->GetAttribute("Frequency", ulImpFreq);
+            dlImp->GetAttribute("BuildingType", dlBt);
+            ulImp->GetAttribute("BuildingType", ulBt);
+            dlImp->GetAttribute("RainRateMmHr", dlRain);
+            ulImp->GetAttribute("RainRateMmHr", ulRain);
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlImpFreq.Get(),
+                                      2.0e9,
+                                      1.0,
+                                      "DL impairment Frequency must be 2.0 GHz");
+            NS_TEST_EXPECT_MSG_EQ_TOL(ulImpFreq.Get(),
+                                      1.9e9,
+                                      1.0,
+                                      "UL impairment Frequency must be 1.9 GHz");
+            NS_TEST_EXPECT_MSG_EQ(dlBt.Get(),
+                                  AerospaceImpairmentPropagationLossModel::TRADITIONAL,
+                                  "DL BEL BuildingType must be TRADITIONAL");
+            NS_TEST_EXPECT_MSG_EQ(ulBt.Get(),
+                                  AerospaceImpairmentPropagationLossModel::TRADITIONAL,
+                                  "UL BEL BuildingType must be TRADITIONAL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlRain.Get(), 5.0, 1e-9, "DL RainRateMmHr must be 5.0");
+            NS_TEST_EXPECT_MSG_EQ_TOL(ulRain.Get(), 5.0, 1e-9, "UL RainRateMmHr must be 5.0");
+        }
+    }
+
+    /**
+     * Sub-test 4: Live Ka-band LEO VSAT bidirectional UDP simulation with rain attenuation;
+     * connects SpectrumChannel::Gain trace on both DL (20 GHz) and UL (30 GHz) channels to
+     * verify every live transmitted signal experiences its own link frequency's 3GPP NTN
+     * pathloss + ITU-R P.618 rain attenuation and independent visibility filter accounting.
+     */
+    void VerifyLiveKaBandRainTrafficGainTraceAndFilterIsolation()
+    {
+        // Declare trace targets before SimDestroyGuard so Simulator::Destroy() runs first.
+        GainAuditState dlAudit;
+        GainAuditState ulAudit;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+
+        const double rainRateMmHr = 10.0;
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_LEO);
+        helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        helper->SetScenario("NTN-Rural");
+        helper->SetCondition("LOS");
+        helper->SetShadowingEnabled(false);
+        helper->SetRainRateMmHr(rainRateMmHr);
+        helper->SetExtraLinkMarginDb(10.0);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, NodeContainer(), true);
+        Ptr<SpectrumChannel> chDl = res.bandDl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+        Ptr<SpectrumChannel> chUl = res.bandUl.m_cc.at(0)->m_bwp.at(0)->GetChannel();
+        NS_TEST_ASSERT_MSG_NE(chDl, nullptr, "Live DL SpectrumChannel must exist");
+        NS_TEST_ASSERT_MSG_NE(chUl, nullptr, "Live UL SpectrumChannel must exist");
+
+        auto dlVis = DynamicCast<AerospaceVisibilityFilter>(chDl->GetSpectrumTransmitFilter());
+        auto ulVis = DynamicCast<AerospaceVisibilityFilter>(chUl->GetSpectrumTransmitFilter());
+        NS_TEST_ASSERT_MSG_NE(dlVis, nullptr, "Live DL visibility filter must exist");
+        NS_TEST_ASSERT_MSG_NE(ulVis, nullptr, "Live UL visibility filter must exist");
+        NS_TEST_EXPECT_MSG_NE(dlVis,
+                              ulVis,
+                              "Live DL and UL visibility filters must be distinct instances");
+
+        auto makeRef3gpp = [](double freqHz) {
+            auto m = CreateObject<ThreeGppNTNRuralPropagationLossModel>();
+            m->SetAttribute("Frequency", DoubleValue(freqHz));
+            m->SetAttribute("ShadowingEnabled", BooleanValue(false));
+            m->SetChannelConditionModel(CreateObject<AlwaysLosChannelConditionModel>());
+            return m;
+        };
+        auto makeRefImp = [rainRateMmHr](double freqHz) {
+            auto m = CreateObject<AerospaceImpairmentPropagationLossModel>();
+            m->SetAttribute("Frequency", DoubleValue(freqHz));
+            m->SetAttribute("RainRateMmHr", DoubleValue(rainRateMmHr));
+            m->SetAttribute("BuildingType",
+                            EnumValue(AerospaceImpairmentPropagationLossModel::OUTDOOR));
+            return m;
+        };
+
+        auto auditGainCb = +[](GainAuditState* state,
+                               Ptr<ThreeGppNTNRuralPropagationLossModel> ref3gpp,
+                               Ptr<AerospaceImpairmentPropagationLossModel> refImp,
+                               Ptr<const MobilityModel> txMob,
+                               Ptr<const MobilityModel> rxMob,
+                               double /*txAntGain*/,
+                               double /*rxAntGain*/,
+                               double propGainDb,
+                               double /*pathLossDb*/) {
+            if (!txMob || !rxMob || txMob->GetPosition() == rxMob->GetPosition())
+            {
+                return;
+            }
+            auto a = ConstCast<MobilityModel>(txMob);
+            auto b = ConstCast<MobilityModel>(rxMob);
+            const double expectedLossDb =
+                -ref3gpp->CalcRxPower(0.0, a, b) + refImp->ComputeTotalImpairmentDb(a, b);
+            const double observedLossDb = -propGainDb;
+            const double errDb = std::abs(observedLossDb - expectedLossDb);
+            ++state->samples;
+            state->sumLossDb += observedLossDb;
+            state->maxAbsErrDb = std::max(state->maxAbsErrDb, errDb);
+        };
+
+        chDl->TraceConnectWithoutContext("Gain",
+                                         MakeBoundCallback(auditGainCb,
+                                                           &dlAudit,
+                                                           makeRef3gpp(20.0e9),
+                                                           makeRefImp(20.0e9)));
+        chUl->TraceConnectWithoutContext("Gain",
+                                         MakeBoundCallback(auditGainCb,
+                                                           &ulAudit,
+                                                           makeRef3gpp(30.0e9),
+                                                           makeRefImp(30.0e9)));
+
+        const uint16_t dlPort = 9410;
+        const uint16_t ulPort = 9411;
+        PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+        auto ulSinkApps = ulSinkHelper.Install(res.remoteHost);
+        dlSinkApps.Start(Seconds(0.05));
+        dlSinkApps.Stop(Seconds(0.75));
+        ulSinkApps.Start(Seconds(0.05));
+        ulSinkApps.Stop(Seconds(0.75));
+
+        UdpClientHelper dlClient(res.ueIpIfaces.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(40));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(400));
+        auto dlClientApps = dlClient.Install(res.remoteHost);
+        dlClientApps.Start(Seconds(0.25));
+        dlClientApps.Stop(Seconds(0.65));
+
+        UdpClientHelper ulClient(res.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(40));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(400));
+        auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.25));
+        ulClientApps.Stop(Seconds(0.65));
+
+        Simulator::Stop(Seconds(0.75));
+        Simulator::Run();
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_EXPECT_MSG_GT(dlRx,
+                              0u,
+                              "Live Ka-band LEO rain scenario must deliver DL UDP traffic");
+        NS_TEST_EXPECT_MSG_GT(ulRx,
+                              0u,
+                              "Live Ka-band LEO rain scenario must deliver UL UDP traffic");
+        NS_TEST_ASSERT_MSG_GT(dlAudit.samples,
+                              0u,
+                              "DL SpectrumChannel Gain trace must record live transmissions");
+        NS_TEST_ASSERT_MSG_GT(ulAudit.samples,
+                              0u,
+                              "UL SpectrumChannel Gain trace must record live transmissions");
+        NS_TEST_EXPECT_MSG_LT(dlAudit.maxAbsErrDb,
+                              1e-4,
+                              "Every live DL transmission must experience exact 20 GHz 3GPP "
+                              "pathloss + 20 GHz ITU-R P.618 rain loss");
+        NS_TEST_EXPECT_MSG_LT(ulAudit.maxAbsErrDb,
+                              1e-4,
+                              "Every live UL transmission must experience exact 30 GHz 3GPP "
+                              "pathloss + 30 GHz ITU-R P.618 rain loss");
+
+        const double meanDlLossDb = dlAudit.sumLossDb / static_cast<double>(dlAudit.samples);
+        const double meanUlLossDb = ulAudit.sumLossDb / static_cast<double>(ulAudit.samples);
+        NS_TEST_EXPECT_MSG_GT(meanUlLossDb - meanDlLossDb,
+                              5.0,
+                              "Mean live 30 GHz UL propagation loss must exceed 20 GHz DL "
+                              "propagation loss by > 5 dB");
+        NS_TEST_EXPECT_MSG_GT(dlVis->GetPassedCount(),
+                              0u,
+                              "DL visibility filter must record live passed transmissions");
+        NS_TEST_EXPECT_MSG_GT(ulVis->GetPassedCount(),
+                              0u,
+                              "UL visibility filter must record live passed transmissions");
+    }
+
+    void DoRun() override
+    {
+        VerifyClearSkyTransmitFilterChainIsolation();
+        VerifyKaBandRainImpairmentChainIsolationAndPathloss();
+        VerifyHandheldBelImpairmentChainIsolationAndShadowing();
+        VerifyLiveKaBandRainTrafficGainTraceAndFilterIsolation();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -2854,6 +3973,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnHelperHdFddWiringTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTransparentMimoCsiCascadeTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnEpcGnbUpdateS1uEndpointTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHelperChannelChainIsolationTestCase(), Duration::QUICK);
     }
 };
 
