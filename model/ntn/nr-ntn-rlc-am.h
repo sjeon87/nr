@@ -112,6 +112,7 @@ class NR_EXPORT NrNtnRlcAm : public NrRlc
     void DoNotifyHarqDeliveryFailure() override;
     void DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams) override;
 
+    void Reestablish() override;
     void ReestablishRxSide() override;
 
     uint32_t GetWindowSize() const;

@@ -644,6 +644,17 @@ class NR_EXPORT NrUeManager : public Object
      */
     void SwitchToState(State s);
 
+    /**
+     * @brief Reset an active or handover-leaving UE context for a fresh RRC connection
+     *        (3GPP TS 38.331 Sec. 5.3.3.3 / 5.3.3.4).
+     *
+     * Cancels pending timers and CHO preparations, tears down stale DRBs and local S1-U
+     * tunnel mappings, re-establishes SRB1 PDCP and RLC-AM in-place (without calling
+     * DoSetupUe), restores any non-default primary BWP to #m_componentCarrierId, and
+     * resets per-connection state back to INITIAL_RANDOM_ACCESS.
+     */
+    void ResetContextForFreshConnection();
+
     uint8_t m_lastAllocatedDrbid; ///< last allocated Data Radio Bearer ID
 
     /**

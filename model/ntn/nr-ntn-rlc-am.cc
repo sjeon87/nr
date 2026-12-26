@@ -936,6 +936,32 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
 }
 
 void
+NrNtnRlcAm::Reestablish()
+{
+    NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
+
+    m_pollRetransmitTimer.Cancel();
+    m_bsrTimer.Cancel();
+
+    m_txQueue.clear();
+    m_txQueueBytes = 0;
+    m_txedMap.clear();
+    m_retxSnQueue.clear();
+    m_retxBytes = 0;
+
+    m_txNextAck = 0;
+    m_txNext = 0;
+    m_pollSn = 0;
+    m_pduWithoutPoll = 0;
+    m_byteWithoutPoll = 0;
+    m_pollRetransmitPending = false;
+
+    ReestablishRxSide();
+    ResetEntityEpoch();
+    SendBufferStatusReport();
+}
+
+void
 NrNtnRlcAm::ReestablishRxSide()
 {
     m_rxMap.clear();

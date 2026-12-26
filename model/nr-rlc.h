@@ -111,6 +111,15 @@ class NR_EXPORT NrRlc : public Object // SimpleRefCount<NrRlc>
     void SetMaxRetxReachedCallback(Callback<void> cb);
 
     /**
+     * @brief Re-establish this RLC entity (3GPP TS 38.322 Sec. 5.1.2).
+     *
+     * Discards all buffered RLC SDUs, SDU segments, and RLC PDUs, stops and resets
+     * all timers, resets transmitting and receiving state variables to their initial
+     * values, resets the peer entity identity, and advances the local entity epoch.
+     */
+    virtual void Reestablish();
+
+    /**
      * TracedCallback signature for NotifyTxOpportunity events.
      *
      * @param [in] rnti C-RNTI scheduled.
@@ -227,6 +236,16 @@ class NR_EXPORT NrRlc : public Object // SimpleRefCount<NrRlc>
      * receiving state.
      */
     virtual void ReestablishRxSide();
+
+    /**
+     * @brief Reset the peer entity identity and advance this entity's local epoch.
+     *
+     * Clears #m_peerRlcEntityId to 0 so fresh PDUs from a re-established peer are
+     * accepted regardless of their entity ID, and assigns a new monotonic
+     * #m_rlcEntityId so peers distinguish post-reset transmissions from old-epoch
+     * in-flight PDUs.
+     */
+    void ResetEntityEpoch();
 
     /**
      * Tell the epoch of a received PDU apart from the epoch of the current peer,

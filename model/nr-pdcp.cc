@@ -225,6 +225,24 @@ NrPdcp::ClearBufferedTxSdus()
 }
 
 void
+NrPdcp::Reestablish()
+{
+    NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
+
+    // 3GPP TS 38.323 Sec. 5.1.2: stop and reset t-Reordering, discard stored SDUs/PDUs,
+    // and reset TX_NEXT, RX_NEXT, and RX_DELIV to initial values.
+    m_reorderingTimer.Cancel();
+    m_rxReorderingBuffer.clear();
+    m_txSduBuffer.clear();
+    m_txSequenceNumber = 0;
+    m_rxSequenceNumber = 0;
+    m_rxDeliv = 0;
+    m_rxNext = 0;
+    m_rxReord = 0;
+    m_discardedSduCount = 0;
+}
+
+void
 NrPdcp::PruneExpiredTxSdus()
 {
     if (m_discardTimer.IsZero())

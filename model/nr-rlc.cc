@@ -124,9 +124,25 @@ NrRlc::DoDispose()
 }
 
 void
+NrRlc::Reestablish()
+{
+    NS_LOG_FUNCTION(this);
+    ReestablishRxSide();
+    ResetEntityEpoch();
+}
+
+void
 NrRlc::ReestablishRxSide()
 {
     NS_LOG_FUNCTION(this);
+}
+
+void
+NrRlc::ResetEntityEpoch()
+{
+    NS_LOG_FUNCTION(this);
+    m_peerRlcEntityId = 0;
+    m_rlcEntityId = ++g_rlcEntityIdCounter;
 }
 
 bool
