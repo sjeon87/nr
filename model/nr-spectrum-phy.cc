@@ -102,6 +102,12 @@ NrSpectrumPhy::DoDispose()
     m_activeRxDataSignals.clear();
     m_activeRxCtrlSignals.clear();
     m_activeRxSrsSignals.clear();
+    m_transportBlocks.clear();
+    m_pendingTbArmTimes.clear();
+    m_activeRxTransportBlocks.clear();
+    m_activeRxTbArmTimes.clear();
+    m_deferredNdiHarqResets.clear();
+    m_isEvaluatingEndRxData = false;
 
     if (m_channel)
     {
@@ -1267,36 +1273,153 @@ NrSpectrumPhy::GetNrInterference() const
 }
 
 void
+NrSpectrumPhy::ResetHarqProcess(bool isDownlink, uint16_t rnti, uint8_t harqProcessId)
+{
+    if (isDownlink)
+    {
+        m_harqPhyModule.ResetDlHarqProcessStatus(rnti, harqProcessId);
+    }
+    else
+    {
+        m_harqPhyModule.ResetUlHarqProcessStatus(rnti, harqProcessId);
+    }
+    m_harqPhyModule.ResetHarqProcessDecoded(isDownlink, rnti, harqProcessId);
+}
+
+void
 NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
 {
     NS_LOG_FUNCTION(this);
+
+    const Time now = Simulator::Now();
 
     if (!IsGnb())
     {
         NS_ASSERT_MSG(m_hasRnti, "Cannot send TB to a UE whose RNTI has not been set");
         NS_ASSERT_MSG(m_rnti == expectedTb.m_rnti,
                       "RNTI of the receiving UE must match the RNTI of the TB");
+
+        // Per 3GPP TS 38.321 clauses 5.3.2.2 and 5.4.2.2, arming a new transmission (NDI == 1)
+        // immediately resets both the soft-combining buffer and the decoded-TB flag so that even
+        // if this initial burst is dropped or never arrives, a subsequent retransmission (NDI == 0)
+        // neither combines with stale history nor gets falsely suppressed by a prior TB.
+        if (expectedTb.m_ndi == 1)
+        {
+            ResetHarqProcess(expectedTb.m_isDownlink,
+                             expectedTb.m_rnti,
+                             expectedTb.m_harqProcessId);
+        }
+
+        auto it = m_transportBlocks.find(expectedTb.m_rnti);
+        if (it != m_transportBlocks.end())
+        {
+            // might be a TB of an unreceived packet (due to high propagation losses)
+            m_transportBlocks.erase(it);
+        }
+
+        m_transportBlocks.emplace(expectedTb.m_rnti, expectedTb);
+        m_pendingTbArmTimes[expectedTb.m_rnti] = now;
+        NS_LOG_INFO("Add expected TB for rnti "
+                    << expectedTb.m_rnti << " size=" << expectedTb.m_tbSize
+                    << " mcs=" << static_cast<uint32_t>(expectedTb.m_mcs)
+                    << " symstart=" << static_cast<uint32_t>(expectedTb.m_symStart)
+                    << " numSym=" << static_cast<uint32_t>(expectedTb.m_numSym));
+        return;
     }
 
-    // Per 3GPP TS 38.321 clauses 5.3.2.2 and 5.4.2.2, arming a new transmission (NDI == 1)
-    // immediately resets both the soft-combining buffer and the decoded-TB flag so that even
-    // if this initial burst is dropped or never arrives, a subsequent retransmission (NDI == 0)
-    // neither combines with stale history nor gets falsely suppressed by a prior TB.
+    auto absTimeDiff = [](Time a, Time b) -> Time { return (a >= b) ? (a - b) : (b - a); };
+    const Time taTol = GetUlTaTolerance();
+
+    // On gNB UL, check whether an accepted RF burst for this RNTI is already in RX_DATA (e.g.,
+    // early arrival under negative residual TA). Bind directly into m_activeRxTransportBlocks
+    // only when no valid active TB is already bound for this RNTI; never replace a valid
+    // in-flight active TB with heuristic span/midpoint checks.
+    if (m_state == RX_DATA && !expectedTb.m_isDownlink)
+    {
+        for (const auto& activeSig : m_activeRxDataSignals)
+        {
+            auto activeData =
+                DynamicCast<const NrSpectrumSignalParametersDataFrame>(activeSig.params);
+            if (!activeData || activeData->rnti != expectedTb.m_rnti)
+            {
+                continue;
+            }
+
+            const bool newAgeOk = (absTimeDiff(activeSig.origSignalStart, now) <= taTol);
+            const bool newDurOk = IsExpectedTbDurationCompatible(expectedTb, activeData->duration);
+            auto activeTbIt = m_activeRxTransportBlocks.find(expectedTb.m_rnti);
+
+            bool shouldBindToActive = false;
+            if (activeTbIt == m_activeRxTransportBlocks.end())
+            {
+                shouldBindToActive = newAgeOk && newDurOk;
+            }
+            else if (newAgeOk && newDurOk)
+            {
+                auto activeArmIt = m_activeRxTbArmTimes.find(expectedTb.m_rnti);
+                const bool existingAgeOk =
+                    (activeArmIt == m_activeRxTbArmTimes.end()) ||
+                    (absTimeDiff(activeSig.origSignalStart, activeArmIt->second) <= taTol);
+                const bool existingDurOk =
+                    IsExpectedTbDurationCompatible(activeTbIt->second.m_expected,
+                                                   activeData->duration);
+                shouldBindToActive = (!existingAgeOk || !existingDurOk);
+            }
+
+            if (shouldBindToActive)
+            {
+                if (expectedTb.m_ndi == 1)
+                {
+                    ResetHarqProcess(expectedTb.m_isDownlink,
+                                     expectedTb.m_rnti,
+                                     expectedTb.m_harqProcessId);
+                    m_deferredNdiHarqResets.erase(std::make_tuple(expectedTb.m_isDownlink,
+                                                                  expectedTb.m_rnti,
+                                                                  expectedTb.m_harqProcessId));
+                }
+                m_activeRxTransportBlocks.erase(expectedTb.m_rnti);
+                m_activeRxTransportBlocks.emplace(expectedTb.m_rnti, expectedTb);
+                m_activeRxTbArmTimes[expectedTb.m_rnti] = now;
+                m_transportBlocks.erase(expectedTb.m_rnti);
+                m_pendingTbArmTimes.erase(expectedTb.m_rnti);
+                NS_LOG_INFO("Late-bound expected UL TB for rnti "
+                            << expectedTb.m_rnti << " size=" << expectedTb.m_tbSize
+                            << " mcs=" << static_cast<uint32_t>(expectedTb.m_mcs)
+                            << " symstart=" << static_cast<uint32_t>(expectedTb.m_symStart)
+                            << " numSym=" << static_cast<uint32_t>(expectedTb.m_numSym));
+                return;
+            }
+            break;
+        }
+    }
+
+    // Per 3GPP TS 38.321 clause 5.4.2.2, arming a new transmission (NDI == 1) resets the HARQ
+    // process soft buffer and decoded flag. If an earlier burst on the exact same (rnti, pid) is
+    // still in-flight in m_activeRxTransportBlocks, defer the reset until that in-flight burst
+    // finishes so its soft combining / decode is not clobbered, while guaranteeing the reset still
+    // executes even if the newly armed NDI == 1 burst never arrives.
     if (expectedTb.m_ndi == 1)
     {
-        if (expectedTb.m_isDownlink)
+        auto activeTbIt = m_activeRxTransportBlocks.find(expectedTb.m_rnti);
+        const bool sameHarqProcInFlight =
+            (activeTbIt != m_activeRxTransportBlocks.end()) &&
+            (activeTbIt->second.m_expected.m_isDownlink == expectedTb.m_isDownlink) &&
+            (activeTbIt->second.m_expected.m_harqProcessId == expectedTb.m_harqProcessId);
+        if (sameHarqProcInFlight)
         {
-            m_harqPhyModule.ResetDlHarqProcessStatus(expectedTb.m_rnti,
-                                                     expectedTb.m_harqProcessId);
+            m_deferredNdiHarqResets.emplace(expectedTb.m_isDownlink,
+                                            expectedTb.m_rnti,
+                                            expectedTb.m_harqProcessId);
         }
         else
         {
-            m_harqPhyModule.ResetUlHarqProcessStatus(expectedTb.m_rnti,
-                                                     expectedTb.m_harqProcessId);
+            ResetHarqProcess(expectedTb.m_isDownlink,
+                             expectedTb.m_rnti,
+                             expectedTb.m_harqProcessId);
+            m_deferredNdiHarqResets.erase(std::make_tuple(expectedTb.m_isDownlink,
+                                                          expectedTb.m_rnti,
+                                                          expectedTb.m_harqProcessId));
         }
-        m_harqPhyModule.ResetHarqProcessDecoded(expectedTb.m_isDownlink,
-                                                expectedTb.m_rnti,
-                                                expectedTb.m_harqProcessId);
     }
 
     auto it = m_transportBlocks.find(expectedTb.m_rnti);
@@ -1307,6 +1430,7 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
     }
 
     m_transportBlocks.emplace(expectedTb.m_rnti, expectedTb);
+    m_pendingTbArmTimes[expectedTb.m_rnti] = now;
     NS_LOG_INFO("Add expected TB for rnti "
                 << expectedTb.m_rnti << " size=" << expectedTb.m_tbSize
                 << " mcs=" << static_cast<uint32_t>(expectedTb.m_mcs)
@@ -1323,6 +1447,41 @@ NrSpectrumPhy::HasExpectedDlTb(uint16_t rnti) const
     }
     auto it = m_transportBlocks.find(rnti);
     return it != m_transportBlocks.end() && it->second.m_expected.m_isDownlink;
+}
+
+bool
+NrSpectrumPhy::IsEvaluatingEndRxData() const
+{
+    return m_isEvaluatingEndRxData;
+}
+
+bool
+NrSpectrumPhy::GetActiveUlRxTiming(SfnSf& sfn, uint8_t& symStart) const
+{
+    bool found = false;
+    uint16_t selectedRnti = 0;
+    for (const auto& [rnti, tbInfo] : m_activeRxTransportBlocks)
+    {
+        if (tbInfo.m_expected.m_isDownlink)
+        {
+            continue;
+        }
+        if (!found || rnti < selectedRnti)
+        {
+            found = true;
+            selectedRnti = rnti;
+            sfn = tbInfo.m_expected.m_sfn;
+            symStart = tbInfo.m_expected.m_symStart;
+        }
+    }
+    return found;
+}
+
+bool
+NrSpectrumPhy::HasActiveUlExpectedTb(uint16_t rnti) const
+{
+    auto it = m_activeRxTransportBlocks.find(rnti);
+    return it != m_activeRxTransportBlocks.end() && !it->second.m_expected.m_isDownlink;
 }
 
 void
@@ -1352,6 +1511,101 @@ NrSpectrumPhy::GetNormalCpDuration() const
     // N_CP,l^mu * Tc = 144 * 64 * 2^(-mu) / (480e3 * 4096) s = 4687.5 / 2^mu ns.
     const uint16_t mu = m_phy ? std::min<uint16_t>(m_phy->GetNumerology(), 6) : 0;
     return Seconds(144.0 / (2048.0 * 15000.0 * static_cast<double>(1U << mu)));
+}
+
+Time
+NrSpectrumPhy::GetUlTaTolerance() const
+{
+    return std::max(GetNormalCpDuration(), m_maxTaResidualTolerance);
+}
+
+bool
+NrSpectrumPhy::IsExpectedTbDurationCompatible(const ExpectedTb& expectedTb,
+                                              Time nominalDuration) const
+{
+    if (!m_phy || expectedTb.m_numSym == 0)
+    {
+        return true;
+    }
+    const Time symPeriod = m_phy->GetSymbolPeriod();
+    if (!symPeriod.IsStrictlyPositive())
+    {
+        return true;
+    }
+    const Time expectedDur = symPeriod * expectedTb.m_numSym;
+    const Time durationDiff = (expectedDur >= nominalDuration) ? (expectedDur - nominalDuration)
+                                                               : (nominalDuration - expectedDur);
+    // NrUePhy::UlData() transmits varTtiDuration - 2 ns with NTN slot-boundary truncation bounded
+    // by GetNormalCpDuration() (TS 38.211 Sec. 4.3.2), while differing symbol counts differ by
+    // >= ~1 OFDM symbol >> normal CP + 2 ns.
+    return durationDiff <= (GetNormalCpDuration() + NanoSeconds(2));
+}
+
+bool
+NrSpectrumPhy::HasActiveRxDataPsdOverlap(const Ptr<const SpectrumValue>& rxPsd) const
+{
+    if (!rxPsd)
+    {
+        return false;
+    }
+    for (const auto& activeSig : m_activeRxDataSignals)
+    {
+        if (activeSig.params && activeSig.params->psd &&
+            activeSig.params->psd->GetSpectrumModel() == rxPsd->GetSpectrumModel() &&
+            Sum((*activeSig.params->psd) * (*rxPsd)) != 0.0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+NrSpectrumPhy::BindPendingTbToActiveRx(uint16_t rnti, Time origSignalStart, Time nominalDuration)
+{
+    auto pendIt = m_transportBlocks.find(rnti);
+    if (pendIt == m_transportBlocks.end())
+    {
+        return;
+    }
+    if (pendIt->second.m_expected.m_isDownlink)
+    {
+        return;
+    }
+
+    auto armIt = m_pendingTbArmTimes.find(rnti);
+    const Time armTime = (armIt != m_pendingTbArmTimes.end()) ? armIt->second : origSignalStart;
+    const Time age =
+        (origSignalStart >= armTime) ? (origSignalStart - armTime) : (armTime - origSignalStart);
+    const Time taTol = GetUlTaTolerance();
+    const bool ageOk = (age <= taTol);
+    const bool durOk = IsExpectedTbDurationCompatible(pendIt->second.m_expected, nominalDuration);
+
+    if (!ageOk || !durOk)
+    {
+        NS_LOG_INFO("Discarding " << (!ageOk ? "expired" : "duration-incompatible")
+                                  << " pending UL ExpectedTb for RNTI " << rnti
+                                  << " (origSignalStart=" << origSignalStart.As(Time::US)
+                                  << " armTime=" << armTime.As(Time::US)
+                                  << " taTol=" << taTol.As(Time::US)
+                                  << " numSym=" << +pendIt->second.m_expected.m_numSym
+                                  << " nominalDur=" << nominalDuration.As(Time::US) << ")");
+        m_transportBlocks.erase(pendIt);
+        if (armIt != m_pendingTbArmTimes.end())
+        {
+            m_pendingTbArmTimes.erase(armIt);
+        }
+        return;
+    }
+
+    m_activeRxTransportBlocks.erase(rnti);
+    m_activeRxTransportBlocks.emplace(rnti, std::move(pendIt->second));
+    m_activeRxTbArmTimes[rnti] = armTime;
+    m_transportBlocks.erase(pendIt);
+    if (armIt != m_pendingTbArmTimes.end())
+    {
+        m_pendingTbArmTimes.erase(armIt);
+    }
 }
 
 void
@@ -1457,21 +1711,76 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
         return;
     }
 
-    const Time ulTol = std::max(cpTol, m_maxTaResidualTolerance);
+    const Time ulTol = GetUlTaTolerance();
     const bool sameChannelType =
         (isServingUlData && m_state == RX_DATA) || (isServingUlCtrl && m_state == RX_UL_CTRL);
     if (sameChannelType)
     {
-        const Time startSkew = now - m_firstRxStart;
-        const Time durationDiff = (m_firstRxNominalDuration >= duration)
-                                      ? (m_firstRxNominalDuration - duration)
-                                      : (duration - m_firstRxNominalDuration);
-        if (startSkew <= m_maxTaResidualTolerance && durationDiff <= cpTol && rem > cpTol)
+        bool distinctUlAllocation = false;
+        if (isServingUlData && m_state == RX_DATA)
         {
-            // Simultaneous multi-UE UL reception within TA residual tolerance; do not flush.
-            return;
+            if (HasActiveRxDataPsdOverlap(nrDataRxParams->psd))
+            {
+                distinctUlAllocation = true;
+            }
+            if (!distinctUlAllocation)
+            {
+                for (const auto& activeSig : m_activeRxDataSignals)
+                {
+                    auto activeData =
+                        DynamicCast<const NrSpectrumSignalParametersDataFrame>(activeSig.params);
+                    if (activeData && activeData->rnti == nrDataRxParams->rnti)
+                    {
+                        distinctUlAllocation = true;
+                        break;
+                    }
+                }
+            }
+            if (!distinctUlAllocation)
+            {
+                auto pendIt = m_transportBlocks.find(nrDataRxParams->rnti);
+                if (pendIt != m_transportBlocks.end() && !pendIt->second.m_expected.m_isDownlink)
+                {
+                    auto armIt = m_pendingTbArmTimes.find(nrDataRxParams->rnti);
+                    const Time armTime = (armIt != m_pendingTbArmTimes.end()) ? armIt->second : now;
+                    const Time age = (now >= armTime) ? (now - armTime) : (armTime - now);
+                    const bool ageOk = (age <= ulTol);
+                    const bool durOk =
+                        IsExpectedTbDurationCompatible(pendIt->second.m_expected, duration);
+                    if (ageOk && durOk)
+                    {
+                        SfnSf activeSfn;
+                        uint8_t activeSymStart = 0;
+                        if (GetActiveUlRxTiming(activeSfn, activeSymStart) &&
+                            (pendIt->second.m_expected.m_sfn != activeSfn ||
+                             pendIt->second.m_expected.m_symStart != activeSymStart))
+                        {
+                            distinctUlAllocation = true;
+                        }
+                    }
+                }
+            }
         }
-        const Time tailTol = std::min(ulTol, m_firstRxDuration / 2);
+
+        if (!distinctUlAllocation)
+        {
+            const Time startSkew = now - m_firstRxStart;
+            const Time durationDiff = (m_firstRxNominalDuration >= duration)
+                                          ? (m_firstRxNominalDuration - duration)
+                                          : (duration - m_firstRxNominalDuration);
+            if (startSkew <= m_maxTaResidualTolerance && durationDiff <= cpTol && rem > cpTol)
+            {
+                // Simultaneous multi-UE UL reception within TA residual tolerance; do not flush.
+                return;
+            }
+        }
+
+        const Time tailTol =
+            distinctUlAllocation
+                ? ((m_firstRxDuration > NanoSeconds(1))
+                       ? std::min(ulTol, m_firstRxDuration - NanoSeconds(1))
+                       : Time(0))
+                : std::min(ulTol, m_firstRxDuration / 2);
         if (rem > tailTol)
         {
             return;
@@ -1554,6 +1863,7 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
                 if (m_hasRnti && params->cellId == GetCellId() && params->rnti == m_rnti)
                 {
                     m_transportBlocks.erase(m_rnti);
+                    m_pendingTbArmTimes.erase(m_rnti);
                 }
                 return;
             }
@@ -1678,7 +1988,7 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
         // for handover rejection. Since normal CP is << 1 OFDM symbol, differing symbol counts
         // are still rejected in both directions.
         const Time maxDurationDiff = m_isGnb ? GetNormalCpDuration() : Time(0);
-        if (!m_rxPacketBurstList.empty())
+        if (m_state == RX_DATA)
         {
             const Time startSkew =
                 (now >= m_firstRxStart) ? (now - m_firstRxStart) : (m_firstRxStart - now);
@@ -1696,19 +2006,29 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
                             << " duration:" << params->duration.As(Time::US) << ")");
                 return;
             }
+            if (m_isGnb && HasActiveRxDataPsdOverlap(params->psd))
+            {
+                NS_LOG_WARN("NrSpectrumPhy::StartRxData: rejecting PSD-overlapping UL DATA from "
+                            "cellId:"
+                            << params->cellId << " rnti:" << params->rnti
+                            << " (kept as interference only)");
+                return;
+            }
         }
 
         m_interferenceData->StartRxMimo(params);
 
-        if (m_rxPacketBurstList.empty())
+        const Time origSignalStart = isDeferred ? (signalEnd - params->duration) : now;
+        if (m_state == IDLE || m_state == CCA_BUSY)
         {
-            NS_ASSERT(m_state == IDLE || m_state == CCA_BUSY);
             // first transmission, i.e., we're IDLE and we start RX
             m_firstRxStart = now;
             m_firstRxDuration = remainingDuration;
             m_firstRxNominalDuration = params->duration;
             m_firstRxCellId = params->cellId;
             m_activeRxDataSignals.clear();
+            m_activeRxTransportBlocks.clear();
+            m_activeRxTbArmTimes.clear();
             NS_LOG_LOGIC(this << " scheduling EndRx with delay " << remainingDuration.GetSeconds()
                               << "s");
 
@@ -1728,7 +2048,11 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
                       (durationDiff <= maxDurationDiff));
         }
 
-        m_activeRxDataSignals.push_back(params);
+        m_activeRxDataSignals.push_back(ActiveRxDataSignal{params, origSignalStart});
+        if (m_isGnb)
+        {
+            BindPendingTbToActiveRx(params->rnti, origSignalStart, params->duration);
+        }
         ChangeState(RX_DATA, remainingDuration);
 
         if (params->packetBurst && !params->packetBurst->GetPackets().empty())
@@ -2208,7 +2532,9 @@ TransportBlockInfo::UpdatePerceivedSinr(const SpectrumValue& perceivedSinr,
 void
 NrSpectrumPhy::CheckTransportBlockCorruptionStatus()
 {
-    for (auto& tbIt : m_transportBlocks)
+    auto& transportBlocks =
+        (m_isGnb && m_isEvaluatingEndRxData) ? m_activeRxTransportBlocks : m_transportBlocks;
+    for (auto& tbIt : transportBlocks)
     {
         auto rnti = tbIt.first;
         auto& tbInfo = tbIt.second;
@@ -2414,8 +2740,19 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
     // that immediately arms the next transport block (AddExpectedTb) is not erased afterwards.
     auto rxPacketBurstList = std::move(m_rxPacketBurstList);
     m_rxPacketBurstList.clear();
-    auto transportBlocks = std::move(m_transportBlocks);
-    m_transportBlocks.clear();
+    std::unordered_map<uint16_t, TransportBlockInfo> transportBlocks;
+    if (m_isGnb && m_isEvaluatingEndRxData)
+    {
+        transportBlocks = std::move(m_activeRxTransportBlocks);
+        m_activeRxTransportBlocks.clear();
+        m_activeRxTbArmTimes.clear();
+    }
+    else
+    {
+        transportBlocks = std::move(m_transportBlocks);
+        m_transportBlocks.clear();
+        m_pendingTbArmTimes.clear();
+    }
 
     Ptr<NrGnbNetDevice> gnbRx = DynamicCast<NrGnbNetDevice>(GetDevice());
     Ptr<NrUeNetDevice> ueRx = DynamicCast<NrUeNetDevice>(GetDevice());
@@ -2500,6 +2837,18 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
                     UpdateHarqProcessStatus(rnti, tbInfo);
                 }
 
+                // Execute any deferred NDI == 1 reset armed while this burst was in-flight now
+                // that this burst's HARQ status update has completed.
+                const auto resetKey = std::make_tuple(tbInfo.m_expected.m_isDownlink,
+                                                      rnti,
+                                                      tbInfo.m_expected.m_harqProcessId);
+                if (m_deferredNdiHarqResets.erase(resetKey) > 0)
+                {
+                    ResetHarqProcess(tbInfo.m_expected.m_isDownlink,
+                                     rnti,
+                                     tbInfo.m_expected.m_harqProcessId);
+                }
+
                 if (tbInfo.m_expected.m_harqFeedbackDisabled)
                 {
                     NS_LOG_DEBUG("Skipping HARQ feedback for RNTI "
@@ -2531,6 +2880,17 @@ void
 NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
 {
     NS_LOG_FUNCTION(this << endSignalsEarly);
+    struct ScopedEndRxDataGuard
+    {
+        bool& flag;
+        ~ScopedEndRxDataGuard()
+        {
+            flag = false;
+        }
+    };
+    m_isEvaluatingEndRxData = true;
+    ScopedEndRxDataGuard endRxDataGuard{m_isEvaluatingEndRxData};
+
     m_endRxDataEvent = EventId();
     auto activeSignals = std::move(m_activeRxDataSignals);
     m_activeRxDataSignals.clear();
@@ -2541,10 +2901,10 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
     {
         for (const auto& sig : activeSignals)
         {
-            m_interferenceData->EndSignalMimoEarly(sig);
+            m_interferenceData->EndSignalMimoEarly(sig.params);
             if (m_interferenceSrs)
             {
-                m_interferenceSrs->EndSignalMimoEarly(sig);
+                m_interferenceSrs->EndSignalMimoEarly(sig.params);
             }
         }
     }
@@ -2565,6 +2925,7 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
                 m_rxPacketBurstList.clear();
                 m_rxControlMessageList.clear();
                 m_transportBlocks.clear();
+                m_pendingTbArmTimes.clear();
                 if (m_unlicensedMode)
                 {
                     MaybeCcaBusy();
@@ -2586,6 +2947,18 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
 
     // trace packet bursts, then receive non-corrupted and send harq feedback
     ProcessReceivedPacketBurst();
+
+    // Flush any remaining deferred NDI == 1 HARQ resets (e.g., empty-burst completion or when
+    // the newly armed NDI == 1 burst never arrives).
+    if (!m_deferredNdiHarqResets.empty())
+    {
+        auto deferredResets = std::move(m_deferredNdiHarqResets);
+        m_deferredNdiHarqResets.clear();
+        for (const auto& [isDl, resetRnti, resetPid] : deferredResets)
+        {
+            ResetHarqProcess(isDl, resetRnti, resetPid);
+        }
+    }
 
     // forward control messages of this frame to NrPhy
     if (!rxControlMessageList.empty() && m_phyRxCtrlEndOkCallback)

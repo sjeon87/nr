@@ -21,6 +21,8 @@
 #include "ns3/traced-callback.h"
 
 #include <functional>
+#include <set>
+#include <tuple>
 
 namespace ns3
 {
@@ -487,6 +489,34 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     bool HasExpectedDlTb(uint16_t rnti) const;
 
     /**
+     * @brief Check whether NrSpectrumPhy is currently inside EndRxDataInternal().
+     *
+     * Allows NrGnbPhy::GenerateDataCqiReport() to distinguish unmatched/stray serving-cell UL
+     * bursts evaluated inside EndRxDataInternal() from standalone direct unit-test invocations.
+     *
+     * @return True while EndRxDataInternal() is executing; false otherwise.
+     */
+    bool IsEvaluatingEndRxData() const;
+
+    /**
+     * @brief Retrieve the (SfnSf, symStart) allocation timing bound to the active UL RX_DATA
+     *        reception window.
+     *
+     * @param[out] sfn Output slot index of the bound UL ExpectedTb.
+     * @param[out] symStart Output starting OFDM symbol index of the bound UL ExpectedTb.
+     * @return True if at least one bound UL ExpectedTb exists in the active RX_DATA window.
+     */
+    bool GetActiveUlRxTiming(SfnSf& sfn, uint8_t& symStart) const;
+
+    /**
+     * @brief Check whether a bound UL ExpectedTb exists for @p rnti in the active RX_DATA window.
+     *
+     * @param rnti UE RNTI to query.
+     * @return True if @p rnti has a bound UL ExpectedTb in m_activeRxTransportBlocks.
+     */
+    bool HasActiveUlExpectedTb(uint16_t rnti) const;
+
+    /**
      * Assign a fixed random variable stream number to the random variables
      * used by this model.  Return the number of streams (possibly zero) that
      * have been assigned.
@@ -765,6 +795,53 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     Time GetNormalCpDuration() const;
 
     /**
+     * @brief Compute the effective UL timing-advance tolerance for ExpectedTb matching.
+     *
+     * @return Maximum of the normal OFDM cyclic prefix duration and MaxTaResidualTolerance.
+     */
+    Time GetUlTaTolerance() const;
+
+    /**
+     * @brief Check whether an ExpectedTb symbol span is compatible with a received signal's
+     *        nominal duration within normal OFDM CP + 2 ns NTN slot-clipping tolerance.
+     *
+     * @param expectedTb Expected transport block metadata.
+     * @param nominalDuration Nominal duration of the received RF data burst.
+     * @return True if the symbol span matches @p nominalDuration within tolerance.
+     */
+    bool IsExpectedTbDurationCompatible(const ExpectedTb& expectedTb, Time nominalDuration) const;
+
+    /**
+     * @brief Check whether @p rxPsd overlaps any accepted signal currently in RX_DATA.
+     *
+     * @param rxPsd Power spectral density of the incoming signal.
+     * @return True if @p rxPsd overlaps any active RX_DATA signal on at least one RB.
+     */
+    bool HasActiveRxDataPsdOverlap(const Ptr<const SpectrumValue>& rxPsd) const;
+
+    /**
+     * @brief Validate and move a pending UL ExpectedTb for @p rnti into m_activeRxTransportBlocks.
+     *
+     * Checks both symbol-span/duration compatibility and |origSignalStart - armTime| <= taTol.
+     * Expired or incompatible pending entries are discarded so stale prior-slot TBs never bind
+     * to a later burst.
+     *
+     * @param rnti Transmitting UE RNTI.
+     * @param origSignalStart Original physical arrival time of the RF data burst.
+     * @param nominalDuration Nominal duration of the RF data burst.
+     */
+    void BindPendingTbToActiveRx(uint16_t rnti, Time origSignalStart, Time nominalDuration);
+
+    /**
+     * @brief Reset a HARQ process soft-combining buffer and decoded flag immediately.
+     *
+     * @param isDownlink True for DL HARQ, false for UL HARQ.
+     * @param rnti UE RNTI.
+     * @param harqProcessId HARQ process identifier.
+     */
+    void ResetHarqProcess(bool isDownlink, uint16_t rnti, uint8_t harqProcessId);
+
+    /**
      * @brief Complete an active reception early when a consecutive burst arrives before the
      *        uncompressed channel end time due to approaching-satellite Doppler propagation-delay
      *        contraction (3GPP TR 38.811 Sec. 6.2.1, TR 38.821 Sec. 5.1, TS 38.211 Sec. 4.3.2).
@@ -944,9 +1021,28 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
 
     NrHarqPhy m_harqPhyModule; //!< the HARQ module of this spectrum phy instance
 
+    /**
+     * Metadata for an accepted signal currently participating in RX_DATA.
+     */
+    struct ActiveRxDataSignal
+    {
+        Ptr<const SpectrumSignalParameters> params; ///< Accepted RX_DATA signal parameters
+        Time origSignalStart{Seconds(0)};           ///< Original physical RF arrival timestamp
+    };
+
     std::unordered_map<uint16_t, TransportBlockInfo>
         m_transportBlocks; //!< Transport block map per RNTI of TBs which are expected to be
                            //!< received by reading DL or UL DCIs
+    std::unordered_map<uint16_t, Time>
+        m_pendingTbArmTimes; ///< Arming timestamps for pending entries in m_transportBlocks
+    std::unordered_map<uint16_t, TransportBlockInfo>
+        m_activeRxTransportBlocks; ///< Bound UL transport blocks for the open RX_DATA window
+    std::unordered_map<uint16_t, Time>
+        m_activeRxTbArmTimes; ///< Arming timestamps for bound entries in m_activeRxTransportBlocks
+    std::set<std::tuple<bool, uint16_t, uint8_t>>
+        m_deferredNdiHarqResets; ///< Deferred (isDownlink, rnti, harqProcessId) NDI==1 resets
+    bool m_isEvaluatingEndRxData{
+        false}; ///< True while EndRxDataInternal() is evaluating a completed data reception
     std::list<Ptr<PacketBurst>> m_rxPacketBurstList; //!< the list of received packets
     std::list<Ptr<NrControlMessage>>
         m_rxControlMessageList; //!< the list of received control messages
@@ -960,8 +1056,8 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     EventId m_endRxCtrlEvent;                  ///< Pending scheduled EndRxCtrl event
     EventId m_endRxSrsEvent;                   ///< Pending scheduled EndRxSrs event
     std::vector<EventId> m_deferredRxEvents;   ///< Pending TA-tolerance deferred RX events
-    std::vector<Ptr<const SpectrumSignalParameters>>
-        m_activeRxDataSignals; ///< Signals currently received in RX_DATA
+    std::vector<ActiveRxDataSignal>
+        m_activeRxDataSignals; ///< Accepted signals currently received in RX_DATA
     std::vector<Ptr<const SpectrumSignalParameters>>
         m_activeRxCtrlSignals; ///< Signals currently received in RX_DL_CTRL or RX_UL_CTRL
     std::vector<Ptr<const SpectrumSignalParameters>>

@@ -2458,6 +2458,18 @@ NrGnbPhy::GenerateDataCqiReport(const SpectrumValue& sinr)
 {
     NS_LOG_FUNCTION(this << sinr);
 
+    SfnSf cqiSfn = m_currentSlot;
+    uint8_t cqiSymStart = m_currSymStart;
+    if (m_spectrumPhy && m_spectrumPhy->IsEvaluatingEndRxData())
+    {
+        if (!m_spectrumPhy->GetActiveUlRxTiming(cqiSfn, cqiSymStart))
+        {
+            NS_LOG_INFO("Suppressing UL CQI report for unmatched UL DATA reception without "
+                        "a bound ExpectedTb");
+            return;
+        }
+    }
+
     Values::const_iterator it;
     NrMacSchedSapProvider::SchedUlCqiInfoReqParameters ulcqi;
     ulcqi.m_ulCqi.m_type = UlCqiInfo::PUSCH;
@@ -2475,8 +2487,8 @@ NrGnbPhy::GenerateDataCqiReport(const SpectrumValue& sinr)
     // here we use the start symbol index of the var tti in place of the var tti index because
     // the absolute UL var tti index is not known to the scheduler when m_allocationMap gets
     // populated
-    ulcqi.m_sfnSf = m_currentSlot;
-    ulcqi.m_symStart = m_currSymStart;
+    ulcqi.m_sfnSf = cqiSfn;
+    ulcqi.m_symStart = cqiSymStart;
     SpectrumValue newSinr = sinr;
     m_ulSinrTrace(0, newSinr, newSinr);
     m_phySapUser->UlCqiReport(ulcqi);
@@ -2487,6 +2499,19 @@ NrGnbPhy::GenerateMimoDataCqiReport(const std::vector<MimoSinrChunk>& mimoChunks
 {
     NS_LOG_FUNCTION(this);
 
+    const bool evaluatingEndRxData = m_spectrumPhy && m_spectrumPhy->IsEvaluatingEndRxData();
+    if (evaluatingEndRxData)
+    {
+        SfnSf activeSfn;
+        uint8_t activeSymStart = 0;
+        if (!m_spectrumPhy->GetActiveUlRxTiming(activeSfn, activeSymStart))
+        {
+            NS_LOG_INFO("Suppressing MIMO UL CQI report for unmatched UL DATA reception without "
+                        "a bound ExpectedTb");
+            return;
+        }
+    }
+
     SpectrumValue sinr(m_spectrumPhy->GetRxSpectrumModel());
     const auto numRbs = sinr.GetValuesN();
 
@@ -2495,6 +2520,10 @@ NrGnbPhy::GenerateMimoDataCqiReport(const std::vector<MimoSinrChunk>& mimoChunks
     for (const auto& chunk : mimoChunks)
     {
         if (chunk.cellId != GetCellId())
+        {
+            continue;
+        }
+        if (evaluatingEndRxData && !m_spectrumPhy->HasActiveUlExpectedTb(chunk.rnti))
         {
             continue;
         }
