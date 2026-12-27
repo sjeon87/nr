@@ -1230,6 +1230,32 @@ class NR_EXPORT NrUePhy : public NrPhy
     void ApplyRarTaToAllBwps(uint16_t taCommand12Bit);
     void ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit);
     /**
+     * @brief Compute the ideal 3GPP NTN wall-clock start timestamp for @p sfn at time @p now.
+     *
+     * Uses T_p(now) - T_TA(now) for FDD UL-only BWPs and retarded T_p(t_tx) for DL/TDD BWPs
+     * (3GPP TS 38.211 Sec. 4.3.1, TS 38.213 Sec. 4.2), or n * T_slot when NTN TA is disabled.
+     *
+     * @param sfn Target slot SfnSf.
+     * @param now Evaluation simulation time.
+     * @return Ideal NTN slot start timestamp.
+     */
+    Time GetNtnTargetSlotStart(const SfnSf& sfn, Time now) const;
+    /**
+     * @brief Bound a VarTti duration so it does not overrun the contracting NTN next-slot
+     *        boundary (3GPP TS 38.211 Sec. 4.3.1, TS 38.213 Sec. 4.2, TS 38.133 Sec. 7.1A).
+     *
+     * @param nominalDuration Nominal VarTti duration (m_numSym * GetSymbolPeriod()).
+     * @return Duration capped to the remaining time before the ideal next NTN slot start.
+     */
+    Time BoundVarTtiDurationToNtnSlot(Time nominalDuration) const;
+    /**
+     * @brief Schedule StartSlot() for @p targetSlot on the active NTN timeline, refining
+     *        multi-slot waits so moving-satellite delay drift stays bounded.
+     *
+     * @param targetSlot Target SfnSf to start.
+     */
+    void ScheduleNtnStartSlot(SfnSf targetSlot);
+    /**
      * @brief Trigger automatic 3GPP Rel-17 NTN TA reporting on periodic or drift criteria.
      */
     void MaybeSendAutoNtnTaReport();
