@@ -33,6 +33,7 @@
 #include "ns3/nr-mac-header-vs.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-mac-short-bsr-ce.h"
 #include "ns3/nr-mimo-matrices.h"
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-doppler-model.h"
@@ -12843,6 +12844,3165 @@ class NrNtnTransparentDlCtrlAndUlSrsCascadeTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 15 & 16: Per-HARQ-process 1-bit toggling NDI missed-initial-TX recovery
+//               and NrHarqPhy lifecycle flush (3GPP TS 38.321 Sec. 5.3.2.2,
+//               5.4.2.2, and 5.12)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Calibrated deterministic SINR operating points for NrEesmIrT1 HARQ NDI tests.
+ */
+struct HarqNdiSinrPoints
+{
+    double fail1Pass2Db{0.0}; ///< 1-TX TBLER == 1.0 and 2-TX IR combined TBLER == 0.0
+    double fail2Pass3Db{0.0}; ///< 1-TX & 2-TX TBLER == 1.0 and 3-TX IR combined TBLER == 0.0
+    double highDb{0.0};       ///< 1-TX TBLER == 0.0
+    double deepFadeDb{0.0};   ///< 1-TX..4-TX combined TBLER == 1.0
+    bool ok{false};           ///< True when calibration found all operating points
+};
+
+/**
+ * @brief Evaluate NrEesmIrT1 TBLER after combining a sequence of prior failed SINR levels.
+ *
+ * @param em Concrete NrErrorModel instance.
+ * @param sm Spectrum model matching rbBitmap.
+ * @param rbBitmap Active RB indices.
+ * @param tbSize Transport block size in bytes.
+ * @param mcs MCS index.
+ * @param priorSinrsDb Sequence of prior failed SINR levels in dB.
+ * @param currSinrDb Current reception SINR in dB.
+ * @return Resulting TBLER in [0, 1].
+ */
+double
+EvalHarqNdiTbler(const Ptr<NrErrorModel>& em,
+                 const Ptr<const SpectrumModel>& sm,
+                 const std::vector<int>& rbBitmap,
+                 uint32_t tbSize,
+                 uint8_t mcs,
+                 const std::vector<double>& priorSinrsDb,
+                 double currSinrDb)
+{
+    NrErrorModel::NrErrorModelHistory hist;
+    for (double sDb : priorSinrsDb)
+    {
+        SpectrumValue sinr(sm);
+        sinr += std::pow(10.0, sDb / 10.0);
+        hist.push_back(em->GetTbDecodificationStats(sinr, rbBitmap, tbSize, mcs, hist));
+    }
+    SpectrumValue currSinr(sm);
+    currSinr += std::pow(10.0, currSinrDb / 10.0);
+    return em->GetTbDecodificationStats(currSinr, rbBitmap, tbSize, mcs, hist)->m_tbler;
+}
+
+/**
+ * @brief Calibrate deterministic 1-TX fail / 2-TX combine / high / deep-fade SINR operating
+ *        points on NrEesmIrT1 for a scheduler-produced (numRbs, tbSize, mcs) tuple.
+ *
+ * @param sm Spectrum model of the under-test PHY.
+ * @param numRbs Number of active RBs.
+ * @param tbSize Transport block size in bytes.
+ * @param mcs MCS index.
+ * @return Calibrated SINR operating points.
+ */
+HarqNdiSinrPoints
+CalibrateHarqNdiSinrPoints(const Ptr<const SpectrumModel>& sm,
+                           uint32_t numRbs,
+                           uint32_t tbSize,
+                           uint8_t mcs)
+{
+    HarqNdiSinrPoints pts{};
+    Ptr<NrErrorModel> em = CreateObject<NrEesmIrT1>();
+    std::vector<int> rbBitmap;
+    rbBitmap.reserve(numRbs);
+    for (uint32_t rb = 0; rb < numRbs; ++rb)
+    {
+        rbBitmap.push_back(static_cast<int>(rb));
+    }
+
+    pts.highDb = 30.0;
+    pts.deepFadeDb = -20.0;
+
+    bool found12 = false;
+    bool found23 = false;
+    for (double sinrDb = -5.0; sinrDb <= 25.0; sinrDb += 0.25)
+    {
+        const double t1 = EvalHarqNdiTbler(em, sm, rbBitmap, tbSize, mcs, {}, sinrDb);
+        const double t2 = EvalHarqNdiTbler(em, sm, rbBitmap, tbSize, mcs, {sinrDb}, sinrDb);
+        const double t3 =
+            EvalHarqNdiTbler(em, sm, rbBitmap, tbSize, mcs, {sinrDb, sinrDb}, sinrDb);
+        if (!found12 && t1 == 1.0 && t2 == 0.0)
+        {
+            pts.fail1Pass2Db = sinrDb;
+            found12 = true;
+        }
+        if (!found23 && t1 == 1.0 && t2 == 1.0 && t3 == 0.0)
+        {
+            pts.fail2Pass3Db = sinrDb;
+            found23 = true;
+        }
+        if (found12 && found23)
+        {
+            break;
+        }
+    }
+    if (found12 && found23)
+    {
+        const double tHigh = EvalHarqNdiTbler(em, sm, rbBitmap, tbSize, mcs, {}, pts.highDb);
+        const double tDeep = EvalHarqNdiTbler(
+            em,
+            sm,
+            rbBitmap,
+            tbSize,
+            mcs,
+            {pts.deepFadeDb, pts.deepFadeDb, pts.deepFadeDb},
+            pts.deepFadeDb);
+        pts.ok = (tHigh == 0.0 && tDeep == 1.0);
+    }
+    return pts;
+}
+
+/**
+ * @brief Attach a UE with bidirectional LCIDs 0..3 to a scheduler instance.
+ *
+ * @param sched Target scheduler.
+ * @param rnti UE RNTI.
+ */
+void
+HarqNdiAttachSchedUe(const Ptr<NrMacSchedulerNs3>& sched, uint16_t rnti)
+{
+    NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+    ueCfg.m_rnti = rnti;
+    ueCfg.m_beamId = BeamId(0, 120.0);
+    sched->DoCschedUeConfigReq(ueCfg);
+
+    NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+    lcCfg.m_rnti = rnti;
+    lcCfg.m_reconfigureFlag = false;
+    nr::LogicalChannelConfigListElement_s lc{};
+    lc.m_direction = nr::LogicalChannelConfigListElement_s::Direction_e::DIR_BOTH;
+    lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QosBearerType_e::QBT_NON_GBR;
+    lc.m_fiveQi = 9;
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        lc.m_logicalChannelGroup = i;
+        lc.m_logicalChannelIdentity = i;
+        lcCfg.m_logicalChannelConfigList.emplace_back(lc);
+    }
+    sched->DoCschedLcConfigReq(lcCfg);
+}
+
+/**
+ * @brief Create a real NrMacSchedulerTdmaRR configured for deterministic HARQ NDI tests.
+ *
+ * @param schedUser SCHED SAP user mock.
+ * @param cschedUser CSCHED SAP user mock.
+ * @param numRbs Bandwidth in RBGs (NumRbPerRbg == 1).
+ * @param maxHarqReTx Maximum HARQ retransmissions when feedback is enabled.
+ * @param disableDlFb Value of DisableDlHarqFeedback.
+ * @param disableUlFb Value of DisableUlHarqFeedback.
+ * @param blindRetxCount Value of BlindHarqRetxCount.
+ * @param rntis UE RNTIs to register.
+ * @return Configured scheduler instance.
+ */
+Ptr<NrMacSchedulerTdmaRR>
+CreateHarqNdiScheduler(PartialHarqTestSchedSapUser* schedUser,
+                       HdFddTestCschedSapUser* cschedUser,
+                       uint16_t numRbs,
+                       uint8_t maxHarqReTx,
+                       bool disableDlFb,
+                       bool disableUlFb,
+                       uint8_t blindRetxCount,
+                       const std::vector<uint16_t>& rntis)
+{
+    auto sched = CreateObject<NrMacSchedulerTdmaRR>();
+    sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+    sched->SetAttribute("StartingMcsDl", UintegerValue(14));
+    sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+    sched->SetAttribute("StartingMcsUl", UintegerValue(14));
+    sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+    sched->SetAttribute("MaxHarqReTx", UintegerValue(maxHarqReTx));
+    sched->SetAttribute("HarqTimeoutSlots", UintegerValue(200));
+    sched->SetAttribute("DisableDlHarqFeedback", BooleanValue(disableDlFb));
+    sched->SetAttribute("DisableUlHarqFeedback", BooleanValue(disableUlFb));
+    sched->SetAttribute("BlindHarqRetxCount", UintegerValue(blindRetxCount));
+    sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+    sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+
+    Ptr<NrAmc> dlAmc = CreateObject<NrAmc>();
+    dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+    Ptr<NrAmc> ulAmc = CreateObject<NrAmc>();
+    ulAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+    sched->InstallDlAmc(dlAmc);
+    sched->InstallUlAmc(ulAmc);
+    sched->SetDlCtrlSyms(1);
+    sched->SetUlCtrlSyms(1);
+    sched->SetMacSchedSapUser(schedUser);
+    sched->SetMacCschedSapUser(cschedUser);
+
+    NrMacCschedSapProvider::CschedCellConfigReqParameters cellCfg{};
+    cellCfg.m_dlBandwidth = numRbs;
+    cellCfg.m_ulBandwidth = numRbs;
+    sched->DoCschedCellConfigReq(cellCfg);
+
+    for (uint16_t rnti : rntis)
+    {
+        HarqNdiAttachSchedUe(sched, rnti);
+    }
+    return sched;
+}
+
+/**
+ * @brief Find the first DATA DCI for a given direction and RNTI in a SlotAllocInfo.
+ *
+ * @param alloc Slot allocation returned by the scheduler.
+ * @param isDl True for DL DATA, false for UL DATA.
+ * @param rnti Target UE RNTI.
+ * @return Matching DCI pointer, or nullptr if absent.
+ */
+std::shared_ptr<DciInfoElementTdma>
+FindHarqNdiDataDci(const SlotAllocInfo& alloc, bool isDl, uint16_t rnti)
+{
+    const auto fmt = isDl ? DciInfoElementTdma::DL : DciInfoElementTdma::UL;
+    for (const auto& varTti : alloc.m_varTtiAllocInfo)
+    {
+        if (varTti.m_dci && varTti.m_dci->m_format == fmt &&
+            varTti.m_dci->m_type == DciInfoElementTdma::DATA && varTti.m_dci->m_rnti == rnti)
+        {
+            return varTti.m_dci;
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op NrGnbPhySapUser stub for deterministic gNB PHY/SpectrumPhy HARQ tests.
+ */
+class HarqNdiGnbPhySapUser : public NrGnbPhySapUser
+{
+  public:
+    /**
+     * Construct a stub with the given RBG width in RBs.
+     *
+     * @param numRbs Number of RBs in the cell (for CTRL DCI bitmask sizing).
+     */
+    explicit HarqNdiGnbPhySapUser(uint32_t numRbs)
+        : m_numRbs(numRbs)
+    {
+    }
+
+    void ReceivePhyPdu(Ptr<Packet>) override
+    {
+    }
+
+    void ReceiveControlMessage(Ptr<NrControlMessage>) override
+    {
+    }
+
+    void SetCurrentSfn(const SfnSf&) override
+    {
+    }
+
+    void SlotDlIndication(const SfnSf&, LteNrTddSlotType) override
+    {
+    }
+
+    void SlotUlIndication(const SfnSf&, LteNrTddSlotType) override
+    {
+    }
+
+    void UlCqiReport(NrMacSchedSapProvider::SchedUlCqiInfoReqParameters) override
+    {
+    }
+
+    void ReceiveRachPreamble(uint32_t) override
+    {
+    }
+
+    void UlHarqFeedback(UlHarqInfo) override
+    {
+    }
+
+    void BeamChangeReport(BeamId, uint8_t) override
+    {
+    }
+
+    uint32_t GetNumRbPerRbg() const override
+    {
+        return 1;
+    }
+
+    std::shared_ptr<DciInfoElementTdma> GetDlCtrlDci() const override
+    {
+        return std::make_shared<DciInfoElementTdma>(0,
+                                                    1,
+                                                    DciInfoElementTdma::DL,
+                                                    DciInfoElementTdma::CTRL,
+                                                    std::vector<bool>(m_numRbs, true));
+    }
+
+    std::shared_ptr<DciInfoElementTdma> GetUlCtrlDci() const override
+    {
+        return std::make_shared<DciInfoElementTdma>(13,
+                                                    1,
+                                                    DciInfoElementTdma::UL,
+                                                    DciInfoElementTdma::CTRL,
+                                                    std::vector<bool>(m_numRbs, true));
+    }
+
+    uint8_t GetDlCtrlSymbols() const override
+    {
+        return 1;
+    }
+
+  private:
+    uint32_t m_numRbs{25}; ///< Cell RB count for CTRL DCI bitmask
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII rig wiring a real NrMacSchedulerTdmaRR to a real paired FDD NrUePhy and
+ *        NrSpectrumPhy for deterministic DL HARQ NDI toggle and HD-FDD suppression tests.
+ */
+struct HarqNdiDlSchedulerPhyRig
+{
+    static constexpr uint16_t CELL_ID = 1; ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 5; ///< Connected UE RNTI
+    static constexpr uint64_t UE_IMSI = 1; ///< UE IMSI
+    static constexpr uint8_t LCID = 3;     ///< Logical channel ID for DL data
+
+    UeHdFddTestPhySapUser dlPhySapUser;                     ///< DL UE PHY SAP user stub
+    UeHdFddTestPhySapUser ulPhySapUser;                     ///< UL UE PHY SAP user stub
+    UeHdFddTestCphySapUser dlCphySapUser;                   ///< DL UE CPHY SAP user stub
+    UeHdFddTestCphySapUser ulCphySapUser;                   ///< UL UE CPHY SAP user stub
+    HdFddTestCschedSapUser cschedSapUser;                   ///< Scheduler CSCHED SAP user stub
+    std::unique_ptr<PartialHarqTestSchedSapUser> schedUser; ///< Scheduler SCHED SAP user stub
+    SlotAllocInfo lastAlloc{SfnSf(0, 0, 0, 0)};             ///< Latest DL scheduler allocation
+
+    uint32_t deliveredPackets{0};            ///< Count of packets delivered via RxDataEndOk
+    std::vector<DlHarqInfo> dlHarqFeedbacks; ///< Recorded DL HARQ feedbacks
+    uint32_t nextSlotIdx{0};                 ///< Current UE PHY slot index
+    uint32_t nextSchedSlotIdx{1};            ///< Next scheduler trigger slot index
+
+    Ptr<Node> node;                        ///< UE host node
+    Ptr<NrUeNetDevice> ueDev;              ///< UE net device
+    Ptr<BandwidthPartUe> bwpDl;            ///< BWP 0 (DL)
+    Ptr<BandwidthPartUe> bwpUl;            ///< BWP 1 (UL)
+    Ptr<MultiModelSpectrumChannel> dlChan; ///< DL channel
+    Ptr<MultiModelSpectrumChannel> ulChan; ///< UL channel
+    Ptr<NrUePhy> dlPhy;                    ///< Under-test DL NrUePhy
+    Ptr<NrUePhy> ulPhy;                    ///< Paired UL NrUePhy (for HD-FDD state)
+    Ptr<NrSpectrumPhy> dlSpecPhy;          ///< Under-test DL NrSpectrumPhy
+    Ptr<NrSpectrumPhy> ulSpecPhy;          ///< Paired UL NrSpectrumPhy
+    Ptr<BlindHarqSpyErrorModel> spyEm;     ///< Spy error model wrapping NrEesmIrT1
+    Ptr<NrMacSchedulerTdmaRR> sched;       ///< Real DL scheduler
+
+    /**
+     * Construct the real DL scheduler-to-PHY test rig.
+     *
+     * @param numHarq Number of HARQ processes in the scheduler.
+     * @param maxHarqReTx Maximum HARQ retransmissions.
+     * @param disableDlFb DisableDlHarqFeedback attribute value.
+     * @param blindRetxCount BlindHarqRetxCount attribute value.
+     * @param hdFddEnable Enable UE-side Half-Duplex FDD enforcement.
+     * @param switchGuard UE-side HD-FDD switching guard duration.
+     */
+    HarqNdiDlSchedulerPhyRig(uint8_t numHarq,
+                             uint8_t maxHarqReTx,
+                             bool disableDlFb,
+                             uint8_t blindRetxCount,
+                             bool hdFddEnable = false,
+                             Time switchGuard = MicroSeconds(10))
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        node = CreateObject<Node>();
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(node);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+        ueDev->SetAttribute("NrUeComponentCarrierManager",
+                            PointerValue(CreateObject<BwpManagerUe>()));
+
+        dlChan = CreateObject<MultiModelSpectrumChannel>();
+        ulChan = CreateObject<MultiModelSpectrumChannel>();
+        dlSpecPhy = CreateObject<NrSpectrumPhy>();
+        ulSpecPhy = CreateObject<NrSpectrumPhy>();
+        dlPhy = CreateObject<NrUePhy>();
+        ulPhy = CreateObject<NrUePhy>();
+
+        auto configurePhy = [&](Ptr<NrUePhy> phy,
+                                Ptr<NrSpectrumPhy> specPhy,
+                                Ptr<MultiModelSpectrumChannel> chan,
+                                UeHdFddTestPhySapUser* phyUser,
+                                UeHdFddTestCphySapUser* cphyUser,
+                                uint8_t bwpId,
+                                double freqHz,
+                                const std::string& pattern) {
+            specPhy->SetIsGnb(false);
+            specPhy->InstallPhy(phy);
+            specPhy->SetDevice(ueDev);
+            specPhy->SetChannel(chan);
+            specPhy->SetDataErrorModelEnabled(true);
+            specPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+            specPhy->AssignStreams(1);
+
+            phy->InstallSpectrumPhy(specPhy);
+            phy->SetDevice(ueDev);
+            phy->SetBwpId(bwpId);
+            phy->InstallCentralFrequency(freqHz);
+            phy->SetNumerology(0);
+            phy->GetUeCphySapProvider()->SetDlBandwidth(50);
+            phy->SetNumRbPerRbg(1);
+            phy->SetTxPower(23.0);
+            phy->SetPattern(pattern);
+            phy->SetDlCtrlSyms(1);
+            phy->SetUlCtrlSyms(1);
+            phy->SetDlAmc(CreateObject<NrAmc>());
+            phy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+            phy->SetPhySapUser(phyUser);
+            phy->SetUeCphySapUser(cphyUser);
+            phy->RegisterToGnb(CELL_ID);
+            phy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+            phy->SetHalfDuplexFdd(hdFddEnable);
+            phy->SetHdFddSwitchGuard(switchGuard);
+        };
+
+        configurePhy(dlPhy,
+                     dlSpecPhy,
+                     dlChan,
+                     &dlPhySapUser,
+                     &dlCphySapUser,
+                     0,
+                     2.0e9,
+                     "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        configurePhy(ulPhy,
+                     ulSpecPhy,
+                     ulChan,
+                     &ulPhySapUser,
+                     &ulCphySapUser,
+                     1,
+                     1.9e9,
+                     "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|");
+
+        bwpDl = CreateObject<BandwidthPartUe>();
+        bwpDl->SetPhy(dlPhy);
+        bwpDl->SetMac(CreateObject<NrUeMac>());
+        bwpUl = CreateObject<BandwidthPartUe>();
+        bwpUl->SetPhy(ulPhy);
+        bwpUl->SetMac(CreateObject<NrUeMac>());
+        ueDev->SetCcMap({{0, bwpDl}, {1, bwpUl}});
+
+        spyEm = CreateObject<BlindHarqSpyErrorModel>(CreateObject<NrEesmIrT1>());
+        dlSpecPhy->SetErrorModel(spyEm);
+
+        auto noisePsd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+        *noisePsd = 1.0;
+        dlSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, dlSpecPhy));
+        dlSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        dlSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](HarqNdiDlSchedulerPhyRig* rig, const Ptr<Packet>&) { ++rig->deliveredPackets; },
+            this));
+        dlSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](HarqNdiDlSchedulerPhyRig* rig, const DlHarqInfo& info) {
+                rig->dlHarqFeedbacks.push_back(info);
+            },
+            this));
+
+        schedUser = std::make_unique<PartialHarqTestSchedSapUser>(
+            0,
+            numHarq,
+            [this](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastAlloc = p.m_slotAllocInfo;
+            });
+        sched = CreateHarqNdiScheduler(schedUser.get(),
+                                       &cschedSapUser,
+                                       static_cast<uint16_t>(dlPhy->GetRbNum()),
+                                       maxHarqReTx,
+                                       disableDlFb,
+                                       false,
+                                       blindRetxCount,
+                                       {UE_RNTI});
+
+        // Start DL UE PHY slot event loop and pause 10 us inside slot 0 DL CTRL.
+        dlPhy->ScheduleStartEventLoop(node->GetId(), 0, 0, 0);
+        Simulator::Stop(MicroSeconds(10));
+        Simulator::Run();
+    }
+
+    /**
+     * RAII destructor: detaches callbacks/SAPs, disposes objects, and calls Simulator::Destroy()
+     * before stack members unwind.
+     */
+    ~HarqNdiDlSchedulerPhyRig()
+    {
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (dlSpecPhy)
+        {
+            dlSpecPhy->SetErrorModel(nullptr);
+            dlSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            dlSpecPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            dlSpecPhy->SetDevice(nullptr);
+            dlSpecPhy->Dispose();
+            dlSpecPhy = nullptr;
+        }
+        if (ulSpecPhy)
+        {
+            ulSpecPhy->SetDevice(nullptr);
+            ulSpecPhy->Dispose();
+            ulSpecPhy = nullptr;
+        }
+        if (dlPhy)
+        {
+            dlPhy->SetPhySapUser(nullptr);
+            dlPhy->SetUeCphySapUser(nullptr);
+            dlPhy->SetDevice(nullptr);
+            dlPhy->Dispose();
+            dlPhy = nullptr;
+        }
+        if (ulPhy)
+        {
+            ulPhy->SetPhySapUser(nullptr);
+            ulPhy->SetUeCphySapUser(nullptr);
+            ulPhy->SetDevice(nullptr);
+            ulPhy->Dispose();
+            ulPhy = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        spyEm = nullptr;
+        bwpDl = nullptr;
+        bwpUl = nullptr;
+        dlChan = nullptr;
+        ulChan = nullptr;
+        node = nullptr;
+        Simulator::Destroy();
+    }
+
+    HarqNdiDlSchedulerPhyRig(const HarqNdiDlSchedulerPhyRig&) = delete;
+    HarqNdiDlSchedulerPhyRig& operator=(const HarqNdiDlSchedulerPhyRig&) = delete;
+
+    /**
+     * Trigger one DL slot in the real scheduler with optional feedback and RLC buffer bytes.
+     *
+     * @param feedbacks DL HARQ feedbacks to feed before scheduling.
+     * @param bufBytes Pending DL RLC TX queue bytes (0 to skip buffer update).
+     * @return Scheduled DL DATA DCI for UE_RNTI, or nullptr if none scheduled.
+     */
+    std::shared_ptr<DciInfoElementTdma> ScheduleDlSlot(const std::vector<DlHarqInfo>& feedbacks,
+                                                       uint32_t bufBytes)
+    {
+        if (bufBytes > 0)
+        {
+            NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+            buf.m_rnti = UE_RNTI;
+            buf.m_logicalChannelIdentity = LCID;
+            buf.m_rlcTransmissionQueueSize = bufBytes;
+            sched->GetMacSchedSapProvider()->SchedDlRlcBufferReq(buf);
+        }
+
+        const uint32_t s = nextSchedSlotIdx++;
+        SfnSf sfn(s / 10, static_cast<uint8_t>(s % 10), 0, 0);
+        lastAlloc = SlotAllocInfo(sfn);
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters trig{};
+        trig.m_snfSf = sfn;
+        trig.m_dlHarqInfoList = feedbacks;
+        trig.m_slotType = LteNrTddSlotType::DL;
+        sched->GetMacSchedSapProvider()->SchedDlTriggerReq(trig);
+        return FindHarqNdiDataDci(lastAlloc, true, UE_RNTI);
+    }
+
+    /**
+     * Execute one UE DL slot delivering optional DL_DCI and PDSCH burst through NrUePhy and
+     * NrSpectrumPhy.
+     *
+     * @param dci Scheduler-generated DL DATA DCI.
+     * @param deliverDci If true, deliver NrDlDciMessage to NrUePhy::PhyCtrlMessagesReceived().
+     * @param deliverBurst If true, deliver PDSCH RF burst to NrSpectrumPhy::StartRx().
+     * @param sinrDb Per-RB SINR in dB for the PDSCH burst.
+     * @param customPkt Optional packet to place inside the burst (defaults to fresh 100 B packet).
+     * @param hdFddUlConflictOnPdsch If true, record HD-FDD UL TX on symbols 3..12 (no DL CTRL
+     *        conflict on symbol 0, but suppresses NrUePhy::DlData() before AddExpectedTb()).
+     */
+    void StepDlSlot(const std::shared_ptr<DciInfoElementTdma>& dci,
+                    bool deliverDci,
+                    bool deliverBurst,
+                    double sinrDb,
+                    Ptr<Packet> customPkt = nullptr,
+                    bool hdFddUlConflictOnPdsch = false)
+    {
+        const uint32_t slotIdx = nextSlotIdx++;
+        const Time tSlot = MilliSeconds(slotIdx);
+        const Time symPeriod = dlPhy->GetSymbolPeriod();
+
+        if (hdFddUlConflictOnPdsch)
+        {
+            ulPhy->RecordHdFddUlTx(tSlot + symPeriod * 3, tSlot + symPeriod * 12);
+        }
+
+        if (deliverDci && dci)
+        {
+            Ptr<NrDlDciMessage> dciMsg = Create<NrDlDciMessage>(dci);
+            dciMsg->SetKDelay(0);
+            dciMsg->SetK1Delay(2);
+            Simulator::Schedule(tSlot + MicroSeconds(20) - Simulator::Now(),
+                                &NrUePhy::PhyCtrlMessagesReceived,
+                                dlPhy,
+                                dciMsg);
+        }
+
+        if (deliverBurst && dci)
+        {
+            Ptr<Packet> pkt = customPkt ? customPkt : Create<Packet>(100);
+            NrRadioBearerTag existingTag;
+            if (!pkt->PeekPacketTag(existingTag))
+            {
+                pkt->AddPacketTag(NrRadioBearerTag(dci->m_rnti, LCID, pkt->GetSize()));
+            }
+            Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+            pb->AddPacket(pkt);
+
+            auto params = Create<NrSpectrumSignalParametersDataFrame>();
+            params->duration = symPeriod * dci->m_numSym - MicroSeconds(20);
+            params->psd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+            *(params->psd) = std::pow(10.0, sinrDb / 10.0);
+            params->cellId = CELL_ID;
+            params->rnti = dci->m_rnti;
+            params->packetBurst = pb;
+
+            const Time rxStart = tSlot + symPeriod * dci->m_symStart + MicroSeconds(5);
+            Simulator::Schedule(rxStart - Simulator::Now(),
+                                &NrSpectrumPhy::StartRx,
+                                dlSpecPhy,
+                                params);
+        }
+
+        const Time nextPause = MilliSeconds(slotIdx + 1) + MicroSeconds(10);
+        Simulator::Stop(nextPause - Simulator::Now());
+        Simulator::Run();
+    }
+
+    /**
+     * Build a DlHarqInfo feedback item for UE_RNTI and a given HARQ process ID.
+     *
+     * @param pid HARQ process ID.
+     * @param ack True for ACK, false for NACK.
+     * @param rv Redundancy version / retx count.
+     * @return Populated DlHarqInfo.
+     */
+    static DlHarqInfo MakeDlFb(uint8_t pid, bool ack, uint8_t rv)
+    {
+        DlHarqInfo fb{};
+        fb.m_rnti = UE_RNTI;
+        fb.m_harqProcessId = pid;
+        fb.m_bwpIndex = 0;
+        fb.m_harqStatus = ack ? DlHarqInfo::ACK : DlHarqInfo::NACK;
+        fb.m_numRetx = rv;
+        return fb;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII rig wiring a real NrMacSchedulerTdmaRR to a real NrGnbPhy and NrSpectrumPhy for
+ *        deterministic UL HARQ NDI toggle, BSR-only UL TB, and gNB UE lifecycle flush tests.
+ */
+struct HarqNdiUlSchedulerPhyRig
+{
+    static constexpr uint16_t CELL_ID = 1; ///< Cell ID
+    static constexpr uint8_t LCID = 3;     ///< Logical channel ID for UL data
+
+    std::unique_ptr<HarqNdiGnbPhySapUser> gnbPhySapUser;    ///< gNB PHY SAP user stub
+    HdFddTestCschedSapUser cschedSapUser;                   ///< Scheduler CSCHED SAP user stub
+    std::unique_ptr<PartialHarqTestSchedSapUser> schedUser; ///< Scheduler SCHED SAP user stub
+    SlotAllocInfo lastAlloc{SfnSf(0, 0, 0, 0)};             ///< Latest UL scheduler allocation
+
+    uint32_t deliveredPackets{0};                    ///< Total UL packets delivered via RxDataEndOk
+    uint32_t bsrDeliveredCount{0};                   ///< Delivered SHORT_BSR UL packets
+    std::map<uint16_t, uint32_t> deliveredByRnti;    ///< Delivered UL packets per RNTI
+    std::map<uint16_t, uint32_t> bsrDeliveredByRnti; ///< Delivered SHORT_BSR packets per RNTI
+    std::vector<UlHarqInfo> ulHarqFeedbacks;         ///< Recorded UL HARQ feedbacks
+    uint32_t nextSlotIdx{1};                         ///< Next gNB UL slot index to step
+    uint32_t nextSchedSlotIdx{1};                    ///< Monotonic scheduler trigger slot index
+
+    Ptr<Node> gnbNode;                      ///< gNB host node
+    Ptr<ConstantPositionMobilityModel> mob; ///< gNB mobility model
+    Ptr<MultiModelSpectrumChannel> ulChan;  ///< UL spectrum channel
+    Ptr<NrAlwaysOnAccessManager> cam;       ///< Always-on channel access manager
+    Ptr<NrGnbPhy> gnbPhy;                   ///< Under-test gNB PHY
+    Ptr<NrSpectrumPhy> gnbSpecPhy;          ///< Under-test gNB SpectrumPhy
+    Ptr<BlindHarqSpyErrorModel> spyEm;      ///< Spy error model wrapping NrEesmIrT1
+    Ptr<NrMacSchedulerTdmaRR> sched;        ///< Real UL scheduler
+    std::vector<int> rbBitmap;              ///< Full-bandwidth RB indices
+
+    /**
+     * Construct the real UL scheduler-to-gNB-PHY test rig.
+     *
+     * @param numHarq Number of HARQ processes in the scheduler.
+     * @param maxHarqReTx Maximum HARQ retransmissions.
+     * @param disableUlFb DisableUlHarqFeedback attribute value.
+     * @param blindRetxCount BlindHarqRetxCount attribute value.
+     * @param rntis Initial UE RNTIs to register on scheduler and gNB PHY (via DoAddUe).
+     * @param attachToGnbPhy If true, register each RNTI on gnbPhy via AddUe().
+     */
+    HarqNdiUlSchedulerPhyRig(uint8_t numHarq,
+                             uint8_t maxHarqReTx,
+                             bool disableUlFb,
+                             uint8_t blindRetxCount,
+                             const std::vector<uint16_t>& rntis,
+                             bool attachToGnbPhy = true)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbNode = CreateObject<Node>();
+        mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(0.0, 0.0, 100.0));
+        gnbNode->AggregateObject(mob);
+
+        ulChan = CreateObject<MultiModelSpectrumChannel>();
+        cam = CreateObject<NrAlwaysOnAccessManager>();
+
+        gnbPhy = CreateObject<NrGnbPhy>();
+        gnbPhy->DoSetCellId(CELL_ID);
+        gnbPhy->SetBwpId(0);
+        gnbPhy->InstallCentralFrequency(1.9e9);
+        gnbPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbPhy->SetN2Delay(2);
+        gnbPhy->SetCam(cam);
+
+        gnbSpecPhy = CreateObject<NrSpectrumPhy>();
+        gnbSpecPhy->SetIsGnb(true);
+        gnbSpecPhy->InstallPhy(gnbPhy);
+        gnbSpecPhy->SetDevice(nullptr);
+        gnbSpecPhy->SetMobility(mob);
+        gnbSpecPhy->SetChannel(ulChan);
+        gnbSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        gnbSpecPhy->SetDataErrorModelEnabled(true);
+        gnbSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        gnbSpecPhy->AssignStreams(1);
+        cam->SetNrSpectrumPhy(gnbSpecPhy);
+
+        spyEm = CreateObject<BlindHarqSpyErrorModel>(CreateObject<NrEesmIrT1>());
+        gnbSpecPhy->SetErrorModel(spyEm);
+
+        gnbPhy->InstallSpectrumPhy(gnbSpecPhy);
+        gnbPhy->GetGnbCphySapProvider()->SetBandwidth(50, 50);
+
+        const uint32_t numRbs = gnbPhy->GetRbNum();
+        gnbPhySapUser = std::make_unique<HarqNdiGnbPhySapUser>(numRbs);
+        gnbPhy->SetPhySapUser(gnbPhySapUser.get());
+
+        rbBitmap.reserve(numRbs);
+        for (uint32_t rb = 0; rb < numRbs; ++rb)
+        {
+            rbBitmap.push_back(static_cast<int>(rb));
+        }
+
+        auto noisePsd = Create<SpectrumValue>(gnbPhy->GetSpectrumModel());
+        *noisePsd = 1.0;
+        gnbSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, gnbSpecPhy));
+        gnbSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        gnbSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](HarqNdiUlSchedulerPhyRig* rig, const Ptr<Packet>& pkt) {
+                ++rig->deliveredPackets;
+                NrRadioBearerTag tag;
+                if (pkt && pkt->PeekPacketTag(tag))
+                {
+                    ++rig->deliveredByRnti[tag.GetRnti()];
+                    if (tag.GetLcid() == NrMacHeaderFsUl::SHORT_BSR)
+                    {
+                        ++rig->bsrDeliveredCount;
+                        ++rig->bsrDeliveredByRnti[tag.GetRnti()];
+                    }
+                }
+            },
+            this));
+
+        gnbSpecPhy->SetPhyUlHarqFeedbackCallback(MakeBoundCallback(
+            +[](HarqNdiUlSchedulerPhyRig* rig, const UlHarqInfo& info) {
+                rig->ulHarqFeedbacks.push_back(info);
+            },
+            this));
+
+        if (attachToGnbPhy)
+        {
+            for (uint16_t rnti : rntis)
+            {
+                gnbPhy->GetGnbCphySapProvider()->AddUe(rnti);
+            }
+        }
+
+        schedUser = std::make_unique<PartialHarqTestSchedSapUser>(
+            0,
+            numHarq,
+            [this](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastAlloc = p.m_slotAllocInfo;
+            });
+        sched = CreateHarqNdiScheduler(schedUser.get(),
+                                       &cschedSapUser,
+                                       static_cast<uint16_t>(numRbs),
+                                       maxHarqReTx,
+                                       false,
+                                       disableUlFb,
+                                       blindRetxCount,
+                                       rntis);
+
+        // Start gNB slot loop at t=0 and pause 50 us before slot 1 starts at t=1 ms.
+        gnbPhy->ScheduleStartEventLoop(gnbNode->GetId(), 0, 0, 0);
+        Simulator::Stop(MicroSeconds(950));
+        Simulator::Run();
+    }
+
+    /**
+     * RAII destructor: detaches callbacks/SAPs, disposes objects, and calls Simulator::Destroy()
+     * before stack members unwind.
+     */
+    ~HarqNdiUlSchedulerPhyRig()
+    {
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (gnbSpecPhy)
+        {
+            gnbSpecPhy->SetErrorModel(nullptr);
+            gnbSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            gnbSpecPhy->SetPhyUlHarqFeedbackCallback(NrSpectrumPhy::NrPhyUlHarqFeedbackCallback());
+            gnbSpecPhy->Dispose();
+            gnbSpecPhy = nullptr;
+        }
+        if (gnbPhy)
+        {
+            gnbPhy->SetPhySapUser(nullptr);
+            gnbPhy->Dispose();
+            gnbPhy = nullptr;
+        }
+        spyEm = nullptr;
+        cam = nullptr;
+        ulChan = nullptr;
+        mob = nullptr;
+        gnbNode = nullptr;
+        Simulator::Destroy();
+    }
+
+    HarqNdiUlSchedulerPhyRig(const HarqNdiUlSchedulerPhyRig&) = delete;
+    HarqNdiUlSchedulerPhyRig& operator=(const HarqNdiUlSchedulerPhyRig&) = delete;
+
+    /**
+     * Build a BSR-only UL MAC PDU matching NrUeMac::SendBufferStatusReport() (fresh Packet UID).
+     *
+     * @param rnti Transmitting UE RNTI.
+     * @param lcg1Level 5-bit SHORT_BSR buffer size level for LCG 1.
+     * @return Freshly allocated SHORT_BSR packet with NrRadioBearerTag(SHORT_BSR).
+     */
+    static Ptr<Packet> MakeShortBsrPacket(uint16_t rnti, uint8_t lcg1Level = 10)
+    {
+        Ptr<Packet> pkt = Create<Packet>();
+        NrMacShortBsrCe hdr;
+        hdr.m_bufferSizeLevel_0 = 0;
+        hdr.m_bufferSizeLevel_1 = lcg1Level;
+        hdr.m_bufferSizeLevel_2 = 0;
+        hdr.m_bufferSizeLevel_3 = 0;
+        pkt->AddHeader(hdr);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, NrMacHeaderFsUl::SHORT_BSR, 0));
+        return pkt;
+    }
+
+    /**
+     * Build a UlHarqInfo feedback item for a given RNTI and HARQ process ID.
+     *
+     * @param rnti UE RNTI.
+     * @param pid HARQ process ID.
+     * @param ok True for Ok, false for NotOk.
+     * @param rv Redundancy version / retx count.
+     * @return Populated UlHarqInfo.
+     */
+    static UlHarqInfo MakeUlFb(uint16_t rnti, uint8_t pid, bool ok, uint8_t rv)
+    {
+        UlHarqInfo fb{};
+        fb.m_rnti = rnti;
+        fb.m_harqProcessId = pid;
+        fb.m_bwpIndex = 0;
+        fb.m_receptionStatus = ok ? UlHarqInfo::Ok : UlHarqInfo::NotOk;
+        fb.m_numRetx = rv;
+        return fb;
+    }
+
+    /**
+     * Trigger one UL slot in the real scheduler (for the upcoming gNB slot index) with optional
+     * UL HARQ feedback, BSR buffer report, or SR bootstrap request.
+     *
+     * @param rnti Target UE RNTI.
+     * @param feedbacks UL HARQ feedbacks to feed before scheduling.
+     * @param bsrLevel LCG 1 SHORT_BSR level (0 to skip BSR injection).
+     * @param sendSr If true, inject a Scheduling Request via SchedUlSrInfoReq().
+     * @param targetSched Optional override scheduler (defaults to rig's sched).
+     * @return Pair of full SlotAllocInfo and the extracted UL DATA DCI for rnti.
+     */
+    std::pair<SlotAllocInfo, std::shared_ptr<DciInfoElementTdma>> ScheduleUlSlot(
+        uint16_t rnti,
+        const std::vector<UlHarqInfo>& feedbacks,
+        uint8_t bsrLevel,
+        bool sendSr = false,
+        Ptr<NrMacSchedulerTdmaRR> targetSched = nullptr)
+    {
+        Ptr<NrMacSchedulerTdmaRR> activeSched = targetSched ? targetSched : sched;
+        const uint32_t s = nextSchedSlotIdx++;
+        SfnSf sfn(s / 10, static_cast<uint8_t>(s % 10), 0, 0);
+
+        if (sendSr)
+        {
+            NrMacSchedSapProvider::SchedUlSrInfoReqParameters sr{};
+            sr.m_snfSf = sfn;
+            sr.m_srList.push_back(rnti);
+            activeSched->GetMacSchedSapProvider()->SchedUlSrInfoReq(sr);
+        }
+        if (bsrLevel > 0)
+        {
+            MacCeElement bsr{};
+            bsr.m_rnti = rnti;
+            bsr.m_macCeType = MacCeElement::BSR;
+            bsr.m_macCeValue.m_bufferStatus = {0, bsrLevel, 0, 0};
+            NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters ce{};
+            ce.m_sfnSf = sfn;
+            ce.m_macCeList.push_back(bsr);
+            activeSched->GetMacSchedSapProvider()->SchedUlMacCtrlInfoReq(ce);
+        }
+
+        lastAlloc = SlotAllocInfo(sfn);
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters trig{};
+        trig.m_snfSf = sfn;
+        trig.m_ulHarqInfoList = feedbacks;
+        trig.m_slotType = LteNrTddSlotType::UL;
+        activeSched->GetMacSchedSapProvider()->SchedUlTriggerReq(trig);
+        return {lastAlloc, FindHarqNdiDataDci(lastAlloc, false, rnti)};
+    }
+
+    /**
+     * Execute one gNB UL slot, optionally installing the SlotAllocInfo on NrGnbPhy, delivering
+     * an UL RF burst, and invoking a mid-slot callback (e.g., RemoveUe after FillTheEvent).
+     *
+     * @param allocInfo SlotAllocInfo to install when armGnbSlot is true.
+     * @param ulDci Target UL DATA or MSG3 DCI.
+     * @param armGnbSlot If true, install allocInfo on gnbPhy via SetSlotAllocInfo().
+     * @param deliverBurst If true, deliver UL RF burst to gnbSpecPhy->StartRx().
+     * @param sinrDb Per-RB SINR in dB.
+     * @param bsrOnly If true, construct a fresh BSR-only UL TB packet.
+     * @param customPkt Optional custom packet (ignored when bsrOnly is true).
+     * @param midSlotAction Optional action scheduled 100 us into the slot (after FillTheEvent).
+     */
+    void StepUlSlot(SlotAllocInfo allocInfo,
+                    const std::shared_ptr<DciInfoElementTdma>& ulDci,
+                    bool armGnbSlot,
+                    bool deliverBurst,
+                    double sinrDb,
+                    bool bsrOnly = false,
+                    Ptr<Packet> customPkt = nullptr,
+                    std::function<void()> midSlotAction = nullptr)
+    {
+        const uint32_t slotIdx = nextSlotIdx++;
+        const SfnSf sfn(slotIdx / 10, static_cast<uint8_t>(slotIdx % 10), 0, 0);
+        const Time tSlot = MilliSeconds(slotIdx);
+        const Time symPeriod = gnbPhy->GetSymbolPeriod();
+
+        if (armGnbSlot)
+        {
+            allocInfo.m_sfnSf = sfn;
+            gnbPhy->GetPhySapProvider()->SetSlotAllocInfo(allocInfo);
+        }
+
+        if (midSlotAction)
+        {
+            Simulator::Schedule(tSlot + MicroSeconds(100) - Simulator::Now(),
+                                [fn = std::move(midSlotAction)]() { fn(); });
+        }
+
+        if (deliverBurst && ulDci)
+        {
+            Ptr<Packet> pkt;
+            if (bsrOnly)
+            {
+                pkt = MakeShortBsrPacket(ulDci->m_rnti);
+            }
+            else
+            {
+                pkt = customPkt ? customPkt : Create<Packet>(100);
+                NrRadioBearerTag existingTag;
+                if (!pkt->PeekPacketTag(existingTag))
+                {
+                    pkt->AddPacketTag(NrRadioBearerTag(ulDci->m_rnti, LCID, pkt->GetSize()));
+                }
+            }
+            Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+            pb->AddPacket(pkt);
+
+            auto params = Create<NrSpectrumSignalParametersDataFrame>();
+            params->duration = symPeriod * ulDci->m_numSym - NanoSeconds(2);
+            params->psd = Create<SpectrumValue>(gnbPhy->GetSpectrumModel());
+            *(params->psd) = std::pow(10.0, sinrDb / 10.0);
+            params->cellId = CELL_ID;
+            params->rnti = ulDci->m_rnti;
+            params->packetBurst = pb;
+
+            const Time rxStart = tSlot + symPeriod * ulDci->m_symStart + NanoSeconds(100);
+            Simulator::Schedule(rxStart - Simulator::Now(),
+                                &NrSpectrumPhy::StartRx,
+                                gnbSpecPhy,
+                                params);
+        }
+
+        const Time nextPause = MilliSeconds(slotIdx + 1) - MicroSeconds(50);
+        Simulator::Stop(nextPause - Simulator::Now());
+        Simulator::Run();
+    }
+
+    /**
+     * Probe gnbSpecPhy directly via AddExpectedTb + StartRx (without requiring rnti to be in
+     * m_ueAttachedRnti, so DoRemoveUe can be verified independently of DoAddUe).
+     *
+     * @param rnti Target UE RNTI.
+     * @param harqPid HARQ process ID.
+     * @param ndi Legacy NDI flag (0 = retx, 1 = new).
+     * @param rv Redundancy version.
+     * @param tbSize Transport block size in bytes.
+     * @param mcs MCS index.
+     * @param sinrDb Per-RB SINR in dB.
+     */
+    void DirectProbeSpectrumPhyUl(uint16_t rnti,
+                                  uint8_t harqPid,
+                                  uint8_t ndi,
+                                  uint8_t rv,
+                                  uint32_t tbSize,
+                                  uint8_t mcs,
+                                  double sinrDb)
+    {
+        const uint32_t slotIdx = nextSlotIdx++;
+        const SfnSf sfn(slotIdx / 10, static_cast<uint8_t>(slotIdx % 10), 0, 0);
+        const Time tSlot = MilliSeconds(slotIdx);
+        const Time symPeriod = gnbPhy->GetSymbolPeriod();
+
+        Ptr<Packet> pkt = Create<Packet>(100);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, 100));
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        pb->AddPacket(pkt);
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = symPeriod * 13 - NanoSeconds(2);
+        params->psd = Create<SpectrumValue>(gnbPhy->GetSpectrumModel());
+        *(params->psd) = std::pow(10.0, sinrDb / 10.0);
+        params->cellId = CELL_ID;
+        params->rnti = rnti;
+        params->packetBurst = pb;
+
+        ExpectedTb tb(ndi, tbSize, mcs, 1, rnti, rbBitmap, harqPid, rv, false, 0, 13, sfn, false);
+        Simulator::Schedule(tSlot + MicroSeconds(5) - Simulator::Now(),
+                            [this, tb, params]() {
+                                gnbSpecPhy->AddExpectedTb(tb);
+                                gnbSpecPhy->StartRx(params);
+                            });
+
+        const Time nextPause = MilliSeconds(slotIdx + 1) - MicroSeconds(50);
+        Simulator::Stop(nextPause - Simulator::Now());
+        Simulator::Run();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight NrGnbNetDevice placeholder registered on a node solely so
+ *        NrDeviceRegistry::GetGnbNetDevFromCellId() resolves source/target cell IDs during
+ *        standalone UE RRC handover tests without full gNB RRC/BWP instantiation.
+ */
+class HarqNdiStubGnbNetDevice : public NrGnbNetDevice
+{
+  protected:
+    void DoInitialize() override
+    {
+    }
+
+    void DoDispose() override
+    {
+        NrNetDevice::DoDispose();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII rig wiring real NrUeRrc, NrEpcUeNas, BwpManagerUe, NrUeMac,
+ *        NrUePhy, and NrSpectrumPhy for deterministic UE lifecycle HARQ flush verification across
+ *        HO, RLF, RRC Release, RrcConnectionReject, and ConnectionTimeout retry paths.
+ */
+struct UeRrcLifecycleHarqRig
+{
+    static constexpr uint16_t SRC_CELL_ID = 1; ///< Source serving cell ID
+    static constexpr uint16_t TGT_CELL_ID = 2; ///< Target cell ID for HO / re-camp
+    static constexpr uint16_t UE_RNTI = 5;     ///< Reused RNTI across lifecycle transitions
+    static constexpr uint64_t UE_IMSI = 1;     ///< UE IMSI
+    static constexpr uint8_t LCID = 3;         ///< Logical channel ID for DL probe packets
+
+    DeferredMaxRetxMockUeRrcSapUser rrcSapUser; ///< Mock RRC SAP user capturing UL RRC signals
+    uint32_t deliveredPackets{0};               ///< Count of packets delivered via RxDataEndOk
+    std::vector<DlHarqInfo> dlHarqFeedbacks;    ///< Recorded DL HARQ feedbacks
+    uint32_t connectionTimeoutCount{0};         ///< Count of ConnectionTimeout trace firings
+    uint32_t rlfCount{0};                       ///< Count of RadioLinkFailure trace firings
+    uint32_t nextSlotIdx{0};                    ///< Current UE PHY slot index
+    uint32_t arfcn{0};                          ///< Carrier ARFCN configured on uePhy
+
+    Ptr<Node> ueNode;                       ///< UE host node
+    Ptr<Node> srcGnbNode;                   ///< Source gNB placeholder node (NrDeviceRegistry)
+    Ptr<Node> tgtGnbNode;                   ///< Target gNB placeholder node (NrDeviceRegistry)
+    Ptr<NrGnbNetDevice> srcGnbDev;          ///< Source gNB NetDevice (cellId = 1)
+    Ptr<NrGnbNetDevice> tgtGnbDev;          ///< Target gNB NetDevice (cellId = 2)
+    Ptr<NrUeNetDevice> ueDev;               ///< UE NetDevice
+    Ptr<BandwidthPartUe> bwp0;              ///< Primary BWP 0
+    Ptr<MultiModelSpectrumChannel> channel; ///< Spectrum channel
+    Ptr<ConstantPositionMobilityModel> mob; ///< UE mobility model
+    Ptr<NrSpectrumPhy> ueSpecPhy;           ///< Under-test UE NrSpectrumPhy
+    Ptr<NrUePhy> uePhy;                     ///< Under-test UE NrUePhy
+    Ptr<NrUeMac> ueMac;                     ///< Real NrUeMac
+    Ptr<BwpManagerUe> ccm;                  ///< Real UE BWP/CC manager
+    Ptr<NrUeRrc> rrc;                       ///< Real NrUeRrc
+    Ptr<NrEpcUeNas> nas;                    ///< Real NrEpcUeNas
+    Ptr<BlindHarqSpyErrorModel> spyEm;      ///< Spy error model wrapping NrEesmIrT1
+
+    /**
+     * Construct a full real UE RRC/NAS/MAC/PHY/SpectrumPhy stack.
+     *
+     * @param useRrcReestablishment Value of NrUeRrc::UseRrcReestablishment.
+     * @param t300 Configured RRC T300 timer duration.
+     * @param t310 Configured RRC T310 timer duration.
+     */
+    UeRrcLifecycleHarqRig(bool useRrcReestablishment = true,
+                          Time t300 = MilliSeconds(100),
+                          Time t310 = MilliSeconds(5))
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        ueNode = CreateObject<Node>();
+        srcGnbNode = CreateObject<Node>();
+        tgtGnbNode = CreateObject<Node>();
+
+        srcGnbDev = CreateObject<HarqNdiStubGnbNetDevice>();
+        srcGnbDev->SetCellId(SRC_CELL_ID);
+        srcGnbNode->AddDevice(srcGnbDev);
+
+        tgtGnbDev = CreateObject<HarqNdiStubGnbNetDevice>();
+        tgtGnbDev->SetCellId(TGT_CELL_ID);
+        tgtGnbNode->AddDevice(tgtGnbDev);
+
+        mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(mob);
+
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        ueSpecPhy = CreateObject<NrSpectrumPhy>();
+        uePhy = CreateObject<NrUePhy>();
+        ueMac = CreateObject<NrUeMac>();
+        ccm = CreateObject<BwpManagerUe>();
+        rrc = CreateObject<NrUeRrc>();
+        nas = CreateObject<NrEpcUeNas>();
+
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(ueNode);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(rrc));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(nas));
+        ueDev->SetAttribute("NrUeComponentCarrierManager", PointerValue(ccm));
+        ueNode->AddDevice(ueDev);
+
+        ueSpecPhy->SetIsGnb(false);
+        ueSpecPhy->InstallPhy(uePhy);
+        ueSpecPhy->SetDevice(ueDev);
+        ueSpecPhy->SetMobility(mob);
+        ueSpecPhy->SetChannel(channel);
+        ueSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        ueSpecPhy->SetDataErrorModelEnabled(true);
+        ueSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        ueSpecPhy->AssignStreams(1);
+
+        spyEm = CreateObject<BlindHarqSpyErrorModel>(CreateObject<NrEesmIrT1>());
+        ueSpecPhy->SetErrorModel(spyEm);
+
+        uePhy->InstallSpectrumPhy(ueSpecPhy);
+        uePhy->SetDevice(ueDev);
+        uePhy->SetBwpId(0);
+        uePhy->InstallCentralFrequency(2.0e9);
+        uePhy->SetNumerology(0);
+        uePhy->GetUeCphySapProvider()->SetDlBandwidth(50);
+        uePhy->SetNumRbPerRbg(1);
+        uePhy->SetTxPower(23.0);
+        uePhy->SetPattern("F|F|F|F|F|F|F|F|F|F|");
+        uePhy->SetDlCtrlSyms(1);
+        uePhy->SetUlCtrlSyms(1);
+        uePhy->SetDlAmc(CreateObject<NrAmc>());
+        uePhy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+        arfcn = uePhy->GetUeCphySapProvider()->GetArfcn();
+
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(uePhy->GetPhySapProvider());
+        uePhy->SetPhySapUser(ueMac->GetPhySapUser());
+
+        bwp0 = CreateObject<BandwidthPartUe>();
+        bwp0->SetPhy(uePhy);
+        bwp0->SetMac(ueMac);
+        ueDev->SetCcMap({{0, bwp0}});
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, ueSpecPhy));
+        ueSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        ueSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](UeRrcLifecycleHarqRig* rig, const Ptr<Packet>&) { ++rig->deliveredPackets; },
+            this));
+        ueSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](UeRrcLifecycleHarqRig* rig, const DlHarqInfo& info) {
+                rig->dlHarqFeedbacks.push_back(info);
+            },
+            this));
+
+        ccm->SetNrCcmRrcSapUser(rrc->GetNrCcmRrcSapUser());
+        ccm->SetNumberOfComponentCarriers(1);
+        ccm->SetComponentCarrierMacSapProviders(0, ueMac->GetUeMacSapProvider());
+
+        rrc->SetAttribute("UseRrcReestablishment", BooleanValue(useRrcReestablishment));
+        rrc->SetAttribute("EnableRachLessHandover", BooleanValue(true));
+        rrc->SetAttribute("T300", TimeValue(t300));
+        rrc->SetAttribute("T310", TimeValue(t310));
+        rrc->SetAttribute("N310", UintegerValue(1));
+        rrc->SetUseRlcSm(false);
+        rrc->InitializeSap();
+        rrc->SetNrCcmRrcSapProvider(ccm->GetNrCcmRrcSapProvider());
+        rrc->SetNrMacSapProvider(ccm->GetNrMacSapProvider());
+        rrc->SetNrUeCphySapProvider(uePhy->GetUeCphySapProvider(), 0);
+        uePhy->SetUeCphySapUser(rrc->GetNrUeCphySapUser(0));
+        rrc->SetNrUeCmacSapProvider(ueMac->GetUeCmacSapProvider(), 0);
+        ueMac->SetUeCmacSapUser(rrc->GetNrUeCmacSapUser(0));
+        rrc->SetNrUeRrcSapUser(&rrcSapUser);
+        rrc->SetAsSapUser(nas->GetAsSapUser());
+        rrc->SetImsi(UE_IMSI);
+        rrc->InitializeSrb0();
+
+        nas->SetImsi(UE_IMSI);
+        nas->SetAsSapProvider(rrc->GetAsSapProvider());
+
+        rrc->TraceConnectWithoutContext(
+            "ConnectionTimeout",
+            MakeBoundCallback(
+                +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t, uint8_t) { ++(*cnt); },
+                &connectionTimeoutCount));
+        rrc->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(
+                +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); },
+                &rlfCount));
+
+        RestoreUnitNoisePsd();
+        uePhy->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+        Simulator::Stop(MicroSeconds(10));
+        Simulator::Run();
+    }
+
+    /**
+     * RAII destructor: disposes RRC bearers, RRC, NAS, CCM, MAC, PHY, SpectrumPhy, and devices,
+     * then destroys the simulator before stack mocks unwind.
+     */
+    ~UeRrcLifecycleHarqRig()
+    {
+        if (rrc)
+        {
+            ObjectMapValue drbMapVal;
+            rrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+            for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+            {
+                if (auto info = DynamicCast<NrDataRadioBearerInfo>(it->second))
+                {
+                    if (info->m_rlc)
+                    {
+                        info->m_rlc->Dispose();
+                    }
+                    if (info->m_pdcp)
+                    {
+                        info->m_pdcp->Dispose();
+                    }
+                }
+            }
+            PointerValue srb1Val;
+            rrc->GetAttribute("Srb1", srb1Val);
+            if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+            {
+                if (srb1->m_rlc)
+                {
+                    srb1->m_rlc->Dispose();
+                }
+                if (srb1->m_pdcp)
+                {
+                    srb1->m_pdcp->Dispose();
+                }
+            }
+            PointerValue srb0Val;
+            rrc->GetAttribute("Srb0", srb0Val);
+            if (auto srb0 = srb0Val.Get<NrSignalingRadioBearerInfo>())
+            {
+                if (srb0->m_rlc)
+                {
+                    srb0->m_rlc->Dispose();
+                }
+            }
+        }
+        if (ueSpecPhy)
+        {
+            ueSpecPhy->SetErrorModel(nullptr);
+            ueSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            ueSpecPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            ueSpecPhy->SetDevice(nullptr);
+            ueSpecPhy->Dispose();
+            ueSpecPhy = nullptr;
+        }
+        if (uePhy)
+        {
+            uePhy->SetPhySapUser(nullptr);
+            uePhy->SetUeCphySapUser(nullptr);
+            uePhy->SetDevice(nullptr);
+            uePhy->Dispose();
+            uePhy = nullptr;
+        }
+        if (nas)
+        {
+            nas->Dispose();
+            nas = nullptr;
+        }
+        if (rrc)
+        {
+            rrc->Dispose();
+            rrc = nullptr;
+        }
+        if (ccm)
+        {
+            ccm->Dispose();
+            ccm = nullptr;
+        }
+        if (ueMac)
+        {
+            ueMac->Dispose();
+            ueMac = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->SetTargetGnb(nullptr);
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (srcGnbDev)
+        {
+            srcGnbDev->Dispose();
+            srcGnbDev = nullptr;
+        }
+        if (tgtGnbDev)
+        {
+            tgtGnbDev->Dispose();
+            tgtGnbDev = nullptr;
+        }
+        spyEm = nullptr;
+        bwp0 = nullptr;
+        channel = nullptr;
+        mob = nullptr;
+        ueNode = nullptr;
+        srcGnbNode = nullptr;
+        tgtGnbNode = nullptr;
+        Simulator::Destroy();
+    }
+
+    UeRrcLifecycleHarqRig(const UeRrcLifecycleHarqRig&) = delete;
+    UeRrcLifecycleHarqRig& operator=(const UeRrcLifecycleHarqRig&) = delete;
+
+    /**
+     * Restore unit noise PSD on ueSpecPhy after any bandwidth/cell-sync reconfiguration.
+     */
+    void RestoreUnitNoisePsd()
+    {
+        auto noisePsd = Create<SpectrumValue>(uePhy->GetSpectrumModel());
+        *noisePsd = 1.0;
+        ueSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+    }
+
+    /**
+     * Advance the UE PHY slot loop by numSlots idle slots, pausing 10 us into the next slot.
+     *
+     * @param numSlots Number of 1 ms slots to advance.
+     */
+    void AdvanceSlots(uint32_t numSlots)
+    {
+        nextSlotIdx += numSlots;
+        const Time target = MilliSeconds(nextSlotIdx) + MicroSeconds(10);
+        if (target > Simulator::Now())
+        {
+            Simulator::Stop(target - Simulator::Now());
+            Simulator::Run();
+        }
+    }
+
+    /**
+     * Build a SystemInformation message containing SIB2 with valid RACH parameters.
+     *
+     * @param connEstFailCountLimit Configured connEstFailCount limit for T300 retries.
+     * @return Populated SystemInformation.
+     */
+    NrRrcSap::SystemInformation MakeSib2(uint8_t connEstFailCountLimit) const
+    {
+        NrRrcSap::SystemInformation si{};
+        si.haveSib2 = true;
+        si.sib2.freqInfo.ulCarrierFreq = arfcn;
+        si.sib2.freqInfo.ulBandwidth = 50;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles = 50;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax = 10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.raResponseWindowSize =
+            10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount =
+            connEstFailCountLimit;
+        si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 0;
+        return si;
+    }
+
+    /**
+     * Deliver a RAR matching any contention preamble (0..49) assigning rnti to ueMac.
+     *
+     * @param rnti Temporary / C-RNTI assigned in the RAR.
+     */
+    void DeliverRar(uint16_t rnti)
+    {
+        Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+        rarMsg->SetRaRnti(1);
+        auto msg3Dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                            DciInfoElementTdma::UL,
+                                                            11,
+                                                            2,
+                                                            10,
+                                                            1,
+                                                            nullptr,
+                                                            64,
+                                                            1,
+                                                            0,
+                                                            DciInfoElementTdma::MSG3,
+                                                            0,
+                                                            0);
+        msg3Dci->m_rbgBitmask.assign(uePhy->GetRbNum(), true);
+        for (uint8_t pid = 0; pid < 50; ++pid)
+        {
+            NrRarMessage::Rar rar{};
+            rar.rapId = pid;
+            rar.rarPayload.raPreambleId = pid;
+            rar.rarPayload.k2Delay = 1;
+            rar.rarPayload.ulMsg3Dci = msg3Dci;
+            rarMsg->AddRar(rar);
+        }
+        ueMac->GetPhySapUser()->ReceiveControlMessage(rarMsg);
+    }
+
+    /**
+     * Camp on cellId and advance RRC to IDLE_CONNECTING (or CONNECTED_NORMALLY) with UE_RNTI.
+     *
+     * @param cellId Serving cell ID to camp on.
+     * @param connEstFailCountLimit SIB2 connEstFailCount limit.
+     * @param finishRrcSetup If true, also deliver RrcConnectionSetup to reach CONNECTED_NORMALLY.
+     */
+    void ConnectToCell(uint16_t cellId, uint8_t connEstFailCountLimit, bool finishRrcSetup)
+    {
+        nas->Connect(cellId, arfcn);
+
+        NrRrcSap::MasterInformationBlock mib{};
+        mib.dlBandwidth = 50;
+        mib.numerology = 0;
+        rrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(cellId, arfcn, mib);
+        RestoreUnitNoisePsd();
+
+        rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(MakeSib2(connEstFailCountLimit));
+        AdvanceSlots(1); // Let ScheduleNow RACH preamble run before RAR arrives
+        DeliverRar(UE_RNTI);
+        AdvanceSlots(2); // Let Msg3 finish cleanly before DL DATA probes
+
+        if (finishRrcSetup)
+        {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 0;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 65535;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 65535;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+            AdvanceSlots(1); // Run ScheduleNow DoRecvRrcConnectionSetup
+        }
+    }
+
+    /**
+     * Complete a MAC-reset RRC retry (from IDLE_WAIT_SIB2) by delivering SIB2 and RAR with
+     * UE_RNTI.
+     *
+     * @param connEstFailCountLimit SIB2 connEstFailCount limit.
+     */
+    void CompleteRetryRach(uint8_t connEstFailCountLimit)
+    {
+        rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(MakeSib2(connEstFailCountLimit));
+        AdvanceSlots(1); // Let ScheduleNow RACH preamble run before RAR arrives
+        DeliverRar(UE_RNTI);
+        AdvanceSlots(2);
+    }
+
+    /**
+     * Deliver one scheduler-generated DL DCI + PDSCH burst in the current UE slot and step to
+     * the next slot.
+     *
+     * @param dci Scheduler-generated DL DATA DCI.
+     * @param sinrDb Per-RB SINR in dB.
+     */
+    void StepDlProbeSlot(const std::shared_ptr<DciInfoElementTdma>& dci, double sinrDb)
+    {
+        const uint32_t slotIdx = nextSlotIdx++;
+        const Time tSlot = MilliSeconds(slotIdx);
+        const Time symPeriod = uePhy->GetSymbolPeriod();
+
+        Ptr<NrDlDciMessage> dciMsg = Create<NrDlDciMessage>(dci);
+        dciMsg->SetKDelay(0);
+        dciMsg->SetK1Delay(2);
+        Simulator::Schedule(tSlot + MicroSeconds(20) - Simulator::Now(),
+                            &NrUePhy::PhyCtrlMessagesReceived,
+                            uePhy,
+                            dciMsg);
+
+        Ptr<Packet> pkt = Create<Packet>(100);
+        pkt->AddPacketTag(NrRadioBearerTag(dci->m_rnti, LCID, 100));
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        pb->AddPacket(pkt);
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = symPeriod * dci->m_numSym - MicroSeconds(20);
+        params->psd = Create<SpectrumValue>(uePhy->GetSpectrumModel());
+        *(params->psd) = std::pow(10.0, sinrDb / 10.0);
+        params->cellId = uePhy->GetCellId();
+        params->rnti = dci->m_rnti;
+        params->packetBurst = pb;
+
+        const Time rxStart = tSlot + symPeriod * dci->m_symStart + MicroSeconds(5);
+        Simulator::Schedule(rxStart - Simulator::Now(),
+                            &NrSpectrumPhy::StartRx,
+                            ueSpecPhy,
+                            params);
+
+        const Time nextPause = MilliSeconds(slotIdx + 1) + MicroSeconds(10);
+        Simulator::Stop(nextPause - Simulator::Now());
+        Simulator::Run();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify protocol-level 1-bit toggling NDI missed-initial-TX recovery (DL, UL, BSR-only
+ *        UL, blind HARQ, HD-FDD suppression, DCI-level flush with 1-bit wrap-around) AND
+ *        NrHarqPhy lifecycle flush on UE HO, RLF, RRC Release, Reject, Timeout, and gNB
+ *        DoRemoveUe/DoAddUe + same-slot UlData guard (3GPP TS 38.321 Sec. 5.3.2.2, 5.4.2.2, 5.12).
+ */
+class NrHarqPhyNdiToggleAndLifecycleFlushTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrHarqPhyNdiToggleAndLifecycleFlushTestCase()
+        : TestCase("1-bit toggling NDI missed-initial-TX recovery and NrHarqPhy lifecycle flush "
+                   "across UE HO, RLF, Release, Reject, Timeout, and gNB DoRemoveUe, DoAddUe, "
+                   "and UlData guard (3GPP TS 38.321 Sec. 5.3.2.2, 5.4.2.2, 5.12)")
+    {
+    }
+
+  private:
+    /**
+     * Sub-test 1: DL missed initial TX (DL_DCI dropped) must recover TB #2 on Retx #1 (even with
+     * identical Packet::GetUid()), suppress TB #2 Retx #2 (even with fresh Packet::GetUid()), and
+     * emit NACK (not false ACK) when TB #3 Retx #1 arrives in deep fade (TBLER == 1.0).
+     */
+    void RunDlMissedInitialTxRecoveryAndAntiOracle()
+    {
+        HarqNdiDlSchedulerPhyRig rig(1, 3, false, 0, false);
+
+        // TB #1 initial TX on PID 0 -> decode at high SINR.
+        auto dci1 = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci1, nullptr, "DL TB #1 initial DCI must be scheduled");
+        const uint8_t pid = dci1->m_harqProcess;
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dci1->m_tbSize,
+                                                    dci1->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "DL NrEesmIrT1 SINR calibration failed");
+
+        Ptr<Packet> pkt1 = Create<Packet>(100);
+        pkt1->AddPacketTag(NrRadioBearerTag(HarqNdiDlSchedulerPhyRig::UE_RNTI,
+                                            HarqNdiDlSchedulerPhyRig::LCID,
+                                            100));
+        rig.StepDlSlot(dci1, true, true, pts.highDb, pkt1->Copy());
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "DL TB #1 must be delivered once");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(), 1u, "DL TB #1 must emit ACK");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                              DlHarqInfo::ACK,
+                              "DL TB #1 must emit ACK");
+
+        // ACK TB #1 so scheduler reuses the exact same HARQ process for TB #2.
+        auto dci2Init =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, true, 0)}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci2Init, nullptr, "DL TB #2 initial DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(+dci2Init->m_harqProcess,
+                              +pid,
+                              "DL TB #2 must reuse the same HARQ process ID");
+
+        // DROP TB #2 initial TX completely (DL_DCI + burst never reach UE).
+        rig.StepDlSlot(dci2Init, false, false, pts.highDb);
+
+        // NACK TB #2 -> scheduler issues TB #2 Retx #1 (legacy m_ndi == 0, toggled 1-bit NDI).
+        auto dci2Retx1 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci2Retx1, nullptr, "DL TB #2 Retx #1 DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(+dci2Retx1->m_harqProcess, +pid, "Retx #1 must keep PID");
+        NS_TEST_ASSERT_MSG_EQ(+dci2Retx1->m_ndi, 0, "Legacy m_ndi on Retx #1 remains 0");
+
+        // Deliver TB #2 Retx #1 using pkt1->Copy() (identical Packet::GetUid() as TB #1 to reject
+        // any illegal Packet::GetUid() live-oracle shortcut).
+        const std::size_t emCallsBefore = rig.spyEm->GetCalls().size();
+        rig.StepDlSlot(dci2Retx1, true, true, pts.highDb, pkt1->Copy());
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            2u,
+            "DL TB #2 Retx #1 after missed initial TX must NOT be falsely suppressed by stale "
+            "TB #1 decoded state (TS 38.321 Sec. 5.3.2.2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().size(),
+            emCallsBefore + 1,
+            "DL TB #2 Retx #1 must run NrErrorModel after NDI toggle flush");
+        if (rig.spyEm->GetCalls().size() > emCallsBefore)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  "DL TB #2 Retx #1 must decode with empty soft buffer");
+        }
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(), 2u, "DL TB #2 Retx #1 must emit fb");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                              DlHarqInfo::ACK,
+                              "Decoded DL TB #2 Retx #1 must emit ACK");
+
+        // Suppose gNB missed the ACK and sends TB #2 Retx #2 (untoggled NDI vs TB #2 Retx #1).
+        // Use a brand-new Packet (distinct UID) to confirm dedup is driven strictly by NDI, not
+        // Packet::GetUid().
+        auto dci2Retx2 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 1)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci2Retx2, nullptr, "DL TB #2 Retx #2 DCI must be scheduled");
+        const std::size_t emCallsBeforeDup = rig.spyEm->GetCalls().size();
+        const uint32_t deliveredBeforeDup = rig.deliveredPackets;
+        rig.StepDlSlot(dci2Retx2, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            deliveredBeforeDup,
+            "Untoggled DL TB #2 Retx #2 of already-decoded TB #2 must remain suppressed");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emCallsBeforeDup,
+                              "Duplicate DL TB #2 Retx #2 must short-circuit before NrErrorModel");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                              DlHarqInfo::ACK,
+                              "Suppressed duplicate DL TB #2 Retx #2 must still ACK");
+
+        // ACK TB #2, schedule TB #3 on same PID, DROP TB #3 initial TX, then deliver TB #3
+        // Retx #1 in deep fade (TBLER == 1.0): MUST emit NACK (NOT false ACK!), then recover
+        // on TB #3 Retx #2.
+        auto dci3Init =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, true, 2)}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci3Init, nullptr, "DL TB #3 initial DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(+dci3Init->m_harqProcess, +pid, "DL TB #3 must reuse PID");
+        rig.StepDlSlot(dci3Init, false, false, pts.highDb);
+
+        auto dci3Retx1 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci3Retx1, nullptr, "DL TB #3 Retx #1 DCI must be scheduled");
+        const std::size_t emCallsBeforeFade = rig.spyEm->GetCalls().size();
+        const uint32_t deliveredBeforeFade = rig.deliveredPackets;
+        rig.StepDlSlot(dci3Retx1, true, true, pts.deepFadeDb, pkt1->Copy());
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.dlHarqFeedbacks.back().m_harqStatus,
+            DlHarqInfo::NACK,
+            "Deep-fade TBLER=1.0 DL TB #3 Retx #1 after missed initial TX must emit NACK, "
+            "NOT false ACK (TS 38.321 Sec. 5.3.2.2)");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              deliveredBeforeFade,
+                              "Deep-fade DL TB #3 Retx #1 must deliver 0 packets");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emCallsBeforeFade + 1,
+                              "Deep-fade DL TB #3 Retx #1 must evaluate NrErrorModel");
+        if (rig.spyEm->GetCalls().size() > emCallsBeforeFade)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  "Deep-fade DL TB #3 Retx #1 must start with empty soft buffer");
+        }
+
+        // Feed real NACK to scheduler -> TB #3 Retx #2 at highDb recovers TB #3 cleanly.
+        auto dci3Retx2 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 1)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci3Retx2, nullptr, "DL TB #3 Retx #2 DCI must be scheduled");
+        rig.StepDlSlot(dci3Retx2, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              deliveredBeforeFade + 1,
+                              "DL TB #3 Retx #2 must deliver TB #3 after NACK recovery");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                              DlHarqInfo::ACK,
+                              "Recovered DL TB #3 Retx #2 must emit ACK");
+        if (!rig.spyEm->GetCalls().empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().back().historySize,
+                1u,
+                "DL TB #3 Retx #2 must combine with TB #3 Retx #1 soft buffer only");
+        }
+    }
+
+    /**
+     * Sub-test 2: When DL TB #1 exhausts max retx undecoded (leaving stale soft-combining
+     * history) and TB #2 initial TX is missed, TB #2 Retx #1 must NOT soft-combine against
+     * TB #1's stale history, while TB #2 Retx #2 must combine with TB #2 Retx #1 only.
+     */
+    void RunDlMissedInitialTxStaleHistoryNotPoisoned()
+    {
+        // Part A: TB #1 exhausts MaxHarqReTx=1 at fail2Pass3Db (2 stale entries in m_dlHistory).
+        // Without NDI-toggle flush, TB #2 Retx #1 at fail2Pass3Db combines to 3-TX TBLER==0.0 and
+        // falsely decodes + emits false ACK!
+        {
+            HarqNdiDlSchedulerPhyRig rig(1, 1, false, 0, false);
+
+            auto dci1Init = rig.ScheduleDlSlot({}, 50000);
+            NS_TEST_ASSERT_MSG_NE(dci1Init, nullptr, "DL TB #1 initial DCI must be scheduled");
+            const uint8_t pid = dci1Init->m_harqProcess;
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                        rig.dlPhy->GetRbNum(),
+                                                        dci1Init->m_tbSize,
+                                                        dci1Init->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "DL NrEesmIrT1 SINR calibration failed");
+
+            rig.StepDlSlot(dci1Init, true, true, pts.fail2Pass3Db);
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, "TB #1 attempt 1 must fail");
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::NACK,
+                                  "TB #1 attempt 1 must emit NACK");
+
+            auto dci1Retx1 =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+            NS_TEST_ASSERT_MSG_NE(dci1Retx1, nullptr, "TB #1 retx 1 must be scheduled");
+            rig.StepDlSlot(dci1Retx1, true, true, pts.fail2Pass3Db);
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, "TB #1 retx 1 must fail");
+
+            // Final NACK exhausts MaxHarqReTx=1 -> scheduler frees PID 0 for TB #2 (toggled NDI).
+            auto dci2Init =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 1)}, 50000);
+            NS_TEST_ASSERT_MSG_NE(dci2Init, nullptr, "TB #2 initial DCI must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(+dci2Init->m_harqProcess, +pid, "TB #2 must reuse PID");
+            rig.StepDlSlot(dci2Init, false, false, pts.highDb);
+
+            auto dci2Retx1 =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+            NS_TEST_ASSERT_MSG_NE(dci2Retx1, nullptr, "TB #2 Retx #1 must be scheduled");
+            rig.StepDlSlot(dci2Retx1, true, true, pts.fail2Pass3Db);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().back().historySize,
+                0u,
+                "TB #2 Retx #1 with toggled NDI must flush TB #1's stale soft-combining history "
+                "(TS 38.321 Sec. 5.3.2.2)");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                0u,
+                "Single fail2Pass3Db reception of TB #2 must NOT falsely decode via stale TB #1 "
+                "soft-combining buffer");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::NACK,
+                                  "Uncombined fail2Pass3Db TB #2 Retx #1 must emit NACK");
+        }
+
+        // Part B: Verify TB #2 Retx #2 still soft-combines cleanly with TB #2 Retx #1 (history=1)
+        // after TB #1 left stale history in m_dlHistory.
+        {
+            HarqNdiDlSchedulerPhyRig rig(1, 2, false, 0, false);
+
+            auto dci1Init = rig.ScheduleDlSlot({}, 50000);
+            NS_TEST_ASSERT_MSG_NE(dci1Init, nullptr, "DL TB #1 initial DCI expected");
+            const uint8_t pid = dci1Init->m_harqProcess;
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                        rig.dlPhy->GetRbNum(),
+                                                        dci1Init->m_tbSize,
+                                                        dci1Init->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "DL NrEesmIrT1 SINR calibration failed");
+
+            rig.StepDlSlot(dci1Init, true, true, pts.deepFadeDb);
+            auto dci1Retx1 =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+            rig.StepDlSlot(dci1Retx1, true, true, pts.deepFadeDb);
+            auto dci1Retx2 =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 1)}, 0);
+            rig.StepDlSlot(dci1Retx2, true, true, pts.deepFadeDb);
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, "TB #1 fails all 3 attempts");
+
+            auto dci2Init =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 2)}, 50000);
+            rig.StepDlSlot(dci2Init, false, false, pts.highDb);
+
+            auto dci2Retx1 =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+            rig.StepDlSlot(dci2Retx1, true, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  "TB #2 Retx #1 must start with flushed empty soft buffer");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 0u, "TB #2 Retx #1 alone must fail");
+
+            auto dci2Retx2 =
+                rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 1)}, 0);
+            rig.StepDlSlot(dci2Retx2, true, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  1u,
+                                  "TB #2 Retx #2 must soft-combine with TB #2 Retx #1 only");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  1u,
+                                  "TB #2 Retx #2 must decode after clean 2-TX IR combining");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::ACK,
+                                  "Decoded TB #2 Retx #2 must emit ACK");
+        }
+    }
+
+    /**
+     * Sub-test 3: NTN blind HARQ (DisableDlHarqFeedback=true, BlindHarqRetxCount=2) missed
+     * initial TX of TB #2 must recover via blind repetitions 1 and 2 with zero HARQ feedback.
+     */
+    void RunDlBlindHarqMissedInitialTxRecovery()
+    {
+        HarqNdiDlSchedulerPhyRig rig(1, 3, true, 2, false);
+
+        // TB #1 initial TX + 2 blind repetitions (auto-queued by scheduler).
+        auto dci1Init = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci1Init, nullptr, "Blind HARQ TB #1 initial DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(dci1Init->m_harqFeedbackDisabled,
+                              true,
+                              "Blind HARQ TB #1 must carry harqFeedbackDisabled=true");
+        const uint8_t pid = dci1Init->m_harqProcess;
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dci1Init->m_tbSize,
+                                                    dci1Init->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "Blind HARQ SINR calibration failed");
+
+        rig.StepDlSlot(dci1Init, true, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "Blind HARQ TB #1 must decode once");
+
+        auto dci1Blind1 = rig.ScheduleDlSlot({}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci1Blind1, nullptr, "TB #1 blind retx 1 must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(+dci1Blind1->m_ndi, 0, "Blind retx 1 legacy m_ndi == 0");
+        rig.StepDlSlot(dci1Blind1, true, true, pts.highDb);
+
+        auto dci1Blind2 = rig.ScheduleDlSlot({}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci1Blind2, nullptr, "TB #1 blind retx 2 must be scheduled");
+        rig.StepDlSlot(dci1Blind2, true, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              "TB #1 blind repetitions must remain duplicate-suppressed");
+
+        // TB #2 initial TX on same PID (toggled NDI) -> DROPPED!
+        auto dci2Init = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci2Init, nullptr, "Blind HARQ TB #2 initial DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(+dci2Init->m_harqProcess, +pid, "TB #2 must reuse PID");
+        NS_TEST_ASSERT_MSG_EQ(+dci2Init->m_ndi, 1, "TB #2 initial TX legacy m_ndi == 1");
+        rig.StepDlSlot(dci2Init, false, false, pts.highDb);
+
+        // Blind retx 1 at fail1Pass2Db -> toggled NDI clears TB #1 decoded flag, fails once,
+        // populates soft buffer; blind retx 2 at fail1Pass2Db -> soft-combines and delivers TB #2.
+        auto dci2Blind1 = rig.ScheduleDlSlot({}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci2Blind1, nullptr, "TB #2 blind retx 1 must be scheduled");
+        const std::size_t emBeforeB1 = rig.spyEm->GetCalls().size();
+        rig.StepDlSlot(dci2Blind1, true, true, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeB1 + 1,
+                              "TB #2 blind retx 1 must NOT be suppressed by stale TB #1");
+        if (rig.spyEm->GetCalls().size() > emBeforeB1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  "TB #2 blind retx 1 must start with empty soft buffer");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              "Single fail1Pass2Db blind retx 1 must fail before combining");
+
+        auto dci2Blind2 = rig.ScheduleDlSlot({}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci2Blind2, nullptr, "TB #2 blind retx 2 must be scheduled");
+        rig.StepDlSlot(dci2Blind2, true, true, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            2u,
+            "TB #2 blind retx 2 must soft-combine with blind retx 1 and deliver TB #2 "
+            "(TS 38.321 Sec. 5.3.2.2)");
+        if (!rig.spyEm->GetCalls().empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  1u,
+                                  "TB #2 blind retx 2 must combine with blind retx 1");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                              0u,
+                              "Zero DL HARQ feedback may be emitted when feedback is disabled");
+    }
+
+    /**
+     * Sub-test 4: DCI-level NDI toggle flush in NrUePhy under HD-FDD DlData() suppression and
+     * 1-bit NDI wrap-around (A -> B -> A):
+     * - TB #1 (NDI=A) decoded on PID 0.
+     * - TB #2 initial TX (NDI=B) DL_DCI dropped.
+     * - TB #2 Retx #1 (NDI=B) DL_DCI arrives at NrUePhy::PhyCtrlMessagesReceived(), while its
+     *   PDSCH is suppressed by HD-FDD in NrUePhy::DlData() BEFORE AddExpectedTb().
+     *   NrUePhy MUST flush NrHarqPhy and advance stored NDI to B at DCI reception time.
+     * - TB #2 expires; TB #3 wraps 1-bit NDI back to A (NDI=A). TB #3 initial TX DL_DCI dropped.
+     * - TB #3 Retx #1 (NDI=A) arrives cleanly: without the DCI-level flush on TB #2 Retx #1,
+     *   stored NDI would remain stuck at A and collide with stale TB #1 decoded state!
+     *
+     * @param deepFadeSlot10 If true, deliver TB #3 Retx #1 at deepFadeDb (verify NACK vs false
+     *        ACK); if false, deliver at highDb (verify TB #3 delivery).
+     * @param hdFddSuppressSlot2 If true, suppress Slot 2 PDSCH via HD-FDD before AddExpectedTb()
+     *        (verifies DCI-level flush in NrUePhy); if false, drop Slot 2 PDSCH burst in air
+     *        after AddExpectedTb().
+     */
+    void RunDlDciLevelNdiToggleFlushWrapAround(bool deepFadeSlot10, bool hdFddSuppressSlot2)
+    {
+        HarqNdiDlSchedulerPhyRig rig(1, 1, false, 0, hdFddSuppressSlot2, MicroSeconds(10));
+
+        // Slot 0: TB #1 (NDI = A) decoded cleanly at high SINR.
+        auto dci1 = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci1, nullptr, "TB #1 DCI must be scheduled");
+        const uint8_t pid = dci1->m_harqProcess;
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dci1->m_tbSize,
+                                                    dci1->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "HD-FDD DCI-level flush SINR calibration failed");
+
+        rig.StepDlSlot(dci1, true, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "TB #1 must be decoded");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                              DlHarqInfo::ACK,
+                              "TB #1 must emit ACK");
+
+        // Slot 1: TB #2 initial TX (NDI = B != A) -> DL_DCI dropped completely.
+        auto dci2Init =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, true, 0)}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci2Init, nullptr, "TB #2 initial DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(+dci2Init->m_harqProcess, +pid, "TB #2 must reuse PID");
+        rig.StepDlSlot(dci2Init, false, false, pts.highDb);
+
+        // Slot 2: TB #2 Retx #1 (NDI = B != A) -> DL_DCI received by NrUePhy in symbol 0, while
+        // either HD-FDD suppresses NrUePhy::DlData() before AddExpectedTb() or the PDSCH RF burst
+        // is completely dropped in air.
+        auto dci2Retx1 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci2Retx1, nullptr, "TB #2 Retx #1 DCI must be scheduled");
+        const std::size_t emBeforeSuppress = rig.spyEm->GetCalls().size();
+        const std::size_t fbBeforeSuppress = rig.dlHarqFeedbacks.size();
+        rig.StepDlSlot(dci2Retx1,
+                       true,
+                       hdFddSuppressSlot2,
+                       pts.highDb,
+                       nullptr,
+                       hdFddSuppressSlot2);
+        NS_TEST_ASSERT_MSG_EQ(
+            rig.spyEm->GetCalls().size(),
+            emBeforeSuppress,
+            "Precondition: Slot 2 PDSCH must not decode when suppressed or dropped in air");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                              fbBeforeSuppress,
+                              "Precondition: suppressed/dropped Slot 2 PDSCH emits no feedback");
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "Suppressed/dropped PDSCH delivers 0 pkts");
+
+        // Slot 3: NACK exhausts MaxHarqReTx=1 -> scheduler frees PID 0 and allocates TB #3 whose
+        // 1-bit NDI wraps back to A (A -> B -> A). DROP TB #3 initial TX!
+        auto dci3Init =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 1)}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci3Init, nullptr, "TB #3 initial DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(+dci3Init->m_harqProcess, +pid, "TB #3 must reuse PID");
+        rig.StepDlSlot(dci3Init, false, false, pts.highDb);
+
+        // Slot 4: TB #3 Retx #1 (NDI = A) arrives cleanly without HD-FDD conflict.
+        auto dci3Retx1 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci3Retx1, nullptr, "TB #3 Retx #1 DCI must be scheduled");
+        const std::size_t emBeforeSlot4 = rig.spyEm->GetCalls().size();
+        rig.StepDlSlot(dci3Retx1,
+                       true,
+                       true,
+                       deepFadeSlot10 ? pts.deepFadeDb : pts.highDb,
+                       nullptr,
+                       false);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().size(),
+            emBeforeSlot4 + 1,
+            "DCI-level NDI toggle flush in NrUePhy on HD-FDD-suppressed TB #2 Retx #1 must "
+            "advance stored NDI (A->B) so wrapped-around TB #3 Retx #1 (NDI=A) is decoded, not "
+            "falsely suppressed as stale TB #1 (TS 38.321 Sec. 5.3.2.2)");
+        if (deepFadeSlot10)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.dlHarqFeedbacks.back().m_harqStatus,
+                DlHarqInfo::NACK,
+                "Deep-fade wrapped-around TB #3 Retx #1 must emit NACK, not false ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  1u,
+                                  "Deep-fade wrapped-around TB #3 Retx #1 delivers 0 packets");
+        }
+        else
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                2u,
+                "High-SINR wrapped-around TB #3 Retx #1 must deliver TB #3 cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::ACK,
+                                  "Decoded wrapped-around TB #3 Retx #1 must emit ACK");
+        }
+    }
+
+    /**
+     * Sub-test 4b: Direct HD-FDD DlData() suppression of TB #2 initial TX (DCI arrives in sym 0,
+     * PDSCH suppressed in DlData() before AddExpectedTb()), followed by TB #2 Retx #1 recovery.
+     */
+    void RunDlHdFddInitialTxSuppressionRecovery()
+    {
+        HarqNdiDlSchedulerPhyRig rig(1, 2, false, 0, true, MicroSeconds(10));
+
+        auto dci1 = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci1, nullptr, "TB #1 DCI must be scheduled");
+        const uint8_t pid = dci1->m_harqProcess;
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dci1->m_tbSize,
+                                                    dci1->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "HD-FDD initial suppression SINR calibration failed");
+
+        rig.StepDlSlot(dci1, true, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "TB #1 must decode");
+
+        // TB #2 initial TX: DL_DCI received in sym 0, PDSCH suppressed in DlData() by HD-FDD.
+        auto dci2Init =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, true, 0)}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dci2Init, nullptr, "TB #2 initial DCI must be scheduled");
+        const std::size_t emBeforeSup = rig.spyEm->GetCalls().size();
+        rig.StepDlSlot(dci2Init, true, true, pts.highDb, nullptr, true);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeSup,
+                              "Precondition: TB #2 initial PDSCH suppressed by HD-FDD");
+
+        // TB #2 Retx #1 in deep fade must emit NACK (not false ACK), then Retx #2 recovers TB #2.
+        auto dci2Retx1 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 0)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci2Retx1, nullptr, "TB #2 Retx #1 DCI must be scheduled");
+        rig.StepDlSlot(dci2Retx1, true, true, pts.deepFadeDb, nullptr, false);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.dlHarqFeedbacks.back().m_harqStatus,
+            DlHarqInfo::NACK,
+            "Deep-fade TB #2 Retx #1 after HD-FDD suppressed initial TX must emit NACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 1u, "Deep-fade Retx #1 delivers 0 packets");
+
+        auto dci2Retx2 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pid, false, 1)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dci2Retx2, nullptr, "TB #2 Retx #2 DCI must be scheduled");
+        rig.StepDlSlot(dci2Retx2, true, true, pts.highDb, nullptr, false);
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              "TB #2 Retx #2 must recover TB #2 after HD-FDD suppressed initial TX");
+    }
+
+    /**
+     * Sub-test 5: UL missed initial TX recovery through real NrMacSchedulerTdmaRR -> NrGnbPhy ->
+     * NrSpectrumPhy, covering:
+     * - UL DATA TB missed initial TX -> deep-fade TBLER=1.0 NotOk (not false Ok) -> Retx #2
+     *   recovery (with anti-oracle same-UID check).
+     * - BSR-only UL TB (bootstrap SR grant) missed initial TX -> Retx #1 delivers SHORT_BSR.
+     * - Untoggled BSR-only UL Retx #2 carrying a brand-new Packet UID (mirroring
+     *   NrUeMac::SendBufferStatusReport) remains duplicate-suppressed (anti-oracle check).
+     * - BSR-only UL TB missed initial TX at deep-fade TBLER=1.0 emits NotOk (not false Ok).
+     * - UL Way 2 (gNB armed initial TX, UE missed UL_DCI -> empty initial slot) recovers cleanly.
+     * - UL blind HARQ (DisableUlHarqFeedback=true, BlindHarqRetxCount=2) missed initial TX
+     *   recovers via blind repetitions with zero UL HARQ feedback.
+     */
+    void RunUlMissedInitialTxAndBsrOnlyRecovery()
+    {
+        const uint16_t rnti = 5;
+
+        // Part A & B: Feedback-enabled UL DATA + BSR-only UL TBs.
+        {
+            HarqNdiUlSchedulerPhyRig rig(1, 3, false, 0, {rnti}, true);
+
+            // UL TB #1 initial TX decoded at high SINR.
+            auto [alloc1, dci1] = rig.ScheduleUlSlot(rnti, {}, 20, false);
+            NS_TEST_ASSERT_MSG_NE(dci1, nullptr, "UL TB #1 initial DCI must be scheduled");
+            const uint8_t pid = dci1->m_harqProcess;
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.gnbPhy->GetSpectrumModel(),
+                                                        rig.gnbPhy->GetRbNum(),
+                                                        dci1->m_tbSize,
+                                                        dci1->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "UL NrEesmIrT1 SINR calibration failed");
+
+            Ptr<Packet> pkt1 = Create<Packet>(100);
+            pkt1->AddPacketTag(
+                NrRadioBearerTag(rnti, HarqNdiUlSchedulerPhyRig::LCID, pkt1->GetSize()));
+            rig.StepUlSlot(alloc1, dci1, true, true, pts.highDb, false, pkt1->Copy());
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "UL TB #1 must be delivered");
+            NS_TEST_ASSERT_MSG_EQ(rig.ulHarqFeedbacks.back().m_receptionStatus,
+                                  UlHarqInfo::Ok,
+                                  "UL TB #1 must emit UlHarqInfo::Ok");
+
+            // UL TB #2 initial TX on same PID -> MISSED (gNB did not arm slot, no burst).
+            auto [alloc2Init, dci2Init] =
+                rig.ScheduleUlSlot(rnti, {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, true, 0)},
+                                   20,
+                                   false);
+            NS_TEST_ASSERT_MSG_NE(dci2Init, nullptr, "UL TB #2 initial DCI must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(+dci2Init->m_harqProcess, +pid, "UL TB #2 must reuse PID");
+            rig.StepUlSlot(alloc2Init, dci2Init, false, false, pts.highDb);
+
+            // UL TB #2 Retx #1 (toggled NDI, legacy m_ndi=0) at deepFadeDb (TBLER=1.0) using
+            // pkt1->Copy() (same UID anti-oracle): MUST emit NotOk, NOT false Ok!
+            auto [alloc2Retx1, dci2Retx1] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, false, 0)},
+                0,
+                false);
+            NS_TEST_ASSERT_MSG_NE(dci2Retx1, nullptr, "UL TB #2 Retx #1 must be scheduled");
+            const std::size_t emBeforeFade = rig.spyEm->GetCalls().size();
+            rig.StepUlSlot(alloc2Retx1, dci2Retx1, true, true, pts.deepFadeDb, false, pkt1->Copy());
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ulHarqFeedbacks.back().m_receptionStatus,
+                UlHarqInfo::NotOk,
+                "Deep-fade TBLER=1.0 UL TB #2 Retx #1 after missed initial TX must emit NotOk, "
+                "NOT false Ok (TS 38.321 Sec. 5.4.2.2)");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  1u,
+                                  "Deep-fade UL TB #2 Retx #1 must deliver 0 packets");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeFade + 1,
+                                  "Deep-fade UL TB #2 Retx #1 must evaluate NrErrorModel");
+            if (rig.spyEm->GetCalls().size() > emBeforeFade)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                      0u,
+                                      "UL TB #2 Retx #1 must start with empty soft buffer");
+            }
+
+            // UL TB #2 Retx #2 at highDb recovers TB #2 cleanly.
+            auto [alloc2Retx2, dci2Retx2] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, false, 1)},
+                0,
+                false);
+            NS_TEST_ASSERT_MSG_NE(dci2Retx2, nullptr, "UL TB #2 Retx #2 must be scheduled");
+            rig.StepUlSlot(alloc2Retx2, dci2Retx2, true, true, pts.highDb);
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  2u,
+                                  "UL TB #2 Retx #2 must deliver TB #2 cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulHarqFeedbacks.back().m_receptionStatus,
+                                  UlHarqInfo::Ok,
+                                  "Decoded UL TB #2 Retx #2 must emit Ok");
+
+            // Part B: BSR-only UL TB #3 (via SR bootstrap grant) missed initial TX -> Retx #1
+            // must deliver SHORT_BSR, while untoggled Retx #2 with a brand-new Packet UID must
+            // remain suppressed!
+            auto [alloc3Init, dci3Init] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, true, 2)},
+                0,
+                true);
+            NS_TEST_ASSERT_MSG_NE(dci3Init, nullptr, "SR bootstrap UL TB #3 DCI must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(+dci3Init->m_harqProcess, +pid, "UL TB #3 must reuse PID");
+            rig.StepUlSlot(alloc3Init, dci3Init, false, false, pts.highDb, true);
+
+            auto [alloc3Retx1, dci3Retx1] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, false, 0)},
+                0,
+                false);
+            NS_TEST_ASSERT_MSG_NE(dci3Retx1, nullptr, "BSR-only UL TB #3 Retx #1 must be scheduled");
+            const std::size_t emBeforeBsr = rig.spyEm->GetCalls().size();
+            rig.StepUlSlot(alloc3Retx1, dci3Retx1, true, true, pts.highDb, true);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.bsrDeliveredCount,
+                1u,
+                "BSR-only UL TB #3 Retx #1 after missed initial TX must NOT be falsely suppressed "
+                "(TS 38.321 Sec. 5.4.2.2)");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeBsr + 1,
+                                  "BSR-only UL TB #3 Retx #1 must run NrErrorModel");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulHarqFeedbacks.back().m_receptionStatus,
+                                  UlHarqInfo::Ok,
+                                  "Decoded BSR-only UL TB #3 Retx #1 must emit Ok");
+
+            // Untoggled Retx #2 of the SAME BSR-only UL TB #3 carrying a brand-new Packet UID
+            // (exact NrUeMac::SendBufferStatusReport behavior): MUST remain duplicate-suppressed!
+            auto [alloc3Retx2, dci3Retx2] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, false, 1)},
+                0,
+                false);
+            NS_TEST_ASSERT_MSG_NE(dci3Retx2, nullptr, "BSR-only UL TB #3 Retx #2 must be scheduled");
+            const std::size_t emBeforeBsrDup = rig.spyEm->GetCalls().size();
+            const uint32_t bsrBeforeDup = rig.bsrDeliveredCount;
+            rig.StepUlSlot(alloc3Retx2, dci3Retx2, true, true, pts.highDb, true);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.bsrDeliveredCount,
+                bsrBeforeDup,
+                "Untoggled BSR-only UL Retx #2 with a fresh Packet UID must remain suppressed "
+                "(rejects illegal Packet::GetUid() oracle)");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeBsrDup,
+                                  "Duplicate BSR-only UL Retx #2 must short-circuit before EM");
+
+            // BSR-only UL TB #4 missed initial TX + deep-fade Retx #1 -> MUST emit NotOk!
+            auto [alloc4Init, dci4Init] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, true, 2)},
+                0,
+                true);
+            NS_TEST_ASSERT_MSG_NE(dci4Init, nullptr, "BSR-only UL TB #4 initial DCI expected");
+            rig.StepUlSlot(alloc4Init, dci4Init, false, false, pts.highDb, true);
+
+            auto [alloc4Retx1, dci4Retx1] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, false, 0)},
+                0,
+                false);
+            NS_TEST_ASSERT_MSG_NE(dci4Retx1, nullptr, "BSR-only UL TB #4 Retx #1 expected");
+            rig.StepUlSlot(alloc4Retx1, dci4Retx1, true, true, pts.deepFadeDb, true);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ulHarqFeedbacks.back().m_receptionStatus,
+                UlHarqInfo::NotOk,
+                "Deep-fade BSR-only UL TB #4 Retx #1 must emit NotOk, NOT false Ok");
+            NS_TEST_EXPECT_MSG_EQ(rig.bsrDeliveredCount,
+                                  bsrBeforeDup,
+                                  "Deep-fade BSR-only UL TB #4 Retx #1 must deliver 0 BSRs");
+
+            // Way 2 non-regression: gNB arms TB #5 initial TX, UE misses UL_DCI (no burst),
+            // then TB #5 Retx #1 arrives cleanly and delivers.
+            auto [alloc5Init, dci5Init] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, true, 1)},
+                20,
+                false);
+            NS_TEST_ASSERT_MSG_NE(dci5Init, nullptr, "UL TB #5 initial DCI expected");
+            rig.StepUlSlot(alloc5Init, dci5Init, true, false, pts.highDb);
+
+            auto [alloc5Retx1, dci5Retx1] = rig.ScheduleUlSlot(
+                rnti,
+                {HarqNdiUlSchedulerPhyRig::MakeUlFb(rnti, pid, false, 0)},
+                0,
+                false);
+            NS_TEST_ASSERT_MSG_NE(dci5Retx1, nullptr, "UL TB #5 Retx #1 expected");
+            const uint32_t deliveredBefore5 = rig.deliveredPackets;
+            rig.StepUlSlot(alloc5Retx1, dci5Retx1, true, true, pts.highDb);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                deliveredBefore5 + 1,
+                "UL TB #5 Retx #1 after armed empty initial TX slot must deliver cleanly");
+        }
+
+        // Part C: UL blind HARQ (DisableUlHarqFeedback=true, BlindHarqRetxCount=2) missed
+        // initial TX recovery with zero UL HARQ feedback.
+        {
+            HarqNdiUlSchedulerPhyRig rig(1, 3, true, 2, {rnti}, true);
+
+            auto [alloc1, dci1] = rig.ScheduleUlSlot(rnti, {}, 20, false);
+            NS_TEST_ASSERT_MSG_NE(dci1, nullptr, "UL blind HARQ TB #1 initial DCI expected");
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.gnbPhy->GetSpectrumModel(),
+                                                        rig.gnbPhy->GetRbNum(),
+                                                        dci1->m_tbSize,
+                                                        dci1->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "UL blind HARQ SINR calibration failed");
+
+            rig.StepUlSlot(alloc1, dci1, true, true, pts.highDb);
+            auto [alloc1B1, dci1B1] = rig.ScheduleUlSlot(rnti, {}, 0, false);
+            rig.StepUlSlot(alloc1B1, dci1B1, true, true, pts.highDb);
+            auto [alloc1B2, dci1B2] = rig.ScheduleUlSlot(rnti, {}, 0, false);
+            rig.StepUlSlot(alloc1B2, dci1B2, true, true, pts.highDb);
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "UL blind TB #1 delivered once");
+
+            // TB #2 initial TX missed -> blind retx 1 & 2 at fail1Pass2Db must soft-combine and
+            // deliver TB #2 cleanly with zero UL HARQ feedback.
+            auto [alloc2Init, dci2Init] = rig.ScheduleUlSlot(rnti, {}, 20, false);
+            NS_TEST_ASSERT_MSG_NE(dci2Init, nullptr, "UL blind TB #2 initial DCI expected");
+            rig.StepUlSlot(alloc2Init, dci2Init, false, false, pts.highDb);
+
+            auto [alloc2B1, dci2B1] = rig.ScheduleUlSlot(rnti, {}, 0, false);
+            NS_TEST_ASSERT_MSG_NE(dci2B1, nullptr, "UL blind TB #2 retx 1 expected");
+            const std::size_t emBeforeB1 = rig.spyEm->GetCalls().size();
+            rig.StepUlSlot(alloc2B1, dci2B1, true, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeB1 + 1,
+                                  "UL blind TB #2 retx 1 must NOT be falsely suppressed");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 1u, "Single fail1Pass2Db must fail");
+
+            auto [alloc2B2, dci2B2] = rig.ScheduleUlSlot(rnti, {}, 0, false);
+            NS_TEST_ASSERT_MSG_NE(dci2B2, nullptr, "UL blind TB #2 retx 2 expected");
+            rig.StepUlSlot(alloc2B2, dci2B2, true, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                2u,
+                "UL blind TB #2 retx 2 must soft-combine and deliver TB #2 cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulHarqFeedbacks.size(),
+                                  0u,
+                                  "Zero UL HARQ feedback may be emitted when feedback is disabled");
+        }
+    }
+
+    /**
+     * Sub-test 6: Per-PID NDI toggle isolation across multiple active HARQ processes (toggling
+     * PID A must not disturb PID B's decoded/NDI state).
+     */
+    void RunMultiPidToggleIsolation()
+    {
+        HarqNdiDlSchedulerPhyRig rig(4, 3, false, 0, false);
+
+        auto dciA1 = rig.ScheduleDlSlot({}, 50000);
+        auto dciB1 = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dciA1, nullptr, "PID A TB #1 DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciB1, nullptr, "PID B TB #1 DCI expected");
+        const uint8_t pidA = dciA1->m_harqProcess;
+        const uint8_t pidB = dciB1->m_harqProcess;
+        NS_TEST_ASSERT_MSG_NE(+pidA, +pidB, "PID A and PID B must be distinct");
+
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dciA1->m_tbSize,
+                                                    dciA1->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "Multi-PID SINR calibration failed");
+
+        rig.StepDlSlot(dciA1, true, true, pts.highDb);
+        rig.StepDlSlot(dciB1, true, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 2u, "Both PID A and PID B TB #1 decoded");
+
+        // ACK PID A and keep PID B NACKed (retx of already-decoded PID B TB #1), while PID A
+        // gets a new TB #2 whose initial TX is dropped.
+        auto dciBRetx1 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pidA, true, 0),
+                                HarqNdiDlSchedulerPhyRig::MakeDlFb(pidB, false, 0)},
+                               0);
+        NS_TEST_ASSERT_MSG_NE(dciBRetx1, nullptr, "PID B Retx #1 expected");
+        NS_TEST_ASSERT_MSG_EQ(+dciBRetx1->m_harqProcess, +pidB, "Retx must target PID B");
+
+        auto dciA2Init = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dciA2Init, nullptr, "PID A TB #2 initial DCI expected");
+        NS_TEST_ASSERT_MSG_EQ(+dciA2Init->m_harqProcess, +pidA, "TB #2 must reuse freed PID A");
+        // Drop PID A TB #2 initial TX.
+        rig.StepDlSlot(dciA2Init, false, false, pts.highDb);
+
+        auto dciA2Retx1 =
+            rig.ScheduleDlSlot({HarqNdiDlSchedulerPhyRig::MakeDlFb(pidA, false, 0)}, 0);
+        NS_TEST_ASSERT_MSG_NE(dciA2Retx1, nullptr, "PID A TB #2 Retx #1 expected");
+        NS_TEST_ASSERT_MSG_EQ(+dciA2Retx1->m_harqProcess, +pidA, "Retx #1 must target PID A");
+
+        // Deliver PID A TB #2 Retx #1 (toggled) -> MUST decode; deliver PID B TB #1 Retx #1
+        // (untoggled) -> MUST stay duplicate-suppressed!
+        rig.StepDlSlot(dciA2Retx1, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              3u,
+                              "Toggled PID A TB #2 Retx #1 must deliver TB #2");
+
+        const uint32_t deliveredBeforeB = rig.deliveredPackets;
+        rig.StepDlSlot(dciBRetx1, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            deliveredBeforeB,
+            "Toggling PID A must NOT clear PID B's duplicate-suppression state");
+    }
+
+    /**
+     * Captured 3-PID set of DL initial/retx DCIs generated by a fresh scheduler instance so
+     * post-lifecycle target-cell Retx #1 DCIs carry the exact same initial NDI toggle bit as
+     * pre-lifecycle source-cell TBs (ensuring NDI toggle cannot mask a missing lifecycle flush).
+     */
+    struct ThreePidDlDcis
+    {
+        uint8_t pidA{0};                                  ///< Decoded -> highDb delivery probe
+        uint8_t pidB{0};                                  ///< 1x history -> fail1Pass2Db probe
+        uint8_t pidC{0};                                  ///< Decoded -> deepFadeDb NACK probe
+        std::shared_ptr<DciInfoElementTdma> initA;        ///< Initial TX DCI on pidA
+        std::shared_ptr<DciInfoElementTdma> initB;        ///< Initial TX DCI on pidB
+        std::shared_ptr<DciInfoElementTdma> initC;        ///< Initial TX DCI on pidC
+        std::shared_ptr<DciInfoElementTdma> retxA;        ///< Retx #1 DCI on pidA
+        std::shared_ptr<DciInfoElementTdma> retxB;        ///< Retx #1 DCI on pidB
+        std::shared_ptr<DciInfoElementTdma> retxC;        ///< Retx #1 DCI on pidC
+    };
+
+    /**
+     * Generate fresh-scheduler initial TX and Retx #1 DL DCIs across 3 distinct HARQ processes
+     * for UE_RNTI on an F-slot TDD pattern.
+     *
+     * @param numRbs Bandwidth in RBs.
+     * @return Populated ThreePidDlDcis.
+     */
+    ThreePidDlDcis GenerateFreshThreePidDlDcis(uint16_t numRbs)
+    {
+        HdFddTestCschedSapUser cschedUser;
+        SlotAllocInfo lastAlloc(SfnSf(0, 0, 0, 0));
+        PartialHarqTestSchedSapUser schedUser(
+            0,
+            4,
+            [&lastAlloc](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastAlloc = p.m_slotAllocInfo;
+            });
+        auto sched = CreateHarqNdiScheduler(&schedUser,
+                                            &cschedUser,
+                                            numRbs,
+                                            3,
+                                            false,
+                                            false,
+                                            0,
+                                            {UeRrcLifecycleHarqRig::UE_RNTI});
+        ScopedCleanupGuard cleanup([&]() {
+            if (sched)
+            {
+                sched->SetMacSchedSapUser(nullptr);
+                sched->SetMacCschedSapUser(nullptr);
+                sched->Dispose();
+                sched = nullptr;
+            }
+        });
+
+        uint32_t slot = 1;
+        auto trigDl = [&](const std::vector<DlHarqInfo>& fbs, uint32_t bytes) {
+            if (bytes > 0)
+            {
+                NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+                buf.m_rnti = UeRrcLifecycleHarqRig::UE_RNTI;
+                buf.m_logicalChannelIdentity = UeRrcLifecycleHarqRig::LCID;
+                buf.m_rlcTransmissionQueueSize = bytes;
+                sched->GetMacSchedSapProvider()->SchedDlRlcBufferReq(buf);
+            }
+            const uint32_t s = slot++;
+            SfnSf sfn(s / 10, static_cast<uint8_t>(s % 10), 0, 0);
+            lastAlloc = SlotAllocInfo(sfn);
+            NrMacSchedSapProvider::SchedDlTriggerReqParameters trig{};
+            trig.m_snfSf = sfn;
+            trig.m_dlHarqInfoList = fbs;
+            trig.m_slotType = LteNrTddSlotType::F;
+            sched->GetMacSchedSapProvider()->SchedDlTriggerReq(trig);
+            return FindHarqNdiDataDci(lastAlloc, true, UeRrcLifecycleHarqRig::UE_RNTI);
+        };
+
+        auto makeNack = [](uint8_t pid) {
+            DlHarqInfo fb{};
+            fb.m_rnti = UeRrcLifecycleHarqRig::UE_RNTI;
+            fb.m_harqProcessId = pid;
+            fb.m_bwpIndex = 0;
+            fb.m_harqStatus = DlHarqInfo::NACK;
+            fb.m_numRetx = 0;
+            return fb;
+        };
+
+        ThreePidDlDcis out{};
+        out.initA = trigDl({}, 50000);
+        out.initB = trigDl({}, 50000);
+        out.initC = trigDl({}, 50000);
+        NS_ABORT_MSG_IF(!out.initA || !out.initB || !out.initC,
+                        "Failed to generate 3 initial DL DCIs");
+        out.pidA = out.initA->m_harqProcess;
+        out.pidB = out.initB->m_harqProcess;
+        out.pidC = out.initC->m_harqProcess;
+
+        std::map<uint8_t, std::shared_ptr<DciInfoElementTdma>> retxByPid;
+        for (uint8_t pid : {out.pidA, out.pidB, out.pidC})
+        {
+            auto retx = trigDl({makeNack(pid)}, 0);
+            NS_ABORT_MSG_IF(!retx, "Failed to generate DL Retx #1 DCI");
+            retxByPid[retx->m_harqProcess] = retx;
+        }
+        out.retxA = retxByPid.at(out.pidA);
+        out.retxB = retxByPid.at(out.pidB);
+        out.retxC = retxByPid.at(out.pidC);
+        return out;
+    }
+
+    /**
+     * Populate pre-lifecycle DL HARQ state on pidA (decoded), pidB (1x fail1Pass2Db history),
+     * and pidC (decoded), then after lifecycleAction runs, probe all 3 PIDs with fresh target
+     * Retx #1 DCIs carrying the exact same initial NDI toggle bit on the SAME UE_RNTI.
+     *
+     * @param label Human-readable lifecycle path name for diagnostics.
+     * @param rig Active UE RRC lifecycle rig already in pre-event state (UE_RNTI active).
+     * @param lifecycleAction Callback executing the RRC lifecycle transition and returning UE to
+     *        active reception with the same UE_RNTI.
+     */
+    void RunUeLifecycleThreePidCheck(const std::string& label,
+                                     UeRrcLifecycleHarqRig& rig,
+                                     const std::function<void()>& lifecycleAction)
+    {
+        const uint16_t numRbs = static_cast<uint16_t>(rig.uePhy->GetRbNum());
+        const auto preDcis = GenerateFreshThreePidDlDcis(numRbs);
+        const auto postDcis = GenerateFreshThreePidDlDcis(numRbs);
+        NS_TEST_ASSERT_MSG_EQ(+preDcis.pidA, +postDcis.pidA, label << ": pidA match");
+        NS_TEST_ASSERT_MSG_EQ(+preDcis.pidB, +postDcis.pidB, label << ": pidB match");
+        NS_TEST_ASSERT_MSG_EQ(+preDcis.pidC, +postDcis.pidC, label << ": pidC match");
+
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.uePhy->GetSpectrumModel(),
+                                                    numRbs,
+                                                    preDcis.initA->m_tbSize,
+                                                    preDcis.initA->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, label << ": SINR calibration failed");
+
+        // Pre-event: populate decoded state on pidA & pidC, and 1x soft buffer on pidB.
+        rig.StepDlProbeSlot(preDcis.initA, pts.highDb);
+        rig.StepDlProbeSlot(preDcis.initB, pts.fail1Pass2Db);
+        rig.StepDlProbeSlot(preDcis.initC, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              label << ": precondition pidA & pidC decoded, pidB failed");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(), 3u, label << ": 3 pre-event feedbacks");
+        if (rig.dlHarqFeedbacks.size() < 3u)
+        {
+            return;
+        }
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks[1].m_harqStatus,
+                              DlHarqInfo::NACK,
+                              label << ": precondition pidB must fail and populate history");
+
+        // Execute the lifecycle transition (HO / RLF / Release / Reject / Timeout) and re-attach
+        // with the exact same UE_RNTI.
+        lifecycleAction();
+        NS_TEST_ASSERT_MSG_EQ(rig.uePhy->GetRnti(),
+                              UeRrcLifecycleHarqRig::UE_RNTI,
+                              label << ": post-transition UE must hold reused UE_RNTI");
+        if (rig.uePhy->GetRnti() != UeRrcLifecycleHarqRig::UE_RNTI)
+        {
+            return;
+        }
+
+        // Probe 1 (pidA at highDb): decoded flag & lastNdi must be flushed -> delivers 1 packet!
+        const uint32_t delBeforeA = rig.deliveredPackets;
+        const std::size_t emBeforeA = rig.spyEm->GetCalls().size();
+        rig.StepDlProbeSlot(postDcis.retxA, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            delBeforeA + 1,
+            label << ": post-flush pidA must NOT be falsely suppressed by stale pre-event decode "
+                     "(TS 38.321 Sec. 5.12)");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeA + 1,
+                              label << ": post-flush pidA must invoke NrErrorModel");
+        if (rig.spyEm->GetCalls().size() > emBeforeA)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  label << ": post-flush pidA must have empty soft buffer");
+        }
+
+        // Probe 2 (pidC at deepFadeDb): decoded flag flushed -> MUST emit NACK, NOT false ACK!
+        const uint32_t delBeforeC = rig.deliveredPackets;
+        const std::size_t emBeforeC = rig.spyEm->GetCalls().size();
+        const std::size_t fbBeforeC = rig.dlHarqFeedbacks.size();
+        rig.StepDlProbeSlot(postDcis.retxC, pts.deepFadeDb);
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                              fbBeforeC + 1,
+                              label << ": post-flush deep-fade pidC must emit feedback");
+        if (rig.dlHarqFeedbacks.size() > fbBeforeC)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.dlHarqFeedbacks.back().m_harqStatus,
+                DlHarqInfo::NACK,
+                label << ": post-flush deep-fade pidC must emit NACK, NOT false ACK");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              delBeforeC,
+                              label << ": post-flush deep-fade pidC delivers 0 packets");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeC + 1,
+                              label << ": post-flush deep-fade pidC must evaluate NrErrorModel");
+
+        // Probe 3 (pidB at fail1Pass2Db): soft-combining history flushed -> historySize == 0,
+        // MUST fail (NACK) instead of combining with pre-event stale history!
+        const uint32_t delBeforeB = rig.deliveredPackets;
+        const std::size_t emBeforeB = rig.spyEm->GetCalls().size();
+        const std::size_t fbBeforeB = rig.dlHarqFeedbacks.size();
+        rig.StepDlProbeSlot(postDcis.retxB, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeB + 1,
+                              label << ": post-flush pidB must evaluate NrErrorModel");
+        if (rig.spyEm->GetCalls().size() > emBeforeB)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().back().historySize,
+                0u,
+                label << ": post-flush pidB must NOT retain pre-event soft-combining history");
+        }
+        if (rig.dlHarqFeedbacks.size() > fbBeforeB)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.dlHarqFeedbacks.back().m_harqStatus,
+                DlHarqInfo::NACK,
+                label << ": post-flush pidB at fail1Pass2Db must fail without stale combining");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              delBeforeB,
+                              label << ": post-flush pidB must deliver 0 packets on single fail");
+    }
+
+    /**
+     * Sub-test 1: UE Handover (DoRecvRrcConnectionReconfiguration with mobilityControlInfo ->
+     * NrUePhy::DoReset) flushes NrHarqPhy when target cell assigns the same RNTI.
+     */
+    void RunUeHandoverFlushesHarqPhy()
+    {
+        UeRrcLifecycleHarqRig rig(true);
+        rig.ConnectToCell(UeRrcLifecycleHarqRig::SRC_CELL_ID, 3, true);
+        NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "HO precondition: UE must be in CONNECTED_NORMALLY");
+
+        RunUeLifecycleThreePidCheck("UE Handover (DoReset)", rig, [this, &rig]() {
+            NrRrcSap::RrcConnectionReconfiguration ho{};
+            ho.rrcTransactionIdentifier = 1;
+            ho.haveMobilityControlInfo = true;
+            ho.mobilityControlInfo.targetPhysCellId = UeRrcLifecycleHarqRig::TGT_CELL_ID;
+            ho.mobilityControlInfo.newUeIdentity = UeRrcLifecycleHarqRig::UE_RNTI;
+            ho.mobilityControlInfo.haveCarrierFreq = true;
+            ho.mobilityControlInfo.carrierFreq.dlCarrierFreq = rig.arfcn;
+            ho.mobilityControlInfo.carrierFreq.ulCarrierFreq = rig.arfcn;
+            ho.mobilityControlInfo.haveCarrierBandwidth = true;
+            ho.mobilityControlInfo.carrierBandwidth.dlBandwidth = 50;
+            ho.mobilityControlInfo.carrierBandwidth.ulBandwidth = 50;
+            ho.mobilityControlInfo.haveRachConfigDedicated = true;
+            ho.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 1;
+            ho.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+            ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+                .numberOfRaPreambles = 50;
+            ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .preambleTransMax = 10;
+            ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+                .connEstFailCount = 3;
+            ho.mobilityControlInfo.haveServingCellConfigCommon = true;
+            ho.mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+            ho.mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+            ho.mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+            ho.mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+            ho.mobilityControlInfo.servingCellConfigCommon.tddPattern = "F|F|F|F|F|F|F|F|F|F|";
+            ho.mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+
+            ho.haveRadioResourceConfigDedicated = true;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 65535;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 65535;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            ho.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+
+            rig.rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(ho);
+            rig.AdvanceSlots(1); // Run ScheduleNow DoRecvRrcConnectionReconfiguration + RACH-less HO
+            rig.RestoreUnitNoisePsd();
+            NS_TEST_ASSERT_MSG_EQ(rig.uePhy->GetCellId(),
+                                  UeRrcLifecycleHarqRig::TGT_CELL_ID,
+                                  "UE PHY must retune to target cell after HO");
+        });
+    }
+
+    /**
+     * Sub-test 2: UE RLF (T310 expiry -> RadioLinkFailureDetected -> LeaveConnectedMode ->
+     * NrUePhy::DoResetPhyAfterRlf) flushes NrHarqPhy for both UseRrcReestablishment=true and
+     * UseRrcReestablishment=false.
+     *
+     * @param useReest Value of NrUeRrc::UseRrcReestablishment.
+     */
+    void RunUeRlfFlushesHarqPhy(bool useReest)
+    {
+        const std::string label =
+            useReest ? "UE RLF (UseRrcReestablishment=true)"
+                     : "UE RLF (UseRrcReestablishment=false)";
+        UeRrcLifecycleHarqRig rig(useReest, MilliSeconds(100), MilliSeconds(5));
+        rig.ConnectToCell(UeRrcLifecycleHarqRig::SRC_CELL_ID, 3, true);
+        NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              label << ": precondition CONNECTED_NORMALLY");
+
+        RunUeLifecycleThreePidCheck(label, rig, [this, &rig, &label]() {
+            rig.rrc->GetNrUeCphySapUser(0)->NotifyOutOfSync();
+            rig.AdvanceSlots(7); // Advance past T310 = 5 ms so RLF fires and LeaveConnectedMode runs
+            NS_TEST_ASSERT_MSG_GT(rig.rlfCount, 0u, label << ": RLF must fire on T310 expiry");
+            NS_TEST_ASSERT_MSG_EQ(rig.uePhy->GetRnti(),
+                                  0u,
+                                  label << ": UE PHY RNTI must reset to 0 after RLF");
+            rig.ConnectToCell(UeRrcLifecycleHarqRig::TGT_CELL_ID, 3, true);
+        });
+    }
+
+    /**
+     * Sub-test 3: UE RRC Release (DoRecvRrcConnectionRelease) flushes NrHarqPhy when the UE
+     * reconnects with the same RNTI.
+     */
+    void RunUeRrcReleaseFlushesHarqPhy()
+    {
+        UeRrcLifecycleHarqRig rig(true);
+        rig.ConnectToCell(UeRrcLifecycleHarqRig::SRC_CELL_ID, 3, true);
+        NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "RRC Release precondition: CONNECTED_NORMALLY");
+
+        RunUeLifecycleThreePidCheck("UE RRC Release", rig, [this, &rig]() {
+            NrRrcSap::RrcConnectionRelease rel{};
+            rel.rrcTransactionIdentifier = 0;
+            rig.rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionRelease(rel);
+            rig.AdvanceSlots(1); // Run ScheduleNow DoRecvRrcConnectionRelease -> LeaveConnectedMode
+            NS_TEST_ASSERT_MSG_EQ(rig.uePhy->GetRnti(),
+                                  0u,
+                                  "UE PHY RNTI must reset to 0 after RRC Release");
+            rig.ConnectToCell(UeRrcLifecycleHarqRig::TGT_CELL_ID, 3, true);
+        });
+    }
+
+    /**
+     * Sub-test 4: UE MAC-reset-only RRC retry path NrUeRrc::DoRecvRrcConnectionReject flushes
+     * NrHarqPhy per TS 38.321 Sec. 5.12 even though cphySapProvider->Reset() is not invoked.
+     */
+    void RunUeRrcConnectionRejectFlushesHarqPhy()
+    {
+        UeRrcLifecycleHarqRig rig(true, MilliSeconds(100), MilliSeconds(5));
+        rig.ConnectToCell(UeRrcLifecycleHarqRig::SRC_CELL_ID, 3, false);
+        NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                              NrUeRrc::IDLE_CONNECTING,
+                              "RrcConnectionReject precondition: IDLE_CONNECTING");
+
+        RunUeLifecycleThreePidCheck("UE RrcConnectionReject (MAC-reset-only retry)",
+                                    rig,
+                                    [this, &rig]() {
+            NrRrcSap::RrcConnectionReject rej{};
+            rej.waitTime = 0;
+            rig.rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReject(rej);
+            rig.AdvanceSlots(1); // Run DoRecvRrcConnectionReject -> IDLE_CAMPED -> NAS Connect -> IDLE_WAIT_SIB2
+            NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                                  NrUeRrc::IDLE_WAIT_SIB2,
+                                  "RrcConnectionReject + NAS retry must enter IDLE_WAIT_SIB2");
+            rig.CompleteRetryRach(3);
+            NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                                  NrUeRrc::IDLE_CONNECTING,
+                                  "Retry RACH must return to IDLE_CONNECTING with reused RNTI");
+        });
+    }
+
+    /**
+     * Sub-test 5: UE MAC-reset-only RRC retry path NrUeRrc::ConnectionTimeout (connEstFailCount
+     * below limit) flushes NrHarqPhy per TS 38.321 Sec. 5.12.
+     */
+    void RunUeRrcConnectionTimeoutRetryFlushesHarqPhy()
+    {
+        UeRrcLifecycleHarqRig rig(true, MilliSeconds(100), MilliSeconds(50));
+        rig.ConnectToCell(UeRrcLifecycleHarqRig::SRC_CELL_ID, 3, false);
+        NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                              NrUeRrc::IDLE_CONNECTING,
+                              "ConnectionTimeout precondition: IDLE_CONNECTING");
+
+        RunUeLifecycleThreePidCheck("UE ConnectionTimeout (MAC-reset-only retry)",
+                                    rig,
+                                    [this, &rig]() {
+            // Advance past T300 = 100 ms so ConnectionTimeout fires its retry branch (count 1 < 3).
+            rig.AdvanceSlots(102);
+            NS_TEST_ASSERT_MSG_EQ(rig.connectionTimeoutCount,
+                                  1u,
+                                  "T300 must trigger ConnectionTimeout retry once");
+            NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                                  NrUeRrc::IDLE_WAIT_SIB2,
+                                  "ConnectionTimeout retry + NAS must enter IDLE_WAIT_SIB2");
+            rig.CompleteRetryRach(3);
+            NS_TEST_ASSERT_MSG_EQ(rig.rrc->GetState(),
+                                  NrUeRrc::IDLE_CONNECTING,
+                                  "Retry RACH must return to IDLE_CONNECTING with reused RNTI");
+        });
+    }
+
+    /**
+     * Sub-test 6: gNB DoRemoveUe(rnti) per-RNTI flush (tested independently of DoAddUe),
+     * preservation of other RNTIs, same-slot StartVarTti/UlData(dci) guard for removed RNTI, and
+     * MSG3 non-regression for an unattached TC-RNTI.
+     */
+    void RunGnbRemoveUeFlushSameSlotGuardAndRntiIsolation()
+    {
+        const uint16_t rntiA = 5;
+        const uint16_t rntiB = 9;
+        const uint16_t rntiMsg3 = 12;
+
+        HarqNdiUlSchedulerPhyRig rig(4, 3, false, 0, {rntiA, rntiB}, true);
+
+        // Populate 3 PIDs for rntiA: pidA decoded, pidB 1x fail1Pass2Db history, pidC decoded.
+        auto [allocA1, dciA1] = rig.ScheduleUlSlot(rntiA, {}, 20);
+        auto [allocA2, dciA2] = rig.ScheduleUlSlot(rntiA, {}, 20);
+        auto [allocA3, dciA3] = rig.ScheduleUlSlot(rntiA, {}, 20);
+        NS_TEST_ASSERT_MSG_NE(dciA1, nullptr, "gNB rntiA pidA DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciA2, nullptr, "gNB rntiA pidB DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciA3, nullptr, "gNB rntiA pidC DCI expected");
+        const uint8_t pidA = dciA1->m_harqProcess;
+        const uint8_t pidB = dciA2->m_harqProcess;
+        const uint8_t pidC = dciA3->m_harqProcess;
+        const uint32_t tbSize = dciA1->m_tbSize;
+        const uint8_t mcs = dciA1->m_mcs;
+
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.gnbPhy->GetSpectrumModel(),
+                                                    rig.gnbPhy->GetRbNum(),
+                                                    tbSize,
+                                                    mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "gNB RemoveUe SINR calibration failed");
+
+        rig.StepUlSlot(allocA1, dciA1, true, true, pts.highDb);
+        rig.StepUlSlot(allocA2, dciA2, true, true, pts.fail1Pass2Db);
+        rig.StepUlSlot(allocA3, dciA3, true, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[rntiA],
+                              2u,
+                              "Precondition: rntiA pidA & pidC decoded, pidB failed");
+
+        // Populate 2 PIDs for rntiB: pidBA decoded, pidBB 1x fail1Pass2Db history.
+        auto [allocB1, dciB1] = rig.ScheduleUlSlot(rntiB, {}, 20);
+        auto [allocB2, dciB2] = rig.ScheduleUlSlot(rntiB, {}, 20);
+        NS_TEST_ASSERT_MSG_NE(dciB1, nullptr, "gNB rntiB pidBA DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciB2, nullptr, "gNB rntiB pidBB DCI expected");
+        const uint8_t pidBA = dciB1->m_harqProcess;
+        const uint8_t pidBB = dciB2->m_harqProcess;
+        rig.StepUlSlot(allocB1, dciB1, true, true, pts.highDb);
+        rig.StepUlSlot(allocB2, dciB2, true, true, pts.fail1Pass2Db);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[rntiB],
+                              1u,
+                              "Precondition: rntiB pidBA decoded, pidBB failed");
+
+        // Prepare same-slot non-MSG3 UL DATA allocation at symStart=4, numSym=9 for rntiA.
+        // FillTheEvent() schedules StartVarTti at t_slot + 4*sym (~285.7 us); mid-slot
+        // RemoveUe(rntiA) fires at t_slot + 100 us BEFORE StartVarTti runs!
+        auto sameSlotDci = std::make_shared<DciInfoElementTdma>(rntiA,
+                                                                DciInfoElementTdma::UL,
+                                                                4,
+                                                                9,
+                                                                mcs,
+                                                                1,
+                                                                nullptr,
+                                                                tbSize,
+                                                                1,
+                                                                0,
+                                                                DciInfoElementTdma::DATA,
+                                                                0,
+                                                                0);
+        sameSlotDci->m_rbgBitmask.assign(rig.gnbPhy->GetRbNum(), true);
+        sameSlotDci->m_harqProcess = pidA;
+        SlotAllocInfo sameSlotAlloc(SfnSf(0, 0, 0, 0));
+        sameSlotAlloc.m_type = SlotAllocInfo::UL;
+        sameSlotAlloc.m_numSymAlloc = 9;
+        sameSlotAlloc.m_varTtiAllocInfo.emplace_back(sameSlotDci);
+
+        const uint32_t delBeforeGuard = rig.deliveredByRnti[rntiA];
+        const std::size_t fbBeforeGuard = rig.ulHarqFeedbacks.size();
+        rig.StepUlSlot(sameSlotAlloc,
+                       sameSlotDci,
+                       true,
+                       true,
+                       pts.highDb,
+                       false,
+                       nullptr,
+                       [&rig]() { rig.gnbPhy->GetGnbCphySapProvider()->RemoveUe(rntiA); });
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiA],
+            delBeforeGuard,
+            "NrGnbPhy::UlData() must ignore already-scheduled same-slot non-MSG3 DATA "
+            "StartVarTti for removed RNTI so stale HARQ state cannot be re-populated");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulHarqFeedbacks.size(),
+            fbBeforeGuard,
+            "Guarded same-slot UlData() for removed RNTI must emit no UL HARQ feedback");
+
+        // Probe gnbSpecPhy DIRECTLY for rntiA WITHOUT calling AddUe(rntiA) to verify
+        // DoRemoveUe(rntiA) itself flushed both m_ulDecoded and m_ulHistory!
+        const uint32_t delBeforeProbeA = rig.deliveredByRnti[rntiA];
+        const std::size_t emBeforeProbeA = rig.spyEm->GetCalls().size();
+        rig.DirectProbeSpectrumPhyUl(rntiA, pidA, 0, 1, tbSize, mcs, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiA],
+            delBeforeProbeA + 1,
+            "DoRemoveUe(rntiA) must flush m_ulDecoded[rntiA] (pidA must not be suppressed)");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeProbeA + 1,
+                              "Post-RemoveUe pidA probe must invoke NrErrorModel");
+
+        const uint32_t delBeforeProbeC = rig.deliveredByRnti[rntiA];
+        rig.DirectProbeSpectrumPhyUl(rntiA, pidC, 0, 1, tbSize, mcs, pts.deepFadeDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulHarqFeedbacks.back().m_receptionStatus,
+            UlHarqInfo::NotOk,
+            "Post-RemoveUe deep-fade pidC must emit NotOk, NOT false Ok");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredByRnti[rntiA],
+                              delBeforeProbeC,
+                              "Post-RemoveUe deep-fade pidC delivers 0 packets");
+
+        const uint32_t delBeforeProbeB = rig.deliveredByRnti[rntiA];
+        const std::size_t emBeforeProbeB = rig.spyEm->GetCalls().size();
+        rig.DirectProbeSpectrumPhyUl(rntiA, pidB, 0, 1, tbSize, mcs, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeProbeB + 1,
+                              "Post-RemoveUe pidB probe must invoke NrErrorModel");
+        if (rig.spyEm->GetCalls().size() > emBeforeProbeB)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().back().historySize,
+                0u,
+                "DoRemoveUe(rntiA) must flush m_ulHistory[rntiA] (pidB historySize == 0)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredByRnti[rntiA],
+                              delBeforeProbeB,
+                              "Post-RemoveUe pidB must fail on single fail1Pass2Db reception");
+
+        // Verify rntiB was NOT flushed by DoRemoveUe(rntiA): pidBA stays duplicate-suppressed,
+        // and pidBB still soft-combines with its 1x history (historySize == 1) and decodes!
+        auto [allocBRetxA, dciBRetxA] = rig.ScheduleUlSlot(
+            rntiB,
+            {HarqNdiUlSchedulerPhyRig::MakeUlFb(rntiB, pidBA, false, 0)},
+            0);
+        NS_TEST_ASSERT_MSG_NE(dciBRetxA, nullptr, "rntiB pidBA retx expected");
+        const uint32_t delBeforeBRetxA = rig.deliveredByRnti[rntiB];
+        rig.StepUlSlot(allocBRetxA, dciBRetxA, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiB],
+            delBeforeBRetxA,
+            "DoRemoveUe(rntiA) must NOT flush other attached UE rntiB's decoded state");
+
+        auto [allocBRetxB, dciBRetxB] = rig.ScheduleUlSlot(
+            rntiB,
+            {HarqNdiUlSchedulerPhyRig::MakeUlFb(rntiB, pidBB, false, 0)},
+            0);
+        NS_TEST_ASSERT_MSG_NE(dciBRetxB, nullptr, "rntiB pidBB retx expected");
+        const uint32_t delBeforeBRetxB = rig.deliveredByRnti[rntiB];
+        rig.StepUlSlot(allocBRetxB, dciBRetxB, true, true, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().back().historySize,
+            1u,
+            "DoRemoveUe(rntiA) must NOT flush other attached UE rntiB's soft-combining buffer");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiB],
+            delBeforeBRetxB + 1,
+            "rntiB pidBB must still soft-combine and decode after rntiA was removed");
+
+        // Positive control: MSG3 allocation for unattached TC-RNTI (NOT in m_ueAttachedRnti)
+        // must still be accepted by NrGnbPhy::UlData() and decoded cleanly.
+        auto msg3Dci = std::make_shared<DciInfoElementTdma>(rntiMsg3,
+                                                            DciInfoElementTdma::UL,
+                                                            0,
+                                                            13,
+                                                            mcs,
+                                                            1,
+                                                            nullptr,
+                                                            tbSize,
+                                                            1,
+                                                            0,
+                                                            DciInfoElementTdma::MSG3,
+                                                            0,
+                                                            0);
+        msg3Dci->m_rbgBitmask.assign(rig.gnbPhy->GetRbNum(), true);
+        msg3Dci->m_harqProcess = 0;
+        SlotAllocInfo msg3Alloc(SfnSf(0, 0, 0, 0));
+        msg3Alloc.m_type = SlotAllocInfo::UL;
+        msg3Alloc.m_numSymAlloc = 13;
+        msg3Alloc.m_varTtiAllocInfo.emplace_back(msg3Dci);
+        rig.StepUlSlot(msg3Alloc, msg3Dci, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiMsg3],
+            1u,
+            "NrGnbPhy::UlData() must continue to accept MSG3 for an unattached TC-RNTI");
+    }
+
+    /**
+     * Sub-test 7: gNB DoAddUe(rnti) flushes stale per-RNTI UL HARQ state independently of
+     * DoRemoveUe(rnti), without disturbing any other attached RNTI.
+     */
+    void RunGnbAddUeFlushesPerRntiWithoutAffectingOtherUes()
+    {
+        const uint16_t rntiA = 5;
+        const uint16_t rntiB = 9;
+
+        // Attach only rntiB initially; rntiA is NOT attached yet (never had DoRemoveUe called).
+        HarqNdiUlSchedulerPhyRig rig(4, 3, false, 0, {rntiA, rntiB}, false);
+        rig.gnbPhy->GetGnbCphySapProvider()->AddUe(rntiB);
+
+        // Generate 3 initial UL DCIs for rntiA to learn exact pidA, pidB, pidC, tbSize, mcs.
+        auto [allocA1, dciA1] = rig.ScheduleUlSlot(rntiA, {}, 20);
+        auto [allocA2, dciA2] = rig.ScheduleUlSlot(rntiA, {}, 20);
+        auto [allocA3, dciA3] = rig.ScheduleUlSlot(rntiA, {}, 20);
+        NS_TEST_ASSERT_MSG_NE(dciA1, nullptr, "rntiA initial pidA DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciA2, nullptr, "rntiA initial pidB DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciA3, nullptr, "rntiA initial pidC DCI expected");
+        const uint8_t pidA = dciA1->m_harqProcess;
+        const uint8_t pidB = dciA2->m_harqProcess;
+        const uint8_t pidC = dciA3->m_harqProcess;
+        const uint32_t tbSize = dciA1->m_tbSize;
+        const uint8_t mcs = dciA1->m_mcs;
+
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.gnbPhy->GetSpectrumModel(),
+                                                    rig.gnbPhy->GetRbNum(),
+                                                    tbSize,
+                                                    mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "gNB AddUe SINR calibration failed");
+
+        // Populate rntiB (attached) on pidBA (decoded) and pidBB (1x fail1Pass2Db history).
+        auto [allocB1, dciB1] = rig.ScheduleUlSlot(rntiB, {}, 20);
+        auto [allocB2, dciB2] = rig.ScheduleUlSlot(rntiB, {}, 20);
+        const uint8_t pidBA = dciB1->m_harqProcess;
+        const uint8_t pidBB = dciB2->m_harqProcess;
+        rig.StepUlSlot(allocB1, dciB1, true, true, pts.highDb);
+        rig.StepUlSlot(allocB2, dciB2, true, true, pts.fail1Pass2Db);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[rntiB], 1u, "Precondition: rntiB populated");
+
+        // Populate orphaned pre-attach UL HARQ state for rntiA (e.g., pre-attach MSG3 / residual
+        // state before DoAddUe(rntiA)): pidA decoded, pidB 1x history, pidC decoded.
+        rig.DirectProbeSpectrumPhyUl(rntiA, pidA, 1, 0, tbSize, mcs, pts.highDb);
+        rig.DirectProbeSpectrumPhyUl(rntiA, pidB, 1, 0, tbSize, mcs, pts.fail1Pass2Db);
+        rig.DirectProbeSpectrumPhyUl(rntiA, pidC, 1, 0, tbSize, mcs, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredByRnti[rntiA],
+                              2u,
+                              "Precondition: pre-attach rntiA pidA & pidC decoded, pidB failed");
+
+        // Call DoAddUe(rntiA) (WITHOUT calling DoRemoveUe(rntiA)).
+        rig.gnbPhy->GetGnbCphySapProvider()->AddUe(rntiA);
+
+        // Probe rntiA through real NrGnbPhy using Retx #1 DCIs (legacy m_ndi=0, initial toggle
+        // bit matching pre-attach state) on pidA (highDb), pidC (deepFadeDb), pidB (fail1Pass2Db).
+        auto [allocARetxA, dciARetxA] = rig.ScheduleUlSlot(
+            rntiA,
+            {HarqNdiUlSchedulerPhyRig::MakeUlFb(rntiA, pidA, false, 0)},
+            0);
+        const uint32_t delBeforeA = rig.deliveredByRnti[rntiA];
+        const std::size_t emBeforeA = rig.spyEm->GetCalls().size();
+        rig.StepUlSlot(allocARetxA, dciARetxA, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiA],
+            delBeforeA + 1,
+            "DoAddUe(rntiA) must flush stale pre-attach m_ulDecoded[rntiA] (pidA delivers)");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeA + 1,
+                              "Post-AddUe rntiA pidA must invoke NrErrorModel");
+
+        auto [allocARetxC, dciARetxC] = rig.ScheduleUlSlot(
+            rntiA,
+            {HarqNdiUlSchedulerPhyRig::MakeUlFb(rntiA, pidC, false, 0)},
+            0);
+        const uint32_t delBeforeC = rig.deliveredByRnti[rntiA];
+        rig.StepUlSlot(allocARetxC, dciARetxC, true, true, pts.deepFadeDb);
+        NS_TEST_EXPECT_MSG_EQ(rig.ulHarqFeedbacks.back().m_receptionStatus,
+                              UlHarqInfo::NotOk,
+                              "Post-AddUe deep-fade rntiA pidC must emit NotOk, NOT false Ok");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredByRnti[rntiA],
+                              delBeforeC,
+                              "Post-AddUe deep-fade rntiA pidC delivers 0 packets");
+
+        auto [allocARetxB, dciARetxB] = rig.ScheduleUlSlot(
+            rntiA,
+            {HarqNdiUlSchedulerPhyRig::MakeUlFb(rntiA, pidB, false, 0)},
+            0);
+        const uint32_t delBeforeB = rig.deliveredByRnti[rntiA];
+        const std::size_t emBeforeB = rig.spyEm->GetCalls().size();
+        rig.StepUlSlot(allocARetxB, dciARetxB, true, true, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeB + 1,
+                              "Post-AddUe rntiA pidB must invoke NrErrorModel");
+        if (rig.spyEm->GetCalls().size() > emBeforeB)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().back().historySize,
+                0u,
+                "DoAddUe(rntiA) must flush stale pre-attach m_ulHistory[rntiA]");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredByRnti[rntiA],
+                              delBeforeB,
+                              "Post-AddUe rntiA pidB must fail without stale combining");
+
+        // Verify rntiB was NOT flushed by DoAddUe(rntiA).
+        auto [allocBRetxA, dciBRetxA] = rig.ScheduleUlSlot(
+            rntiB,
+            {HarqNdiUlSchedulerPhyRig::MakeUlFb(rntiB, pidBA, false, 0)},
+            0);
+        const uint32_t delBeforeBA = rig.deliveredByRnti[rntiB];
+        rig.StepUlSlot(allocBRetxA, dciBRetxA, true, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiB],
+            delBeforeBA,
+            "DoAddUe(rntiA) must NOT flush other attached UE rntiB's decoded state");
+
+        auto [allocBRetxB, dciBRetxB] = rig.ScheduleUlSlot(
+            rntiB,
+            {HarqNdiUlSchedulerPhyRig::MakeUlFb(rntiB, pidBB, false, 0)},
+            0);
+        const uint32_t delBeforeBB = rig.deliveredByRnti[rntiB];
+        rig.StepUlSlot(allocBRetxB, dciBRetxB, true, true, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().back().historySize,
+            1u,
+            "DoAddUe(rntiA) must NOT flush other attached UE rntiB's soft-combining buffer");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredByRnti[rntiB],
+            delBeforeBB + 1,
+            "rntiB pidBB must still soft-combine and decode after DoAddUe(rntiA)");
+    }
+
+    void DoRun() override
+    {
+        RunDlMissedInitialTxRecoveryAndAntiOracle();
+        RunDlMissedInitialTxStaleHistoryNotPoisoned();
+        RunDlBlindHarqMissedInitialTxRecovery();
+        RunDlDciLevelNdiToggleFlushWrapAround(false, true);
+        RunDlDciLevelNdiToggleFlushWrapAround(true, true);
+        RunDlDciLevelNdiToggleFlushWrapAround(false, false);
+        RunDlDciLevelNdiToggleFlushWrapAround(true, false);
+        RunDlHdFddInitialTxSuppressionRecovery();
+        RunUlMissedInitialTxAndBsrOnlyRecovery();
+        RunMultiPidToggleIsolation();
+        RunUeHandoverFlushesHarqPhy();
+        RunUeRlfFlushesHarqPhy(true);
+        RunUeRlfFlushesHarqPhy(false);
+        RunUeRrcReleaseFlushesHarqPhy();
+        RunUeRrcConnectionRejectFlushesHarqPhy();
+        RunUeRrcConnectionTimeoutRetryFlushesHarqPhy();
+        RunGnbRemoveUeFlushSameSlotGuardAndRntiIsolation();
+        RunGnbAddUeFlushesPerRntiWithoutAffectingOtherUes();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -12864,6 +16024,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnRlcAmEntityEpochAndDuSwitchTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmMultiPduTxOpportunityTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTransparentDlCtrlAndUlSrsCascadeTestCase(), Duration::QUICK);
+        AddTestCase(new NrHarqPhyNdiToggleAndLifecycleFlushTestCase(), Duration::QUICK);
     }
 };
 
