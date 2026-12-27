@@ -7900,13 +7900,13 @@ class NrRlcMaxRetxDeferredRlfTestCase : public TestCase
                 DeliverDlRlcPduToMac(mac, 1, 3, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
                 DeliverDlRlcPduToMac(mac, 1, 4, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
             });
-            Simulator::Schedule(MilliSeconds(12), [&]() { sendUlDci(12, 200, 3); });
-            Simulator::Schedule(MilliSeconds(13), [&]() { sendUlDci(13, 200, 4); });
+            Simulator::Schedule(MilliSeconds(12), [&]() { sendUlDci(12, 41, 3); });
+            Simulator::Schedule(MilliSeconds(13), [&]() { sendUlDci(13, 41, 4); });
             Simulator::Schedule(MilliSeconds(15), [&]() {
                 DeliverDlRlcPduToMac(mac, 1, 3, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
                 DeliverDlRlcPduToMac(mac, 1, 4, MakeNtnRlcAmStatusPdu(3, {0, 1, 2}));
             });
-            Simulator::Schedule(MilliSeconds(16), [&]() { sendUlDci(16, 200, 5); });
+            Simulator::Schedule(MilliSeconds(16), [&]() { sendUlDci(16, 61, 5); });
             triggerTime = MilliSeconds(17);
             stopTime = MilliSeconds(22);
             Simulator::Schedule(triggerTime, [&]() { sendUlDci(17, 200, 6); });
@@ -8545,14 +8545,14 @@ class NrNtnRlcAmEntityEpochAndDuSwitchTestCase : public TestCase
         // 1. Pre-Reestablish new DATA: complete (SN 0) and segmented (SN 1: SI_FIRST + SI_LAST).
         enqueueSdu(aRlc, 100, 0x10);
         enqueueSdu(aRlc, 100, 0x11);
-        grantTxOp(aRlc, 120); // SN 0: SI_COMPLETE
+        grantTxOp(aRlc, 104); // SN 0: SI_COMPLETE (exact 4 B hdr + 100 B payload)
         grantTxOp(aRlc, 54);  // SN 1: SI_FIRST (4 B hdr + 50 B)
         grantTxOp(aRlc, 56);  // SN 1: SI_LAST  (6 B hdr + 50 B, SO=50)
 
         // 2. Pre-Reestablish retx DATA: complete (SN 0) and re-segmented (SN 1: FIRST/MIDDLE/LAST).
         // NACK both SN 0 and SN 1 together so SN 1 stays in m_txedMap while SN 0 retransmits.
         aRlc->GetNrMacSapUser()->ReceivePdu({MakeSyntheticStatusPdu(true, 2, {0, 1}, 0), 1, 3});
-        grantTxOp(aRlc, 120); // Retx SN 0: SI_COMPLETE
+        grantTxOp(aRlc, 104); // Retx SN 0: SI_COMPLETE (exact 4 B hdr + 100 B payload)
         grantTxOp(aRlc, 44);  // Retx SN 1: SI_FIRST  (4 B hdr + 40 B)
         grantTxOp(aRlc, 36);  // Retx SN 1: SI_MIDDLE (6 B hdr + 30 B, SO=40)
         grantTxOp(aRlc, 36);  // Retx SN 1: SI_LAST   (6 B hdr + 30 B, SO=70)
@@ -9235,14 +9235,14 @@ class NrNtnRlcAmEntityEpochAndDuSwitchTestCase : public TestCase
             du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(99, 0xE1), 1, 3});
             du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(99, 0xE2), 1, 3});
             du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(99, 0xE3), 1, 3});
-            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 0 -> UE
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({54, 0, 0, 0, 1, 3}); // SN 0 -> UE
         });
 
         Simulator::Schedule(MilliSeconds(10), [&]() {
             du1Mac.dropAll = true;
-            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 1 (0xE1)
-            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 2 (drop)
-            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 3 (P=1)
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({103, 0, 0, 0, 1, 3}); // SN 1 (0xE1)
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({103, 0, 0, 0, 1, 3}); // SN 2 (drop)
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({103, 0, 0, 0, 1, 3}); // SN 3 (P=1)
             if (du1Mac.txDatas.size() >= 4u)
             {
                 delayedOldSn1 = du1Mac.txDatas[1].packetCopy->Copy();
@@ -9254,7 +9254,7 @@ class NrNtnRlcAmEntityEpochAndDuSwitchTestCase : public TestCase
         Simulator::Schedule(MilliSeconds(50), [du2Rlc]() {
             du2Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(150, 0xD0), 1, 3});
             du2Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(150, 0xD1), 1, 3});
-            du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({200, 0, 0, 0, 1, 3}); // SN 0 (P=0)
+            du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({154, 0, 0, 0, 1, 3}); // SN 0 (P=0)
         });
 
         // t=250 ms: Delayed old-epoch DU 1 PDUs (SN 1 aliasing DU 2 SN 1, and SN 3 with P=1)
@@ -9856,6 +9856,1995 @@ class NrNtnRlcAmEntityEpochAndDuSwitchTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Captured PDU record with RLC size, payload size, and MAC subheader size for multi-PDU TB
+ *        verification.
+ */
+struct MultiPduRlcTxRecord
+{
+    bool isData{false};                                                    ///< True for DATA PDU
+    uint32_t pduSize{0};                                                   ///< Serialized RLC PDU size
+    uint32_t payloadSize{0};                                               ///< SDU payload bytes
+    uint32_t macSubheaderBytes{0};                                         ///< NrMacHeaderVs size
+    uint32_t sn{0};                                                        ///< DATA PDU SN
+    NrNtnRlcAmHeader::SegmentationInfo si{NrNtnRlcAmHeader::SI_COMPLETE};  ///< Segmentation info
+    uint16_t so{0};                                                        ///< Segment offset
+    bool poll{false};                                                      ///< Polling bit
+    uint32_t ackSn{0};                                                     ///< STATUS ACK_SN
+    std::vector<uint32_t> nacks;                                           ///< STATUS NACK list
+};
+
+/**
+ * @ingroup tests
+ * @brief Deterministic MAC SAP provider recording exact per-PDU RLC and MAC subheader bytes.
+ */
+class MultiPduInspectMacProvider : public NrMacSapProvider
+{
+  public:
+    /**
+     * Record RLC header/payload metadata and NrMacHeaderVs subheader size, and forward to peer.
+     *
+     * @param params MAC transmit parameters carrying a single RLC PDU.
+     */
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        MultiPduRlcTxRecord rec;
+        rec.pduSize = params.pdu->GetSize();
+
+        NrMacHeaderVs macHdr;
+        macHdr.SetLcId(params.lcid);
+        macHdr.SetSize(static_cast<uint16_t>(
+            std::min<uint32_t>(rec.pduSize, std::numeric_limits<uint16_t>::max())));
+        rec.macSubheaderBytes = macHdr.GetSerializedSize();
+
+        Ptr<Packet> inspect = params.pdu->Copy();
+        NrNtnRlcAmHeader hdr;
+        inspect->RemoveHeader(hdr);
+        rec.isData = hdr.IsDataPdu();
+        if (rec.isData)
+        {
+            rec.payloadSize = inspect->GetSize();
+            rec.sn = hdr.GetSequenceNumber();
+            rec.si = hdr.GetSegmentationInfo();
+            rec.so = hdr.GetSegmentOffset();
+            rec.poll = hdr.GetPollingBit();
+            txDatas.push_back(rec);
+        }
+        else
+        {
+            rec.payloadSize = 0;
+            rec.ackSn = hdr.GetAckSn();
+            rec.nacks = hdr.GetNacks();
+            txStatuses.push_back(rec);
+        }
+        txRecords.push_back(rec);
+
+        if (dropAll)
+        {
+            return;
+        }
+        if (peer != nullptr)
+        {
+            NrMacSapUser::ReceivePduParameters rx{};
+            rx.p = params.pdu;
+            rx.rnti = params.rnti;
+            rx.lcid = params.lcid;
+            if (delay.IsZero())
+            {
+                peer->ReceivePdu(rx);
+            }
+            else
+            {
+                Simulator::Schedule(delay, &NrMacSapUser::ReceivePdu, peer, rx);
+            }
+        }
+    }
+
+    /**
+     * Record the latest buffer status report emitted by RLC.
+     *
+     * @param params Buffer status report parameters.
+     */
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        lastBsr = params;
+        ++bsrCount;
+    }
+
+    /**
+     * Clear all recorded transmission entries.
+     */
+    void ClearRecords()
+    {
+        txRecords.clear();
+        txDatas.clear();
+        txStatuses.clear();
+    }
+
+    /**
+     * Sum serialized RLC PDU bytes across txRecords starting at @p startIdx.
+     *
+     * @param startIdx Starting record index.
+     * @return Total RLC PDU bytes emitted from @p startIdx onward.
+     */
+    uint32_t SumRlcBytes(std::size_t startIdx = 0) const
+    {
+        uint32_t total = 0;
+        for (std::size_t i = startIdx; i < txRecords.size(); ++i)
+        {
+            total += txRecords[i].pduSize;
+        }
+        return total;
+    }
+
+    /**
+     * Sum MAC subPDU bytes (RLC PDU + NrMacHeaderVs) across txRecords starting at @p startIdx.
+     *
+     * @param startIdx Starting record index.
+     * @return Total MAC subPDU bytes emitted from @p startIdx onward.
+     */
+    uint32_t SumMacBytes(std::size_t startIdx = 0) const
+    {
+        uint32_t total = 0;
+        for (std::size_t i = startIdx; i < txRecords.size(); ++i)
+        {
+            total += txRecords[i].pduSize + txRecords[i].macSubheaderBytes;
+        }
+        return total;
+    }
+
+    /**
+     * Sum DATA payload bytes across txRecords starting at @p startIdx.
+     *
+     * @param startIdx Starting record index.
+     * @return Total SDU payload bytes emitted from @p startIdx onward.
+     */
+    uint32_t SumPayloadBytes(std::size_t startIdx = 0) const
+    {
+        uint32_t total = 0;
+        for (std::size_t i = startIdx; i < txRecords.size(); ++i)
+        {
+            total += txRecords[i].payloadSize;
+        }
+        return total;
+    }
+
+    NrMacSapUser* peer{nullptr};                   ///< Peer RLC MAC SAP user
+    Time delay{MilliSeconds(2)};                   ///< Propagation delay (0 for immediate)
+    bool dropAll{false};                           ///< Drop all transmitted PDUs when true
+    BufferStatusReportParameters lastBsr{};        ///< Most recent BSR parameters
+    uint32_t bsrCount{0};                          ///< Number of BSR reports observed
+    std::vector<MultiPduRlcTxRecord> txRecords;    ///< All captured RLC PDUs in order
+    std::vector<MultiPduRlcTxRecord> txDatas;      ///< Captured DATA PDUs in order
+    std::vector<MultiPduRlcTxRecord> txStatuses;   ///< Captured STATUS PDUs in order
+};
+
+/**
+ * @ingroup tests
+ * @brief RLC SAP user verifying full byte-for-byte payload integrity on every delivered SDU.
+ */
+class MultiPduVerifySduUser : public NrRlcSapUser
+{
+  public:
+    /**
+     * Record SDU size, first byte, last byte, and whether all bytes equal the first byte.
+     *
+     * @param p Reassembled SDU packet delivered by RLC.
+     */
+    void ReceivePdcpPdu(Ptr<Packet> p) override
+    {
+        const uint32_t sz = p->GetSize();
+        rxSizes.push_back(sz);
+        std::vector<uint8_t> buf(sz, 0);
+        if (sz > 0)
+        {
+            p->CopyData(buf.data(), sz);
+        }
+        const uint8_t first = (sz > 0) ? buf[0] : 0;
+        bool uniform = true;
+        for (uint8_t b : buf)
+        {
+            if (b != first)
+            {
+                uniform = false;
+                break;
+            }
+        }
+        rxMarkers.push_back(first);
+        rxUniform.push_back(uniform);
+    }
+
+    std::vector<uint32_t> rxSizes;  ///< Delivered SDU sizes in order
+    std::vector<uint8_t> rxMarkers; ///< Leading fill byte of each delivered SDU
+    std::vector<bool> rxUniform;    ///< True if every byte of SDU matched leading fill byte
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op MAC CSCHED SAP provider for direct NrGnbMac unit wiring.
+ */
+class MultiPduNullMacCschedSapProvider : public NrMacCschedSapProvider
+{
+  public:
+    void CschedCellConfigReq(const struct CschedCellConfigReqParameters&) override
+    {
+    }
+
+    void CschedUeConfigReq(const struct CschedUeConfigReqParameters&) override
+    {
+    }
+
+    void CschedLcConfigReq(const struct CschedLcConfigReqParameters&) override
+    {
+    }
+
+    void CschedLcReleaseReq(const struct CschedLcReleaseReqParameters&) override
+    {
+    }
+
+    void CschedUeReleaseReq(const struct CschedUeReleaseReqParameters&) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op MAC SCHED SAP provider for direct NrGnbMac unit wiring.
+ */
+class MultiPduNullMacSchedSapProvider : public NrMacSchedSapProvider
+{
+  public:
+    void SchedDlRlcBufferReq(const struct SchedDlRlcBufferReqParameters&) override
+    {
+    }
+
+    void SchedDlCqiInfoReq(const SchedDlCqiInfoReqParameters&) override
+    {
+    }
+
+    void SchedDlTriggerReq(const struct SchedDlTriggerReqParameters&) override
+    {
+    }
+
+    void SchedUlCqiInfoReq(const SchedUlCqiInfoReqParameters&) override
+    {
+    }
+
+    void SchedUlTriggerReq(const struct SchedUlTriggerReqParameters&) override
+    {
+    }
+
+    void SchedUlSrInfoReq(const SchedUlSrInfoReqParameters&) override
+    {
+    }
+
+    void SchedUlMacCtrlInfoReq(const struct SchedUlMacCtrlInfoReqParameters&) override
+    {
+    }
+
+    void SchedSetMcs(uint32_t) override
+    {
+    }
+
+    void SchedDlRachInfoReq(const struct SchedDlRachInfoReqParameters&) override
+    {
+    }
+
+    uint8_t GetDlCtrlSyms() const override
+    {
+        return 1;
+    }
+
+    uint8_t GetUlCtrlSyms() const override
+    {
+        return 1;
+    }
+
+    bool IsHarqReTxEnable() const override
+    {
+        return true;
+    }
+
+    bool IsMaxSrsReached() const override
+    {
+        return false;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief PHY SAP provider capturing MAC subPDUs from NrGnbMac/NrUeMac and forwarding to peer MAC.
+ */
+class MultiPduForwardingPhySapProvider : public DeferredMaxRetxMockPhySapProvider
+{
+  public:
+    /**
+     * Record MAC subPDU size and forward packet to peer UE or gNB MAC PHY SAP user if attached.
+     *
+     * @param p Serialized MAC subPDU (includes NrMacHeaderVs and NrRadioBearerTag).
+     * @param sfn Slot frame/subframe/slot number.
+     * @param symStart Starting OFDM symbol.
+     * @param rnti Target UE RNTI.
+     */
+    void SendMacPdu(const Ptr<Packet>& p,
+                    const SfnSf& sfn,
+                    uint8_t symStart,
+                    uint16_t rnti) override
+    {
+        DeferredMaxRetxMockPhySapProvider::SendMacPdu(p, sfn, symStart, rnti);
+        macSubPduSizes.push_back(p->GetSize());
+        totalMacBytes += p->GetSize();
+        if (uePeer != nullptr)
+        {
+            uePeer->ReceivePhyPdu(p->Copy());
+        }
+        if (gnbPeer != nullptr)
+        {
+            gnbPeer->ReceivePhyPdu(p->Copy());
+        }
+    }
+
+    /**
+     * Clear per-TB captured MAC subPDU counters.
+     */
+    void ResetCaptured()
+    {
+        macSubPduSizes.clear();
+        totalMacBytes = 0;
+    }
+
+    NrUePhySapUser* uePeer{nullptr};     ///< Optional peer UE MAC PHY SAP user
+    NrGnbPhySapUser* gnbPeer{nullptr};   ///< Optional peer gNB MAC PHY SAP user
+    std::vector<uint32_t> macSubPduSizes; ///< Captured MAC subPDU sizes
+    uint32_t totalMacBytes{0};           ///< Cumulative MAC subPDU bytes captured
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.321 Sec. 5.4.3.1 and TS 38.322 Sec. 5.2.3.1 multi-PDU packing in
+ *        NrNtnRlcAm::DoNotifyTxOpportunity() across wideband transport blocks.
+ *
+ * Covers:
+ *  1. Wideband DL NEW SDU packing: 1400 B SDUs on 30,000 B TB, 500 B SDUs on 30,000 B TB,
+ *     1400 B SDUs on 75,000 B Ka-band Backhaul TB, and 12-bit SN on 12,000 B TB, including
+ *     tail segmentation (SI_FIRST -> SI_LAST with exact SO), mid-TB PollPdu/PollByte polling,
+ *     and byte-for-byte RX reassembly.
+ *  2. 6 B STATUS PDU does not discard the remaining 30 KB TB: STATUS is emitted first and
+ *     remaining TB bytes are packed with NEW DATA PDUs in the same DoNotifyTxOpportunity() call.
+ *  3. Simultaneous STATUS + multiple RETX + multiple NEW TX in a single TxOpportunity in strict
+ *     TS 38.322 priority order (STATUS -> RETX -> NEW), plus RETX tail re-segmentation where
+ *     NEW TX never overtakes incomplete RETX.
+ *  4. Real NrGnbMac::DoSchedConfigIndication() / DoTransmitPdu() -> NrUeMac::DoReceivePhyPdu()
+ *     and real NrUeMac::ProcessUlDci() / DoTransmitPdu() multi-subPDU MAC subheader accounting
+ *     proving TB size assertions never overflow on wideband (30 KB) or exact-fit tiny-SDU TBs.
+ *  5. TX window limit enforcement inside a single large TxOpportunity (12-bit window = 2048)
+ *     and tiny/boundary trailing grant sweep (no 0-byte payload DATA PDUs).
+ *  6. Full-stack 50 MHz Ka-band (mu=2, 20/30 GHz, RLC_NTN_AM_ALWAYS, 1400 B UDP packets) DL
+ *     throughput regression exceeding the 44.8 Mbps single-PDU ceiling with wideband TBs.
+ */
+class NrNtnRlcAmMultiPduTxOpportunityTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnRlcAmMultiPduTxOpportunityTestCase()
+        : TestCase("NrNtnRlcAm multi-PDU packing per TxOpportunity across wideband TBs "
+                   "(TS 38.321 Sec. 5.4.3.1, TS 38.322 Sec. 5.2.3.1)")
+    {
+    }
+
+  private:
+    /**
+     * Create a packet filled uniformly with @p marker for byte-level integrity checks.
+     *
+     * @param size Packet byte length.
+     * @param marker Fill byte value.
+     * @return Newly created packet.
+     */
+    static Ptr<Packet> MakeUniformPacket(uint32_t size, uint8_t marker)
+    {
+        std::vector<uint8_t> buf(size, marker);
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * Compute NrMacHeaderVs serialized size for an RLC PDU of @p pduBytes bytes.
+     *
+     * @param pduBytes RLC PDU size in bytes.
+     * @return MAC variable-size subheader bytes (2 for <= 127 B, 3 for > 127 B).
+     */
+    static uint32_t MacSubheaderSizeFor(uint32_t pduBytes)
+    {
+        NrMacHeaderVs hdr;
+        hdr.SetSize(static_cast<uint16_t>(
+            std::min<uint32_t>(pduBytes, std::numeric_limits<uint16_t>::max())));
+        return hdr.GetSerializedSize();
+    }
+
+    /**
+     * Build a synthetic NrNtnRlcAm STATUS PDU with the requested ACK_SN and NACKs.
+     *
+     * @param is18Bit True for 18-bit SN, false for 12-bit SN.
+     * @param ackSn ACK_SN value.
+     * @param nacks List of NACKed SNs.
+     * @return Serialized STATUS PDU packet with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeStatusPdu(bool is18Bit,
+                                     uint32_t ackSn,
+                                     const std::vector<uint32_t>& nacks)
+    {
+        NrNtnRlcAmHeader hdr;
+        hdr.SetControlPdu(is18Bit);
+        hdr.SetAckSn(ackSn);
+        for (uint32_t n : nacks)
+        {
+            hdr.PushNack(n);
+        }
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(hdr);
+        NrRlcTag tag(Simulator::Now());
+        pkt->AddByteTag(tag);
+        return pkt;
+    }
+
+    /**
+     * Subtest 1: Verify wideband multi-PDU NEW SDU packing (1400 B and 500 B on 30 KB TB,
+     * 1400 B on 75 KB Backhaul TB, and 12-bit SN on 12 KB TB).
+     */
+    void RunWidebandDlNewSduPacking()
+    {
+        // --- 1A: 1400 B SDUs on a 30,000 B DL TB (18-bit SN) ---
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            MultiPduInspectMacProvider rxMac;
+            MultiPduVerifySduUser txUser;
+            MultiPduVerifySduUser rxUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                rxMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&txRlc, &rxRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            txRlc->SetAttribute("PollPdu", UintegerValue(16));
+            txRlc->SetAttribute("PollByte", UintegerValue(25000));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            rxRlc->SetRnti(1);
+            rxRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxRlc->SetNrMacSapProvider(&rxMac);
+            txRlc->SetNrRlcSapUser(&txUser);
+            rxRlc->SetNrRlcSapUser(&rxUser);
+            txMac.peer = rxRlc->GetNrMacSapUser();
+            rxMac.peer = txRlc->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(1);
+            rxMac.delay = MilliSeconds(1);
+
+            constexpr uint32_t kNumSdus = 25;
+            constexpr uint32_t kSduBytes = 1400;
+            constexpr uint32_t kTbBytes = 30000;
+            constexpr uint32_t kGrantBytes = kTbBytes - 3; // Scheduler subtracts MAC_SUBHEADER_SIZE
+
+            for (uint32_t i = 0; i < kNumSdus; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x30U + i)), 1, 3});
+            }
+
+            // TB #1: single NotifyTxOpportunity() must pack 21 complete 1400 B SDUs + tail segment
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 0, 0, 1, 3});
+
+            const std::size_t tb1Count = txMac.txDatas.size();
+            const uint32_t tb1RlcBytes = txMac.SumRlcBytes(0);
+            const uint32_t tb1MacBytes = txMac.SumMacBytes(0);
+            const uint32_t tb1PayloadBytes = txMac.SumPayloadBytes(0);
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                tb1Count,
+                22u,
+                "30 KB DL TB with 25x1400 B queued SDUs must emit >=22 RLC PDUs (21 complete + "
+                "SI_FIRST tail) in a single DoNotifyTxOpportunity() call");
+            NS_TEST_EXPECT_MSG_EQ(txRlc->GetTxNext(),
+                                  21u,
+                                  "21 complete 1400 B SDUs must finish in TB #1 with SN 21 "
+                                  "segmented at tail");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(tb1PayloadBytes,
+                                        29400u,
+                                        "30 KB DL TB must pack >=29,400 B (>98%) of SDU payload "
+                                        "instead of discarding 95.3% after 1 SDU");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(tb1RlcBytes,
+                                        kGrantBytes,
+                                        "Total RLC bytes in TB #1 must not exceed grant bytes");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                tb1MacBytes,
+                kTbBytes,
+                "Total MAC bytes (RLC + per-PDU NrMacHeaderVs) in TB #1 must not exceed 30 KB TB");
+
+            bool sawPollInTb1 = false;
+            for (const auto& rec : txMac.txDatas)
+            {
+                if (rec.poll)
+                {
+                    sawPollInTb1 = true;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(sawPollInTb1,
+                                  true,
+                                  "Poll bit must be set within TB #1 once PollPdu/PollByte "
+                                  "thresholds are crossed");
+
+            uint32_t tailSegBytes = 0;
+            if (tb1Count >= 22u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas.back().si,
+                                      NrNtnRlcAmHeader::SI_FIRST,
+                                      "Final PDU of TB #1 must be SI_FIRST tail segment of SN 21");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas.back().sn,
+                                      21u,
+                                      "Tail segment of TB #1 must belong to SN 21");
+                tailSegBytes = txMac.txDatas.back().payloadSize;
+                NS_TEST_EXPECT_MSG_GT(tailSegBytes, 0u, "Tail segment payload must be non-zero");
+                NS_TEST_EXPECT_MSG_LT(tailSegBytes,
+                                      kSduBytes,
+                                      "Tail segment payload must be strictly less than 1400 B");
+            }
+
+            // TB #2: finish SN 21 (SI_LAST with exact SO) + pack SN 22..24 (SI_COMPLETE)
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 1, 0, 1, 3});
+            if (tb1Count >= 22u && txMac.txDatas.size() > tb1Count)
+            {
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[tb1Count].si,
+                                      NrNtnRlcAmHeader::SI_LAST,
+                                      "First PDU of TB #2 must complete SN 21 with SI_LAST");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[tb1Count].sn,
+                                      21u,
+                                      "First PDU of TB #2 must belong to SN 21");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(txMac.txDatas[tb1Count].so),
+                                      tailSegBytes,
+                                      "SI_LAST SO in TB #2 must equal SI_FIRST payload from TB #1");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas.back().poll,
+                                      true,
+                                      "Final buffer-draining PDU in TB #2 must set P=1");
+            }
+            NS_TEST_EXPECT_MSG_EQ(txRlc->GetTxNext(),
+                                  kNumSdus,
+                                  "All 25 SDUs must be transmitted within 2 wideband TBs");
+            NS_TEST_EXPECT_MSG_EQ(txMac.lastBsr.txQueueSize,
+                                  0u,
+                                  "TX queue BSR must report 0 bytes after draining in TB #2");
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                                  kNumSdus,
+                                  "Peer RX must reassemble and deliver all 25x1400 B SDUs");
+            if (rxUser.rxSizes.size() == kNumSdus)
+            {
+                for (uint32_t i = 0; i < kNumSdus; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[i],
+                                          kSduBytes,
+                                          "Delivered SDU #" << i << " size mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[i]),
+                                          static_cast<uint32_t>(0x30U + i),
+                                          "Delivered SDU #" << i << " ordering/marker mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[i],
+                                          true,
+                                          "Delivered SDU #" << i << " byte integrity mismatch");
+                }
+            }
+        }
+
+        // --- 1B: 500 B SDUs on a 30,000 B DL TB (18-bit SN) ---
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            MultiPduInspectMacProvider rxMac;
+            MultiPduVerifySduUser rxUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                rxMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&txRlc, &rxRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            rxRlc->SetRnti(1);
+            rxRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxRlc->SetNrMacSapProvider(&rxMac);
+            rxRlc->SetNrRlcSapUser(&rxUser);
+            txMac.peer = rxRlc->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(0);
+
+            constexpr uint32_t kNumSdus = 70;
+            constexpr uint32_t kSduBytes = 500;
+            constexpr uint32_t kTbBytes = 30000;
+            constexpr uint32_t kGrantBytes = kTbBytes - 3;
+
+            for (uint32_t i = 0; i < kNumSdus; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x40U + (i & 0x7FU))),
+                     1,
+                     3});
+            }
+
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 0, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                txMac.txDatas.size(),
+                59u,
+                "30 KB DL TB with 500 B packets must pack >=59 RLC PDUs in one TxOpportunity");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(txMac.SumPayloadBytes(0),
+                                        29500u,
+                                        "30 KB DL TB with 500 B packets must utilize >=29,500 B "
+                                        "(>98%) instead of capping at 500 B");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(txMac.SumRlcBytes(0),
+                                        kGrantBytes,
+                                        "500 B TB #1 total RLC bytes must not exceed grant");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(txMac.SumMacBytes(0),
+                                        kTbBytes,
+                                        "500 B TB #1 total MAC bytes must not exceed 30 KB TB");
+
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 1, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                                  kNumSdus,
+                                  "All 70x500 B SDUs must be delivered cleanly across 2 TBs");
+            if (rxUser.rxSizes.size() == kNumSdus)
+            {
+                for (uint32_t i = 0; i < kNumSdus; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[i],
+                                          kSduBytes,
+                                          "500 B SDU #" << i << " size mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[i],
+                                          true,
+                                          "500 B SDU #" << i << " byte integrity mismatch");
+                }
+            }
+        }
+
+        // --- 1C: 75,000 B Ka-band Backhaul TB (18-bit SN) + 12-bit SN 12,000 B TB ---
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            MultiPduVerifySduUser rxUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&txRlc, &rxRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            rxRlc->SetRnti(1);
+            rxRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxRlc->SetNrRlcSapUser(&rxUser);
+            txMac.peer = rxRlc->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(0);
+
+            constexpr uint32_t kBackhaulSdus = 60;
+            constexpr uint32_t kSduBytes = 1400;
+            constexpr uint32_t kTbBytes = 75000;
+            constexpr uint32_t kGrantBytes = kTbBytes - 3;
+
+            for (uint32_t i = 0; i < kBackhaulSdus; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x10U + i)), 1, 3});
+            }
+
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 0, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(txMac.txDatas.size(),
+                                        53u,
+                                        "75 KB Backhaul TB must pack >=53 RLC PDUs in one call");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(txMac.SumPayloadBytes(0),
+                                        74200u,
+                                        "75 KB Backhaul TB must pack >=74,200 B (>98.9%) payload");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(txMac.SumMacBytes(0),
+                                        kTbBytes,
+                                        "75 KB Backhaul TB total MAC bytes must not exceed 75 KB");
+
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 1, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                                  kBackhaulSdus,
+                                  "All 60x1400 B SDUs must be delivered across two 75 KB TBs");
+        }
+
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            MultiPduVerifySduUser rxUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&txRlc, &rxRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+            rxRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            rxRlc->SetRnti(1);
+            rxRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxRlc->SetNrRlcSapUser(&rxUser);
+            txMac.peer = rxRlc->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(0);
+
+            constexpr uint32_t kNumSdus = 10;
+            constexpr uint32_t kSduBytes = 1400;
+            constexpr uint32_t kTbBytes = 12000;
+            constexpr uint32_t kGrantBytes = kTbBytes - 3;
+
+            for (uint32_t i = 0; i < kNumSdus; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x60U + i)), 1, 3});
+            }
+
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 0, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(txMac.txDatas.size(),
+                                        9u,
+                                        "12-bit SN 12 KB TB must pack >=9 RLC PDUs (8 full + tail)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(txMac.SumPayloadBytes(0),
+                                        11800u,
+                                        "12-bit SN 12 KB TB must pack >=11,800 B (>98%) payload");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(txMac.SumMacBytes(0),
+                                        kTbBytes,
+                                        "12-bit SN 12 KB TB total MAC bytes must not exceed 12 KB");
+
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 1, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                                  kNumSdus,
+                                  "All 10x1400 B SDUs must deliver cleanly in 12-bit SN mode");
+        }
+    }
+
+    /**
+     * Subtest 2: Verify a 6 B STATUS PDU does NOT discard the remainder of a 30 KB DL TB.
+     */
+    void RunStatusPduDoesNotDiscardRemainingTb()
+    {
+        Config::Reset();
+        MultiPduInspectMacProvider gnbMac;
+        MultiPduInspectMacProvider ueMac;
+        MultiPduVerifySduUser gnbUser;
+        MultiPduVerifySduUser ueUser;
+
+        Ptr<NrNtnRlcAm> gnbRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+        ScopedCleanupGuard cleanup([&]() {
+            gnbMac.peer = nullptr;
+            ueMac.peer = nullptr;
+            for (Ptr<NrNtnRlcAm>* ptr : {&gnbRlc, &ueRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            Simulator::Destroy();
+        });
+
+        gnbRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        ueRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        gnbRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+        ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+        gnbRlc->SetRnti(1);
+        gnbRlc->SetLcId(3);
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(3);
+        gnbRlc->SetNrMacSapProvider(&gnbMac);
+        ueRlc->SetNrMacSapProvider(&ueMac);
+        gnbRlc->SetNrRlcSapUser(&gnbUser);
+        ueRlc->SetNrRlcSapUser(&ueUser);
+        gnbMac.peer = ueRlc->GetNrMacSapUser();
+        ueMac.peer = gnbRlc->GetNrMacSapUser();
+        gnbMac.delay = MilliSeconds(0);
+        ueMac.delay = MilliSeconds(0);
+
+        // UE sends 1 polled UL SDU so gNB RLC triggers a 6-byte STATUS PDU (ACK_SN=1, 0 NACKs).
+        ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(100, 0xAA), 1, 3});
+        ueRlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3});
+        NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes.size(),
+                              1u,
+                              "Precondition: gNB must receive UE polled SDU to trigger STATUS");
+
+        // Enqueue 25x1400 B DL SDUs on gNB while STATUS PDU is pending.
+        constexpr uint32_t kNumSdus = 25;
+        constexpr uint32_t kSduBytes = 1400;
+        constexpr uint32_t kTbBytes = 30000;
+        constexpr uint32_t kGrantBytes = kTbBytes - 3;
+        for (uint32_t i = 0; i < kNumSdus; ++i)
+        {
+            gnbRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x20U + i)), 1, 3});
+        }
+
+        // Single 30 KB DL TxOpportunity: must emit 6 B STATUS PDU first AND pack >=21 DATA PDUs!
+        gnbRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 0, 0, 1, 3});
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            gnbMac.txRecords.size(),
+            22u,
+            "6 B STATUS PDU must NOT discard the remaining 30 KB TB; STATUS + >=21 DATA PDUs "
+            "must be emitted in the same DoNotifyTxOpportunity() call");
+        NS_TEST_EXPECT_MSG_EQ(gnbMac.txStatuses.size(),
+                              1u,
+                              "Exactly one STATUS PDU must be emitted in the 30 KB TB");
+        if (!gnbMac.txRecords.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbMac.txRecords[0].isData,
+                                  false,
+                                  "STATUS PDU must have highest priority (emitted first)");
+            NS_TEST_EXPECT_MSG_EQ(gnbMac.txRecords[0].pduSize,
+                                  6u,
+                                  "Zero-NACK STATUS PDU must be 6 bytes");
+            NS_TEST_EXPECT_MSG_EQ(gnbMac.txRecords[0].ackSn,
+                                  1u,
+                                  "STATUS PDU must acknowledge UE SN 0 (ACK_SN=1)");
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(gnbMac.SumPayloadBytes(0),
+                                    29400u,
+                                    "Remaining 30 KB TB after 6 B STATUS PDU must carry >=29,400 B "
+                                    "(>98%) of DL SDU payload");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(gnbMac.SumRlcBytes(0),
+                                    kGrantBytes,
+                                    "Total RLC bytes (STATUS + DATA) must not exceed grant bytes");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(gnbMac.SumMacBytes(0),
+                                    kTbBytes,
+                                    "Total MAC bytes (STATUS + DATA + subheaders) must not exceed "
+                                    "30 KB TB");
+        NS_TEST_EXPECT_MSG_EQ(ueRlc->GetTxNextAck(),
+                              1u,
+                              "UE TX_Next_Ack must advance to 1 from the 6 B STATUS PDU");
+
+        // Drain remaining DL SDUs in TB #2 and confirm all 25 SDUs arrive byte-for-byte.
+        gnbRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 1, 0, 1, 3});
+        NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes.size(),
+                              kNumSdus,
+                              "UE must receive all 25x1400 B DL SDUs cleanly");
+        if (ueUser.rxSizes.size() == kNumSdus)
+        {
+            for (uint32_t i = 0; i < kNumSdus; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[i],
+                                      kSduBytes,
+                                      "DL SDU #" << i << " size mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxMarkers[i]),
+                                      static_cast<uint32_t>(0x20U + i),
+                                      "DL SDU #" << i << " marker mismatch");
+                NS_TEST_EXPECT_MSG_EQ(ueUser.rxUniform[i],
+                                      true,
+                                      "DL SDU #" << i << " byte integrity mismatch");
+            }
+        }
+    }
+
+    /**
+     * Subtest 3: Verify strict STATUS > RETX > NEW priority with multiple RETX and NEW PDUs in
+     * one TxOpportunity, and verify RETX tail re-segmentation prevents NEW TX overtaking RETX.
+     */
+    void RunMixedStatusRetxNewPriorityAndRetxResegmentation()
+    {
+        // --- 3A: Simultaneous STATUS + 5 RETX + 5 NEW in ONE 12 KB TxOpportunity ---
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            MultiPduInspectMacProvider rxMac;
+            MultiPduVerifySduUser txUser;
+            MultiPduVerifySduUser rxUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                rxMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&txRlc, &rxRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            txRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            rxRlc->SetRnti(1);
+            rxRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxRlc->SetNrMacSapProvider(&rxMac);
+            txRlc->SetNrRlcSapUser(&txUser);
+            rxRlc->SetNrRlcSapUser(&rxUser);
+            txMac.peer = rxRlc->GetNrMacSapUser();
+            rxMac.peer = txRlc->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(0);
+            rxMac.delay = MilliSeconds(0);
+
+            constexpr uint32_t kSduBytes = 500;
+
+            // Phase 1: Transmit 5 SDUs (SN 0..4) dropped on the wire, then NACK all 5.
+            txMac.dropAll = true;
+            for (uint32_t i = 0; i < 5; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x10U + i)), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({504, 0, 0, 0, 1, 3});
+            }
+            txRlc->GetNrMacSapUser()->ReceivePdu(
+                {MakeStatusPdu(true, 5, {0, 1, 2, 3, 4}), 1, 3});
+
+            // Trigger a 6 B STATUS PDU on txRlc via a polled peer SDU from rxRlc.
+            rxRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(40, 0xCC), 1, 3});
+            rxRlc->GetNrMacSapUser()->NotifyTxOpportunity({60, 0, 0, 0, 1, 3});
+
+            // Enqueue 5 NEW SDUs (SN 5..9) while STATUS and 5 RETX SDUs are pending.
+            for (uint32_t i = 0; i < 5; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x20U + i)), 1, 3});
+            }
+
+            txMac.dropAll = false;
+            txMac.ClearRecords();
+
+            // Single 12 KB TxOpportunity must drain STATUS (1) -> RETX (5) -> NEW (5) = 11 PDUs.
+            constexpr uint32_t kTbBytes = 12000;
+            constexpr uint32_t kGrantBytes = kTbBytes - 3;
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({kGrantBytes, 0, 1, 0, 1, 3});
+
+            NS_TEST_EXPECT_MSG_EQ(
+                txMac.txRecords.size(),
+                11u,
+                "Single 12 KB TxOpportunity must pack 1 STATUS + 5 RETX + 5 NEW = 11 RLC PDUs");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(txMac.SumMacBytes(0),
+                                        kTbBytes,
+                                        "Combined STATUS+RETX+NEW MAC bytes must fit 12 KB TB");
+            if (txMac.txRecords.size() == 11u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(txMac.txRecords[0].isData,
+                                      false,
+                                      "Record [0] must be STATUS PDU (priority 1)");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txRecords[0].ackSn,
+                                      1u,
+                                      "STATUS PDU must ACK peer SN 0");
+                for (uint32_t i = 0; i < 5; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(txMac.txRecords[1 + i].isData,
+                                          true,
+                                          "Record [" << (1 + i) << "] must be RETX DATA PDU");
+                    NS_TEST_EXPECT_MSG_EQ(txMac.txRecords[1 + i].sn,
+                                          i,
+                                          "RETX PDUs must precede NEW PDUs in SN order (expected "
+                                              << i << ")");
+                }
+                for (uint32_t i = 0; i < 5; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(txMac.txRecords[6 + i].isData,
+                                          true,
+                                          "Record [" << (6 + i) << "] must be NEW DATA PDU");
+                    NS_TEST_EXPECT_MSG_EQ(txMac.txRecords[6 + i].sn,
+                                          5u + i,
+                                          "NEW PDUs must follow RETX PDUs in SN order (expected "
+                                              << (5u + i) << ")");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(txMac.lastBsr.txQueueSize,
+                                  0u,
+                                  "BSR txQueueSize must be 0 after draining all NEW SDUs");
+            NS_TEST_EXPECT_MSG_EQ(txMac.lastBsr.retxQueueSize,
+                                  0u,
+                                  "BSR retxQueueSize must be 0 after draining all RETX SDUs");
+            NS_TEST_EXPECT_MSG_EQ(txMac.lastBsr.statusPduSize,
+                                  0u,
+                                  "BSR statusPduSize must be 0 after sending STATUS PDU");
+            NS_TEST_EXPECT_MSG_EQ(rxRlc->GetTxNextAck(),
+                                  1u,
+                                  "Peer TX_Next_Ack must advance to 1");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                                  10u,
+                                  "Peer RX must deliver all 10 SDUs (5 RETX + 5 NEW) in order");
+            if (rxUser.rxSizes.size() == 10u)
+            {
+                for (uint32_t i = 0; i < 5; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[i]),
+                                          static_cast<uint32_t>(0x10U + i),
+                                          "RETX SDU #" << i << " marker mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[i],
+                                          true,
+                                          "RETX SDU #" << i << " integrity mismatch");
+                }
+                for (uint32_t i = 0; i < 5; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[5 + i]),
+                                          static_cast<uint32_t>(0x20U + i),
+                                          "NEW SDU #" << i << " marker mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[5 + i],
+                                          true,
+                                          "NEW SDU #" << i << " integrity mismatch");
+                }
+            }
+        }
+
+        // --- 3B: RETX fills TB with tail re-segmentation; NEW TX must not overtake RETX ---
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            MultiPduVerifySduUser rxUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&txRlc, &rxRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            rxRlc->SetRnti(1);
+            rxRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxRlc->SetNrRlcSapUser(&rxUser);
+            txMac.peer = rxRlc->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(0);
+
+            constexpr uint32_t kSduBytes = 500;
+            txMac.dropAll = true;
+            for (uint32_t i = 0; i < 3; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x50U + i)), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({504, 0, 0, 0, 1, 3});
+            }
+            txRlc->GetNrMacSapUser()->ReceivePdu({MakeStatusPdu(true, 3, {0, 1, 2}), 1, 3});
+
+            // Enqueue 2 NEW SDUs (SN 3, SN 4) while 3 RETX SDUs (SN 0, 1, 2) are queued.
+            for (uint32_t i = 0; i < 2; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(0x60U + i)), 1, 3});
+            }
+
+            txMac.dropAll = false;
+            txMac.ClearRecords();
+
+            // TB #1 (1200 B grant): fits RETX SN 0 (504 B), SN 1 (504+3 B), and SN 2 SI_FIRST.
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({1200, 0, 1, 0, 1, 3});
+            const std::size_t tb1Count = txMac.txDatas.size();
+            NS_TEST_EXPECT_MSG_EQ(tb1Count,
+                                  3u,
+                                  "1200 B TB must emit RETX SN 0, SN 1, and SI_FIRST of SN 2");
+            NS_TEST_EXPECT_MSG_EQ(txRlc->GetTxNext(),
+                                  3u,
+                                  "NEW TX must NOT overtake an incomplete RETX queue");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(txMac.SumMacBytes(0),
+                                        1203u,
+                                        "RETX TB #1 total MAC bytes must not exceed 1203 B");
+            uint32_t retxFirstSegBytes = 0;
+            if (tb1Count == 3u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[0].sn, 0u, "TB #1 PDU 0 must be RETX SN 0");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[1].sn, 1u, "TB #1 PDU 1 must be RETX SN 1");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[2].sn, 2u, "TB #1 PDU 2 must be RETX SN 2");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[2].si,
+                                      NrNtnRlcAmHeader::SI_FIRST,
+                                      "TB #1 PDU 2 must re-segment RETX SN 2 as SI_FIRST");
+                retxFirstSegBytes = txMac.txDatas[2].payloadSize;
+                NS_TEST_EXPECT_MSG_GT(retxFirstSegBytes, 0u, "RETX SI_FIRST payload must be > 0");
+                NS_TEST_EXPECT_MSG_LT(retxFirstSegBytes,
+                                      kSduBytes,
+                                      "RETX SI_FIRST payload must be < 500 B");
+            }
+
+            // TB #2 (2000 B grant): completes RETX SN 2 (SI_LAST) AND sends NEW SN 3 and SN 4.
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({2000, 0, 2, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_EQ(
+                txMac.txDatas.size(),
+                tb1Count + 3u,
+                "TB #2 must finish RETX SN 2 (SI_LAST) and pack NEW SN 3 and SN 4 in one call");
+            if (txMac.txDatas.size() == tb1Count + 3u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[tb1Count].sn,
+                                      2u,
+                                      "TB #2 first PDU must finish RETX SN 2");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[tb1Count].si,
+                                      NrNtnRlcAmHeader::SI_LAST,
+                                      "TB #2 first PDU must be SI_LAST of RETX SN 2");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(txMac.txDatas[tb1Count].so),
+                                      retxFirstSegBytes,
+                                      "RETX SI_LAST SO must match TB #1 SI_FIRST payload length");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[tb1Count + 1].sn,
+                                      3u,
+                                      "TB #2 second PDU must be NEW SN 3");
+                NS_TEST_EXPECT_MSG_EQ(txMac.txDatas[tb1Count + 2].sn,
+                                      4u,
+                                      "TB #2 third PDU must be NEW SN 4");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                                  5u,
+                                  "All 5 SDUs (3 RETX incl. re-segmented SN 2 + 2 NEW) must "
+                                  "reassemble in order");
+            if (rxUser.rxSizes.size() == 5u)
+            {
+                for (uint32_t i = 0; i < 5; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[i],
+                                          kSduBytes,
+                                          "SDU #" << i << " size mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[i],
+                                          true,
+                                          "SDU #" << i << " byte integrity mismatch");
+                }
+            }
+        }
+    }
+
+    /**
+     * Subtest 4: Verify real NrGnbMac::DoSchedConfigIndication() / DoTransmitPdu() ->
+     * NrUeMac::DoReceivePhyPdu() and real NrUeMac::ProcessUlDci() / DoTransmitPdu() handle
+     * multi-subPDU emission without violating MAC TB size assertions.
+     */
+    void RunRealGnbMacAndUeMacMultiSubPduBudgetSafety()
+    {
+        // --- 4A: Real NrGnbMac -> NrUeMac DL TB (30 KB wideband + 200 B exact-fit tiny SDUs) ---
+        {
+            Config::Reset();
+            MultiPduForwardingPhySapProvider gnbPhy;
+            MultiPduForwardingPhySapProvider uePhy;
+            MultiPduNullMacCschedSapProvider mockCsched;
+            MultiPduNullMacSchedSapProvider mockSched;
+            MultiPduVerifySduUser ueRlcUser;
+
+            Ptr<NrGnbMac> gnbMac = CreateObject<NrGnbMac>();
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> gnbRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                gnbPhy.uePeer = nullptr;
+                uePhy.gnbPeer = nullptr;
+                if (gnbRlc)
+                {
+                    gnbRlc->SetNrMacSapProvider(nullptr);
+                    gnbRlc->SetNrRlcSapUser(nullptr);
+                    gnbRlc->Dispose();
+                    gnbRlc = nullptr;
+                }
+                if (ueRlc)
+                {
+                    ueRlc->SetNrMacSapProvider(nullptr);
+                    ueRlc->SetNrRlcSapUser(nullptr);
+                    ueRlc->Dispose();
+                    ueRlc = nullptr;
+                }
+                if (gnbMac)
+                {
+                    gnbMac->Dispose();
+                    gnbMac = nullptr;
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            gnbMac->SetNumHarqProcess(16);
+            gnbMac->SetPhySapProvider(&gnbPhy);
+            gnbMac->SetNrMacCschedSapProvider(&mockCsched);
+            gnbMac->SetNrMacSchedSapProvider(&mockSched);
+            gnbMac->SetCurrentSfn(SfnSf(0, 0, 0, 2));
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            gnbPhy.uePeer = ueMac->GetPhySapUser();
+
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(3);
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            gnbRlc->SetNrMacSapProvider(gnbMac->GetMacSapProvider());
+            ueRlc->SetNrMacSapProvider(ueMac->GetUeMacSapProvider());
+            ueRlc->SetNrRlcSapUser(&ueRlcUser);
+
+            gnbMac->GetGnbCmacSapProvider()->AddUe(1);
+            NrGnbCmacSapProvider::LcInfo gnbLc{};
+            gnbLc.rnti = 1;
+            gnbLc.lcId = 3;
+            gnbLc.lcGroup = 1;
+            gnbLc.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            gnbLc.resourceType = 0;
+            gnbMac->GetGnbCmacSapProvider()->AddLc(gnbLc, gnbRlc->GetNrMacSapUser());
+
+            NrUeCmacSapProvider::LogicalChannelConfig ueLc{};
+            ueLc.priority = 2;
+            ueLc.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            ueLc.prioritizedBitRateKbps = 1000;
+            ueLc.bucketSizeDurationMs = 100;
+            ueLc.logicalChannelGroup = 1;
+            ueMac->GetUeCmacSapProvider()->AddLc(3, ueLc, ueRlc->GetNrMacSapUser());
+
+            auto dispatchDlTb = [&](uint16_t slotIdx, uint32_t tbSize, uint8_t harqId) {
+                SfnSf sfn(0, 0, slotIdx, 2);
+                gnbMac->SetCurrentSfn(sfn);
+                auto dci = std::make_shared<DciInfoElementTdma>(1,
+                                                                DciInfoElementTdma::DL,
+                                                                1,
+                                                                12,
+                                                                24,
+                                                                1,
+                                                                nullptr,
+                                                                tbSize,
+                                                                1,
+                                                                0,
+                                                                DciInfoElementTdma::DATA,
+                                                                0,
+                                                                1);
+                dci->m_harqProcess = harqId;
+                VarTtiAllocInfo varTti(dci);
+                varTti.m_rlcPduInfo.emplace_back(3, tbSize - 3);
+                NrMacSchedSapUser::SchedConfigIndParameters ind(sfn);
+                ind.m_slotAllocInfo.m_varTtiAllocInfo.push_back(varTti);
+                gnbMac->GetNrMacSchedSapUser()->SchedConfigInd(ind);
+            };
+
+            // Scenario 1: Real NrGnbMac 30,000 B DL TB with 25x1400 B SDUs
+            for (uint32_t i = 0; i < 25; ++i)
+            {
+                gnbRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(1400, static_cast<uint8_t>(0x10U + i)), 1, 3});
+            }
+            gnbPhy.ResetCaptured();
+            dispatchDlTb(0, 30000, 0);
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                gnbPhy.macSubPduSizes.size(),
+                22u,
+                "Real NrGnbMac::DoSchedConfigIndication() must emit >=22 MAC subPDUs on a 30 KB "
+                "DL TB via a single NotifyTxOpportunity()");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                gnbPhy.totalMacBytes,
+                30000u,
+                "Real NrGnbMac total MAC subPDU bytes must not exceed 30,000 B TB");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                gnbPhy.totalMacBytes,
+                29500u,
+                "Real NrGnbMac 30 KB DL TB utilization must exceed 98% (>=29,500 B)");
+
+            dispatchDlTb(1, 30000, 1);
+            NS_TEST_EXPECT_MSG_EQ(
+                ueRlcUser.rxSizes.size(),
+                25u,
+                "Real NrGnbMac -> NrUeMac -> NrNtnRlcAm must deliver all 25x1400 B SDUs");
+        }
+
+        // --- 4A (Scenario 2): Exact-fit 200 B DL TB with 20 tiny 20 B SDUs in isolated stack ---
+        // Verifies per-subPDU 2 B NrMacHeaderVs accounting so NrGnbMac::DoTransmitPdu's
+        // m_tbSize >= m_used assertion never trips.
+        {
+            Config::Reset();
+            MultiPduForwardingPhySapProvider gnbPhy;
+            MultiPduForwardingPhySapProvider uePhy;
+            MultiPduNullMacCschedSapProvider mockCsched;
+            MultiPduNullMacSchedSapProvider mockSched;
+            MultiPduVerifySduUser ueRlcUser;
+
+            Ptr<NrGnbMac> gnbMac = CreateObject<NrGnbMac>();
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> gnbRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                gnbPhy.uePeer = nullptr;
+                uePhy.gnbPeer = nullptr;
+                if (gnbRlc)
+                {
+                    gnbRlc->SetNrMacSapProvider(nullptr);
+                    gnbRlc->SetNrRlcSapUser(nullptr);
+                    gnbRlc->Dispose();
+                    gnbRlc = nullptr;
+                }
+                if (ueRlc)
+                {
+                    ueRlc->SetNrMacSapProvider(nullptr);
+                    ueRlc->SetNrRlcSapUser(nullptr);
+                    ueRlc->Dispose();
+                    ueRlc = nullptr;
+                }
+                if (gnbMac)
+                {
+                    gnbMac->Dispose();
+                    gnbMac = nullptr;
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            gnbMac->SetNumHarqProcess(16);
+            gnbMac->SetPhySapProvider(&gnbPhy);
+            gnbMac->SetNrMacCschedSapProvider(&mockCsched);
+            gnbMac->SetNrMacSchedSapProvider(&mockSched);
+            gnbMac->SetCurrentSfn(SfnSf(0, 0, 0, 2));
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            gnbPhy.uePeer = ueMac->GetPhySapUser();
+
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(3);
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            gnbRlc->SetNrMacSapProvider(gnbMac->GetMacSapProvider());
+            ueRlc->SetNrMacSapProvider(ueMac->GetUeMacSapProvider());
+            ueRlc->SetNrRlcSapUser(&ueRlcUser);
+
+            gnbMac->GetGnbCmacSapProvider()->AddUe(1);
+            NrGnbCmacSapProvider::LcInfo gnbLc{};
+            gnbLc.rnti = 1;
+            gnbLc.lcId = 3;
+            gnbLc.lcGroup = 1;
+            gnbLc.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            gnbLc.resourceType = 0;
+            gnbMac->GetGnbCmacSapProvider()->AddLc(gnbLc, gnbRlc->GetNrMacSapUser());
+
+            NrUeCmacSapProvider::LogicalChannelConfig ueLc{};
+            ueLc.priority = 2;
+            ueLc.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            ueLc.prioritizedBitRateKbps = 1000;
+            ueLc.bucketSizeDurationMs = 100;
+            ueLc.logicalChannelGroup = 1;
+            ueMac->GetUeCmacSapProvider()->AddLc(3, ueLc, ueRlc->GetNrMacSapUser());
+
+            auto dispatchDlTb = [&](uint16_t slotIdx, uint32_t tbSize, uint8_t harqId) {
+                SfnSf sfn(0, 0, slotIdx, 2);
+                gnbMac->SetCurrentSfn(sfn);
+                auto dci = std::make_shared<DciInfoElementTdma>(1,
+                                                                DciInfoElementTdma::DL,
+                                                                1,
+                                                                12,
+                                                                24,
+                                                                1,
+                                                                nullptr,
+                                                                tbSize,
+                                                                1,
+                                                                0,
+                                                                DciInfoElementTdma::DATA,
+                                                                0,
+                                                                1);
+                dci->m_harqProcess = harqId;
+                VarTtiAllocInfo varTti(dci);
+                varTti.m_rlcPduInfo.emplace_back(3, tbSize - 3);
+                NrMacSchedSapUser::SchedConfigIndParameters ind(sfn);
+                ind.m_slotAllocInfo.m_varTtiAllocInfo.push_back(varTti);
+                gnbMac->GetNrMacSchedSapUser()->SchedConfigInd(ind);
+            };
+
+            for (uint32_t i = 0; i < 20; ++i)
+            {
+                gnbRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(20, static_cast<uint8_t>(0x80U + i)), 1, 3});
+            }
+            gnbPhy.ResetCaptured();
+            dispatchDlTb(0, 200, 0);
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                gnbPhy.macSubPduSizes.size(),
+                7u,
+                "Real NrGnbMac 200 B DL TB with 20 B SDUs must pack >=7 MAC subPDUs without "
+                "overflowing m_tbSize");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                gnbPhy.totalMacBytes,
+                200u,
+                "Real NrGnbMac 200 B DL TB total MAC bytes must stay <= 200 B");
+
+            for (uint16_t slot = 1; slot < 6; ++slot)
+            {
+                dispatchDlTb(slot, 200, static_cast<uint8_t>(slot));
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                ueRlcUser.rxSizes.size(),
+                20u,
+                "All 20 tiny 20 B SDUs must deliver cleanly through real NrGnbMac -> NrUeMac");
+            if (ueRlcUser.rxSizes.size() == 20u)
+            {
+                for (uint32_t i = 0; i < 20; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(ueRlcUser.rxSizes[i],
+                                          20u,
+                                          "Tiny SDU #" << i << " size mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(ueRlcUser.rxUniform[i],
+                                          true,
+                                          "Tiny SDU #" << i << " integrity mismatch");
+                }
+            }
+        }
+
+        // --- 4B: Real NrUeMac UL DCI with simultaneous 6 B STATUS + 15 small 20 B DATA SDUs ---
+        {
+            Config::Reset();
+            MultiPduForwardingPhySapProvider uePhy;
+            MultiPduInspectMacProvider gnbMacMock;
+            MultiPduVerifySduUser gnbRlcUser;
+            MultiPduVerifySduUser ueRlcUser;
+
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> gnbRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                gnbMacMock.peer = nullptr;
+                if (ueRlc)
+                {
+                    ueRlc->SetNrMacSapProvider(nullptr);
+                    ueRlc->SetNrRlcSapUser(nullptr);
+                    ueRlc->Dispose();
+                    ueRlc = nullptr;
+                }
+                if (gnbRlc)
+                {
+                    gnbRlc->SetNrMacSapProvider(nullptr);
+                    gnbRlc->SetNrRlcSapUser(nullptr);
+                    gnbRlc->Dispose();
+                    gnbRlc = nullptr;
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(3);
+            ueRlc->SetNrMacSapProvider(ueMac->GetUeMacSapProvider());
+            ueRlc->SetNrRlcSapUser(&ueRlcUser);
+            gnbRlc->SetNrMacSapProvider(&gnbMacMock);
+            gnbRlc->SetNrRlcSapUser(&gnbRlcUser);
+            gnbMacMock.peer = ueRlc->GetNrMacSapUser();
+            gnbMacMock.delay = MilliSeconds(0);
+
+            NrUeCmacSapProvider::LogicalChannelConfig ueLc{};
+            ueLc.priority = 2;
+            ueLc.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            ueLc.prioritizedBitRateKbps = 1000;
+            ueLc.bucketSizeDurationMs = 100;
+            ueLc.logicalChannelGroup = 1;
+            ueMac->GetUeCmacSapProvider()->AddLc(3, ueLc, ueRlc->GetNrMacSapUser());
+
+            // Trigger 6 B STATUS PDU on ueRlc via a polled DL SDU from gnbRlc.
+            gnbRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(32, 0xAB), 1, 3});
+            gnbRlc->GetNrMacSapUser()->NotifyTxOpportunity({60, 0, 0, 0, 1, 3});
+
+            // Enqueue 15 small 20 B UL SDUs on ueRlc while STATUS PDU is also pending.
+            for (uint32_t i = 0; i < 15; ++i)
+            {
+                ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(20, static_cast<uint8_t>(0x90U + i)), 1, 3});
+            }
+
+            // Deliver UL DCIs via real NrUeMac::ProcessUlDci(): verifies SendNewStatusData(),
+            // SendTxData(), and SendBufferStatusReport() never overflow m_ulDci->m_tbSize.
+            auto sendUlDci = [&](uint16_t slotIdx, uint32_t tbSize, uint8_t harqId) {
+                uePhy.ResetCaptured();
+                ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, slotIdx, 0));
+                auto dci = std::make_shared<DciInfoElementTdma>(1,
+                                                                DciInfoElementTdma::UL,
+                                                                1,
+                                                                12,
+                                                                10,
+                                                                1,
+                                                                nullptr,
+                                                                tbSize,
+                                                                1,
+                                                                0,
+                                                                DciInfoElementTdma::DATA,
+                                                                0,
+                                                                1);
+                dci->m_harqProcess = harqId;
+                Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+                msg->SetKDelay(2);
+                ueMac->GetPhySapUser()->ReceiveControlMessage(msg);
+            };
+
+            sendUlDci(1, 120, 0);
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                uePhy.totalMacBytes,
+                120u,
+                "Real NrUeMac UL TB (120 B) with STATUS + small DATA + SHORT_BSR must not "
+                "overflow tbSize");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                uePhy.macSubPduSizes.size(),
+                5u,
+                "Real NrUeMac 120 B UL TB must pack STATUS + multiple DATA subPDUs + SHORT_BSR");
+
+            sendUlDci(2, 500, 1);
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                uePhy.totalMacBytes,
+                500u,
+                "Real NrUeMac UL TB (500 B) must not overflow tbSize");
+            NS_TEST_EXPECT_MSG_EQ(ueRlc->GetTxNext(),
+                                  15u,
+                                  "All 15 UL SDUs must finish across the two UL DCIs");
+        }
+    }
+
+    /**
+     * Subtest 5: Verify 12-bit TX window limit inside a single giant TxOpportunity and verify
+     * tiny/exact trailing grant boundaries never emit 0-byte payload DATA PDUs.
+     */
+    void RunTxWindowBoundaryAndTinyTrailingGrantEdgeCases()
+    {
+        // --- 5A: 12-bit TX window (2048) inside a single 60 KB grant with 2055 queued SDUs ---
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (txRlc)
+                {
+                    txRlc->SetNrMacSapProvider(nullptr);
+                    txRlc->SetNrRlcSapUser(nullptr);
+                    txRlc->Dispose();
+                    txRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+            txRlc->SetAttribute("PollPdu", UintegerValue(4096));
+            txRlc->SetAttribute("PollByte", UintegerValue(10000000));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+
+            const uint32_t windowSize = txRlc->GetWindowSize();
+            NS_TEST_EXPECT_MSG_EQ(windowSize, 2048u, "12-bit SN window size must be 2048");
+
+            constexpr uint32_t kExtraSdus = 7;
+            constexpr uint32_t kSduBytes = 10;
+            for (uint32_t i = 0; i < windowSize + kExtraSdus; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(kSduBytes, static_cast<uint8_t>(i & 0xFFU)), 1, 3});
+            }
+
+            // One 60 KB grant is large enough for all 2055 SDUs, but MUST stop at window = 2048.
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({60000, 0, 0, 0, 1, 3});
+
+            NS_TEST_EXPECT_MSG_EQ(
+                txMac.txDatas.size(),
+                windowSize,
+                "Single giant TxOpportunity must pack exactly 2048 SDUs and stop at TX window");
+            NS_TEST_EXPECT_MSG_EQ(txRlc->GetTxNext(),
+                                  windowSize,
+                                  "TX_Next must stop at exact 12-bit window boundary (2048)");
+            NS_TEST_EXPECT_MSG_EQ(txRlc->GetTxNextAck(),
+                                  0u,
+                                  "TX_Next_Ack must remain 0 before STATUS arrives");
+            NS_TEST_EXPECT_MSG_EQ(txMac.lastBsr.txQueueSize,
+                                  kExtraSdus * kSduBytes,
+                                  "Excess SDUs beyond TX window must stay queued in BSR");
+            if (!txMac.txDatas.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    txMac.txDatas.back().poll,
+                    true,
+                    "Window-stalling 2048th PDU must set P=1 (TS 38.322 Sec. 5.3.3.2)");
+            }
+        }
+
+        // --- 5B: Tiny grant rejection (<7 B) and exact trailing boundary sweep (104..115 B) ---
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (txRlc)
+                {
+                    txRlc->SetNrMacSapProvider(nullptr);
+                    txRlc->SetNrRlcSapUser(nullptr);
+                    txRlc->Dispose();
+                    txRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(100, 0x55), 1, 3});
+
+            for (uint32_t tinyGrant = 1; tinyGrant <= 6; ++tinyGrant)
+            {
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({tinyGrant, 0, 0, 0, 1, 3});
+            }
+            NS_TEST_EXPECT_MSG_EQ(txMac.txDatas.size(),
+                                  0u,
+                                  "Grants < 7 B (18-bit SN min DATA PDU) must emit 0 DATA PDUs");
+        }
+
+        for (uint32_t grantBytes = 104; grantBytes <= 115; ++grantBytes)
+        {
+            Config::Reset();
+            MultiPduInspectMacProvider txMac;
+            MultiPduVerifySduUser rxUser;
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&txRlc, &rxRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rxRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(3);
+            rxRlc->SetRnti(1);
+            rxRlc->SetLcId(3);
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxRlc->SetNrRlcSapUser(&rxUser);
+            txMac.peer = rxRlc->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(0);
+
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(100, 0xA1), 1, 3});
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(100, 0xA2), 1, 3});
+
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({grantBytes, 0, 0, 0, 1, 3});
+            const uint32_t maxMacBudget = grantBytes + MacSubheaderSizeFor(grantBytes);
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(txMac.SumRlcBytes(0),
+                                        grantBytes,
+                                        "Trailing boundary grant=" << grantBytes
+                                                                   << ": RLC bytes exceeded grant");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                txMac.SumMacBytes(0),
+                maxMacBudget,
+                "Trailing boundary grant=" << grantBytes << ": MAC bytes exceeded TB budget");
+            for (const auto& rec : txMac.txDatas)
+            {
+                NS_TEST_EXPECT_MSG_GT(rec.payloadSize,
+                                      0u,
+                                      "Trailing boundary grant=" << grantBytes
+                                                                 << ": must never emit 0-byte DATA");
+            }
+
+            // Drain remainder and confirm both 100 B SDUs reassemble cleanly.
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({300, 0, 1, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                                  2u,
+                                  "Trailing boundary grant=" << grantBytes
+                                                             << ": both 100 B SDUs must deliver");
+            if (rxUser.rxSizes.size() == 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[0], 100u, "SDU 0 size mismatch");
+                NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[1], 100u, "SDU 1 size mismatch");
+                NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[0], true, "SDU 0 byte integrity mismatch");
+                NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[1], true, "SDU 1 byte integrity mismatch");
+            }
+        }
+    }
+
+    /**
+     * Subtest 6: Verify full-stack 100 MHz Ka-band (mu=2, 20/30 GHz, 256-QAM) DL throughput with
+     * NrNtnRlcAm and 1400 B UDP packets exceeds the 44.8 Mbps single-PDU ceiling with wideband
+     * TBs >= 12,000 B.
+     */
+    void RunWidebandKaBandDlThroughputRegression()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        uint32_t maxDlTbSize = 0;
+        ScopedCleanupGuard cleanup([&]() { Simulator::Destroy(); });
+
+        const double satAltM = 600000.0; // LEO 600 km
+        const double dlFreq = 20.0e9;
+        const double ulFreq = 30.0e9;
+        const double bw = 100.0e6;
+        const uint8_t mu = 2; // 60 kHz SCS, 0.25 ms slot (4000 slots/s)
+        const Time slotPeriod = MicroSeconds(250);
+
+        const double approxRttSec = 2.0 * satAltM / nr_ntn::SPEED_OF_LIGHT_MPS;
+        const uint32_t kOffset = NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(
+            Seconds(approxRttSec * 1.15),
+            slotPeriod,
+            4);
+        const uint32_t harqTimeout = kOffset + 40;
+
+        Config::SetDefault("ns3::NrGnbRrc::QosFlowToRlcMapping",
+                           EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+        Config::SetDefault("ns3::NrUeRrc::UseNtnRlcAm", BooleanValue(true));
+        Config::SetDefault("ns3::NrGnbMac::NumHarqProcess", UintegerValue(16));
+        Config::SetDefault("ns3::NrUeMac::NumHarqProcess", UintegerValue(16));
+        Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(18));
+        Config::SetDefault("ns3::NrNtnRlcAm::MaxTxBufferSize", UintegerValue(8 * 1024 * 1024));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(200)));
+        Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer", TimeValue(MilliSeconds(100)));
+        Config::SetDefault("ns3::NrNtnRlcAm::StatusProhibitTimer", TimeValue(MilliSeconds(20)));
+        Config::SetDefault("ns3::NrSpectrumPhy::MaxTaResidualTolerance",
+                           TimeValue(MicroSeconds(50)));
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT2");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT2");
+        nrHelper->SetGnbDlAmcAttribute("AmcModel", EnumValue(NrAmc::ErrorModel));
+        nrHelper->SetGnbUlAmcAttribute("AmcModel", EnumValue(NrAmc::ErrorModel));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(harqTimeout));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("DisableDlHarqFeedback", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(27));
+        nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(10));
+
+        NodeContainer gnbNodes;
+        NodeContainer ueNodes;
+        gnbNodes.Create(1);
+        ueNodes.Create(1);
+
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(satAltM / 1000.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        gnbNodes.Get(0)->AggregateObject(satMob);
+        satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        Vector satGeo = satMob->GetGeographicPosition();
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        CcBwpCreator ccBwpCreator;
+        CcBwpCreator::SimpleOperationBandConf dlConf(dlFreq, bw, 1);
+        CcBwpCreator::SimpleOperationBandConf ulConf(ulFreq, bw, 1);
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(dlConf);
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(ulConf);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(delayModel);
+        chHelper->AssignChannelsToBands({bandDl, bandUl});
+
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(gnbNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(mu));
+        gnbDev->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        gnbDev->GetPhy(0)->SetTxPower(46.0);
+        gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(mu));
+        gnbDev->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        ueDev->GetPhy(0)->SetTxPower(45.0);
+        ueDev->GetPhy(1)->SetTxPower(45.0);
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ueNodes.Get(0)->GetObject<MobilityModel>());
+        ueTa->SetSatelliteMobility(gnbNodes.Get(0)->GetObject<MobilityModel>());
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+        gnbDev->GetMac(0)->TraceConnectWithoutContext(
+            "DlScheduling",
+            MakeBoundCallback(
+                +[](uint32_t* maxTbPtr, NrSchedulingCallbackInfo info) {
+                    if (info.m_tbSize > *maxTbPtr)
+                    {
+                        *maxTbPtr = info.m_tbSize;
+                    }
+                },
+                &maxDlTbSize));
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+        (void)remoteHostAddr;
+
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        Ipv4InterfaceContainer ueIpIface = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        const uint16_t dlPort = 7100;
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        ApplicationContainer sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.01));
+        sinkApps.Stop(Seconds(0.165));
+
+        // 1400 B UDP packets at 28 us interval = 400 Mbps offered over 100 ms (~5.00 MB),
+        // requiring >=12,000 B wideband TBs per 250 us slot even when RLC drains without backlog.
+        // Single-PDU bug at mu=2 (0.25 ms slot) hard-caps DL at 44.8 Mbps (<=644 KB over 115 ms).
+        UdpClientHelper client(ueIpIface.GetAddress(0), dlPort);
+        client.SetAttribute("MaxPackets", UintegerValue(4000));
+        client.SetAttribute("Interval", TimeValue(MicroSeconds(28)));
+        client.SetAttribute("PacketSize", UintegerValue(1400));
+        ApplicationContainer clientApps = client.Install(remoteHost);
+        clientApps.Start(Seconds(0.05));
+        clientApps.Stop(Seconds(0.15));
+
+        Simulator::Stop(Seconds(0.165));
+        Simulator::Run();
+
+        const uint64_t rxBytes = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            maxDlTbSize,
+            12000u,
+            "100 MHz Ka-band (mu=2, 256-QAM) DL link must schedule wideband TBs >= 12,000 B");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            rxBytes,
+            3000000u,
+            "100 MHz Ka-band DL with NrNtnRlcAm and 1400 B packets must deliver >=3.0 MB "
+            "(>240 Mbps over 100 ms burst) instead of being hard-capped at 44.8 Mbps");
+    }
+
+    void DoRun() override
+    {
+        RunWidebandDlNewSduPacking();
+        RunStatusPduDoesNotDiscardRemainingTb();
+        RunMixedStatusRetxNewPriorityAndRetxResegmentation();
+        RunRealGnbMacAndUeMacMultiSubPduBudgetSafety();
+        RunTxWindowBoundaryAndTinyTrailingGrantEdgeCases();
+        RunWidebandKaBandDlThroughputRegression();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -9875,6 +11864,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnMimoCsiFeederCascadeTestCase(), Duration::QUICK);
         AddTestCase(new NrRlcMaxRetxDeferredRlfTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmEntityEpochAndDuSwitchTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnRlcAmMultiPduTxOpportunityTestCase(), Duration::QUICK);
     }
 };
 
