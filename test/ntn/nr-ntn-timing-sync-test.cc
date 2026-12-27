@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "ns3/applications-module.h"
+#include "ns3/bandwidth-part-ue.h"
 #include "ns3/boolean.h"
 #include "ns3/bwp-manager-gnb.h"
+#include "ns3/bwp-manager-ue.h"
 #include "ns3/cc-bwp-helper.h"
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/constant-velocity-mobility-model.h"
@@ -13,16 +15,19 @@
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
 #include "ns3/multi-model-spectrum-channel.h"
+#include "ns3/nr-amc.h"
 #include "ns3/nr-ch-access-manager.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-chunk-processor.h"
 #include "ns3/nr-control-messages.h"
 #include "ns3/nr-eesm-ir-t1.h"
+#include "ns3/nr-epc-ue-nas.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
+#include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-mac-short-bsr-ce.h"
 #include "ns3/nr-mimo-chunk-processor.h"
@@ -45,6 +50,7 @@
 
 #include <array>
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <map>
 #include <set>
@@ -7808,6 +7814,1615 @@ class NrNtnSpectrumPhyTaDeferralMultiUeMimoTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Bidirectional two-hop transparent NTN propagation delay model (gateway <-> satellite <->
+ *        UE) with no dependency on contrib/aerospace. Computes symmetric service + feeder delay
+ *        for both DL (sat -> UE) and UL (UE -> sat) queries.
+ */
+class BidirectionalTwoHopDelayModel : public PropagationDelayModel
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param satMob Satellite mobility model.
+     * @param gatewayMob Ground gateway mobility model.
+     * @param processingDelay Fixed satellite transponder processing delay.
+     */
+    BidirectionalTwoHopDelayModel(Ptr<const MobilityModel> satMob,
+                                  Ptr<const MobilityModel> gatewayMob,
+                                  Time processingDelay = MicroSeconds(20))
+        : m_satMob(satMob),
+          m_gatewayMob(gatewayMob),
+          m_processingDelay(processingDelay)
+    {
+    }
+
+    /**
+     * Compute symmetric two-hop propagation delay for DL or UL transmission.
+     *
+     * @param a Transmitter mobility model.
+     * @param b Receiver mobility model.
+     * @return Total two-hop propagation delay.
+     */
+    Time GetDelay(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const override
+    {
+        const double dService = a->GetDistanceFrom(b);
+        const double dFeeder =
+            (m_satMob && m_gatewayMob) ? m_satMob->GetDistanceFrom(m_gatewayMob) : 0.0;
+        return Seconds((dFeeder + dService) / nr_ntn::SPEED_OF_LIGHT_MPS) + m_processingDelay;
+    }
+
+  private:
+    int64_t DoAssignStreams(int64_t) override
+    {
+        return 0;
+    }
+
+    Ptr<const MobilityModel> m_satMob;     ///< Satellite mobility model
+    Ptr<const MobilityModel> m_gatewayMob; ///< Ground gateway mobility model
+    Time m_processingDelay;                ///< Fixed transponder processing delay
+};
+
+/**
+ * @ingroup tests
+ * @brief Deterministic step-perturbed propagation delay model used to force a single DL TB's
+ *        EndRxData to fire strictly after StartSlot(N + 1) advances m_currentSlot from N to N + 1,
+ *        isolating NrUePhy::EnqueueDlHarqFeedback() slot indexing (ExpectedTb::m_sfn vs live
+ *        m_currentSlot) per 3GPP TS 38.213 Sec. 9.2.3.
+ */
+class CrossSlotStepDelayModel : public PropagationDelayModel
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param baseDelay Baseline one-way delay before the step.
+     * @param dataPerturbStart Simulation time when the temporary positive perturbation starts.
+     * @param dataPerturbEnd Simulation time when the temporary positive perturbation ends.
+     * @param dataPerturbDelay Perturbed one-way delay during [dataPerturbStart, dataPerturbEnd).
+     * @param stepDownTime Simulation time when the permanent step-down begins.
+     * @param steppedDelay Reduced one-way delay for t >= stepDownTime.
+     */
+    CrossSlotStepDelayModel(Time baseDelay,
+                            Time dataPerturbStart,
+                            Time dataPerturbEnd,
+                            Time dataPerturbDelay,
+                            Time stepDownTime,
+                            Time steppedDelay)
+        : m_baseDelay(baseDelay),
+          m_dataPerturbStart(dataPerturbStart),
+          m_dataPerturbEnd(dataPerturbEnd),
+          m_dataPerturbDelay(dataPerturbDelay),
+          m_stepDownTime(stepDownTime),
+          m_steppedDelay(steppedDelay)
+    {
+    }
+
+    /**
+     * Evaluate deterministic time-dependent one-way delay at Simulator::Now().
+     *
+     * @param a Transmitter mobility model (unused).
+     * @param b Receiver mobility model (unused).
+     * @return One-way propagation delay at the current simulation instant.
+     */
+    Time GetDelay(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const override
+    {
+        (void)a;
+        (void)b;
+        const Time now = Simulator::Now();
+        if (now >= m_dataPerturbStart && now < m_dataPerturbEnd)
+        {
+            return m_dataPerturbDelay;
+        }
+        if (now >= m_stepDownTime)
+        {
+            return m_steppedDelay;
+        }
+        return m_baseDelay;
+    }
+
+  private:
+    int64_t DoAssignStreams(int64_t) override
+    {
+        return 0;
+    }
+
+    Time m_baseDelay;        ///< Baseline delay before perturbation/step
+    Time m_dataPerturbStart; ///< Start of positive perturbation window for slot N DL DATA
+    Time m_dataPerturbEnd;   ///< End of positive perturbation window
+    Time m_dataPerturbDelay; ///< Delay applied during slot N DL DATA TX
+    Time m_stepDownTime;     ///< Time when delay permanently steps down
+    Time m_steppedDelay;     ///< Reduced delay for slot N+1 onward
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrUePhy evaluates propagation delay Tp at retarded TX time t_tx = N * T_slot
+ *        rather than UE reception time (~t_tx + Tp), preserving SISO DL CQI feedback
+ *        (3GPP TS 38.214 Sec. 5.2.2) and exact N + K1 DL HARQ-ACK PUCCH slot scheduling
+ *        (3GPP TS 38.213 Sec. 9.2.3) across single-hop approaching LEO (~-147 ns), two-hop
+ *        transparent approaching LEO (~-522 ns), receding LEO (+147 ns), multiple numerologies,
+ *        and cross-slot-boundary EndRxData events.
+ */
+class NrNtnUePhyRetardedTpSlotTimingTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnUePhyRetardedTpSlotTimingTestCase()
+        : TestCase("Verify NrUePhy retarded TX-time Tp alignment, SISO DL CQI emission, and "
+                   "exact N + K1 HARQ-ACK timing across approaching, 2-hop transparent, receding, "
+                   "and cross-slot-boundary LEO regimes per TS 38.213 Sec. 9.2.3 and TS 38.214 "
+                   "Sec. 5.2.2")
+    {
+    }
+
+  private:
+    /**
+     * @brief Minimal NrUePhySapUser recording DL/UL slot start timestamps.
+     */
+    class SlotRecordingPhySapUser : public NrUePhySapUser
+    {
+      public:
+        void ReceivePhyPdu(Ptr<Packet> p) override
+        {
+            (void)p;
+        }
+
+        void ReceiveControlMessage(Ptr<NrControlMessage> msg) override
+        {
+            (void)msg;
+        }
+
+        void SlotIndication(SfnSf s) override
+        {
+            m_slotStartTimes[s.Normalize()] = Simulator::Now();
+        }
+
+        uint8_t GetNumHarqProcess() const override
+        {
+            return 32;
+        }
+
+        /**
+         * Retrieve the map from normalized slot index to StartSlot timestamp.
+         *
+         * @return Map of normalized SfnSf index -> SlotIndication wall-clock time.
+         */
+        const std::map<uint64_t, Time>& GetSlotStartTimes() const
+        {
+            return m_slotStartTimes;
+        }
+
+      private:
+        std::map<uint64_t, Time> m_slotStartTimes; ///< Recorded StartSlot timestamps
+    };
+
+    /**
+     * @brief Minimal no-op NrUeCphySapUser for standalone paired UE PHY tests.
+     */
+    class NullCphySapUser : public NrUeCphySapUser
+    {
+      public:
+        void RecvMasterInformationBlock(uint16_t,
+                                        uint32_t,
+                                        NrRrcSap::MasterInformationBlock) override
+        {
+        }
+
+        void RecvSystemInformationBlockType1(uint16_t,
+                                             uint32_t,
+                                             NrRrcSap::SystemInformationBlockType1) override
+        {
+        }
+
+        void ReportUeMeasurements(UeMeasurementsParameters) override
+        {
+        }
+
+        void NotifyOutOfSync() override
+        {
+        }
+
+        void NotifyInSync() override
+        {
+        }
+
+        void ResetSyncIndicationCounter() override
+        {
+        }
+    };
+
+    /**
+     * @brief Recorded DL HARQ feedback invocation at EndRxData.
+     */
+    struct HarqCallbackRecord
+    {
+        Time time;            ///< Simulator::Now() when SendDlHarqFeedback fired
+        SfnSf liveUeDlSfn;    ///< dlPhy->GetCurrentSfnSf() at callback invocation
+        DlHarqInfo harqInfo;  ///< DlHarqInfo emitted by NrSpectrumPhy
+    };
+
+    /**
+     * @brief Recorded UL CTRL DL_HARQ transmission on the paired UL BWP PHY.
+     */
+    struct UlHarqTxRecord
+    {
+        Time time;             ///< Simulator::Now() at UlCtrl transmission
+        SfnSf txSfn;           ///< UL BWP m_currentSlot when transmitted
+        uint8_t harqProcessId; ///< HARQ process ID carried by NrDlHarqFeedbackMessage
+        DlHarqInfo::HarqStatus status; ///< ACK or NACK status
+    };
+
+    /**
+     * @brief Recorded UE SISO CQI feedback trace sample.
+     */
+    struct CqiSample
+    {
+        Time time;   ///< Timestamp of CqiFeedbackTrace
+        uint8_t cqi; ///< Wideband CQI index
+        uint8_t mcs; ///< Mapped MCS index
+    };
+
+    /**
+     * @brief RAII rig pairing a real DL BWP NrUePhy (BWP 0) and UL BWP NrUePhy (BWP 1) inside
+     *        an NrUeNetDevice with real MultiModelSpectrumChannel propagation delay, SISO CQI
+     *        chunk-processor wiring (matching NrHelper default), and gNB-timed TX NrSpectrumPhy.
+     */
+    struct RetardedTpPhyRig
+    {
+        static constexpr uint16_t CELL_ID = 1;      ///< Serving cell ID
+        static constexpr uint16_t UE_RNTI = 1;      ///< Connected UE RNTI
+        static constexpr uint64_t UE_IMSI = 1;      ///< UE IMSI
+        static constexpr uint8_t LCID = 3;          ///< Radio bearer LCID
+        static constexpr uint32_t TB_SIZE = 200;    ///< Transport block size in bytes
+        static constexpr uint8_t TX_MCS = 10;       ///< Fixed TX MCS index
+        static constexpr double SNR_LINEAR = 100.0; ///< +20 dB linear SNR
+
+        SlotRecordingPhySapUser dlPhySapUser; ///< DL BWP PHY SAP user
+        SlotRecordingPhySapUser ulPhySapUser; ///< UL BWP PHY SAP user
+        NullCphySapUser dlCphySapUser;        ///< DL BWP CPHY SAP user
+        NullCphySapUser ulCphySapUser;        ///< UL BWP CPHY SAP user
+
+        uint8_t numerology{0};     ///< Active NR numerology mu
+        uint8_t dlCtrlSyms{1};     ///< Number of DL CTRL symbols per slot
+        uint32_t deliveredPkts{0}; ///< Count of cleanly decoded DL data packets
+        uint32_t dlDataSinrCount{0}; ///< Count of NrUePhy DlDataSinr trace firings
+        uint32_t ulTxedDlCqiCount{0}; ///< Count of DL_CQI msgs transmitted on ulPhy
+        std::vector<CqiSample> cqiSamples; ///< CqiFeedbackTrace samples from dlPhy
+        std::vector<HarqCallbackRecord> harqCallbacks; ///< EndRxData HARQ callback events
+        std::vector<UlHarqTxRecord> ulTxedHarqs; ///< DL_HARQ messages transmitted on ulPhy
+        std::map<uint32_t, Time> txRetardedTp;   ///< True Tp(t_tx) sampled at gNB TX slot start
+        std::map<uint32_t, Time> rxInstantTp;    ///< Instantaneous Tp(t_rx) sampled at UE RX time
+
+        Ptr<Node> txNode;                          ///< Satellite TX node
+        Ptr<Node> ueNode;                          ///< Ground UE node
+        Ptr<ConstantVelocityMobilityModel> txMob;  ///< Moving satellite mobility
+        Ptr<ConstantPositionMobilityModel> rxMob;  ///< Stationary UE mobility
+        Ptr<PropagationDelayModel> delayModel;     ///< Propagation delay model
+        Ptr<MultiModelSpectrumChannel> dlChan;     ///< DL spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulChan;     ///< UL spectrum channel
+        Ptr<NrGnbPhy> txStubPhy;                   ///< Minimal TX NrPhy metadata carrier
+        Ptr<NrSpectrumPhy> txSpecPhy;              ///< Satellite DL TX NrSpectrumPhy
+        Ptr<NrUeNetDevice> ueDev;                  ///< Paired DL/UL UE net device
+        Ptr<BandwidthPartUe> bwpDl;                ///< BWP 0 (DL)
+        Ptr<BandwidthPartUe> bwpUl;                ///< BWP 1 (UL)
+        Ptr<NrUePhy> dlPhy;                        ///< UE DL BWP PHY
+        Ptr<NrUePhy> ulPhy;                        ///< UE UL BWP PHY
+        Ptr<NrSpectrumPhy> dlSpecPhy;              ///< UE DL SpectrumPhy
+        Ptr<NrSpectrumPhy> ulSpecPhy;              ///< UE UL SpectrumPhy
+        Ptr<NrNtnTimingAdvance> ntnTa;             ///< Shared UE NTN TA manager
+
+        /**
+         * Construct a paired DL/UL UE PHY rig with configurable satellite velocity, range,
+         * numerology, CORESET size, and propagation delay model.
+         *
+         * @param startZM Initial satellite Z altitude in meters.
+         * @param radialVelMps Satellite Z velocity in m/s (negative = approaching UE at origin).
+         * @param mu NR numerology (0 or 2).
+         * @param ctrlSyms Number of DL CTRL symbols per slot (1 or 2).
+         * @param customDelay Optional custom propagation delay model (defaults to
+         *        ConstantSpeedPropagationDelayModel).
+         */
+        RetardedTpPhyRig(double startZM,
+                         double radialVelMps,
+                         uint8_t mu,
+                         uint8_t ctrlSyms,
+                         Ptr<PropagationDelayModel> customDelay = nullptr)
+            : numerology(mu),
+              dlCtrlSyms(ctrlSyms)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            txNode = CreateObject<Node>();
+            ueNode = CreateObject<Node>();
+
+            txMob = CreateObject<ConstantVelocityMobilityModel>();
+            txMob->SetPosition(Vector(0.0, 0.0, startZM));
+            txMob->SetVelocity(Vector(0.0, 0.0, radialVelMps));
+            txNode->AggregateObject(txMob);
+
+            rxMob = CreateObject<ConstantPositionMobilityModel>();
+            rxMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ueNode->AggregateObject(rxMob);
+
+            delayModel = customDelay
+                             ? customDelay
+                             : Ptr<PropagationDelayModel>(
+                                   CreateObject<ConstantSpeedPropagationDelayModel>());
+
+            dlChan = CreateObject<MultiModelSpectrumChannel>();
+            dlChan->SetPropagationDelayModel(delayModel);
+            ulChan = CreateObject<MultiModelSpectrumChannel>();
+            ulChan->SetPropagationDelayModel(delayModel);
+
+            // Configure UE NetDevice with BWP 0 (DL) -> BWP 1 (UL) outgoing control link.
+            ueDev = CreateObject<NrUeNetDevice>();
+            ueDev->SetNode(ueNode);
+            ueDev->SetImsi(UE_IMSI);
+            ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+            ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+            Ptr<BwpManagerUe> bwpMgr = CreateObject<BwpManagerUe>();
+            bwpMgr->SetOutputLink(0, 1);
+            ueDev->SetAttribute("NrUeComponentCarrierManager", PointerValue(bwpMgr));
+
+            dlSpecPhy = CreateObject<NrSpectrumPhy>();
+            ulSpecPhy = CreateObject<NrSpectrumPhy>();
+            dlPhy = CreateObject<NrUePhy>();
+            ulPhy = CreateObject<NrUePhy>();
+
+            Ptr<NrAmc> amc = CreateObject<NrAmc>();
+            amc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+
+            const uint16_t bwIn100Khz = (mu >= 2) ? 200 : 50;
+            const double dlFreqHz = (mu >= 2) ? 20.0e9 : 2.185e9;
+            const double ulFreqHz = (mu >= 2) ? 30.0e9 : 1.995e9;
+
+            auto configureUePhy = [&](Ptr<NrUePhy> phy,
+                                      Ptr<NrSpectrumPhy> specPhy,
+                                      Ptr<MultiModelSpectrumChannel> chan,
+                                      SlotRecordingPhySapUser* phyUser,
+                                      NullCphySapUser* cphyUser,
+                                      uint8_t bwpId,
+                                      double freqHz,
+                                      const std::string& pattern) {
+                specPhy->SetIsGnb(false);
+                specPhy->InstallPhy(phy);
+                specPhy->SetDevice(ueDev);
+                specPhy->SetChannel(chan);
+                specPhy->SetMobility(rxMob);
+                specPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+                specPhy->SetRnti(UE_RNTI);
+                specPhy->SetDataErrorModelEnabled(true);
+                specPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+                specPhy->AssignStreams(1);
+
+                phy->InstallSpectrumPhy(specPhy);
+                phy->SetDevice(ueDev);
+                phy->SetBwpId(bwpId);
+                phy->InstallCentralFrequency(freqHz);
+                phy->SetNumerology(mu);
+                phy->GetUeCphySapProvider()->SetDlBandwidth(bwIn100Khz);
+                phy->SetNumRbPerRbg(1);
+                phy->SetTxPower(23.0);
+                phy->SetPattern(pattern);
+                phy->SetDlCtrlSyms(ctrlSyms);
+                phy->SetUlCtrlSyms(1);
+                phy->SetDlAmc(amc);
+                phy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+                phy->SetPhySapUser(phyUser);
+                phy->SetUeCphySapUser(cphyUser);
+                phy->RegisterToGnb(CELL_ID);
+                phy->GetUeCphySapProvider()->ConfigureUplink(0, static_cast<uint8_t>(bwIn100Khz));
+                phy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+            };
+
+            configureUePhy(dlPhy,
+                           dlSpecPhy,
+                           dlChan,
+                           &dlPhySapUser,
+                           &dlCphySapUser,
+                           0,
+                           dlFreqHz,
+                           "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+            configureUePhy(ulPhy,
+                           ulSpecPhy,
+                           ulChan,
+                           &ulPhySapUser,
+                           &ulCphySapUser,
+                           1,
+                           ulFreqHz,
+                           "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|");
+
+            ntnTa = CreateObject<NrNtnTimingAdvance>();
+            ntnTa->SetUeMobility(rxMob);
+            ntnTa->SetSatelliteMobility(txMob);
+            ntnTa->SetPropagationDelayModel(delayModel);
+            dlPhy->SetNtnTimingAdvance(ntnTa);
+            ulPhy->SetNtnTimingAdvance(ntnTa);
+
+            bwpDl = CreateObject<BandwidthPartUe>();
+            bwpDl->SetPhy(dlPhy);
+            bwpDl->SetMac(CreateObject<NrUeMac>());
+            bwpUl = CreateObject<BandwidthPartUe>();
+            bwpUl->SetPhy(ulPhy);
+            bwpUl->SetMac(CreateObject<NrUeMac>());
+            ueDev->SetCcMap({{0, bwpDl}, {1, bwpUl}});
+
+            // Wire SISO data SINR chunk processor (matches NrHelper default CQI_PDSCH_SISO).
+            Ptr<const SpectrumModel> dlSm = dlPhy->GetSpectrumModel();
+            Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(dlSm);
+            *noisePsd = 1.0;
+            dlSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+            Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+            dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, dlSpecPhy));
+            dataSinrProc->AddCallback(MakeCallback(&NrUePhy::GenerateDlCqiReport, dlPhy));
+            dlSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+            dlChan->AddRx(dlSpecPhy);
+
+            dlSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+                +[](RetardedTpPhyRig* rig, const Ptr<Packet>&) { ++rig->deliveredPkts; },
+                this));
+            dlSpecPhy->SetPhyRxCtrlEndOkCallback(
+                [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                    for (const auto& msg : msgs)
+                    {
+                        dlPhy->PhyCtrlMessagesReceived(msg);
+                    }
+                });
+            dlSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+                +[](RetardedTpPhyRig* rig, const DlHarqInfo& info) {
+                    rig->harqCallbacks.push_back(
+                        {Simulator::Now(), rig->dlPhy->GetCurrentSfnSf(), info});
+                    rig->dlPhy->EnqueueDlHarqFeedback(info);
+                },
+                this));
+
+            // Connect observable traces on DL and UL UE PHYs.
+            dlPhy->TraceConnectWithoutContext(
+                "DlDataSinr",
+                MakeBoundCallback(
+                    +[](RetardedTpPhyRig* rig, uint16_t, uint16_t, double, uint16_t) {
+                        ++rig->dlDataSinrCount;
+                    },
+                    this));
+            dlPhy->TraceConnectWithoutContext(
+                "CqiFeedbackTrace",
+                MakeBoundCallback(
+                    +[](RetardedTpPhyRig* rig, uint16_t, uint8_t cqi, uint8_t mcs, uint8_t) {
+                        rig->cqiSamples.push_back({Simulator::Now(), cqi, mcs});
+                    },
+                    this));
+            ulPhy->TraceConnectWithoutContext(
+                "UePhyTxedCtrlMsgsTrace",
+                MakeBoundCallback(
+                    +[](RetardedTpPhyRig* rig,
+                        SfnSf sfnSf,
+                        uint16_t,
+                        uint16_t,
+                        uint8_t,
+                        Ptr<const NrControlMessage> msg) {
+                        if (!msg)
+                        {
+                            return;
+                        }
+                        if (msg->GetMessageType() == NrControlMessage::DL_CQI)
+                        {
+                            ++rig->ulTxedDlCqiCount;
+                        }
+                        else if (msg->GetMessageType() == NrControlMessage::DL_HARQ)
+                        {
+                            auto harqMsg = ConstCast<NrDlHarqFeedbackMessage>(
+                                DynamicCast<const NrDlHarqFeedbackMessage>(msg));
+                            const DlHarqInfo info = harqMsg->GetDlHarqFeedback();
+                            rig->ulTxedHarqs.push_back(
+                                {Simulator::Now(), sfnSf, info.m_harqProcessId, info.m_harqStatus});
+                        }
+                    },
+                    this));
+
+            // Configure satellite DL TX NrSpectrumPhy on the same DL spectrum channel.
+            txStubPhy = CreateObject<NrGnbPhy>();
+            txStubPhy->DoSetCellId(CELL_ID);
+            txStubPhy->SetBwpId(0);
+            txStubPhy->SetAttribute("Numerology", UintegerValue(mu));
+
+            txSpecPhy = CreateObject<NrSpectrumPhy>();
+            txSpecPhy->SetIsGnb(true);
+            txSpecPhy->InstallPhy(txStubPhy);
+            txSpecPhy->SetMobility(txMob);
+            txSpecPhy->SetChannel(dlChan);
+            txSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+            Ptr<SpectrumValue> txPsd = Create<SpectrumValue>(dlSm);
+            *txPsd = SNR_LINEAR;
+            txSpecPhy->SetTxPowerSpectralDensity(txPsd);
+
+            dlPhy->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+            ulPhy->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+        }
+
+        /**
+         * RAII destructor: tears down Simulator events and disposes all ns-3 objects before stack
+         * SAP mocks go out of scope, guaranteeing clean exits on assertion failure.
+         */
+        ~RetardedTpPhyRig()
+        {
+            Simulator::Destroy();
+            if (dlSpecPhy)
+            {
+                dlSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+                dlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+                dlSpecPhy->SetPhyDlHarqFeedbackCallback(
+                    NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+                dlSpecPhy->SetDevice(nullptr);
+                dlSpecPhy->Dispose();
+                dlSpecPhy = nullptr;
+            }
+            if (ulSpecPhy)
+            {
+                ulSpecPhy->SetDevice(nullptr);
+                ulSpecPhy->Dispose();
+                ulSpecPhy = nullptr;
+            }
+            if (txSpecPhy)
+            {
+                txSpecPhy->Dispose();
+                txSpecPhy = nullptr;
+            }
+            if (txStubPhy)
+            {
+                txStubPhy->Dispose();
+                txStubPhy = nullptr;
+            }
+            if (dlPhy)
+            {
+                dlPhy->SetPhySapUser(nullptr);
+                dlPhy->SetUeCphySapUser(nullptr);
+                dlPhy->SetDevice(nullptr);
+                dlPhy->Dispose();
+                dlPhy = nullptr;
+            }
+            if (ulPhy)
+            {
+                ulPhy->SetPhySapUser(nullptr);
+                ulPhy->SetUeCphySapUser(nullptr);
+                ulPhy->SetDevice(nullptr);
+                ulPhy->Dispose();
+                ulPhy = nullptr;
+            }
+            if (ueDev)
+            {
+                ueDev->Dispose();
+                ueDev = nullptr;
+            }
+            bwpDl = nullptr;
+            bwpUl = nullptr;
+            ntnTa = nullptr;
+            dlChan = nullptr;
+            ulChan = nullptr;
+            txMob = nullptr;
+            rxMob = nullptr;
+            delayModel = nullptr;
+            if (ueNode)
+            {
+                ueNode->Dispose();
+                ueNode = nullptr;
+            }
+            if (txNode)
+            {
+                txNode->Dispose();
+                txNode = nullptr;
+            }
+        }
+
+        RetardedTpPhyRig(const RetardedTpPhyRig&) = delete;
+        RetardedTpPhyRig& operator=(const RetardedTpPhyRig&) = delete;
+
+        /**
+         * Schedule a gNB-timed DL CTRL (carrying NrDlDciMessage with K0 = 0, K1 = k1Delay) and
+         * DL DATA burst for slot @p slotIdx, matching NrGnbPhy::DlCtrl / NrGnbPhy::DlData timing.
+         *
+         * @param slotIdx Monotonic gNB slot index N.
+         * @param harqId HARQ process ID for the scheduled transport block.
+         * @param k1Delay K1 HARQ-ACK slot offset in slots.
+         */
+        void ScheduleDlSlotTx(uint32_t slotIdx, uint8_t harqId, uint32_t k1Delay)
+        {
+            const Time slotPeriod = dlPhy->GetSlotPeriod();
+            const Time symPeriod = dlPhy->GetSymbolPeriod();
+            const Time slotStart = slotPeriod * slotIdx;
+            const Time ctrlDur = symPeriod * dlCtrlSyms - NanoSeconds(1);
+            const uint8_t dataNumSym = static_cast<uint8_t>(14 - dlCtrlSyms);
+            const Time dataStart = slotStart + symPeriod * dlCtrlSyms + NanoSeconds(1);
+            const Time dataDur = symPeriod * dataNumSym - NanoSeconds(2);
+
+            auto dci = std::make_shared<DciInfoElementTdma>(UE_RNTI,
+                                                            DciInfoElementTdma::DL,
+                                                            dlCtrlSyms,
+                                                            dataNumSym,
+                                                            TX_MCS,
+                                                            1,
+                                                            nullptr,
+                                                            TB_SIZE,
+                                                            1,
+                                                            0,
+                                                            DciInfoElementTdma::DATA,
+                                                            0,
+                                                            0);
+            dci->m_harqProcess = harqId;
+            dci->m_rbgBitmask.assign(dlPhy->GetRbNum(), true);
+
+            Ptr<NrDlDciMessage> dciMsg = Create<NrDlDciMessage>(dci);
+            dciMsg->SetKDelay(0);
+            dciMsg->SetK1Delay(k1Delay);
+            dciMsg->SetSourceBwpArfcn(0);
+
+            std::list<Ptr<NrControlMessage>> ctrlMsgs{dciMsg};
+            Simulator::Schedule(slotStart,
+                                &NrSpectrumPhy::StartTxDlControlFrames,
+                                txSpecPhy,
+                                ctrlMsgs,
+                                ctrlDur);
+
+            Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+            Ptr<Packet> pkt = Create<Packet>(TB_SIZE);
+            pkt->AddPacketTag(NrRadioBearerTag(UE_RNTI, LCID, TB_SIZE));
+            pb->AddPacket(pkt);
+
+            std::list<Ptr<NrControlMessage>> emptyCtrl;
+            Simulator::Schedule(dataStart,
+                                &NrSpectrumPhy::StartTxDataFrames,
+                                txSpecPhy,
+                                pb,
+                                emptyCtrl,
+                                dci,
+                                dataDur);
+
+            // Sample true retarded Tp(t_tx) at gNB TX time and Tp(t_rx) at reception time.
+            Simulator::Schedule(slotStart, [this, slotIdx, slotStart]() {
+                const Time tpAtTx = delayModel->GetDelay(txMob, rxMob);
+                txRetardedTp[slotIdx] = tpAtTx;
+                Simulator::Schedule(tpAtTx, [this, slotIdx]() {
+                    rxInstantTp[slotIdx] = delayModel->GetDelay(txMob, rxMob);
+                });
+            });
+        }
+    };
+
+    /**
+     * Compute absolute difference between two ns-3 Time values.
+     *
+     * @param a First timestamp.
+     * @param b Second timestamp.
+     * @return Non-negative |a - b|.
+     */
+    static Time AbsDiff(Time a, Time b)
+    {
+        return (a >= b) ? (a - b) : (b - a);
+    }
+
+    /**
+     * Run a 10-slot DL CTRL + DL DATA cadence under approaching or receding LEO motion and assert
+     * retarded-time DL slot alignment, 100% SISO DL CQI emission, and 100% exact N + K1 HARQ-ACK
+     * PUCCH slot alignment.
+     *
+     * @param label Regime label for assertion messages.
+     * @param startZM Initial satellite Z altitude in meters.
+     * @param radialVelMps Radial velocity along Z in m/s (negative = approaching).
+     * @param mu NR numerology (0 or 2).
+     * @param dlCtrlSyms Number of DL CTRL symbols per slot.
+     * @param firstDataSlot First slot index N to transmit DL data (after warmup > Tp).
+     * @param k1Delay K1 HARQ-ACK delay in slots.
+     * @param minExpectedRetardedDiffNs Minimum expected |Tp(t_tx) - Tp(t_rx)| in ns.
+     * @param customDelay Optional propagation delay model (nullptr -> 1-hop speed-of-light).
+     */
+    void RunDynamicPassCheck(const std::string& label,
+                             double startZM,
+                             double radialVelMps,
+                             uint8_t mu,
+                             uint8_t dlCtrlSyms,
+                             uint32_t firstDataSlot,
+                             uint32_t k1Delay,
+                             int64_t minExpectedRetardedDiffNs,
+                             Ptr<PropagationDelayModel> customDelay = nullptr)
+    {
+        constexpr uint32_t NUM_SLOTS = 10;
+        RetardedTpPhyRig rig(startZM, radialVelMps, mu, dlCtrlSyms, customDelay);
+
+        std::map<uint8_t, uint32_t> harqIdToDlSlot;
+        for (uint32_t i = 0; i < NUM_SLOTS; ++i)
+        {
+            const uint32_t slotIdx = firstDataSlot + i;
+            const uint8_t harqId = static_cast<uint8_t>(i);
+            harqIdToDlSlot[harqId] = slotIdx;
+            rig.ScheduleDlSlotTx(slotIdx, harqId, k1Delay);
+        }
+
+        const Time slotPeriod = rig.dlPhy->GetSlotPeriod();
+        const Time simStop =
+            slotPeriod * (firstDataSlot + NUM_SLOTS + k1Delay + 15) + MilliSeconds(20);
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        // 1. Confirm test geometry produced the intended Tp(t_tx) vs Tp(t_rx) discrepancy.
+        NS_TEST_ASSERT_MSG_EQ(rig.txRetardedTp.count(firstDataSlot),
+                              1u,
+                              label << ": missing TX-time Tp probe");
+        NS_TEST_ASSERT_MSG_EQ(rig.rxInstantTp.count(firstDataSlot),
+                              1u,
+                              label << ": missing RX-time Tp probe");
+        const Time tpAtTx = rig.txRetardedTp.at(firstDataSlot);
+        const Time tpAtRx = rig.rxInstantTp.at(firstDataSlot);
+        const int64_t diffNs = (tpAtTx - tpAtRx).GetNanoSeconds();
+        if (radialVelMps < 0.0)
+        {
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(
+                diffNs,
+                minExpectedRetardedDiffNs,
+                label << ": approaching geometry must have Tp(t_tx) - Tp(t_rx) >= "
+                      << minExpectedRetardedDiffNs << " ns");
+        }
+        else if (radialVelMps > 0.0)
+        {
+            NS_TEST_ASSERT_MSG_LT_OR_EQ(
+                diffNs,
+                -minExpectedRetardedDiffNs,
+                label << ": receding geometry must have Tp(t_tx) - Tp(t_rx) <= -"
+                      << minExpectedRetardedDiffNs << " ns");
+        }
+
+        // 2. Verify UE DL StartSlot(firstDataSlot) aligns to retarded TX-time Tp(t_tx), NOT
+        //    reception-time Tp(t_rx).
+        const auto& dlStarts = rig.dlPhySapUser.GetSlotStartTimes();
+        NS_TEST_ASSERT_MSG_EQ(dlStarts.count(firstDataSlot),
+                              1u,
+                              label << ": UE DL PHY must execute firstDataSlot");
+        const Time expectedFirstSlotStart = slotPeriod * firstDataSlot + tpAtTx;
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(dlStarts.at(firstDataSlot), expectedFirstSlotStart),
+            NanoSeconds(20),
+            label << ": UE DL StartSlot(" << firstDataSlot
+                  << ") must align to N * T_slot + Tp(t_tx) within 20 ns (got offset "
+                  << (dlStarts.at(firstDataSlot) - expectedFirstSlotStart).GetNanoSeconds()
+                  << " ns vs buggy Tp(t_rx) error " << -diffNs << " ns)");
+
+        // No subsequent data slot may start prematurely before retarded TX-time arrival.
+        for (uint32_t i = 0; i < NUM_SLOTS; ++i)
+        {
+            const uint32_t slotIdx = firstDataSlot + i;
+            NS_TEST_ASSERT_MSG_EQ(dlStarts.count(slotIdx),
+                                  1u,
+                                  label << ": missing DL slot " << slotIdx);
+            const Time retardedStart = slotPeriod * slotIdx + rig.txRetardedTp.at(slotIdx);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlStarts.at(slotIdx),
+                retardedStart - NanoSeconds(20),
+                label << ": UE DL StartSlot(" << slotIdx
+                      << ") must not fire prematurely ahead of retarded TX-time Tp(t_tx)");
+        }
+
+        // 3. All 10 DL data TBs must decode cleanly.
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPkts,
+                              NUM_SLOTS,
+                              label << ": all 10 DL data packets must decode cleanly");
+
+        // 4. 100% of SISO DL CQI reports must be generated and transmitted (TS 38.214 Sec. 5.2.2).
+        NS_TEST_EXPECT_MSG_EQ(rig.dlDataSinrCount,
+                              NUM_SLOTS,
+                              label << ": GenerateDlCqiReport() must not drop SISO DL CQI "
+                                       "(DlDataSinr trace count)");
+        NS_TEST_EXPECT_MSG_EQ(rig.cqiSamples.size(),
+                              NUM_SLOTS,
+                              label << ": CqiFeedbackTrace must emit 10/10 SISO CQI reports");
+        for (const auto& s : rig.cqiSamples)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(s.cqi,
+                                        10u,
+                                        label << ": +20 dB SISO WB CQI must be >= 10");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(s.mcs,
+                                        20u,
+                                        label << ": +20 dB SISO CQI-mapped MCS must be >= 20");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.ulTxedDlCqiCount,
+                              NUM_SLOTS,
+                              label << ": paired UL PHY must transmit all 10 SISO DL_CQI reports");
+
+        // 5. 100% of DL HARQ-ACKs must transmit in EXACT UL slot N + K1 (TS 38.213 Sec. 9.2.3).
+        NS_TEST_ASSERT_MSG_EQ(rig.ulTxedHarqs.size(),
+                              NUM_SLOTS,
+                              label << ": paired UL PHY must transmit all 10 DL_HARQ ACKs");
+        for (const auto& rec : rig.ulTxedHarqs)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rec.status,
+                                  DlHarqInfo::ACK,
+                                  label << ": DL HARQ feedback must be ACK at +20 dB SNR");
+            NS_TEST_ASSERT_MSG_EQ(harqIdToDlSlot.count(rec.harqProcessId),
+                                  1u,
+                                  label << ": unexpected HARQ process ID");
+            const uint64_t expectedUlSlot =
+                static_cast<uint64_t>(harqIdToDlSlot.at(rec.harqProcessId)) + k1Delay;
+            NS_TEST_EXPECT_MSG_EQ(rec.txSfn.Normalize(),
+                                  expectedUlSlot,
+                                  label << ": HARQ process " << +rec.harqProcessId
+                                        << " PUCCH HARQ-ACK must transmit at exact N + K1 ("
+                                        << expectedUlSlot << "), not shifted to N + 1 + K1");
+        }
+    }
+
+    /**
+     * Sub-test 1D: Directly isolate NrUePhy::EnqueueDlHarqFeedback() when EndRxData for slot N
+     * fires strictly after StartSlot(N + 1) has overwritten live m_currentSlot to N + 1.
+     * Verifies PUCCH HARQ-ACK is still scheduled for ExpectedTb::m_sfn + K1 (N + K1) rather than
+     * live m_currentSlot + K1 (N + 1 + K1) per 3GPP TS 38.213 Sec. 9.2.3.
+     */
+    void RunCrossSlotHarqFeedbackSfnCheck()
+    {
+        constexpr uint32_t DL_SLOT_N = 15;
+        constexpr uint8_t HARQ_ID = 3;
+        constexpr uint32_t K1_DELAY = 24;
+
+        // Slot 15 DL CTRL launches at t = 15.000 ms (delay = 10.000000 ms -> arrives 25.000000 ms).
+        // Slot 15 DL DATA launches at t = 15.071429 ms (delay = 10.000050 ms -> EndRxData at
+        // 26.000041 ms). At t = 15.500 ms, delay steps down to 9.999980 ms so StartSlot(16)
+        // fires at <= 25.999992 ms, strictly BEFORE slot 15's EndRxData at 26.000041 ms.
+        Ptr<CrossSlotStepDelayModel> stepDelay =
+            CreateObject<CrossSlotStepDelayModel>(MilliSeconds(10),
+                                                  MilliSeconds(15) + MicroSeconds(50),
+                                                  MilliSeconds(15) + MicroSeconds(500),
+                                                  MilliSeconds(10) + NanoSeconds(50),
+                                                  MilliSeconds(15) + MicroSeconds(500),
+                                                  MilliSeconds(10) - NanoSeconds(20));
+
+        RetardedTpPhyRig rig(3000000.0, 0.0, 0, 1, stepDelay);
+        rig.ScheduleDlSlotTx(DL_SLOT_N, HARQ_ID, K1_DELAY);
+
+        Simulator::Stop(MilliSeconds(60));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPkts,
+                              1u,
+                              "Cross-slot HARQ test: DL TB must decode cleanly");
+        NS_TEST_ASSERT_MSG_EQ(rig.harqCallbacks.size(),
+                              1u,
+                              "Cross-slot HARQ test: exactly 1 EndRxData HARQ callback expected");
+        NS_TEST_ASSERT_MSG_EQ(
+            rig.harqCallbacks.front().liveUeDlSfn.Normalize(),
+            static_cast<uint64_t>(DL_SLOT_N + 1),
+            "Cross-slot HARQ test precondition: live m_currentSlot must already be N + 1 when "
+            "slot N EndRxData fires");
+
+        NS_TEST_ASSERT_MSG_EQ(rig.ulTxedHarqs.size(),
+                              1u,
+                              "Cross-slot HARQ test: paired UL PHY must transmit 1 DL_HARQ ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.ulTxedHarqs.front().status,
+                              DlHarqInfo::ACK,
+                              "Cross-slot HARQ test: DL_HARQ status must be ACK");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulTxedHarqs.front().txSfn.Normalize(),
+            static_cast<uint64_t>(DL_SLOT_N + K1_DELAY),
+            "EnqueueDlHarqFeedback() must schedule PUCCH HARQ-ACK at ExpectedTb::m_sfn + K1 ("
+                << (DL_SLOT_N + K1_DELAY) << "), not live m_currentSlot + K1 ("
+                << (DL_SLOT_N + 1 + K1_DELAY) << ")");
+    }
+
+    void DoRun() override
+    {
+        // Sub-test 1A-i: 1-hop approaching 600 km LEO (Tp ~ 6.4 ms, dTp/dt ~ -23 ns/ms,
+        // retarded offset ~ -147 ns), mu = 0, 1-sym DL CTRL.
+        RunDynamicPassCheck("1-hop-approaching-LEO-mu0-1SymCtrl",
+                            1920000.0,
+                            -6900.0,
+                            0,
+                            1,
+                            15,
+                            16,
+                            130);
+
+        // Sub-test 1A-ii: 1-hop approaching 600 km LEO at FR2 Ka-band mu = 2 (T_slot = 250 us).
+        RunDynamicPassCheck("1-hop-approaching-LEO-mu2-1SymCtrl",
+                            1920000.0,
+                            -6900.0,
+                            2,
+                            1,
+                            40,
+                            60,
+                            130);
+
+        // Sub-test 1B: 2-hop transparent approaching LEO (Tp ~ 12.0 ms, dTp/dt ~ -43.4 ns/ms,
+        // retarded offset ~ -522 ns), mu = 0, 1-sym DL CTRL (no aerospace dependency).
+        {
+            Ptr<ConstantPositionMobilityModel> gwMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            gwMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            Ptr<TwoHopContractingDelayModel> twoHopDelay =
+                CreateObject<TwoHopContractingDelayModel>(gwMob, MicroSeconds(20));
+            RunDynamicPassCheck("2-hop-transparent-approaching-LEO-mu0",
+                                1800000.0,
+                                -6500.0,
+                                0,
+                                1,
+                                20,
+                                28,
+                                480,
+                                twoHopDelay);
+        }
+
+        // Sub-test 1C: Receding LEO regression controls (+23 ns/ms, retarded offset ~ +147 ns)
+        // with both 1-sym and 2-sym DL CTRL so intra-slot delay expansion cannot drop SISO CQI.
+        RunDynamicPassCheck("1-hop-receding-LEO-mu0-1SymCtrl",
+                            1920000.0,
+                            +6900.0,
+                            0,
+                            1,
+                            15,
+                            16,
+                            130);
+        RunDynamicPassCheck("1-hop-receding-LEO-mu0-2SymCtrl",
+                            1920000.0,
+                            +6900.0,
+                            0,
+                            2,
+                            15,
+                            16,
+                            130);
+
+        // Sub-test 1D: Direct cross-slot-boundary EnqueueDlHarqFeedback() isolation.
+        RunCrossSlotHarqFeedbackSfnCheck();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Full-stack end-to-end approaching-LEO 600 km test with default NrHelper SISO CQI
+ *        (CQI_PDSCH_SISO) and adaptive DL MCS (FixedMcsDl = false, StartingMcsDl = 0), verifying:
+ *        (1) SISO DL CQI reports are generated and delivered to the gNB (not dropped 100%),
+ *        (2) gNB DL MCS adapts above MCS 0 rather than staying frozen at MCS 0,
+ *        (3) PUCCH DL HARQ-ACK transmits and arrives at exact UL slot N + K1 (not N + 1 + K1),
+ *        (4) HD-FDD approaching LEO preserves K1 HARQ-ACK reservations without dropping UCI, and
+ *        (5) 2-hop transparent approaching LEO (~520 ns retarded offset) satisfies all invariants
+ *        (3GPP TS 38.213 Sec. 9.2.3 & Sec. 11.1, TS 38.214 Sec. 5.2.2).
+ */
+class NrNtnApproachingLeoSisoCqiMcsHarqHdFddTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnApproachingLeoSisoCqiMcsHarqHdFddTestCase()
+        : TestCase("Full-stack approaching-LEO 600 km SISO DL CQI, adaptive DL MCS, exact N + K1 "
+                   "HARQ-ACK timing, HD-FDD reservations, and 2-hop transparent LEO per TS 38.213 "
+                   "Sec. 9.2.3 and TS 38.214 Sec. 5.2.2")
+    {
+    }
+
+  private:
+    /**
+     * @brief Trace collector correlating DL DCI, received DL TBs, SISO CQI, scheduled DL MCS,
+     *        and UE-TX / gNB-RX DL HARQ-ACK slot indices.
+     */
+    struct E2eAuditCollector
+    {
+        struct DciInfo
+        {
+            uint64_t dlSlot{0}; ///< Normalized DL slot index N
+            uint32_t k1{0};     ///< K1 delay in slots
+        };
+
+        struct PendingHarq
+        {
+            uint64_t dlSlot{0};         ///< Scheduled DL slot N
+            uint64_t expectedUlSlot{0}; ///< Expected UL slot N + K1
+            bool inDataWindow{false};   ///< True if TB arrived at or after dataWindowStart
+        };
+
+        uint8_t numerology{0};            ///< Active NR numerology mu
+        Time dataWindowStart{Seconds(0)}; ///< Start time of post-attach data-plane audit window
+        Time mcsAuditStart{Seconds(0)};   ///< Start time of steady-state adaptive MCS audit window
+
+        uint32_t dlDataSinrCount{0};      ///< Count of UE DlDataSinr trace samples
+        uint32_t cqiTraceCount{0};        ///< Count of UE CqiFeedbackTrace samples
+        double cqiSum{0.0};               ///< Sum of WB CQI values from CqiFeedbackTrace
+        uint32_t gnbRxDlCqiCount{0};      ///< Count of DL_CQI messages received at gNB UL PHY
+
+        uint32_t steadyTbCount{0};        ///< Unique DL TBs decoded in steady-state MCS window
+        double steadyMcsSum{0.0};         ///< Sum of scheduled DL MCS in steady-state window
+        uint8_t maxScheduledMcs{0};       ///< Maximum scheduled DL MCS observed
+
+        uint32_t dataWindowTbCount{0};          ///< Unique DL TBs decoded in data-plane window
+        uint32_t ueHarqOnTimeCount{0};          ///< UE TX DL_HARQ at exact N + K1 (data window)
+        uint32_t ueHarqLateByOneCount{0};       ///< UE TX DL_HARQ shifted to N + 1 + K1
+        uint32_t ueHarqOtherMismatchCount{0};   ///< UE TX DL_HARQ with other slot mismatch
+        uint32_t gnbHarqOnTimeCount{0};         ///< gNB RX DL_HARQ at exact N + K1 (data window)
+        uint32_t gnbHarqLateByOneCount{0};      ///< gNB RX DL_HARQ shifted to N + 1 + K1
+        uint32_t gnbHarqOtherMismatchCount{0};  ///< gNB RX DL_HARQ with other slot mismatch
+
+        std::map<uint8_t, DciInfo> latestDciByHarq;               ///< Latest DL DCI per HARQ ID
+        std::set<std::pair<uint64_t, uint8_t>> seenTbs;           ///< Dedup (tbSlot, harqId)
+        std::map<uint8_t, std::deque<PendingHarq>> pendingUeHarq; ///< Expected UE TX HARQs
+        std::map<uint8_t, std::deque<PendingHarq>> pendingGnbHarq; ///< Expected gNB RX HARQs
+
+        /**
+         * Record DL DCI reception from NrUePhy::UePhyRxedDlDciTrace.
+         *
+         * @param sfnSf DL slot index N.
+         * @param harqId HARQ process ID.
+         * @param k1Delay K1 delay in slots.
+         */
+        void OnUeRxedDlDci(SfnSf sfnSf, uint8_t harqId, uint32_t k1Delay)
+        {
+            latestDciByHarq[harqId] = {sfnSf.Normalize(), k1Delay};
+        }
+
+        /**
+         * Record decoded DL TB from NrSpectrumPhy::RxPacketTraceUe (deduplicated per TB).
+         *
+         * @param params Received packet trace parameters.
+         */
+        void OnUeRxPacketTrace(RxPacketTraceParams params)
+        {
+            if (params.m_rnti == 0)
+            {
+                return;
+            }
+            const SfnSf tbSfn(params.m_frameNum,
+                              params.m_subframeNum,
+                              params.m_slotNum,
+                              numerology);
+            const uint64_t tbSlot = tbSfn.Normalize();
+            if (!seenTbs.insert({tbSlot, params.m_harqProcessId}).second)
+            {
+                return;
+            }
+
+            const Time now = Simulator::Now();
+            if (now >= mcsAuditStart)
+            {
+                ++steadyTbCount;
+                steadyMcsSum += params.m_mcs;
+                maxScheduledMcs = std::max(maxScheduledMcs, params.m_mcs);
+            }
+
+            auto dciIt = latestDciByHarq.find(params.m_harqProcessId);
+            if (dciIt == latestDciByHarq.end())
+            {
+                return;
+            }
+            const bool inDataWindow = (now >= dataWindowStart);
+            if (inDataWindow)
+            {
+                ++dataWindowTbCount;
+            }
+            const PendingHarq item{tbSlot, tbSlot + dciIt->second.k1, inDataWindow};
+            pendingUeHarq[params.m_harqProcessId].push_back(item);
+            pendingGnbHarq[params.m_harqProcessId].push_back(item);
+        }
+
+        /**
+         * Record transmitted DL_HARQ on UE UL PHY via UePhyTxedCtrlMsgsTrace.
+         *
+         * @param sfnSf UL BWP slot index at transmission.
+         * @param msg Transmitted control message.
+         */
+        void OnUeTxedUlCtrl(SfnSf sfnSf, Ptr<const NrControlMessage> msg)
+        {
+            if (!msg || msg->GetMessageType() != NrControlMessage::DL_HARQ)
+            {
+                return;
+            }
+            auto harqMsg = ConstCast<NrDlHarqFeedbackMessage>(
+                DynamicCast<const NrDlHarqFeedbackMessage>(msg));
+            const uint8_t harqId = harqMsg->GetDlHarqFeedback().m_harqProcessId;
+            auto it = pendingUeHarq.find(harqId);
+            if (it == pendingUeHarq.end() || it->second.empty())
+            {
+                return;
+            }
+            const PendingHarq expected = it->second.front();
+            it->second.pop_front();
+            if (!expected.inDataWindow)
+            {
+                return;
+            }
+            const uint64_t actualSlot = sfnSf.Normalize();
+            if (actualSlot == expected.expectedUlSlot)
+            {
+                ++ueHarqOnTimeCount;
+            }
+            else if (actualSlot == expected.expectedUlSlot + 1)
+            {
+                ++ueHarqLateByOneCount;
+            }
+            else
+            {
+                ++ueHarqOtherMismatchCount;
+            }
+        }
+
+        /**
+         * Record received DL_CQI and DL_HARQ on gNB UL PHY via GnbPhyRxedCtrlMsgsTrace.
+         *
+         * @param sfnSf gNB UL slot index at reception.
+         * @param msg Received control message.
+         */
+        void OnGnbRxedUlCtrl(SfnSf sfnSf, Ptr<const NrControlMessage> msg)
+        {
+            if (!msg)
+            {
+                return;
+            }
+            if (msg->GetMessageType() == NrControlMessage::DL_CQI)
+            {
+                if (Simulator::Now() >= dataWindowStart)
+                {
+                    ++gnbRxDlCqiCount;
+                }
+                return;
+            }
+            if (msg->GetMessageType() != NrControlMessage::DL_HARQ)
+            {
+                return;
+            }
+            auto harqMsg = ConstCast<NrDlHarqFeedbackMessage>(
+                DynamicCast<const NrDlHarqFeedbackMessage>(msg));
+            const uint8_t harqId = harqMsg->GetDlHarqFeedback().m_harqProcessId;
+            auto it = pendingGnbHarq.find(harqId);
+            if (it == pendingGnbHarq.end() || it->second.empty())
+            {
+                return;
+            }
+            const PendingHarq expected = it->second.front();
+            it->second.pop_front();
+            if (!expected.inDataWindow)
+            {
+                return;
+            }
+            const uint64_t actualSlot = sfnSf.Normalize();
+            if (actualSlot == expected.expectedUlSlot)
+            {
+                ++gnbHarqOnTimeCount;
+            }
+            else if (actualSlot == expected.expectedUlSlot + 1)
+            {
+                ++gnbHarqLateByOneCount;
+            }
+            else
+            {
+                ++gnbHarqOtherMismatchCount;
+            }
+        }
+    };
+
+    /**
+     * Run a full-stack approaching-LEO 600 km FDD scenario with default NrHelper SISO CQI and
+     * adaptive DL MCS, auditing SISO CQI, MCS ramp-up, exact N + K1 HARQ-ACK alignment, and
+     * optional HD-FDD / 2-hop transparent modes.
+     *
+     * @param label Scenario label for assertion messages.
+     * @param enableHdFdd True to enable Half-Duplex FDD on gNB schedulers and UE PHYs.
+     * @param twoHopTransparent True to use symmetric 2-hop transparent propagation delay.
+     */
+    void RunApproachingLeoE2eAudit(const std::string& label,
+                                   bool enableHdFdd,
+                                   bool twoHopTransparent)
+    {
+        // Declare collector BEFORE cleanup guard so Simulator::Destroy() runs before collector
+        // unwinds even on early assertion failure.
+        E2eAuditCollector audit;
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        // Approaching LEO 600 km satellite starting at argument of latitude -14.5 deg
+        // (elevation ~12.6 deg, slant range ~1805 km -> 1-hop Tp ~ 6.02 ms, dTp/dt ~ -22.8 ns/ms;
+        // 2-hop transparent Tp ~ 12.06 ms, dTp/dt ~ -45.6 ns/ms, retarded offset ~ -550 ns).
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(600.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        satNodes.Get(0)->AggregateObject(satMob);
+        satMob->SetPosition(Vector(0.0, -14.5, 0.0));
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<GeocentricEcefMobilityModel> gwMob;
+        Ptr<PropagationDelayModel> delayModel;
+        if (twoHopTransparent)
+        {
+            gwMob = CreateObject<GeocentricEcefMobilityModel>();
+            gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+            delayModel =
+                CreateObject<BidirectionalTwoHopDelayModel>(satMob, gwMob, MicroSeconds(20));
+        }
+        else
+        {
+            delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        }
+
+        const Time initialOneWay = delayModel->GetDelay(satMob, ueMob);
+        const Time maxRtt = initialOneWay * 2;
+        const Time slotPeriod = MilliSeconds(1);
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+        const uint32_t harqTimeoutSlots = kOffsetSlots + 48;
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 5e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 5e6, 1));
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(false));
+        nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(0));
+        // Expire any single-symbol RRCConnectionSetup CQI before data traffic begins so the
+        // approaching-pass DL burst exercises full-slot MCS-0 -> high-MCS adaptation.
+        nrHelper->SetSchedulerAttribute("CqiTimerThreshold", TimeValue(MilliSeconds(200)));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(harqTimeoutSlots));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        if (enableHdFdd)
+        {
+            nrHelper->SetSchedulerAttribute("AllUesHalfDuplexFdd", BooleanValue(true));
+            nrHelper->SetSchedulerAttribute("HdFddSwitchGuard", TimeValue(MicroSeconds(30)));
+        }
+
+        // Verify default NrHelper CSI configuration is SISO (CQI_PDSCH_SISO).
+        UintegerValue csiFlagsVal;
+        nrHelper->GetAttribute("CsiFeedbackFlags", csiFlagsVal);
+        NS_TEST_ASSERT_MSG_EQ(csiFlagsVal.Get(),
+                              static_cast<uint64_t>(CQI_PDSCH_SISO),
+                              label << ": default NrHelper CsiFeedbackFlags must be CQI_PDSCH_SISO");
+
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(60));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(maxRtt + MilliSeconds(20)));
+
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(200000));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(maxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(maxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(maxRtt * 3 + MilliSeconds(200)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                 TimeValue(NanoSeconds(4700)));
+
+        if (enableHdFdd)
+        {
+            auto sharedHdMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
+            DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(0))
+                ->SetHdFddSlotReservationMap(sharedHdMap);
+            DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1))
+                ->SetHdFddSlotReservationMap(sharedHdMap);
+        }
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+        if (enableHdFdd)
+        {
+            ueDlPhy->SetHalfDuplexFdd(true);
+            ueDlPhy->SetHdFddSwitchGuard(MicroSeconds(25));
+            ueUlPhy->SetHalfDuplexFdd(true);
+            ueUlPhy->SetHdFddSwitchGuard(MicroSeconds(25));
+        }
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        Ipv4InterfaceContainer ueIpIfaces = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        const Time appStart = maxRtt * 4 + MilliSeconds(450);
+        const uint32_t dlBurstCount = 30;
+        const uint32_t dlPktsPerBurst = 3;
+        const uint32_t dlNumPackets = dlBurstCount * dlPktsPerBurst;
+        const uint32_t dlPktSize = 1200;
+        const Time dlBurstPeriod = enableHdFdd ? MilliSeconds(12) : MilliSeconds(8);
+        const Time trafficEnd = appStart + dlBurstPeriod * dlBurstCount;
+        const Time simStop = trafficEnd + maxRtt * 4 + MilliSeconds(250);
+
+        audit.numerology = 0;
+        audit.dataWindowStart = appStart;
+        audit.mcsAuditStart = appStart + maxRtt * 2 + MilliSeconds(60);
+
+        // Connect PHY and SpectrumPhy audit traces.
+        // Note: In paired FDD, NrGnbNetDevice::RouteIngoingCtrlMsgs routes DL_CQI and DL_HARQ
+        // received on BWP 1 (UL) to BWP 0 (DL) by sourceBwpArfcn, so gnbDlPhy emits their
+        // GnbPhyRxedCtrlMsgsTrace.
+        ueDlPhy->TraceConnectWithoutContext(
+            "DlDataSinr",
+            MakeBoundCallback(
+                +[](E2eAuditCollector* c, uint16_t, uint16_t, double, uint16_t) {
+                    if (Simulator::Now() >= c->dataWindowStart)
+                    {
+                        ++c->dlDataSinrCount;
+                    }
+                },
+                &audit));
+        ueDlPhy->TraceConnectWithoutContext(
+            "CqiFeedbackTrace",
+            MakeBoundCallback(
+                +[](E2eAuditCollector* c, uint16_t, uint8_t cqi, uint8_t, uint8_t) {
+                    if (Simulator::Now() >= c->dataWindowStart)
+                    {
+                        ++c->cqiTraceCount;
+                        c->cqiSum += cqi;
+                    }
+                },
+                &audit));
+        ueDlPhy->TraceConnectWithoutContext(
+            "UePhyRxedDlDciTrace",
+            MakeBoundCallback(
+                +[](E2eAuditCollector* c,
+                    SfnSf sfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    uint8_t harqId,
+                    uint32_t k1Delay) { c->OnUeRxedDlDci(sfnSf, harqId, k1Delay); },
+                &audit));
+        ueDlPhy->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](E2eAuditCollector* c, RxPacketTraceParams params) {
+                    c->OnUeRxPacketTrace(params);
+                },
+                &audit));
+        ueUlPhy->TraceConnectWithoutContext(
+            "UePhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](E2eAuditCollector* c,
+                    SfnSf sfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) { c->OnUeTxedUlCtrl(sfnSf, msg); },
+                &audit));
+        gnbDlPhy->TraceConnectWithoutContext(
+            "GnbPhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](E2eAuditCollector* c,
+                    SfnSf sfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) { c->OnGnbRxedUlCtrl(sfnSf, msg); },
+                &audit));
+
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), 2200));
+        ApplicationContainer dlServerApps = dlSink.Install(ueNodes.Get(0));
+        // Schedule bursts of 3 x 1200 B (= 3600 B, > 1 full 13-sym slot on 5 MHz even at MCS 28)
+        // so both initial MCS-0 slots and steady-state slots fill all 13 PDSCH data symbols.
+        Ptr<Socket> dlTxSocket = Socket::CreateSocket(remoteHost, UdpSocketFactory::GetTypeId());
+        const InetSocketAddress dlDst(ueIpIfaces.GetAddress(0), 2200);
+        for (uint32_t b = 0; b < dlBurstCount; ++b)
+        {
+            const Time burstTime = appStart + dlBurstPeriod * b;
+            for (uint32_t p = 0; p < dlPktsPerBurst; ++p)
+            {
+                Simulator::Schedule(burstTime + MicroSeconds(10 * p),
+                                    [dlTxSocket, dlDst, dlPktSize]() {
+                                        dlTxSocket->SendTo(Create<Packet>(dlPktSize), 0, dlDst);
+                                    });
+            }
+        }
+
+        dlServerApps.Start(appStart - MilliSeconds(100));
+        dlServerApps.Stop(simStop);
+
+        ApplicationContainer ulServerApps;
+        ApplicationContainer ulClientApps;
+        constexpr uint32_t ulNumPackets = 6;
+        constexpr uint32_t ulPktSize = 500;
+        if (enableHdFdd)
+        {
+            PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), 3200));
+            ulServerApps = ulSink.Install(remoteHost);
+            UdpClientHelper ulClient(remoteHostAddr, 3200);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(ulNumPackets));
+            ulClient.SetAttribute("PacketSize", UintegerValue(ulPktSize));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(40)));
+            ulClientApps = ulClient.Install(ueNodes.Get(0));
+
+            ulServerApps.Start(appStart - MilliSeconds(100));
+            ulClientApps.Start(appStart + MilliSeconds(20));
+            ulServerApps.Stop(simStop);
+            ulClientApps.Stop(trafficEnd + MilliSeconds(20));
+        }
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        // 1. Verify approaching LEO orbital geometry and delay contraction rate.
+        const Time finalOneWay = delayModel->GetDelay(satMob, ueMob);
+        NS_TEST_ASSERT_MSG_LT(finalOneWay,
+                              initialOneWay,
+                              label << ": approaching LEO propagation delay must strictly shrink");
+        const double contractionRateSecPerSec =
+            (initialOneWay - finalOneWay).GetSeconds() / simStop.GetSeconds();
+        const double minContractionRate = twoHopTransparent ? 4.0e-5 : 2.0e-5;
+        NS_TEST_ASSERT_MSG_GT(contractionRateSecPerSec,
+                              minContractionRate,
+                              label << ": approaching delay contraction rate below expected regime");
+
+        // 2. Verify SISO DL CQI feedback is generated and received by gNB (TS 38.214 Sec. 5.2.2).
+        const uint32_t minCqiSamples = enableHdFdd ? 15u : 20u;
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.dlDataSinrCount,
+            minCqiSamples,
+            label << ": approaching-LEO SISO DlDataSinr must not be dropped");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.cqiTraceCount,
+            minCqiSamples,
+            label << ": approaching-LEO SISO CqiFeedbackTrace must not be dropped");
+        if (audit.cqiTraceCount > 0)
+        {
+            const double meanCqi = audit.cqiSum / static_cast<double>(audit.cqiTraceCount);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(meanCqi,
+                                        10.0,
+                                        label << ": mean reported SISO WB CQI must reflect high "
+                                                 "SNR link budget");
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.gnbRxDlCqiCount,
+            minCqiSamples,
+            label << ": gNB UL PHY must receive UE SISO DL_CQI reports");
+
+        // 3. Verify DL MCS adapts well above MCS 0 (not frozen at StartingMcsDl = 0).
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(audit.steadyTbCount,
+                                    10u,
+                                    label << ": steady-state window must decode >= 10 DL TBs");
+        const double meanSteadyMcs =
+            audit.steadyMcsSum / static_cast<double>(audit.steadyTbCount);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            meanSteadyMcs,
+            15.0,
+            label << ": approaching-LEO steady-state DL MCS must adapt above MCS 0 (got "
+                  << meanSteadyMcs << ")");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(audit.maxScheduledMcs),
+            20u,
+            label << ": approaching-LEO peak DL MCS must not be frozen at MCS 0");
+
+        // 4. Verify 100% exact N + K1 PUCCH HARQ-ACK slot alignment at both UE TX and gNB RX,
+        //    and zero dropped DL_HARQ messages (critical for HD-FDD reservations,
+        //    3GPP TS 38.213 Sec. 9.2.3 & Sec. 11.1).
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(audit.dataWindowTbCount,
+                                    minCqiSamples,
+                                    label << ": expected >= " << minCqiSamples
+                                          << " DL TBs in data-plane audit window");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.ueHarqLateByOneCount,
+            0u,
+            label << ": zero UE DL HARQ-ACKs may shift late by +1 slot to N + 1 + K1");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.ueHarqOtherMismatchCount,
+            0u,
+            label << ": zero UE DL HARQ-ACKs may miss N + K1 slot");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.ueHarqOnTimeCount,
+            audit.dataWindowTbCount,
+            label << ": every DL TB must transmit PUCCH HARQ-ACK at exact N + K1 without drops");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.gnbHarqLateByOneCount,
+            0u,
+            label << ": zero gNB-received DL HARQ-ACKs may arrive late at N + 1 + K1");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.gnbHarqOtherMismatchCount,
+            0u,
+            label << ": zero gNB-received DL HARQ-ACKs may miss N + K1 slot");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.gnbHarqOnTimeCount,
+            audit.dataWindowTbCount,
+            label << ": gNB UL PHY must receive every DL HARQ-ACK in exact slot N + K1");
+
+        // 5. Verify 100% end-to-end UDP delivery.
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlServerApps.Get(0))->GetTotalRx();
+        NS_TEST_EXPECT_MSG_EQ(dlRx,
+                              static_cast<uint64_t>(dlNumPackets) * dlPktSize,
+                              label << ": all DL UDP packets must be delivered cleanly");
+        if (enableHdFdd)
+        {
+            const uint64_t ulRx = DynamicCast<PacketSink>(ulServerApps.Get(0))->GetTotalRx();
+            NS_TEST_EXPECT_MSG_EQ(ulRx,
+                                  static_cast<uint64_t>(ulNumPackets) * ulPktSize,
+                                  label << ": all HD-FDD UL UDP packets must be delivered cleanly");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunApproachingLeoE2eAudit("Approaching-LEO-600km-SISO-CQI-MCS-K1-FDD", false, false);
+        RunApproachingLeoE2eAudit("Approaching-LEO-600km-SISO-CQI-MCS-K1-HD-FDD", true, false);
+        RunApproachingLeoE2eAudit("Approaching-LEO-600km-2Hop-Transparent-SISO-CQI-MCS-K1",
+                                  false,
+                                  true);
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -7884,6 +9499,8 @@ class NrNtnTimingSyncTestSuite : public TestSuite
                                                      1,
                                                      true),
                     Duration::QUICK);
+        AddTestCase(new NrNtnUePhyRetardedTpSlotTimingTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnApproachingLeoSisoCqiMcsHarqHdFddTestCase(), Duration::QUICK);
     }
 };
 

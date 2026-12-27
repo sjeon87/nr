@@ -1094,11 +1094,12 @@ NrUePhy::StartSlot(const SfnSf& s)
         // slot 0 at timelineOffset when now <= timelineOffset.
         const Time now = Simulator::Now();
         const Time slotPeriod = GetSlotPeriod();
+        const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
         Time timelineOffset(0);
         if (m_ntnTa)
         {
+            m_ntnTa->RecordOneWayDelaySample();
             const Time tp = m_ntnTa->GetTrueOneWayDelay();
-            const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
             timelineOffset = isUlOnlyFdd ? (tp - m_ntnTa->GetTotalTa(now)) : tp;
         }
 
@@ -1111,12 +1112,41 @@ NrUePhy::StartSlot(const SfnSf& s)
             NS_ASSERT(slotSteps > 0);
             const int64_t elapsedSteps = elapsed.GetTimeStep();
             nextSlotIndex = static_cast<uint64_t>((elapsedSteps - 1) / slotSteps) + 1;
+        }
+        Time targetStart;
+        if (m_ntnTa && !isUlOnlyFdd)
+        {
+            auto dlSlotStart = [&](uint64_t idx) {
+                const Time tTx = slotPeriod * idx;
+                return tTx + m_ntnTa->GetRetardedOneWayDelay(tTx);
+            };
+            targetStart = dlSlotStart(nextSlotIndex);
+            while (targetStart < now)
+            {
+                ++nextSlotIndex;
+                targetStart = dlSlotStart(nextSlotIndex);
+            }
+            while (nextSlotIndex > 0 && dlSlotStart(nextSlotIndex - 1) >= now)
+            {
+                --nextSlotIndex;
+                targetStart = dlSlotStart(nextSlotIndex);
+            }
+        }
+        else
+        {
+            targetStart = (slotPeriod * nextSlotIndex) + timelineOffset;
+        }
+        if (nextSlotIndex > 0)
+        {
             restartSlot.Add(static_cast<uint32_t>(nextSlotIndex));
         }
-        const Time targetStart = (slotPeriod * nextSlotIndex) + timelineOffset;
         const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);
         Simulator::Schedule(delay, &NrUePhy::StartSlot, this, restartSlot);
         return;
+    }
+    if (m_ntnTa)
+    {
+        m_ntnTa->RecordOneWayDelaySample();
     }
     m_currentSlot = s;
     m_lastSlotStart = Simulator::Now();
@@ -1637,17 +1667,28 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
         else if (m_ntnTa)
         {
             const Time now = Simulator::Now();
-            const Time tp = m_ntnTa->GetTrueOneWayDelay();
+            m_ntnTa->RecordOneWayDelaySample();
             const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
-            const Time timelineOffset = isUlOnlyFdd ? (tp - m_ntnTa->GetTotalTa(now)) : tp;
-            Time targetStart = (GetSlotPeriod() * nextSlot.Normalize()) + timelineOffset;
+            auto computeTargetStart = [&](const SfnSf& sfn) {
+                const Time tTx = GetSlotPeriod() * sfn.Normalize();
+                if (isUlOnlyFdd)
+                {
+                    const Time tp = m_ntnTa->GetTrueOneWayDelay();
+                    return tTx + (tp - m_ntnTa->GetTotalTa(now));
+                }
+                // MultiModelSpectrumChannel::StartTx() evaluates propagation delay at gNB TX time
+                // t_tx = N * T_slot; evaluate retarded Tp(t_tx) so DL slots align to physical
+                // arrival without advancing StartSlot(N+1) ahead of slot N's EndRxData.
+                return tTx + m_ntnTa->GetRetardedOneWayDelay(tTx);
+            };
+            Time targetStart = computeTargetStart(nextSlot);
             // Only advance nextSlot when lagging by a full slot or more (e.g., handover to a
             // much closer satellite). Sub-slot Doppler contraction (tens of ns when approaching)
             // must clamp to delay=0 without skipping a slot index.
             while (targetStart + GetSlotPeriod() <= now)
             {
                 nextSlot.Add(1);
-                targetStart = (GetSlotPeriod() * nextSlot.Normalize()) + timelineOffset;
+                targetStart = computeTargetStart(nextSlot);
             }
             delay = (targetStart > now) ? (targetStart - now) : Time(0);
         }
@@ -1761,8 +1802,11 @@ void
 NrUePhy::GenerateDlCqiReport(const SpectrumValue& sinr)
 {
     NS_LOG_FUNCTION(this);
-    // Not totally sure what this is about. We have to check.
-    if (m_ulConfigured && (m_rnti > 0) && m_receptionEnabled)
+    // Allow SISO CQI generation while an armed DL TB is still completing RX_DATA in SpectrumPhy
+    // even if EndVarTti already cleared m_receptionEnabled (e.g., sub-slot Doppler expansion).
+    const bool hasActiveDlTb =
+        m_receptionEnabled || (m_spectrumPhy && m_spectrumPhy->HasExpectedDlTb(m_rnti));
+    if (m_ulConfigured && (m_rnti > 0) && hasActiveDlTb)
     {
         m_dlDataSinrTrace(GetCellId(), m_rnti, ComputeAvgSinr(sinr), GetBwpId());
 
@@ -1788,24 +1832,34 @@ NrUePhy::EnqueueDlHarqFeedback(const DlHarqInfo& m)
     msg->SetDlHarqFeedback(m);
 
     auto k1It = m_harqIdToK1Map.find(m.m_harqProcessId);
+    const SfnSf dlSfn = (m.m_hasSfn && m.m_sfn.GetNumerology() == GetNumerology())
+                            ? m.m_sfn
+                            : m_currentSlot;
 
     NS_LOG_DEBUG("ReceiveNrDlHarqFeedback" << " Harq Process " << static_cast<uint32_t>(k1It->first)
-                                           << " K1: " << k1It->second << " Frame "
-                                           << m_currentSlot);
+                                           << " K1: " << k1It->second << " Frame " << dlSfn);
 
     Time event;
     if (m_ntnTa)
     {
-        const SfnSf targetUlSlot = m_currentSlot.GetFutureSfnSf(k1It->second);
+        const SfnSf targetUlSlot = dlSfn.GetFutureSfnSf(k1It->second);
         const Time now = Simulator::Now();
         const Time ulOffset = m_ntnTa->GetTrueOneWayDelay() - m_ntnTa->GetTotalTa(now);
-        // Schedule 1 ns after the paired UL BWP slot start so RouteOutgoingCtrlMsgs places the
-        // HARQ feedback directly into that exact UL slot's UlCtrl transmission.
-        event = (GetSlotPeriod() * targetUlSlot.Normalize()) + ulOffset + NanoSeconds(1);
+        // Schedule cleanly after paired UL BWP StartSlot(targetUlSlot) and before UlCtrl so
+        // sub-microsecond UL offset drift over K1 cannot shift HARQ feedback out of targetUlSlot.
+        const Time slotMargin =
+            std::max(NanoSeconds(1), std::min(GetSymbolPeriod() / 4, MicroSeconds(2)));
+        event = (GetSlotPeriod() * targetUlSlot.Normalize()) + ulOffset + slotMargin;
     }
     else
     {
-        event = m_lastSlotStart + (GetSlotPeriod() * k1It->second);
+        uint64_t remainingK1 = k1It->second;
+        if (m_currentSlot.GetNumerology() == GetNumerology() && dlSfn < m_currentSlot)
+        {
+            const uint64_t slotLag = m_currentSlot.Normalize() - dlSfn.Normalize();
+            remainingK1 = (k1It->second > slotLag) ? (k1It->second - slotLag) : 0;
+        }
+        event = m_lastSlotStart + (GetSlotPeriod() * remainingK1);
     }
     if (event <= Simulator::Now())
     {
@@ -2273,14 +2327,22 @@ NrUePhy::StartEventLoop(uint16_t frame, uint8_t subframe, uint16_t slot)
     if (m_ntnTa)
     {
         const Time now = Simulator::Now();
-        const Time tp = m_ntnTa->GetTrueOneWayDelay();
+        m_ntnTa->RecordOneWayDelaySample();
         const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
-        const Time timelineOffset = isUlOnlyFdd ? (tp - m_ntnTa->GetTotalTa(now)) : tp;
-        Time targetStart = (GetSlotPeriod() * startSlot.Normalize()) + timelineOffset;
+        auto computeTargetStart = [&](const SfnSf& sfn) {
+            const Time tTx = GetSlotPeriod() * sfn.Normalize();
+            if (isUlOnlyFdd)
+            {
+                const Time tp = m_ntnTa->GetTrueOneWayDelay();
+                return tTx + (tp - m_ntnTa->GetTotalTa(now));
+            }
+            return tTx + m_ntnTa->GetRetardedOneWayDelay(tTx);
+        };
+        Time targetStart = computeTargetStart(startSlot);
         while (targetStart < now)
         {
             startSlot.Add(1);
-            targetStart = (GetSlotPeriod() * startSlot.Normalize()) + timelineOffset;
+            targetStart = computeTargetStart(startSlot);
         }
         Simulator::Schedule(targetStart - now, &NrUePhy::StartSlot, this, startSlot);
         return;

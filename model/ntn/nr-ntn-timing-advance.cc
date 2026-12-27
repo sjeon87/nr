@@ -56,19 +56,31 @@ NrNtnTimingAdvance::NrNtnTimingAdvance()
 void
 NrNtnTimingAdvance::SetUeMobility(Ptr<const MobilityModel> ueMob)
 {
-    m_ueMob = ueMob;
+    if (m_ueMob != ueMob)
+    {
+        m_ueMob = ueMob;
+        m_delayHistory.clear();
+    }
 }
 
 void
 NrNtnTimingAdvance::SetSatelliteMobility(Ptr<const MobilityModel> satMob)
 {
-    m_satMob = satMob;
+    if (m_satMob != satMob)
+    {
+        m_satMob = satMob;
+        m_delayHistory.clear();
+    }
 }
 
 void
 NrNtnTimingAdvance::SetPropagationDelayModel(Ptr<const PropagationDelayModel> delayModel)
 {
-    m_delayModel = delayModel;
+    if (m_delayModel != delayModel)
+    {
+        m_delayModel = delayModel;
+        m_delayHistory.clear();
+    }
 }
 
 void
@@ -206,6 +218,151 @@ NrNtnTimingAdvance::GetTrueOneWayDelay() const
     const double dist =
         CalculateDistance(nr_ntn::GetEcefPosition(m_ueMob), nr_ntn::GetEcefPosition(m_satMob));
     return Seconds(dist / nr_ntn::SPEED_OF_LIGHT_MPS);
+}
+
+void
+NrNtnTimingAdvance::RecordOneWayDelaySample() const
+{
+    if (!m_ueMob || !m_satMob)
+    {
+        return;
+    }
+    const Time now = Simulator::Now();
+    const Time tpNow = GetTrueOneWayDelay();
+    if (!m_delayHistory.empty() && now < m_delayHistory.back().first)
+    {
+        m_delayHistory.clear();
+    }
+    if (!m_delayHistory.empty() && now == m_delayHistory.back().first)
+    {
+        m_delayHistory.back().second = tpNow;
+    }
+    else
+    {
+        m_delayHistory.emplace_back(now, tpNow);
+    }
+
+    // Keep enough past samples to bracket t_tx = t_rx - Tp across LEO/MEO/GEO links while
+    // retaining at least one bracketing sample older than the cutoff.
+    const Time keepWindow = std::max(tpNow * 2, MilliSeconds(20)) + MilliSeconds(50);
+    while (m_delayHistory.size() > 2 && (now - m_delayHistory[1].first) > keepWindow)
+    {
+        m_delayHistory.pop_front();
+    }
+}
+
+Time
+NrNtnTimingAdvance::GetRetardedOneWayDelay(Time txTime) const
+{
+    if (!m_ueMob || !m_satMob)
+    {
+        return Time(0);
+    }
+    RecordOneWayDelaySample();
+    const Time now = Simulator::Now();
+    const Time tpNow = m_delayHistory.back().second;
+
+    if (txTime >= now || m_delayHistory.empty())
+    {
+        return tpNow;
+    }
+
+    if (txTime >= m_delayHistory.front().first)
+    {
+        auto it = std::lower_bound(
+            m_delayHistory.begin(),
+            m_delayHistory.end(),
+            txTime,
+            [](const std::pair<Time, Time>& entry, Time target) { return entry.first < target; });
+        if (it == m_delayHistory.end())
+        {
+            return m_delayHistory.back().second;
+        }
+        if (it->first == txTime || it == m_delayHistory.begin())
+        {
+            return it->second;
+        }
+        const auto& [t0, tp0] = *(it - 1);
+        const auto& [t1, tp1] = *it;
+        const double dtSteps = static_cast<double>((t1 - t0).GetTimeStep());
+        if (dtSteps <= 0.0)
+        {
+            return tp1;
+        }
+        const double alpha = static_cast<double>((txTime - t0).GetTimeStep()) / dtSteps;
+        const double interpSteps =
+            static_cast<double>(tp0.GetTimeStep()) +
+            alpha * static_cast<double>((tp1 - tp0).GetTimeStep());
+        const int64_t roundedSteps = std::max<int64_t>(0, std::llround(interpSteps));
+        return Time(roundedSteps);
+    }
+
+    // txTime precedes the earliest recorded sample (e.g., immediately after handover or
+    // mid-simulation startup). Guard extrapolation rate to orbital velocities (~60 km/s).
+    constexpr double kMaxPhysicalDelayRate = 2e-4;
+
+    // For direct speed-of-light propagation models, evaluate the quantization-free analytical
+    // radial velocity rate dTp/dt = (r . v) / (|r| * c) regardless of sample count so short
+    // post-handover baselines never suffer 1-ns Time quantization noise.
+    const auto constSpeed = DynamicCast<const ConstantSpeedPropagationDelayModel>(m_delayModel);
+    if (!m_delayModel || constSpeed)
+    {
+        const Vector relPos = nr_ntn::GetEcefPosition(m_satMob) - nr_ntn::GetEcefPosition(m_ueMob);
+        const double dist = relPos.GetLength();
+        if (dist > 1e-6)
+        {
+            const Vector relVel = m_satMob->GetVelocity() - m_ueMob->GetVelocity();
+            const double radialVel =
+                (relPos.x * relVel.x + relPos.y * relVel.y + relPos.z * relVel.z) / dist;
+            const double speed = constSpeed ? constSpeed->GetSpeed() : nr_ntn::SPEED_OF_LIGHT_MPS;
+            if (speed > 0.0)
+            {
+                const double rate = radialVel / speed;
+                if (std::abs(rate) <= kMaxPhysicalDelayRate)
+                {
+                    const double extrapSec =
+                        tpNow.GetSeconds() + rate * (txTime - now).GetSeconds();
+                    if (extrapSec >= 0.0)
+                    {
+                        return Seconds(extrapSec);
+                    }
+                }
+            }
+        }
+    }
+
+    // For opaque or two-hop delay models, estimate dTp/dt from recorded history only once the
+    // baseline spans at least 1 ms, preferring up to 20 ms when available to suppress 1-ns Time
+    // quantization amplification on MEO/GEO links. Before 1 ms accumulates, fall back cleanly to
+    // the earliest sample tp0 without quantized extrapolation blow-up.
+    const auto& [t0, tp0] = m_delayHistory.front();
+    if (m_delayHistory.size() >= 2)
+    {
+        const Time minBaseline = MilliSeconds(1);
+        const Time maxBaseline = MilliSeconds(20);
+        auto anchorIt = m_delayHistory.begin() + 1;
+        while ((anchorIt + 1) != m_delayHistory.end() &&
+               (((anchorIt->first - t0) < minBaseline) ||
+                (((anchorIt + 1)->first - t0) <= maxBaseline)))
+        {
+            ++anchorIt;
+        }
+        const Time baseline = anchorIt->first - t0;
+        if (baseline >= minBaseline)
+        {
+            const double rate = (anchorIt->second - tp0).GetSeconds() / baseline.GetSeconds();
+            if (std::abs(rate) <= kMaxPhysicalDelayRate)
+            {
+                const double extrapSec = tp0.GetSeconds() + rate * (txTime - t0).GetSeconds();
+                if (extrapSec >= 0.0)
+                {
+                    return Seconds(extrapSec);
+                }
+            }
+        }
+    }
+
+    return tp0;
 }
 
 Time

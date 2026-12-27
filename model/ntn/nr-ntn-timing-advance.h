@@ -13,6 +13,8 @@
 #include "ns3/random-variable-stream.h"
 
 #include <cstdint>
+#include <deque>
+#include <utility>
 
 namespace ns3
 {
@@ -135,8 +137,29 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
 
     /**
      * @brief Compute instantaneous true one-way propagation delay Tp(t).
+     *
+     * @return Instantaneous one-way propagation delay at Simulator::Now().
      */
     Time GetTrueOneWayDelay() const;
+
+    /**
+     * @brief Record the instantaneous propagation delay sample (Simulator::Now(), Tp(now)) into
+     *        the retarded-time history buffer.
+     */
+    void RecordOneWayDelaySample() const;
+
+    /**
+     * @brief Evaluate one-way propagation delay Tp(txTime) at a retarded transmission instant.
+     *
+     * MultiModelSpectrumChannel::StartTx() evaluates propagation delay at gNB transmission time
+     * t_tx = N * T_slot rather than UE reception time (~t_tx + Tp). Interpolating recorded
+     * (t, Tp(t)) samples (or backward-extrapolating dTp/dt before the earliest recorded sample)
+     * aligns UE DL slot boundaries to t_tx + Tp(t_tx) across 1-hop and 2-hop NTN orbits.
+     *
+     * @param txTime Retarded transmission timestamp t_tx to evaluate Tp at.
+     * @return Estimated one-way propagation delay Tp(txTime).
+     */
+    Time GetRetardedOneWayDelay(Time txTime) const;
 
     /**
      * @brief Compute open-loop UE-specific TA = 2 * d_service / c (+ optional GNSS error).
@@ -196,6 +219,8 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     double m_cachedGnssErrSec{0.0};   //!< Realized round-trip GNSS timing bias [s]
     bool m_useIdealOpenLoopTa{true};  //!< Use live satellite distance if ephemeris not loaded
     Ptr<NormalRandomVariable> m_rng;
+    mutable std::deque<std::pair<Time, Time>>
+        m_delayHistory; ///< Monotonic (t, Tp(t)) samples for retarded-time evaluation
 };
 
 } // namespace ns3

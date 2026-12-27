@@ -478,6 +478,15 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     void AddExpectedTb(ExpectedTb expectedTb);
 
     /**
+     * @brief Check whether a downlink transport block is currently expected and being received
+     *        for the given RNTI.
+     *
+     * @param rnti UE RNTI to query.
+     * @return True if in RX_DATA state with an armed downlink ExpectedTb for @p rnti.
+     */
+    bool HasExpectedDlTb(uint16_t rnti) const;
+
+    /**
      * Assign a fixed random variable stream number to the random variables
      * used by this model.  Return the number of streams (possibly zero) that
      * have been assigned.
