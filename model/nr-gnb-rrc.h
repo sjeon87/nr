@@ -544,6 +544,20 @@ class NR_EXPORT NrUeManager : public Object
     void StartHandoverJoiningTimer();
 
     /**
+     * @brief Hold or release AM DRB DL/UL synchronization on a HANDOVER_JOINING target context
+     *        until source X2 SN STATUS TRANSFER arrives (3GPP TS 38.300 Sec. 9.2.3.4 /
+     *        TS 38.423 Sec. 9.2.2.4).
+     *
+     * Applies to both reactive X2 handover (where non-zero NTN X2 ISL delay or RACH-less HO can
+     * let UE completion and post-HO UL/DL traffic arrive before SN STATUS TRANSFER) and autonomous
+     * Conditional Handover.
+     *
+     * @param awaiting True to wait for X2 SN STATUS TRANSFER on any configured AM DRBs;
+     *                 false to release the wait immediately.
+     */
+    void SetAwaitingSnStatusTransfer(bool awaiting);
+
+    /**
      * TracedCallback signature for state transition events.
      *
      * @param [in] imsi
@@ -851,10 +865,41 @@ class NR_EXPORT NrUeManager : public Object
         uint16_t oldGnbUeX2apId = 0);
 
     /**
+     * @brief Build and send X2 SN STATUS TRANSFER for all AM DRBs (both NrRlcAm and NrNtnRlcAm)
+     *        per 3GPP TS 38.423 Sec. 9.2.2.4 / TS 38.300 Sec. 9.2.3.4.
+     *
+     * @param oldGnbUeX2apId Source gNB UE X2AP ID.
+     * @param newGnbUeX2apId Target gNB UE X2AP ID (target C-RNTI).
+     * @param sourceCellId Source physical cell ID.
+     * @param targetCellId Target physical cell ID.
+     * @param skipIfEmpty If true, suppress sending when no AM DRBs exist.
+     */
+    void SendSnStatusTransfer(uint16_t oldGnbUeX2apId,
+                              uint16_t newGnbUeX2apId,
+                              uint16_t sourceCellId,
+                              uint16_t targetCellId,
+                              bool skipIfEmpty);
+
+    /**
+     * @brief Flush all queued DL packets in #m_packetBuffer to PDCP via SendPacket().
+     */
+    void DrainPacketBuffer();
+
+    /**
+     * @brief Fallback timer handler if X2 SN STATUS TRANSFER does not arrive in time
+     *        (e.g., if source-target ISL was removed during handover or after CHO preparation).
+     */
+    void OnSnStatusSyncTimeout();
+
+    /**
      * @brief Deliver conditionalReconfiguration (haveMobilityControlInfo=false) to the UE
      *        once all pending CHO candidates have received X2 HANDOVER REQUEST ACK.
      */
     void SendConditionalReconfigurationIfReady();
+
+    bool m_awaitingSnStatusTransfer{
+        false}; ///< True on handover/CHO target gNB until AM DRB SN STATUS TRANSFER arrives
+    EventId m_snStatusSyncTimeout; ///< Fallback timeout guarding X2 SN STATUS TRANSFER sync wait
 
     std::map<uint16_t, ChoCandidateState>
         m_choCandidates;                     ///< Prepared CHO candidates keyed by target cell ID

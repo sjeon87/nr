@@ -62,6 +62,16 @@ class NR_EXPORT NrRlcSapUser
      * @param p the PDCP PDU
      */
     virtual void ReceivePdcpPdu(Ptr<Packet> p) = 0;
+
+    /**
+     * Called by an AM RLC entity to confirm successful lower-layer delivery of a
+     * transmitted PDCP PDU (3GPP TS 38.322 Sec. 5.2.3.1.1 / TS 38.323 Sec. 5.1.2).
+     *
+     * @param pdcpPdu Copy of the acknowledged PDCP PDU.
+     */
+    virtual void NotifyTxPduDelivered(Ptr<const Packet> pdcpPdu)
+    {
+    }
 };
 
 /// NrRlcSpecificNrRlcSapProvider

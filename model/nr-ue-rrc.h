@@ -51,6 +51,7 @@ namespace ns3
  */
 extern NR_EXPORT const Time NR_UE_MEASUREMENT_REPORT_DELAY;
 
+class NrPdcp;
 class NrRlc;
 class NrMacSapProvider;
 class NrUeCmacSapUser;
@@ -1054,6 +1055,12 @@ class NR_EXPORT NrUeRrc : public Object
      * Radio Bearers by LCID.
      */
     std::map<uint8_t, Ptr<NrDataRadioBearerInfo>> m_drbMap;
+    /// Preserved AM DRB PDCP entities stashed across handover reconfiguration (TS 38.323 Sec. 5.1.2)
+    std::map<uint8_t, Ptr<NrPdcp>> m_preservedAmPdcpMap;
+    /// DRB IDs whose preserved AM PDCP entity awaits ReestablishAmDrb() upon RA completion
+    std::vector<uint8_t> m_pendingAmDrbReestablishIds;
+    /// UL SDUs buffered during CONNECTED_HANDOVER (TS 38.323 Sec. 5.1.2) until RA completion
+    std::vector<std::pair<uint8_t, Ptr<Packet>>> m_hoSuspendedUlSdus;
 
     /**
      * True if RLC SM is to be used, false if RLC UM/AM are to be used.

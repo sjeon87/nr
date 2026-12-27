@@ -846,6 +846,7 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
 
     // Acknowledge all SNs in [m_txNextAck, ackSn) that are not NACKed
     bool erasedAny = false;
+    std::vector<Ptr<Packet>> ackedSdus;
     uint32_t sn = oldTxNextAck;
     while (sn != ackSn)
     {
@@ -866,6 +867,10 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
             {
                 uint32_t rem = it->second.sdu->GetSize() - it->second.retxOffset;
                 m_retxBytes = (m_retxBytes >= rem) ? (m_retxBytes - rem) : 0;
+            }
+            if (it->second.sdu)
+            {
+                ackedSdus.push_back(it->second.sdu);
             }
             m_txedMap.erase(it);
             erasedAny = true;
@@ -908,6 +913,14 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
         if (!m_bsrTimer.IsPending())
         {
             m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+        }
+    }
+
+    if (m_rlcSapUser != nullptr)
+    {
+        for (const auto& sdu : ackedSdus)
+        {
+            m_rlcSapUser->NotifyTxPduDelivered(sdu);
         }
     }
 }

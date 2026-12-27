@@ -35,6 +35,7 @@ class NrPdcpSpecificNrRlcSapUser : public NrRlcSapUser
 
     // Interface provided to lower RLC entity (implemented from NrRlcSapUser)
     void ReceivePdcpPdu(Ptr<Packet> p) override;
+    void NotifyTxPduDelivered(Ptr<const Packet> pdcpPdu) override;
 
   private:
     NrPdcpSpecificNrRlcSapUser();
@@ -54,6 +55,12 @@ void
 NrPdcpSpecificNrRlcSapUser::ReceivePdcpPdu(Ptr<Packet> p)
 {
     m_pdcp->DoReceivePdu(p);
+}
+
+void
+NrPdcpSpecificNrRlcSapUser::NotifyTxPduDelivered(Ptr<const Packet> pdcpPdu)
+{
+    m_pdcp->DoNotifyTxPduDelivered(pdcpPdu);
 }
 
 ///////////////////////////////////////
@@ -123,8 +130,13 @@ NrPdcp::DoDispose()
     m_reorderingTimer.Cancel();
     m_rxReorderingBuffer.clear();
     m_txSduBuffer.clear();
+    m_amUnconfirmedTxSdus.clear();
+    m_preSyncRxPdus.clear();
+    m_awaitingSnStatusTransfer = false;
     delete (m_pdcpSapProvider);
+    m_pdcpSapProvider = nullptr;
     delete (m_rlcSapUser);
+    m_rlcSapUser = nullptr;
 }
 
 uint32_t
@@ -234,12 +246,135 @@ NrPdcp::Reestablish()
     m_reorderingTimer.Cancel();
     m_rxReorderingBuffer.clear();
     m_txSduBuffer.clear();
+    m_amUnconfirmedTxSdus.clear();
+    m_preSyncRxPdus.clear();
+    m_awaitingSnStatusTransfer = false;
     m_txSequenceNumber = 0;
     m_rxSequenceNumber = 0;
     m_rxDeliv = 0;
     m_rxNext = 0;
     m_rxReord = 0;
     m_discardedSduCount = 0;
+}
+
+void
+NrPdcp::SetAmDrb(bool isAmDrb)
+{
+    NS_LOG_FUNCTION(this << isAmDrb);
+    m_isAmDrb = isAmDrb;
+    if (!m_isAmDrb)
+    {
+        m_amUnconfirmedTxSdus.clear();
+    }
+}
+
+bool
+NrPdcp::IsAmDrb() const
+{
+    return m_isAmDrb;
+}
+
+void
+NrPdcp::EvictStaleAmUnconfirmedTxSdus()
+{
+    const uint32_t mod = GetSnModulus();
+    const uint32_t halfMod = mod / 2U;
+    const Time now = Simulator::Now();
+
+    while (!m_amUnconfirmedTxSdus.empty())
+    {
+        const auto& front = m_amUnconfirmedTxSdus.front();
+        const uint32_t dist = SnDist(m_txSequenceNumber, front.sn);
+        const bool expired =
+            !m_discardTimer.IsZero() && (now - front.arrivalTime >= m_discardTimer);
+        if (front.confirmed || expired || dist == 0U || dist > halfMod ||
+            m_amUnconfirmedTxSdus.size() > halfMod)
+        {
+            m_amUnconfirmedTxSdus.pop_front();
+        }
+        else
+        {
+            break;
+        }
+    }
+}
+
+void
+NrPdcp::ReestablishAmDrb()
+{
+    NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
+
+    // 3GPP TS 38.323 Sec. 5.1.2: for AM DRBs, maintain TX_NEXT, RX_NEXT, and RX_DELIV,
+    // evict stale/confirmed/expired entries outside the active half-modulus window, and
+    // retransmit unconfirmed PDCP SDUs in ascending SN order using their original SNs.
+    EvictStaleAmUnconfirmedTxSdus();
+    if (!m_rlcSapProvider)
+    {
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    for (auto& entry : m_amUnconfirmedTxSdus)
+    {
+        if (!entry.sdu)
+        {
+            continue;
+        }
+        if (!m_discardTimer.IsZero() && (now - entry.arrivalTime >= m_discardTimer))
+        {
+            continue;
+        }
+        entry.confirmed = false;
+
+        Ptr<Packet> pdu = entry.sdu->Copy();
+        NrPdcpHeader pdcpHeader;
+        pdcpHeader.SetSnFieldLength(m_snFieldLength);
+        pdcpHeader.SetDcBit(NrPdcpHeader::DATA_PDU);
+        pdcpHeader.SetSequenceNumber(entry.sn);
+        pdu->AddHeader(pdcpHeader);
+
+        NrPdcpTag pdcpTag(entry.arrivalTime);
+        pdu->AddByteTag(pdcpTag, 1, pdcpHeader.GetSerializedSize());
+
+        m_txPdu(m_rnti, m_lcid, pdu->GetSize());
+
+        NrRlcSapProvider::TransmitPdcpPduParameters txParams;
+        txParams.rnti = m_rnti;
+        txParams.lcid = m_lcid;
+        txParams.pdcpPdu = pdu;
+
+        NS_LOG_INFO("Retransmitting unconfirmed AM PDCP PDU with header: " << pdcpHeader);
+        m_rlcSapProvider->TransmitPdcpPdu(txParams);
+    }
+}
+
+void
+NrPdcp::SetAwaitingSnStatusTransfer(bool awaiting)
+{
+    NS_LOG_FUNCTION(this << awaiting);
+    m_awaitingSnStatusTransfer = awaiting;
+    if (!m_awaitingSnStatusTransfer)
+    {
+        ReplayPreSyncRxPdus();
+    }
+}
+
+void
+NrPdcp::ReplayPreSyncRxPdus()
+{
+    if (m_preSyncRxPdus.empty())
+    {
+        return;
+    }
+    auto pending = std::move(m_preSyncRxPdus);
+    m_preSyncRxPdus.clear();
+    for (auto& pdu : pending)
+    {
+        if (pdu)
+        {
+            DoReceivePdu(pdu);
+        }
+    }
 }
 
 void
@@ -369,8 +504,17 @@ NrPdcp::GetStatus() const
 void
 NrPdcp::SetStatus(Status s)
 {
-    m_txSequenceNumber = s.txSn;
-    m_rxSequenceNumber = s.rxSn;
+    NS_LOG_FUNCTION(this << s.txSn << s.rxSn);
+    const uint32_t mod = GetSnModulus();
+    m_txSequenceNumber = s.txSn % mod;
+    m_rxSequenceNumber = s.rxSn % mod;
+    m_rxDeliv = m_rxSequenceNumber;
+    m_rxNext = m_rxSequenceNumber;
+    m_rxReord = m_rxSequenceNumber;
+    m_reorderingTimer.Cancel();
+    m_rxReorderingBuffer.clear();
+    m_awaitingSnStatusTransfer = false;
+    ReplayPreSyncRxPdus();
 }
 
 ////////////////////////////////////////
@@ -383,19 +527,33 @@ NrPdcp::DoTransmitPdcpSdu(NrPdcpSapProvider::TransmitPdcpSduParameters params)
     Ptr<Packet> p = params.pdcpSdu;
 
     // Sender timestamp
-    NrPdcpTag pdcpTag(Simulator::Now());
+    const Time now = Simulator::Now();
+    NrPdcpTag pdcpTag(now);
+
+    if (m_isAmDrb)
+    {
+        EvictStaleAmUnconfirmedTxSdus();
+    }
+
+    const uint32_t mod = GetSnModulus();
+    const uint32_t assignedSn = m_txSequenceNumber;
 
     NrPdcpHeader pdcpHeader;
     pdcpHeader.SetSnFieldLength(m_snFieldLength);
-    pdcpHeader.SetSequenceNumber(m_txSequenceNumber);
+    pdcpHeader.SetSequenceNumber(assignedSn);
 
-    const uint32_t assignedSn = m_txSequenceNumber;
-    m_txSequenceNumber = (m_txSequenceNumber + 1) % GetSnModulus();
+    m_txSequenceNumber = (m_txSequenceNumber + 1) % mod;
 
     if (!m_discardTimer.IsZero())
     {
-        m_txSduBuffer[assignedSn] = BufferedTxSdu{p->Copy(), Simulator::Now()};
+        m_txSduBuffer[assignedSn] = BufferedTxSdu{p->Copy(), now};
         Simulator::Schedule(m_discardTimer, &NrPdcp::PruneExpiredTxSdus, this);
+    }
+
+    if (m_isAmDrb)
+    {
+        m_amUnconfirmedTxSdus.push_back(AmUnconfirmedTxSdu{assignedSn, p->Copy(), now, false});
+        EvictStaleAmUnconfirmedTxSdus();
     }
 
     pdcpHeader.SetDcBit(NrPdcpHeader::DATA_PDU);
@@ -414,9 +572,52 @@ NrPdcp::DoTransmitPdcpSdu(NrPdcpSapProvider::TransmitPdcpSduParameters params)
 }
 
 void
+NrPdcp::DoNotifyTxPduDelivered(Ptr<const Packet> pdcpPdu)
+{
+    NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
+    if (!m_isAmDrb || !pdcpPdu || m_amUnconfirmedTxSdus.empty())
+    {
+        return;
+    }
+
+    NrPdcpHeader hdr;
+    hdr.SetSnFieldLength(m_snFieldLength);
+    if (pdcpPdu->GetSize() < hdr.GetSerializedSize())
+    {
+        return;
+    }
+    pdcpPdu->PeekHeader(hdr);
+    if (hdr.GetDcBit() != NrPdcpHeader::DATA_PDU)
+    {
+        return;
+    }
+
+    const uint32_t ackedSn = hdr.GetSequenceNumber();
+    for (auto& entry : m_amUnconfirmedTxSdus)
+    {
+        if (entry.sn == ackedSn)
+        {
+            entry.confirmed = true;
+            break;
+        }
+    }
+    while (!m_amUnconfirmedTxSdus.empty() && m_amUnconfirmedTxSdus.front().confirmed)
+    {
+        m_amUnconfirmedTxSdus.pop_front();
+    }
+}
+
+void
 NrPdcp::DoReceivePdu(Ptr<Packet> p)
 {
     NS_LOG_FUNCTION(this << m_rnti << (uint32_t)m_lcid << p->GetSize());
+
+    if (m_awaitingSnStatusTransfer)
+    {
+        NS_LOG_LOGIC("Buffering RX PDCP PDU while awaiting X2 SN STATUS TRANSFER");
+        m_preSyncRxPdus.push_back(p);
+        return;
+    }
 
     // Receiver timestamp
     NrPdcpTag pdcpTag;
