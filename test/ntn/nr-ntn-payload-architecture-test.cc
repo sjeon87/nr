@@ -32,6 +32,7 @@
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
 #include "ns3/nr-gnb-phy.h"
+#include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
@@ -42,6 +43,8 @@
 #include "ns3/nr-phy-mac-common.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-qos-flow-tag.h"
+#include "ns3/nr-radio-bearer-info.h"
+#include "ns3/nr-rlc-am.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-spectrum-signal-parameters.h"
 #include "ns3/nr-ue-net-device.h"
@@ -49,6 +52,7 @@
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/packet-socket-address.h"
 #include "ns3/packet-socket-helper.h"
+#include "ns3/point-to-point-channel.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/point-to-point-net-device.h"
 #include "ns3/propagation-loss-model.h"
@@ -60,6 +64,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -4862,6 +4868,1536 @@ class NrNtnMultiSatTransparentFeederSnrTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Locate the S1-U PointToPointChannel and endpoints connecting a satellite gNB node
+ *        to the EPC SGW node.
+ *
+ * @param satNode Satellite gNB node.
+ * @param sgwNode EPC SGW node.
+ * @param satDevOut Optional output pointer for the satellite-side PointToPointNetDevice.
+ * @param sgwDevOut Optional output pointer for the SGW-side PointToPointNetDevice.
+ * @return The S1-U PointToPointChannel, or nullptr if not found.
+ */
+Ptr<PointToPointChannel>
+FindS1uP2pChannel(Ptr<Node> satNode,
+                  Ptr<Node> sgwNode,
+                  Ptr<PointToPointNetDevice>* satDevOut = nullptr,
+                  Ptr<PointToPointNetDevice>* sgwDevOut = nullptr)
+{
+    if (!satNode || !sgwNode)
+    {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < satNode->GetNDevices(); ++i)
+    {
+        Ptr<PointToPointNetDevice> p2pDev =
+            DynamicCast<PointToPointNetDevice>(satNode->GetDevice(i));
+        if (!p2pDev)
+        {
+            continue;
+        }
+        Ptr<PointToPointChannel> ch = DynamicCast<PointToPointChannel>(p2pDev->GetChannel());
+        if (!ch || ch->GetNDevices() < 2)
+        {
+            continue;
+        }
+        for (uint32_t d = 0; d < ch->GetNDevices(); ++d)
+        {
+            Ptr<NetDevice> peerDev = ch->GetDevice(d);
+            if (peerDev && peerDev->GetNode() == sgwNode)
+            {
+                if (satDevOut)
+                {
+                    *satDevOut = p2pDev;
+                }
+                if (sgwDevOut)
+                {
+                    *sgwDevOut = DynamicCast<PointToPointNetDevice>(peerDev);
+                }
+                return ch;
+            }
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @ingroup tests
+ * @brief Read the Delay attribute of a PointToPointChannel.
+ *
+ * @param ch PointToPointChannel to inspect.
+ * @return Configured propagation delay.
+ */
+Time
+GetP2pChannelDelay(Ptr<PointToPointChannel> ch)
+{
+    TimeValue tv;
+    ch->GetAttribute("Delay", tv);
+    return tv.Get();
+}
+
+/**
+ * @ingroup tests
+ * @brief Read the PollRetransmitTimer attribute of the SRB1 RLC entity attached to an
+ *        NrUeRrc or NrUeManager object.
+ *
+ * @param holder Object exposing the "Srb1" PointerValue attribute.
+ * @param out Output parameter receiving PollRetransmitTimer when SRB1 RLC is present.
+ * @return True if SRB1 and its RLC entity exist and expose PollRetransmitTimer.
+ */
+bool
+ReadSrb1PollRetransmitTimer(Ptr<Object> holder, Time& out)
+{
+    if (!holder)
+    {
+        return false;
+    }
+    PointerValue srb1Ptr;
+    if (!holder->GetAttributeFailSafe("Srb1", srb1Ptr))
+    {
+        return false;
+    }
+    Ptr<NrSignalingRadioBearerInfo> srb1 = srb1Ptr.Get<NrSignalingRadioBearerInfo>();
+    if (!srb1 || !srb1->m_rlc)
+    {
+        return false;
+    }
+    TimeValue tv;
+    if (!srb1->m_rlc->GetAttributeFailSafe("PollRetransmitTimer", tv))
+    {
+        return false;
+    }
+    out = tv.Get();
+    return true;
+}
+
+/**
+ * @ingroup tests
+ * @brief Verify NrNtnHelper fixes for three 3GPP NTN configuration defects:
+ *        (1) REGENERATIVE_FULL_GNB S1-U feeder-link propagation delay (3GPP TR 38.821 Sec. 5.2),
+ *        (2) worst-case minElevationDeg CellSpecificKoffset provisioning (3GPP TS 38.213 Sec. 4.1),
+ *        and (3) SRB1 NrRlcAm PollRetransmitTimer and NrGnbRrc handover timeout scaling across
+ *        MEO and GEO orbits (3GPP TS 38.322 Sec. 5.3.3.4, 3GPP TS 38.331 Sec. 5.3.10.3).
+ */
+class NrNtnHelperS1uKoffsetSrb1HoConfigTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnHelperS1uKoffsetSrb1HoConfigTestCase()
+        : TestCase("NrNtnHelper REGENERATIVE_FULL_GNB S1-U feeder delay, worst-case "
+                   "CellSpecificKoffset, and MEO and GEO SRB1 RLC-AM and handover timeouts")
+    {
+    }
+
+  private:
+    /**
+     * RAII cleanup guard closing sockets and destroying simulator state before local trace
+     * targets unwind.
+     */
+    struct SocketAndSimGuard
+    {
+        std::vector<Ptr<Socket>> sockets; ///< Active sockets to close before Simulator::Destroy
+
+        /**
+         * Close registered sockets and destroy simulator state on scope exit.
+         */
+        ~SocketAndSimGuard()
+        {
+            for (auto& s : sockets)
+            {
+                if (s)
+                {
+                    s->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+                    s->Close();
+                    s = nullptr;
+                }
+            }
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Live S1-U packet transit delay recorder using PointToPointNetDevice PhyTxBegin/PhyRxEnd.
+     */
+    struct P2pTransitStats
+    {
+        std::map<uint64_t, Time> txTimes; ///< Packet UID to PhyTxBegin timestamp
+        uint32_t samples{0};              ///< Completed packet transit count
+        Time minTransit{Time::Max()};     ///< Minimum observed packet transit time
+        Time maxTransit{Seconds(0)};      ///< Maximum observed packet transit time
+
+        /**
+         * Record packet transmission start on sender PointToPointNetDevice.
+         *
+         * @param p Transmitted packet.
+         */
+        void OnTxBegin(Ptr<const Packet> p)
+        {
+            if (p)
+            {
+                txTimes[p->GetUid()] = Simulator::Now();
+            }
+        }
+
+        /**
+         * Record packet reception end on receiver PointToPointNetDevice.
+         *
+         * @param p Received packet.
+         */
+        void OnRxEnd(Ptr<const Packet> p)
+        {
+            if (!p)
+            {
+                return;
+            }
+            auto it = txTimes.find(p->GetUid());
+            if (it == txTimes.end())
+            {
+                return;
+            }
+            const Time transit = Simulator::Now() - it->second;
+            txTimes.erase(it);
+            ++samples;
+            minTransit = std::min(minTransit, transit);
+            maxTransit = std::max(maxTransit, transit);
+        }
+    };
+
+    /**
+     * End-to-end UDP echo latency tracker between remoteHost and UE.
+     */
+    struct EchoLatencyStats
+    {
+        bool reconfigDone{false};        ///< True once initial attach reconfiguration completes
+        uint32_t dlRxCount{0};           ///< Probes received at UE
+        uint32_t echoRxCount{0};         ///< Echo replies received back at remoteHost
+        Time minDlOneWay{Time::Max()};   ///< Minimum remoteHost -> UE one-way latency
+        Time maxDlOneWay{Seconds(0)};    ///< Maximum remoteHost -> UE one-way latency
+        Time minE2eRtt{Time::Max()};     ///< Minimum remoteHost -> UE -> remoteHost RTT
+        Time maxE2eRtt{Seconds(0)};      ///< Maximum remoteHost -> UE -> remoteHost RTT
+    };
+
+    /**
+     * Live attach, SRB1 RLC-AM timer, RLF, and X2 handover observer state.
+     */
+    struct LiveHoObserver
+    {
+        bool ueSrb1Sampled{false};          ///< True once UE SRB1 PollRetransmitTimer was read
+        Time ueSrb1PollRetx{Seconds(0)};    ///< Observed UE SRB1 PollRetransmitTimer
+        bool gnb0Srb1Sampled{false};        ///< True once source gNB SRB1 PollRetransmitTimer read
+        Time gnb0Srb1PollRetx{Seconds(0)};  ///< Observed source gNB SRB1 PollRetransmitTimer
+        bool gnb1Srb1Sampled{false};        ///< True once target gNB SRB1 PollRetransmitTimer read
+        Time gnb1Srb1PollRetx{Seconds(0)};  ///< Observed target gNB SRB1 PollRetransmitTimer
+        bool initialReconfigDone{false};    ///< True once initial attach reconfiguration completes
+        uint32_t rlfCount{0};               ///< Total UE RadioLinkFailure firings
+        uint32_t rlcMaxRetxRlfCount{0};     ///< RLF_RLC_MAX_RETX firings
+        uint32_t hoFailureJoiningCount{0};  ///< gNB HandoverFailureJoining firings
+        uint32_t hoFailureLeavingCount{0};  ///< gNB HandoverFailureLeaving firings
+        uint32_t hoEndOkCount{0};           ///< UE HandoverEndOk firings
+        uint16_t hoTargetCellId{0};         ///< Target cell ID reported by UE HandoverEndOk
+    };
+
+    /**
+     * Schedule a deterministic DL UDP burst from remoteHost to the UE IPv4 address.
+     *
+     * @param sock Bound UDP socket on remoteHost.
+     * @param dest Destination UE Address.
+     * @param startOffset Delay from Simulator::Now() before sending the first packet.
+     * @param count Number of UDP packets to send.
+     * @param interval Spacing between consecutive packets.
+     */
+    static void ScheduleDlBurst(Ptr<Socket> sock,
+                                const Address& dest,
+                                Time startOffset,
+                                uint32_t count,
+                                Time interval)
+    {
+        for (uint32_t k = 0; k < count; ++k)
+        {
+            Simulator::Schedule(startOffset + interval * k, [sock, dest]() {
+                if (sock)
+                {
+                    sock->SendTo(Create<Packet>(300), 0, dest);
+                }
+            });
+        }
+    }
+
+    /**
+     * Sub-test 1A: GEO 35,786 km REGENERATIVE_FULL_GNB S1-U P2P channel delay (~119.37 ms vs
+     * buggy 2 ms), live DL/UL S1-U GTP-U packet transit delay, live DL one-way latency
+     * (~238.7 ms), and live E2E UDP echo RTT (~477.5 ms, not ~242.7 ms).
+     */
+    void VerifyGeoRegenerativeS1uDelayAndLiveE2eRtt()
+    {
+        P2pTransitStats dlS1uStats;
+        P2pTransitStats ulS1uStats;
+        EchoLatencyStats echoStats;
+        SocketAndSimGuard cleanupGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 35786000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gwMob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::GEO_35786);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_GEO);
+        helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        helper->SetExtraLinkMarginDb(10.0);
+        helper->SetUseIdealRrc(false);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        NS_TEST_ASSERT_MSG_EQ(res.feederControllers.size(),
+                              1u,
+                              "GEO REGENERATIVE_FULL_GNB must create 1 feeder controller");
+        NS_TEST_ASSERT_MSG_EQ(res.s1apProxies.size(),
+                              1u,
+                              "GEO REGENERATIVE_FULL_GNB must create 1 S1-AP delay proxy");
+
+        Ptr<PointToPointNetDevice> satS1uDev;
+        Ptr<PointToPointNetDevice> sgwS1uDev;
+        Ptr<PointToPointChannel> s1uCh = FindS1uP2pChannel(satNodes.Get(0),
+                                                           res.epcHelper->GetSgwNode(),
+                                                           &satS1uDev,
+                                                           &sgwS1uDev);
+        NS_TEST_ASSERT_MSG_NE(s1uCh, nullptr, "Satellite gNB must have S1-U PointToPointChannel");
+        NS_TEST_ASSERT_MSG_NE(satS1uDev, nullptr, "Satellite S1-U P2P NetDevice must exist");
+        NS_TEST_ASSERT_MSG_NE(sgwS1uDev, nullptr, "SGW S1-U P2P NetDevice must exist");
+
+        const Time expectedFeederDelay = res.feederControllers[0]->GetCurrentOneWayDelay();
+        const Time serviceOneWay = res.delayModel->GetDelay(satMob, ueMob);
+        NS_TEST_ASSERT_MSG_GT(expectedFeederDelay,
+                              MilliSeconds(115),
+                              "GEO nadir feeder one-way delay must be ~119.37 ms");
+
+        const Time configuredS1uDelay = GetP2pChannelDelay(s1uCh);
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            configuredS1uDelay.GetSeconds(),
+            expectedFeederDelay.GetSeconds(),
+            0.001,
+            "GEO REGENERATIVE_FULL_GNB S1-U PointToPointChannel Delay must match satellite-to-GW "
+            "feeder delay (~119.37 ms), not hardcoded 2 ms (actual="
+                << configuredS1uDelay.As(Time::MS)
+                << ", expected=" << expectedFeederDelay.As(Time::MS) << ")");
+
+        sgwS1uDev->TraceConnectWithoutContext(
+            "PhyTxBegin",
+            MakeCallback(&P2pTransitStats::OnTxBegin, &dlS1uStats));
+        satS1uDev->TraceConnectWithoutContext(
+            "PhyRxEnd",
+            MakeCallback(&P2pTransitStats::OnRxEnd, &dlS1uStats));
+        satS1uDev->TraceConnectWithoutContext(
+            "PhyTxBegin",
+            MakeCallback(&P2pTransitStats::OnTxBegin, &ulS1uStats));
+        sgwS1uDev->TraceConnectWithoutContext(
+            "PhyRxEnd",
+            MakeCallback(&P2pTransitStats::OnRxEnd, &ulS1uStats));
+
+        const uint16_t echoPort = 9510;
+        Ptr<Socket> ueEchoSock =
+            Socket::CreateSocket(ueNodes.Get(0), TypeId::LookupByName("ns3::UdpSocketFactory"));
+        Ptr<Socket> remoteSock =
+            Socket::CreateSocket(res.remoteHost, TypeId::LookupByName("ns3::UdpSocketFactory"));
+        cleanupGuard.sockets.push_back(ueEchoSock);
+        cleanupGuard.sockets.push_back(remoteSock);
+
+        ueEchoSock->Bind(InetSocketAddress(Ipv4Address::GetAny(), echoPort));
+        remoteSock->Bind(InetSocketAddress(Ipv4Address::GetAny(), 0));
+
+        ueEchoSock->SetRecvCallback(MakeBoundCallback(
+            +[](EchoLatencyStats* st, Ptr<Socket> sock) {
+                Address from;
+                while (Ptr<Packet> p = sock->RecvFrom(from))
+                {
+                    if (p->GetSize() < sizeof(int64_t))
+                    {
+                        continue;
+                    }
+                    uint8_t buf[64]{};
+                    const uint32_t n = std::min<uint32_t>(p->GetSize(), sizeof(buf));
+                    p->CopyData(buf, n);
+                    int64_t txNs = 0;
+                    std::memcpy(&txNs, buf, sizeof(int64_t));
+                    const Time dlOneWay = Simulator::Now() - NanoSeconds(txNs);
+                    ++st->dlRxCount;
+                    st->minDlOneWay = std::min(st->minDlOneWay, dlOneWay);
+                    st->maxDlOneWay = std::max(st->maxDlOneWay, dlOneWay);
+                    sock->SendTo(Create<Packet>(buf, n), 0, from);
+                }
+            },
+            &echoStats));
+
+        remoteSock->SetRecvCallback(MakeBoundCallback(
+            +[](EchoLatencyStats* st, Ptr<Socket> sock) {
+                Address from;
+                while (Ptr<Packet> p = sock->RecvFrom(from))
+                {
+                    if (p->GetSize() < sizeof(int64_t))
+                    {
+                        continue;
+                    }
+                    uint8_t buf[sizeof(int64_t)]{};
+                    p->CopyData(buf, sizeof(buf));
+                    int64_t txNs = 0;
+                    std::memcpy(&txNs, buf, sizeof(int64_t));
+                    const Time rtt = Simulator::Now() - NanoSeconds(txNs);
+                    ++st->echoRxCount;
+                    st->minE2eRtt = std::min(st->minE2eRtt, rtt);
+                    st->maxE2eRtt = std::max(st->maxE2eRtt, rtt);
+                }
+            },
+            &echoStats));
+
+        const Address ueDest = InetSocketAddress(res.ueIpIfaces.GetAddress(0), echoPort);
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        gnb0->GetRrc()->TraceConnectWithoutContext(
+            "ConnectionReconfiguration",
+            MakeBoundCallback(
+                +[](EchoLatencyStats* st,
+                    Ptr<Socket> rSock,
+                    Address dest,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t) {
+                    if (st->reconfigDone)
+                    {
+                        return;
+                    }
+                    st->reconfigDone = true;
+                    for (uint32_t k = 0; k < 5; ++k)
+                    {
+                        Simulator::Schedule(
+                            MilliSeconds(100 + k * 150),
+                            [rSock, dest]() {
+                                uint8_t buf[64];
+                                std::memset(buf, 0xAB, sizeof(buf));
+                                const int64_t nowNs = Simulator::Now().GetNanoSeconds();
+                                std::memcpy(buf, &nowNs, sizeof(int64_t));
+                                rSock->SendTo(Create<Packet>(buf, sizeof(buf)), 0, dest);
+                            });
+                    }
+                },
+                &echoStats,
+                remoteSock,
+                ueDest));
+
+        Simulator::Stop(Seconds(4.5));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(echoStats.reconfigDone,
+                              true,
+                              "GEO REGENERATIVE_FULL_GNB UE must complete attach reconfiguration");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(echoStats.dlRxCount,
+                                    3u,
+                                    "GEO REGENERATIVE_FULL_GNB UE must receive >= 3 DL probes");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            echoStats.echoRxCount,
+            3u,
+            "GEO REGENERATIVE_FULL_GNB remoteHost must receive >= 3 echoed probes");
+
+        NS_TEST_EXPECT_MSG_GT(dlS1uStats.samples,
+                              0u,
+                              "DL S1-U P2P link must observe live GTP-U packets");
+        NS_TEST_EXPECT_MSG_GT(ulS1uStats.samples,
+                              0u,
+                              "UL S1-U P2P link must observe live GTP-U packets");
+        if (dlS1uStats.samples > 0)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlS1uStats.minTransit,
+                expectedFeederDelay - MilliSeconds(1),
+                "Live DL S1-U GTP-U transit must incur ~119.4 ms feeder delay (observed="
+                    << dlS1uStats.minTransit.As(Time::MS) << ")");
+        }
+        if (ulS1uStats.samples > 0)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulS1uStats.minTransit,
+                expectedFeederDelay - MilliSeconds(1),
+                "Live UL S1-U GTP-U transit must incur ~119.4 ms feeder delay (observed="
+                    << ulS1uStats.minTransit.As(Time::MS) << ")");
+        }
+
+        const Time minExpectedDlOneWay = serviceOneWay + expectedFeederDelay - MilliSeconds(1);
+        const Time minExpectedE2eRtt =
+            (serviceOneWay + expectedFeederDelay) * 2 - MilliSeconds(2);
+        if (echoStats.dlRxCount > 0)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                echoStats.minDlOneWay,
+                minExpectedDlOneWay,
+                "GEO REGENERATIVE_FULL_GNB E2E DL one-way latency must include both service and "
+                "feeder hops (~238.7 ms, not ~121 ms; observed="
+                    << echoStats.minDlOneWay.As(Time::MS) << ")");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                echoStats.minDlOneWay,
+                MilliSeconds(350),
+                "GEO REGENERATIVE_FULL_GNB E2E DL one-way latency must remain bounded (observed="
+                    << echoStats.minDlOneWay.As(Time::MS) << ")");
+        }
+        if (echoStats.echoRxCount > 0)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                echoStats.minE2eRtt,
+                minExpectedE2eRtt,
+                "GEO REGENERATIVE_FULL_GNB live E2E RTT must include full 2-hop service + feeder "
+                "propagation (>= 475.5 ms, not ~242.7 ms; observed="
+                    << echoStats.minE2eRtt.As(Time::MS) << ")");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                echoStats.minE2eRtt,
+                MilliSeconds(1500),
+                "GEO REGENERATIVE_FULL_GNB live E2E RTT must remain bounded (observed="
+                    << echoStats.minE2eRtt.As(Time::MS) << ")");
+        }
+    }
+
+    /**
+     * Sub-test 1B: MEO 10,000 km REGENERATIVE_FULL_GNB slanted-GW and asymmetric multi-sat
+     * S1-U delays must reflect each satellite's true slant-range d(sat, gw)/c rather than
+     * hardcoded 2 ms or nadir-only altitude/c.
+     */
+    void VerifyMeoSlantedAndMultiSatRegenerativeS1uDelays()
+    {
+        // Part 1: Single MEO satellite with slanted gateway at ~45 deg longitude offset.
+        {
+            SocketAndSimGuard cleanupGuard;
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+            satMob->SetGeographicPosition(Vector(0.0, 0.0, 10000000.0));
+            satNodes.Get(0)->AggregateObject(satMob);
+
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+            ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            NodeContainer gwNodes;
+            gwNodes.Create(1);
+            Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+            gwMob->SetGeographicPosition(Vector(0.0, 45.0, 0.0));
+            gwNodes.Get(0)->AggregateObject(gwMob);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::MEO_10000);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_MEO);
+            helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+
+            NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, false);
+            Ptr<PointToPointChannel> s1uCh =
+                FindS1uP2pChannel(satNodes.Get(0), res.epcHelper->GetSgwNode());
+            NS_TEST_ASSERT_MSG_NE(s1uCh, nullptr, "MEO sat 0 must have S1-U PointToPointChannel");
+
+            const Time expectedFeeder = res.feederControllers[0]->GetCurrentOneWayDelay();
+            const Time actualS1u = GetP2pChannelDelay(s1uCh);
+            NS_TEST_ASSERT_MSG_GT(expectedFeeder,
+                                  MilliSeconds(40),
+                                  "Slanted MEO feeder delay at 45 deg offset must exceed 40 ms");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                actualS1u.GetSeconds(),
+                expectedFeeder.GetSeconds(),
+                0.001,
+                "Slanted-GW MEO REGENERATIVE_FULL_GNB S1-U delay must match true d(sat, gw)/c "
+                "(actual="
+                    << actualS1u.As(Time::MS) << ", expected=" << expectedFeeder.As(Time::MS)
+                    << ")");
+        }
+
+        // Part 2: 2 MEO satellites with asymmetric feeder ranges to shared GW 0.
+        {
+            SocketAndSimGuard cleanupGuard;
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(2);
+            Ptr<GeocentricEcefMobilityModel> sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+            sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 10000000.0));
+            satNodes.Get(0)->AggregateObject(sat0Mob);
+
+            Ptr<GeocentricEcefMobilityModel> sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+            sat1Mob->SetGeographicPosition(Vector(0.0, 45.0, 10000000.0));
+            satNodes.Get(1)->AggregateObject(sat1Mob);
+
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+            ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            NodeContainer gwNodes;
+            gwNodes.Create(1);
+            Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+            gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+            gwNodes.Get(0)->AggregateObject(gwMob);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::MEO_10000);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_MEO);
+            helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+
+            NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, false);
+            Ptr<PointToPointChannel> s1uCh0 =
+                FindS1uP2pChannel(satNodes.Get(0), res.epcHelper->GetSgwNode());
+            Ptr<PointToPointChannel> s1uCh1 =
+                FindS1uP2pChannel(satNodes.Get(1), res.epcHelper->GetSgwNode());
+            NS_TEST_ASSERT_MSG_NE(s1uCh0, nullptr, "Multi-sat MEO sat 0 S1-U channel must exist");
+            NS_TEST_ASSERT_MSG_NE(s1uCh1, nullptr, "Multi-sat MEO sat 1 S1-U channel must exist");
+
+            const Time expected0 = res.feederControllers[0]->GetCurrentOneWayDelay();
+            const Time expected1 = res.feederControllers[1]->GetCurrentOneWayDelay();
+            const Time actual0 = GetP2pChannelDelay(s1uCh0);
+            const Time actual1 = GetP2pChannelDelay(s1uCh1);
+            NS_TEST_ASSERT_MSG_GT(expected1 - expected0,
+                                  MilliSeconds(8),
+                                  "Slanted Sat 1 feeder delay must exceed nadir Sat 0 by > 8 ms");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                actual0.GetSeconds(),
+                expected0.GetSeconds(),
+                0.001,
+                "Sat 0 S1-U delay must match Sat 0 feeder delay (actual="
+                    << actual0.As(Time::MS) << ", expected=" << expected0.As(Time::MS) << ")");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                actual1.GetSeconds(),
+                expected1.GetSeconds(),
+                0.001,
+                "Sat 1 S1-U delay must match Sat 1 slanted feeder delay (actual="
+                    << actual1.As(Time::MS) << ", expected=" << expected1.As(Time::MS) << ")");
+        }
+    }
+
+    /**
+     * Sub-test 1C: Verify TRANSPARENT (feeder already in 2-hop radio delay) and REGENERATIVE_DU
+     * (feeder already in F1-U proxy) do NOT double-count satellite feeder delay on S1-U.
+     */
+    void VerifyTransparentAndSplitDuDoNotDoubleCountS1uFeederDelay()
+    {
+        // GEO Transparent: S1-U must remain 0 ms (gNB co-located with terrestrial gateway).
+        {
+            SocketAndSimGuard cleanupGuard;
+            Config::Reset();
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::GEO_35786);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_GEO);
+            helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+
+            NrNtnScenarioResult res =
+                helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+            Ptr<PointToPointChannel> s1uCh =
+                FindS1uP2pChannel(satNodes.Get(0), res.epcHelper->GetSgwNode());
+            NS_TEST_ASSERT_MSG_NE(s1uCh, nullptr, "GEO TRANSPARENT S1-U channel must exist");
+            NS_TEST_EXPECT_MSG_EQ(GetP2pChannelDelay(s1uCh),
+                                  Seconds(0),
+                                  "GEO TRANSPARENT S1-U delay must stay 0 ms to avoid "
+                                  "double-counting 2-hop feeder delay");
+        }
+
+        // GEO Regenerative Split DU: F1-U carries feeder delay, so CU-to-SGW S1-U is terrestrial.
+        {
+            SocketAndSimGuard cleanupGuard;
+            Config::Reset();
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::GEO_35786);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_GEO);
+            helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+
+            NrNtnScenarioResult res =
+                helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+            Ptr<PointToPointChannel> s1uCh =
+                FindS1uP2pChannel(satNodes.Get(0), res.epcHelper->GetSgwNode());
+            NS_TEST_ASSERT_MSG_NE(s1uCh, nullptr, "GEO REGENERATIVE_DU S1-U channel must exist");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                GetP2pChannelDelay(s1uCh),
+                MilliSeconds(5),
+                "GEO REGENERATIVE_DU S1-U delay must remain terrestrial (<= 5 ms) because F1-U "
+                "already models the satellite-to-gateway feeder hop");
+        }
+    }
+
+    /**
+     * Sub-test 2A: Default-nadir InstallScenario() across LEO-1200, MEO-10000, GEO-35786, and
+     * custom MinElevationDeg=5 deg must provision CellSpecificKoffset >= ceil(worstCaseRtt /
+     * slotPeriod) on both DL and UL BWPs and keep HarqTimeoutSlots > CellSpecificKoffset.
+     */
+    void VerifyWorstCaseMinElevationKoffsetMatrix()
+    {
+        struct CaseSpec
+        {
+            const char* label;                ///< Diagnostic case label
+            NrNtnOrbitPresetId orbitId;       ///< Orbit preset ID
+            NrNtnTerminalPresetId terminalId; ///< Terminal preset ID
+            NrNtnPayloadType payloadType;     ///< Payload architecture
+            double minElevOverrideDeg;        ///< Negative to use preset default minElevationDeg
+        };
+
+        const std::vector<CaseSpec> cases = {
+            {"LEO-1200 Transparent VSAT (mu=2, 10 deg)",
+             NrNtnOrbitPresetId::LEO_1200,
+             NrNtnTerminalPresetId::VSAT_KABAND_LEO,
+             NrNtnPayloadType::TRANSPARENT,
+             -1.0},
+            {"LEO-1200 Transparent Handheld (mu=0, 10 deg)",
+             NrNtnOrbitPresetId::LEO_1200,
+             NrNtnTerminalPresetId::HANDHELD_SBAND_FDD,
+             NrNtnPayloadType::TRANSPARENT,
+             -1.0},
+            {"MEO-10000 Transparent VSAT (mu=2, 10 deg)",
+             NrNtnOrbitPresetId::MEO_10000,
+             NrNtnTerminalPresetId::VSAT_KABAND_MEO,
+             NrNtnPayloadType::TRANSPARENT,
+             -1.0},
+            {"MEO-10000 Regenerative VSAT (mu=2, 10 deg)",
+             NrNtnOrbitPresetId::MEO_10000,
+             NrNtnTerminalPresetId::VSAT_KABAND_MEO,
+             NrNtnPayloadType::REGENERATIVE_FULL_GNB,
+             -1.0},
+            {"GEO-35786 Transparent VSAT (mu=2, 10 deg)",
+             NrNtnOrbitPresetId::GEO_35786,
+             NrNtnTerminalPresetId::VSAT_KABAND_GEO,
+             NrNtnPayloadType::TRANSPARENT,
+             -1.0},
+            {"GEO-35786 Regenerative VSAT (mu=2, 10 deg)",
+             NrNtnOrbitPresetId::GEO_35786,
+             NrNtnTerminalPresetId::VSAT_KABAND_GEO,
+             NrNtnPayloadType::REGENERATIVE_FULL_GNB,
+             -1.0},
+            {"LEO-600 Transparent VSAT (mu=2, custom 5 deg)",
+             NrNtnOrbitPresetId::LEO_600,
+             NrNtnTerminalPresetId::VSAT_KABAND_LEO,
+             NrNtnPayloadType::TRANSPARENT,
+             5.0},
+        };
+
+        for (const auto& c : cases)
+        {
+            SocketAndSimGuard simGuard;
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(c.orbitId);
+            helper->SetTerminalPreset(c.terminalId);
+            helper->SetPayloadType(c.payloadType);
+            if (c.minElevOverrideDeg >= 0.0)
+            {
+                helper->SetMinElevationDeg(c.minElevOverrideDeg);
+            }
+
+            NrNtnScenarioResult res =
+                helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+            const bool isTransparent = (c.payloadType == NrNtnPayloadType::TRANSPARENT);
+            const double minElevDeg =
+                (c.minElevOverrideDeg >= 0.0) ? c.minElevOverrideDeg : res.orbitPreset.minElevationDeg;
+            const Time worstOneWay =
+                NrNtnTerminalPresets::ComputeMaxOneWayDelay(res.orbitPreset.altitudeKm,
+                                                            minElevDeg,
+                                                            isTransparent);
+            const Time worstRtt = worstOneWay * 2;
+            const Time slotPeriod = MicroSeconds(1000 >> res.terminalPreset.numerology);
+            const uint32_t minRequiredSlots =
+                NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(worstRtt, slotPeriod, 0);
+
+            Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            NS_TEST_ASSERT_MSG_NE(gnb, nullptr, std::string(c.label) + ": gNB must exist");
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                res.kOffsetSlots,
+                minRequiredSlots,
+                std::string(c.label) + ": CellSpecificKoffset must cover worst-case minElevationDeg "
+                                       "RTT (actual="
+                    << res.kOffsetSlots << " slots ["
+                    << (slotPeriod * res.kOffsetSlots).As(Time::MS) << "], minRequired="
+                    << minRequiredSlots << " slots [" << worstRtt.As(Time::MS) << "])");
+            NS_TEST_EXPECT_MSG_EQ(gnb->GetPhy(0)->GetCellSpecificKoffset(),
+                                  res.kOffsetSlots,
+                                  std::string(c.label) + ": DL PHY CellSpecificKoffset mismatch");
+            NS_TEST_EXPECT_MSG_EQ(gnb->GetPhy(1)->GetCellSpecificKoffset(),
+                                  res.kOffsetSlots,
+                                  std::string(c.label) + ": UL PHY CellSpecificKoffset mismatch");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                res.kOffsetSlots,
+                16384u,
+                std::string(c.label) + ": CellSpecificKoffset must fit NrGnbPhy checker limit");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                slotPeriod * res.kOffsetSlots,
+                worstRtt * 2 + MilliSeconds(100),
+                std::string(c.label) + ": CellSpecificKoffset must not be grossly over-provisioned");
+
+            for (uint32_t cc = 0; cc < 2; ++cc)
+            {
+                auto sched = DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(cc));
+                NS_TEST_ASSERT_MSG_NE(sched, nullptr, std::string(c.label) + ": scheduler missing");
+                UintegerValue harqTimeout;
+                sched->GetAttribute("HarqTimeoutSlots", harqTimeout);
+                NS_TEST_EXPECT_MSG_GT(
+                    harqTimeout.Get(),
+                    res.kOffsetSlots,
+                    std::string(c.label) + ": HarqTimeoutSlots must exceed CellSpecificKoffset");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2B: Live LEO-1200 Transparent (VSAT_KABAND_LEO, mu=2) installed with t=0 nadir
+     * geometry and then moved to ~11.3 deg elevation (> 10 deg minElevationDeg, actual 2-hop
+     * RTT ~40.5 ms = ~162 slots > buggy nadir K_offset 137 slots = 34.25 ms). Both initial
+     * attach and bidirectional DL + UL UDP delivery must succeed without past-slot drops.
+     */
+    void VerifyLowElevationTransparentTrafficAfterNadirInstall()
+    {
+        SocketAndSimGuard simGuard;
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 1200000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gwMob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_1200);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_LEO);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(10.0);
+        helper->SetUseIdealRrc(false);
+        helper->SetAntennaTrackingInterval(MilliSeconds(20));
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+
+        // Simulate orbital pass from t=0 nadir to low elevation (~11.3 deg > 10 deg cutoff).
+        ueMob->SetGeographicPosition(Vector(23.0, 0.0, 0.0));
+        gwMob->SetGeographicPosition(Vector(-23.0, 0.0, 0.0));
+
+        const Vector satPos = aerospace::GetEcefPosition(satMob);
+        const Vector uePos = aerospace::GetEcefPosition(ueMob);
+        const Vector gwPos = aerospace::GetEcefPosition(gwMob);
+        const double ueElevDeg =
+            AerospaceSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPos);
+        const double gwElevDeg =
+            AerospaceSatelliteAttitude::ComputeElevationAngleDeg(gwPos, satPos);
+        NS_TEST_ASSERT_MSG_GT(ueElevDeg, 10.5, "Low-elevation UE must remain above 10 deg cutoff");
+        NS_TEST_ASSERT_MSG_LT(ueElevDeg, 13.0, "Low-elevation UE must be near 11 deg elevation");
+        NS_TEST_ASSERT_MSG_GT(gwElevDeg, 10.5, "Low-elevation GW must remain above 10 deg cutoff");
+        NS_TEST_ASSERT_MSG_LT(gwElevDeg, 13.0, "Low-elevation GW must be near 11 deg elevation");
+
+        const Time lowElevRtt = res.delayModel->GetDelay(satMob, ueMob) * 2;
+        NS_TEST_ASSERT_MSG_GT(lowElevRtt,
+                              MilliSeconds(38),
+                              "Low-elevation LEO-1200 Transparent 2-hop RTT must exceed 38 ms");
+
+        // Re-aim satellite and UE directional dishes and refresh transparent relay SIB19 common TA.
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        for (uint32_t cc = 0; cc < gnb0->GetCcMapSize(); ++cc)
+        {
+            Ptr<UniformPlanarArray> satUpa =
+                DynamicCast<UniformPlanarArray>(gnb0->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
+            AerospaceSatelliteAttitude::SteerArrayToward(satUpa, satPos, uePos);
+        }
+        for (uint32_t cc = 0; cc < ue0->GetCcMapSize(); ++cc)
+        {
+            Ptr<UniformPlanarArray> ueUpa =
+                DynamicCast<UniformPlanarArray>(ue0->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
+            AerospaceSatelliteAttitude::SteerArrayToward(ueUpa, uePos, satPos);
+        }
+        res.relays[0]->Start(MilliSeconds(40));
+
+        const uint16_t dlPort = 9520;
+        const uint16_t ulPort = 9521;
+        PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+        auto ulSinkApps = ulSinkHelper.Install(res.remoteHost);
+        dlSinkApps.Start(Seconds(0.05));
+        dlSinkApps.Stop(Seconds(1.05));
+        ulSinkApps.Start(Seconds(0.05));
+        ulSinkApps.Stop(Seconds(1.05));
+
+        UdpClientHelper dlClient(res.ueIpIfaces.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(40));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(300));
+        auto dlClientApps = dlClient.Install(res.remoteHost);
+        dlClientApps.Start(Seconds(0.40));
+        dlClientApps.Stop(Seconds(0.90));
+
+        UdpClientHelper ulClient(res.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(40));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(300));
+        auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.40));
+        ulClientApps.Stop(Seconds(0.90));
+
+        Simulator::Stop(Seconds(1.05));
+        Simulator::Run();
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_EXPECT_MSG_EQ(ue0->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "Low-elevation LEO-1200 Transparent UE must complete attach "
+                              "(CellSpecificKoffset="
+                                  << res.kOffsetSlots << " slots, RTT=" << lowElevRtt.As(Time::MS)
+                                  << ")");
+        NS_TEST_EXPECT_MSG_GT(dlRx,
+                              2000u,
+                              "Low-elevation LEO-1200 Transparent link must deliver > 2 kB DL UDP");
+        NS_TEST_EXPECT_MSG_GT(ulRx,
+                              2000u,
+                              "Low-elevation LEO-1200 Transparent link must deliver > 2 kB UL UDP");
+    }
+
+    /**
+     * Sub-test 3A: Verify NrGnbRrc HandoverJoiningTimeoutDuration and
+     * HandoverLeavingTimeoutDuration are scaled beyond 2 * worstCaseRtt across MEO and GEO
+     * (including both useNtnRlcAm=true and useNtnRlcAm=false).
+     */
+    void VerifyHoTimeoutConfigMatrix()
+    {
+        struct ConfigCase
+        {
+            const char* label;                ///< Diagnostic case label
+            NrNtnOrbitPresetId orbitId;       ///< Orbit preset ID
+            NrNtnTerminalPresetId terminalId; ///< Terminal preset ID
+            NrNtnPayloadType payloadType;     ///< Payload architecture
+            bool forceDisableNtnRlcAm;        ///< True to call SetUseNtnRlcAm(false)
+        };
+
+        const std::vector<ConfigCase> cases = {
+            {"MEO-10000 Transparent (useNtnRlcAm=true)",
+             NrNtnOrbitPresetId::MEO_10000,
+             NrNtnTerminalPresetId::VSAT_KABAND_MEO,
+             NrNtnPayloadType::TRANSPARENT,
+             false},
+            {"MEO-10000 Transparent (useNtnRlcAm=false)",
+             NrNtnOrbitPresetId::MEO_10000,
+             NrNtnTerminalPresetId::VSAT_KABAND_MEO,
+             NrNtnPayloadType::TRANSPARENT,
+             true},
+            {"GEO-35786 Regenerative (useNtnRlcAm=true)",
+             NrNtnOrbitPresetId::GEO_35786,
+             NrNtnTerminalPresetId::VSAT_KABAND_GEO,
+             NrNtnPayloadType::REGENERATIVE_FULL_GNB,
+             false},
+            {"GEO-35786 Transparent (useNtnRlcAm=true)",
+             NrNtnOrbitPresetId::GEO_35786,
+             NrNtnTerminalPresetId::VSAT_KABAND_GEO,
+             NrNtnPayloadType::TRANSPARENT,
+             false},
+        };
+
+        for (const auto& c : cases)
+        {
+            SocketAndSimGuard cleanupGuard;
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(c.orbitId);
+            helper->SetTerminalPreset(c.terminalId);
+            helper->SetPayloadType(c.payloadType);
+            if (c.forceDisableNtnRlcAm)
+            {
+                helper->SetUseNtnRlcAm(false);
+            }
+
+            NrNtnScenarioResult res =
+                helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+            const bool isTransparent = (c.payloadType == NrNtnPayloadType::TRANSPARENT);
+            const Time worstRtt =
+                NrNtnTerminalPresets::ComputeMaxOneWayDelay(res.orbitPreset.altitudeKm,
+                                                            res.orbitPreset.minElevationDeg,
+                                                            isTransparent) *
+                2;
+
+            Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            NS_TEST_ASSERT_MSG_NE(gnb, nullptr, std::string(c.label) + ": gNB must exist");
+            NS_TEST_ASSERT_MSG_NE(gnb->GetRrc(), nullptr, std::string(c.label) + ": gNB RRC null");
+
+            TimeValue hoJoining;
+            TimeValue hoLeaving;
+            gnb->GetRrc()->GetAttribute("HandoverJoiningTimeoutDuration", hoJoining);
+            gnb->GetRrc()->GetAttribute("HandoverLeavingTimeoutDuration", hoLeaving);
+
+            NS_TEST_EXPECT_MSG_GT(
+                hoJoining.Get(),
+                worstRtt * 2,
+                std::string(c.label) +
+                    ": HandoverJoiningTimeoutDuration must exceed 2 * worstCaseRtt so X2 HO "
+                    "cannot expire in flight (actual="
+                    << hoJoining.Get().As(Time::MS)
+                    << ", 2*worstRtt=" << (worstRtt * 2).As(Time::MS) << ")");
+            NS_TEST_EXPECT_MSG_GT(
+                hoLeaving.Get(),
+                worstRtt * 2,
+                std::string(c.label) +
+                    ": HandoverLeavingTimeoutDuration must exceed 2 * worstCaseRtt so source "
+                    "context survives until X2 UE Context Release (actual="
+                    << hoLeaving.Get().As(Time::MS)
+                    << ", 2*worstRtt=" << (worstRtt * 2).As(Time::MS) << ")");
+        }
+    }
+
+    /**
+     * Run a live 2-satellite Real-RRC attach + SRB1 RLC-AM inspection + X2 handover scenario
+     * with RlcMaxRetxTriggersRlf=true (3GPP TS 38.331 Sec. 5.3.10.3).
+     *
+     * @param label Diagnostic prefix for assertion messages.
+     * @param orbitId Orbit preset ID.
+     * @param terminalId Terminal preset ID.
+     * @param payloadType Payload architecture.
+     * @param altitudeM Satellite altitude in meters.
+     * @param extraLinkMarginDb Optional extra link margin in dB.
+     * @param stopTime Simulation stop time.
+     * @param dlPort UDP port for post-HO DL verification burst.
+     */
+    void RunLiveTwoSatAttachAndX2Handover(const std::string& label,
+                                          NrNtnOrbitPresetId orbitId,
+                                          NrNtnTerminalPresetId terminalId,
+                                          NrNtnPayloadType payloadType,
+                                          double altitudeM,
+                                          double extraLinkMarginDb,
+                                          Time stopTime,
+                                          uint16_t dlPort)
+    {
+        LiveHoObserver obs;
+        SocketAndSimGuard cleanupGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, altitudeM));
+        satNodes.Get(0)->AggregateObject(sat0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat1Mob->SetGeographicPosition(Vector(0.0, 0.05, altitudeM));
+        satNodes.Get(1)->AggregateObject(sat1Mob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ue0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gw0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gw0Mob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(orbitId);
+        helper->SetTerminalPreset(terminalId);
+        helper->SetPayloadType(payloadType);
+        helper->SetUseIdealRrc(false);
+        if (extraLinkMarginDb > 0.0)
+        {
+            helper->SetExtraLinkMarginDb(extraLinkMarginDb);
+        }
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        res.nrHelper->AddX2Interface(satNodes);
+
+        const bool isTransparent = (payloadType == NrNtnPayloadType::TRANSPARENT);
+        const Time worstRtt =
+            NrNtnTerminalPresets::ComputeMaxOneWayDelay(res.orbitPreset.altitudeKm,
+                                                        res.orbitPreset.minElevationDeg,
+                                                        isTransparent) *
+            2;
+
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+
+        // Activate 3GPP TS 38.331 Sec. 5.3.10.3 RLC max-retx RLF detection on the UE.
+        ue0->GetRrc()->SetAttribute("RlcMaxRetxTriggersRlf", BooleanValue(true));
+
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        auto sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.05));
+        sinkApps.Stop(stopTime);
+
+        Ptr<Socket> remoteTxSock =
+            Socket::CreateSocket(res.remoteHost, TypeId::LookupByName("ns3::UdpSocketFactory"));
+        remoteTxSock->Bind(InetSocketAddress(Ipv4Address::GetAny(), 0));
+        cleanupGuard.sockets.push_back(remoteTxSock);
+        const Address ueDest = InetSocketAddress(res.ueIpIfaces.GetAddress(0), dlPort);
+
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "Srb1Created",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o,
+                    Ptr<NrUeRrc> ueRrc,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t) {
+                    if (!o->ueSrb1Sampled)
+                    {
+                        o->ueSrb1Sampled = ReadSrb1PollRetransmitTimer(ueRrc, o->ueSrb1PollRetx);
+                    }
+                },
+                &obs,
+                ue0->GetRrc()));
+
+        gnb0->GetRrc()->TraceConnectWithoutContext(
+            "NewUeContext",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o, Ptr<NrGnbRrc> gnbRrc, uint16_t, uint16_t rnti) {
+                    if (!o->gnb0Srb1Sampled && gnbRrc->HasUeManager(rnti))
+                    {
+                        o->gnb0Srb1Sampled =
+                            ReadSrb1PollRetransmitTimer(gnbRrc->GetUeManager(rnti),
+                                                        o->gnb0Srb1PollRetx);
+                    }
+                },
+                &obs,
+                gnb0->GetRrc()));
+
+        gnb0->GetRrc()->TraceConnectWithoutContext(
+            "ConnectionReconfiguration",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o,
+                    Ptr<NrHelper> nrHelper,
+                    Ptr<NrUeNetDevice> ueDev,
+                    Ptr<NrGnbNetDevice> srcGnb,
+                    Ptr<NrGnbNetDevice> tgtGnb,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t) {
+                    if (o->initialReconfigDone)
+                    {
+                        return;
+                    }
+                    o->initialReconfigDone = true;
+                    nrHelper->HandoverRequest(MilliSeconds(50), ueDev, srcGnb, tgtGnb);
+                },
+                &obs,
+                res.nrHelper,
+                ue0,
+                gnb0,
+                gnb1));
+
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "HandoverEndOk",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o, uint64_t, uint16_t cellId, uint16_t) {
+                    ++o->hoEndOkCount;
+                    o->hoTargetCellId = cellId;
+                },
+                &obs));
+
+        gnb1->GetRrc()->TraceConnectWithoutContext(
+            "HandoverEndOk",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o,
+                    Ptr<NrGnbRrc> tgtRrc,
+                    Ptr<Socket> txSock,
+                    Address dest,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t rnti) {
+                    if (!o->gnb1Srb1Sampled && tgtRrc->HasUeManager(rnti))
+                    {
+                        o->gnb1Srb1Sampled =
+                            ReadSrb1PollRetransmitTimer(tgtRrc->GetUeManager(rnti),
+                                                        o->gnb1Srb1PollRetx);
+                    }
+                    ScheduleDlBurst(txSock, dest, MilliSeconds(400), 10, MilliSeconds(20));
+                },
+                &obs,
+                gnb1->GetRrc(),
+                remoteTxSock,
+                ueDest));
+
+        auto onHoFailJoining =
+            +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); };
+        auto onHoFailLeaving =
+            +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); };
+        gnb0->GetRrc()->TraceConnectWithoutContext(
+            "HandoverFailureJoining",
+            MakeBoundCallback(onHoFailJoining, &obs.hoFailureJoiningCount));
+        gnb1->GetRrc()->TraceConnectWithoutContext(
+            "HandoverFailureJoining",
+            MakeBoundCallback(onHoFailJoining, &obs.hoFailureJoiningCount));
+        gnb0->GetRrc()->TraceConnectWithoutContext(
+            "HandoverFailureLeaving",
+            MakeBoundCallback(onHoFailLeaving, &obs.hoFailureLeavingCount));
+        gnb1->GetRrc()->TraceConnectWithoutContext(
+            "HandoverFailureLeaving",
+            MakeBoundCallback(onHoFailLeaving, &obs.hoFailureLeavingCount));
+
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(+[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); },
+                              &obs.rlfCount));
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailureCause",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string causeStr,
+                    int64_t,
+                    int64_t) {
+                    if (causeStr == "RLC_MAX_RETX")
+                    {
+                        ++(*cnt);
+                    }
+                },
+                &obs.rlcMaxRetxRlfCount));
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+
+        const uint64_t postHoDlRx = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+
+        NS_TEST_EXPECT_MSG_EQ(obs.ueSrb1Sampled,
+                              true,
+                              label + ": UE SRB1 RLC entity must be created and readable");
+        if (obs.ueSrb1Sampled)
+        {
+            NS_TEST_EXPECT_MSG_GT(
+                obs.ueSrb1PollRetx,
+                worstRtt,
+                label + ": UE SRB1 PollRetransmitTimer must exceed worst-case RTT (actual="
+                    << obs.ueSrb1PollRetx.As(Time::MS)
+                    << ", worstRtt=" << worstRtt.As(Time::MS) << ")");
+        }
+        NS_TEST_EXPECT_MSG_EQ(obs.gnb0Srb1Sampled,
+                              true,
+                              label + ": Source gNB SRB1 RLC entity must be created and readable");
+        if (obs.gnb0Srb1Sampled)
+        {
+            NS_TEST_EXPECT_MSG_GT(
+                obs.gnb0Srb1PollRetx,
+                worstRtt,
+                label + ": Source gNB SRB1 PollRetransmitTimer must exceed worst-case RTT (actual="
+                    << obs.gnb0Srb1PollRetx.As(Time::MS)
+                    << ", worstRtt=" << worstRtt.As(Time::MS) << ")");
+        }
+        NS_TEST_EXPECT_MSG_EQ(obs.rlcMaxRetxRlfCount,
+                              0u,
+                              label + ": Healthy link must suffer zero spurious RLF_RLC_MAX_RETX");
+        NS_TEST_EXPECT_MSG_EQ(obs.rlfCount,
+                              0u,
+                              label + ": Healthy link must suffer zero RadioLinkFailure events");
+        NS_TEST_EXPECT_MSG_EQ(obs.initialReconfigDone,
+                              true,
+                              label + ": Initial Real-RRC attach reconfiguration must complete");
+        NS_TEST_EXPECT_MSG_EQ(obs.hoFailureJoiningCount,
+                              0u,
+                              label + ": Target gNB must not fire HandoverFailureJoining");
+        NS_TEST_EXPECT_MSG_EQ(obs.hoFailureLeavingCount,
+                              0u,
+                              label + ": Source gNB must not fire HandoverFailureLeaving");
+        NS_TEST_EXPECT_MSG_EQ(obs.hoEndOkCount,
+                              1u,
+                              label + ": X2 handover from Sat 0 to Sat 1 must complete cleanly");
+        NS_TEST_EXPECT_MSG_EQ(obs.hoTargetCellId,
+                              gnb1->GetCellId(),
+                              label + ": UE HandoverEndOk target cell must be Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ue0->GetRrc()->GetCellId(),
+                              gnb1->GetCellId(),
+                              label + ": UE serving cell after HO must be Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(obs.gnb1Srb1Sampled,
+                              true,
+                              label + ": Target gNB SRB1 RLC entity must be created and readable");
+        if (obs.gnb1Srb1Sampled)
+        {
+            NS_TEST_EXPECT_MSG_GT(
+                obs.gnb1Srb1PollRetx,
+                worstRtt,
+                label + ": Target gNB SRB1 PollRetransmitTimer must exceed worst-case RTT (actual="
+                    << obs.gnb1Srb1PollRetx.As(Time::MS)
+                    << ", worstRtt=" << worstRtt.As(Time::MS) << ")");
+        }
+        NS_TEST_EXPECT_MSG_GT(postHoDlRx,
+                              1000u,
+                              label + ": Post-HO DL UDP burst must deliver > 1 kB on target Sat 1");
+    }
+
+    /**
+     * Sub-test 3D: Live GEO 35,786 km Transparent (2-hop RTT ~477.5 ms nadir, ~541.5 ms worst-case
+     * at 10 deg) Real-RRC attach + DL UDP delivery with RlcMaxRetxTriggersRlf=true.
+     */
+    void VerifyLiveGeoTransparentAttachSrb1NoRlf()
+    {
+        LiveHoObserver obs;
+        SocketAndSimGuard cleanupGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 35786000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gwMob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::GEO_35786);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_GEO);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(10.0);
+        helper->SetUseIdealRrc(false);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        const Time worstRtt =
+            NrNtnTerminalPresets::ComputeMaxOneWayDelay(res.orbitPreset.altitudeKm,
+                                                        res.orbitPreset.minElevationDeg,
+                                                        true) *
+            2;
+
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        ue0->GetRrc()->SetAttribute("RlcMaxRetxTriggersRlf", BooleanValue(true));
+
+        const uint16_t dlPort = 9532;
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        auto sinkApps = sinkHelper.Install(ueNodes.Get(0));
+        sinkApps.Start(Seconds(0.05));
+        sinkApps.Stop(Seconds(5.0));
+
+        Ptr<Socket> remoteTxSock =
+            Socket::CreateSocket(res.remoteHost, TypeId::LookupByName("ns3::UdpSocketFactory"));
+        remoteTxSock->Bind(InetSocketAddress(Ipv4Address::GetAny(), 0));
+        cleanupGuard.sockets.push_back(remoteTxSock);
+        const Address ueDest = InetSocketAddress(res.ueIpIfaces.GetAddress(0), dlPort);
+
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "Srb1Created",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o,
+                    Ptr<NrUeRrc> ueRrc,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t) {
+                    if (!o->ueSrb1Sampled)
+                    {
+                        o->ueSrb1Sampled = ReadSrb1PollRetransmitTimer(ueRrc, o->ueSrb1PollRetx);
+                    }
+                },
+                &obs,
+                ue0->GetRrc()));
+
+        gnb0->GetRrc()->TraceConnectWithoutContext(
+            "NewUeContext",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o, Ptr<NrGnbRrc> gnbRrc, uint16_t, uint16_t rnti) {
+                    if (!o->gnb0Srb1Sampled && gnbRrc->HasUeManager(rnti))
+                    {
+                        o->gnb0Srb1Sampled =
+                            ReadSrb1PollRetransmitTimer(gnbRrc->GetUeManager(rnti),
+                                                        o->gnb0Srb1PollRetx);
+                    }
+                },
+                &obs,
+                gnb0->GetRrc()));
+
+        gnb0->GetRrc()->TraceConnectWithoutContext(
+            "ConnectionReconfiguration",
+            MakeBoundCallback(
+                +[](LiveHoObserver* o,
+                    Ptr<Socket> txSock,
+                    Address dest,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t) {
+                    if (o->initialReconfigDone)
+                    {
+                        return;
+                    }
+                    o->initialReconfigDone = true;
+                    ScheduleDlBurst(txSock, dest, MilliSeconds(100), 10, MilliSeconds(20));
+                },
+                &obs,
+                remoteTxSock,
+                ueDest));
+
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(+[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); },
+                              &obs.rlfCount));
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailureCause",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string causeStr,
+                    int64_t,
+                    int64_t) {
+                    if (causeStr == "RLC_MAX_RETX")
+                    {
+                        ++(*cnt);
+                    }
+                },
+                &obs.rlcMaxRetxRlfCount));
+
+        Simulator::Stop(Seconds(5.0));
+        Simulator::Run();
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(sinkApps.Get(0))->GetTotalRx();
+        NS_TEST_EXPECT_MSG_EQ(obs.ueSrb1Sampled,
+                              true,
+                              "GEO Transparent: UE SRB1 RLC entity must be created and readable");
+        if (obs.ueSrb1Sampled)
+        {
+            NS_TEST_EXPECT_MSG_GT(
+                obs.ueSrb1PollRetx,
+                worstRtt,
+                "GEO Transparent: UE SRB1 PollRetransmitTimer must exceed worst-case 2-hop RTT "
+                "(actual="
+                    << obs.ueSrb1PollRetx.As(Time::MS)
+                    << ", worstRtt=" << worstRtt.As(Time::MS) << ")");
+        }
+        NS_TEST_EXPECT_MSG_EQ(obs.gnb0Srb1Sampled,
+                              true,
+                              "GEO Transparent: gNB SRB1 RLC entity must be created and readable");
+        if (obs.gnb0Srb1Sampled)
+        {
+            NS_TEST_EXPECT_MSG_GT(
+                obs.gnb0Srb1PollRetx,
+                worstRtt,
+                "GEO Transparent: gNB SRB1 PollRetransmitTimer must exceed worst-case 2-hop RTT "
+                "(actual="
+                    << obs.gnb0Srb1PollRetx.As(Time::MS)
+                    << ", worstRtt=" << worstRtt.As(Time::MS) << ")");
+        }
+        NS_TEST_EXPECT_MSG_EQ(obs.rlcMaxRetxRlfCount,
+                              0u,
+                              "GEO Transparent: healthy link must suffer zero RLF_RLC_MAX_RETX");
+        NS_TEST_EXPECT_MSG_EQ(obs.rlfCount,
+                              0u,
+                              "GEO Transparent: healthy link must suffer zero RadioLinkFailure");
+        NS_TEST_EXPECT_MSG_EQ(obs.initialReconfigDone,
+                              true,
+                              "GEO Transparent: Real-RRC attach reconfiguration must complete");
+        NS_TEST_EXPECT_MSG_EQ(ue0->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "GEO Transparent: UE must remain in CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_GT(dlRx,
+                              1000u,
+                              "GEO Transparent: DL UDP burst must deliver > 1 kB");
+    }
+
+    void DoRun() override
+    {
+        VerifyGeoRegenerativeS1uDelayAndLiveE2eRtt();
+        VerifyMeoSlantedAndMultiSatRegenerativeS1uDelays();
+        VerifyTransparentAndSplitDuDoNotDoubleCountS1uFeederDelay();
+        VerifyWorstCaseMinElevationKoffsetMatrix();
+        VerifyLowElevationTransparentTrafficAfterNadirInstall();
+        VerifyHoTimeoutConfigMatrix();
+        RunLiveTwoSatAttachAndX2Handover("MEO-10000 Transparent",
+                                         NrNtnOrbitPresetId::MEO_10000,
+                                         NrNtnTerminalPresetId::VSAT_KABAND_MEO,
+                                         NrNtnPayloadType::TRANSPARENT,
+                                         10000000.0,
+                                         10.0,
+                                         Seconds(3.5),
+                                         9530);
+        RunLiveTwoSatAttachAndX2Handover("GEO-35786 Regenerative",
+                                         NrNtnOrbitPresetId::GEO_35786,
+                                         NrNtnTerminalPresetId::VSAT_KABAND_GEO,
+                                         NrNtnPayloadType::REGENERATIVE_FULL_GNB,
+                                         35786000.0,
+                                         10.0,
+                                         Seconds(5.0),
+                                         9531);
+        VerifyLiveGeoTransparentAttachSrb1NoRlf();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -4875,6 +6411,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnEpcGnbUpdateS1uEndpointTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperChannelChainIsolationTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnMultiSatTransparentFeederSnrTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHelperS1uKoffsetSrb1HoConfigTestCase(), Duration::QUICK);
     }
 };
 
