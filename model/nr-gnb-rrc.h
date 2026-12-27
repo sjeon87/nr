@@ -544,13 +544,18 @@ class NR_EXPORT NrUeManager : public Object
     void StartHandoverJoiningTimer();
 
     /**
-     * @brief Mark this HANDOVER_JOINING context as pre-prepared for 3GPP Conditional Handover
-     *        so AM DRB DL/UL transmission waits for source X2 SN STATUS TRANSFER sync
-     *        (3GPP TS 38.300 Sec. 9.2.3.4).
+     * @brief Hold or release AM DRB DL/UL synchronization on a HANDOVER_JOINING target context
+     *        until source X2 SN STATUS TRANSFER arrives (3GPP TS 38.300 Sec. 9.2.3.4 /
+     *        TS 38.423 Sec. 9.2.2.4).
      *
-     * @param isChoPrepared True when prepared via X2 HANDOVER REQUEST with ConditionalHandover cause.
+     * Applies to both reactive X2 handover (where non-zero NTN X2 ISL delay or RACH-less HO can
+     * let UE completion and post-HO UL/DL traffic arrive before SN STATUS TRANSFER) and autonomous
+     * Conditional Handover.
+     *
+     * @param awaiting True to wait for X2 SN STATUS TRANSFER on any configured AM DRBs;
+     *                 false to release the wait immediately.
      */
-    void SetChoPrepared(bool isChoPrepared);
+    void SetAwaitingSnStatusTransfer(bool awaiting);
 
     /**
      * TracedCallback signature for state transition events.
@@ -881,10 +886,10 @@ class NR_EXPORT NrUeManager : public Object
     void DrainPacketBuffer();
 
     /**
-     * @brief Fallback timer handler if CHO X2 SN STATUS TRANSFER does not arrive in time
-     *        (e.g., if source-target ISL was removed after CHO preparation).
+     * @brief Fallback timer handler if X2 SN STATUS TRANSFER does not arrive in time
+     *        (e.g., if source-target ISL was removed during handover or after CHO preparation).
      */
-    void OnChoSnStatusSyncTimeout();
+    void OnSnStatusSyncTimeout();
 
     /**
      * @brief Deliver conditionalReconfiguration (haveMobilityControlInfo=false) to the UE
@@ -892,9 +897,9 @@ class NR_EXPORT NrUeManager : public Object
      */
     void SendConditionalReconfigurationIfReady();
 
-    bool m_awaitingChoSnStatusTransfer{
-        false}; ///< True on CHO target gNB until AM DRB SN STATUS TRANSFER arrives
-    EventId m_choSnStatusSyncTimeout; ///< Fallback timeout guarding CHO SN sync wait
+    bool m_awaitingSnStatusTransfer{
+        false}; ///< True on handover/CHO target gNB until AM DRB SN STATUS TRANSFER arrives
+    EventId m_snStatusSyncTimeout; ///< Fallback timeout guarding X2 SN STATUS TRANSFER sync wait
 
     std::map<uint16_t, ChoCandidateState>
         m_choCandidates;                     ///< Prepared CHO candidates keyed by target cell ID

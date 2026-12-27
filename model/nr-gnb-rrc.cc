@@ -387,7 +387,7 @@ NrUeManager::DoDispose()
     m_inFlightChoRemoveX2apIds.clear();
     m_deferredChoCandidates.clear();
     m_choDelivered = false;
-    m_awaitingChoSnStatusTransfer = false;
+    m_awaitingSnStatusTransfer = false;
     m_ueConnectedNotified = false;
     delete m_drbPdcpSapUser;
     // delete eventual X2-U TEIDs
@@ -1444,12 +1444,12 @@ NrUeManager::SendSnStatusTransfer(uint16_t oldGnbUeX2apId,
 }
 
 void
-NrUeManager::SetChoPrepared(bool isChoPrepared)
+NrUeManager::SetAwaitingSnStatusTransfer(bool awaiting)
 {
-    NS_LOG_FUNCTION(this << isChoPrepared);
-    m_choSnStatusSyncTimeout.Cancel();
-    m_awaitingChoSnStatusTransfer = false;
-    if (!isChoPrepared)
+    NS_LOG_FUNCTION(this << awaiting);
+    m_snStatusSyncTimeout.Cancel();
+    m_awaitingSnStatusTransfer = false;
+    if (!awaiting)
     {
         for (auto& [drbid, drbInfo] : m_drbMap)
         {
@@ -1472,7 +1472,7 @@ NrUeManager::SetChoPrepared(bool isChoPrepared)
             hasAmDrb = true;
         }
     }
-    m_awaitingChoSnStatusTransfer = hasAmDrb;
+    m_awaitingSnStatusTransfer = hasAmDrb;
 }
 
 void
@@ -1489,16 +1489,16 @@ NrUeManager::DrainPacketBuffer()
 }
 
 void
-NrUeManager::OnChoSnStatusSyncTimeout()
+NrUeManager::OnSnStatusSyncTimeout()
 {
     NS_LOG_FUNCTION(this << m_rnti);
-    if (!m_awaitingChoSnStatusTransfer)
+    if (!m_awaitingSnStatusTransfer)
     {
         return;
     }
-    NS_LOG_WARN("CHO SN STATUS TRANSFER timeout for RNTI "
+    NS_LOG_WARN("X2 SN STATUS TRANSFER timeout for RNTI "
                 << m_rnti << "; resuming AM DRB TX/RX without source SN sync");
-    m_awaitingChoSnStatusTransfer = false;
+    m_awaitingSnStatusTransfer = false;
     for (auto& [drbid, drbInfo] : m_drbMap)
     {
         if (drbInfo && drbInfo->m_pdcp)
@@ -1696,10 +1696,10 @@ NrUeManager::SendData(uint8_t qfi, Ptr<Packet> p)
     case CONNECTION_REESTABLISHMENT:
     case HANDOVER_PREPARATION:
     case HANDOVER_PATH_SWITCH: {
-        if (m_awaitingChoSnStatusTransfer)
+        if (m_awaitingSnStatusTransfer)
         {
             NS_LOG_INFO("buffering DL data for QFI " << +qfi
-                                                     << " while awaiting CHO SN STATUS TRANSFER");
+                                                     << " while awaiting X2 SN STATUS TRANSFER");
             m_packetBuffer.emplace_back(qfi, p);
             break;
         }
@@ -1898,7 +1898,7 @@ void
 NrUeManager::RecvSnStatusTransfer(NrEpcX2SapUser::SnStatusTransferParams params)
 {
     NS_LOG_FUNCTION(this);
-    m_choSnStatusSyncTimeout.Cancel();
+    m_snStatusSyncTimeout.Cancel();
     for (auto erabIt = params.erabsSubjectToStatusTransferList.begin();
          erabIt != params.erabsSubjectToStatusTransferList.end();
          ++erabIt)
@@ -1914,9 +1914,9 @@ NrUeManager::RecvSnStatusTransfer(NrEpcX2SapUser::SnStatusTransferParams params)
             drbIt->second->m_pdcp->SetStatus(status);
         }
     }
-    if (m_awaitingChoSnStatusTransfer)
+    if (m_awaitingSnStatusTransfer)
     {
-        m_awaitingChoSnStatusTransfer = false;
+        m_awaitingSnStatusTransfer = false;
         for (auto& [drbid, drbInfo] : m_drbMap)
         {
             if (drbInfo && drbInfo->m_pdcp)
@@ -2095,7 +2095,7 @@ NrUeManager::ResetContextForFreshConnection()
     m_sourceCellId = 0;
     m_targetCellId = 0;
     m_pendingHandoverTargetCellId = 0;
-    m_awaitingChoSnStatusTransfer = false;
+    m_awaitingSnStatusTransfer = false;
     m_connectedNormallyAt = Seconds(0);
     m_lastRrcTransactionIdentifier = 0;
     m_state = NrUeManager::INITIAL_RANDOM_ACCESS;
@@ -2303,17 +2303,17 @@ NrUeManager::RecvRrcConnectionReconfigurationCompleted(
     case HANDOVER_JOINING: {
         m_handoverJoiningTimeout.Cancel();
 
-        if (!m_awaitingChoSnStatusTransfer)
+        if (!m_awaitingSnStatusTransfer)
         {
             DrainPacketBuffer();
         }
         else
         {
-            m_choSnStatusSyncTimeout.Cancel();
+            m_snStatusSyncTimeout.Cancel();
             const Time syncTimeout =
                 std::max(MilliSeconds(200), m_rrc->m_handoverJoiningTimeoutDuration);
-            m_choSnStatusSyncTimeout =
-                Simulator::Schedule(syncTimeout, &NrUeManager::OnChoSnStatusSyncTimeout, this);
+            m_snStatusSyncTimeout =
+                Simulator::Schedule(syncTimeout, &NrUeManager::OnSnStatusSyncTimeout, this);
         }
 
         NS_LOG_INFO("Send PATH SWITCH REQUEST to the MME");
@@ -2614,7 +2614,7 @@ NrUeManager::CancelPendingEvents()
     m_deferredChoPrepEvent.Cancel();
     m_sendChoReconfigEvent.Cancel();
     m_notifyUeConnectedEvent.Cancel();
-    m_choSnStatusSyncTimeout.Cancel();
+    m_snStatusSyncTimeout.Cancel();
 }
 
 NrEpcX2Sap::HandoverPreparationFailureParams
@@ -4477,18 +4477,18 @@ NrGnbRrc::DoRecvHandoverRequest(NrEpcX2SapUser::HandoverRequestParams req)
     NS_LOG_LOGIC("sourceCellId = " << ackParams.sourceCellId);
     NS_LOG_LOGIC("targetCellId = " << ackParams.targetCellId);
 
+    // Hold AM DRB DL/UL synchronization on the target until source X2 SN STATUS TRANSFER arrives
+    // for both reactive X2 handover (non-zero NTN ISL delay or RACH-less HO) and autonomous CHO
+    // (3GPP TS 38.300 Sec. 9.2.3.4 / TS 38.423 Sec. 9.2.2.4).
+    ueManager->SetAwaitingSnStatusTransfer(true);
+
     m_x2SapProvider->SendHandoverRequestAck(ackParams);
 
     // Arm the HANDOVER JOINING watchdog only for reactive HO; per 3GPP TS 38.300 Sec. 9.2.3.4,
-    // CHO candidate target cells retain prepared UE resources until execution or X2 HANDOVER CANCEL
-    // and hold AM DRB TX/RX synchronization until source X2 SN STATUS TRANSFER arrives.
+    // CHO candidate target cells retain prepared UE resources until execution or X2 HANDOVER CANCEL.
     if (req.cause != NrEpcX2Sap::ConditionalHandover)
     {
         ueManager->StartHandoverJoiningTimer();
-    }
-    else
-    {
-        ueManager->SetChoPrepared(true);
     }
 }
 

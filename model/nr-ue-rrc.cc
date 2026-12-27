@@ -1019,13 +1019,14 @@ NrUeRrc::DoNotifyRandomAccessSuccessful()
             VarMeasReportListClear(measIdIt->second.measId);
         }
 
-        SwitchToState(CONNECTED_NORMALLY);
         // RA successful during handover
         NotifyPrimaryCarriersConnected();
 
         // 3GPP TS 38.323 Sec. 5.1.2: re-establish preserved AM DRB PDCP entities
-        // (retransmitting pre-HO unconfirmed SDUs in ascending SN order), then flush
-        // UL SDUs buffered during CONNECTED_HANDOVER so they follow in ascending SN order.
+        // (retransmitting pre-HO unconfirmed SDUs in ascending SN order) and flush
+        // UL SDUs buffered during CONNECTED_HANDOVER before SwitchToState(CONNECTED_NORMALLY),
+        // so any synchronous DoSendData() from a StateTransition callback cannot jump ahead
+        // of pre-HO unconfirmed AM SDUs or buffered in-HO SDUs.
         for (uint8_t drbid : m_pendingAmDrbReestablishIds)
         {
             auto it = m_drbMap.find(drbid);
@@ -1036,17 +1037,29 @@ NrUeRrc::DoNotifyRandomAccessSuccessful()
         }
         m_pendingAmDrbReestablishIds.clear();
 
-        auto suspendedUlSdus = std::move(m_hoSuspendedUlSdus);
-        m_hoSuspendedUlSdus.clear();
-        for (auto& [qfi, pkt] : suspendedUlSdus)
+        while (!m_hoSuspendedUlSdus.empty())
         {
-            const uint8_t drbid = Qfi2Drbid(qfi);
-            if (drbid != 0 && m_drbMap.find(drbid) != m_drbMap.end())
+            auto suspendedUlSdus = std::move(m_hoSuspendedUlSdus);
+            m_hoSuspendedUlSdus.clear();
+            for (auto& [qfi, pkt] : suspendedUlSdus)
             {
-                DoSendData(pkt, qfi);
+                const uint8_t drbid = Qfi2Drbid(qfi);
+                if (drbid != 0)
+                {
+                    auto it = m_drbMap.find(drbid);
+                    if (it != m_drbMap.end() && it->second && it->second->m_pdcp)
+                    {
+                        NrPdcpSapProvider::TransmitPdcpSduParameters params;
+                        params.pdcpSdu = pkt;
+                        params.rnti = m_rnti;
+                        params.lcid = it->second->m_logicalChannelIdentity;
+                        it->second->m_pdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(params);
+                    }
+                }
             }
         }
 
+        SwitchToState(CONNECTED_NORMALLY);
         m_handoverEndOkTrace(m_imsi, m_cellId, m_rnti);
         m_lastHoSuccessTime = Simulator::Now();
         if (m_mseEnable)

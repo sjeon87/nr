@@ -176,8 +176,8 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
     /**
      * @brief Defer or resume RX PDCP PDU processing while awaiting X2 SN STATUS TRANSFER.
      *
-     * Used on CHO target gNBs so immediate post-CHO UL PDCP PDUs arriving before
-     * source SN synchronization are buffered instead of being dropped as duplicates
+     * Used on handover and CHO target gNBs so immediate post-HO/CHO UL PDCP PDUs arriving
+     * before source SN synchronization are buffered instead of being dropped as duplicates
      * against SN=0. Clearing this flag replays buffered PDUs in arrival order.
      *
      * @param awaiting True to buffer incoming RX PDUs until SN synchronization;
@@ -325,9 +325,9 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
     std::deque<AmUnconfirmedTxSdu>
         m_amUnconfirmedTxSdus; ///< Unconfirmed AM DRB TX SDUs in ascending transmission order
     bool m_awaitingSnStatusTransfer{
-        false}; ///< True while CHO target awaits X2 SN STATUS TRANSFER
+        false}; ///< True while handover/CHO target awaits X2 SN STATUS TRANSFER
     std::deque<Ptr<Packet>>
-        m_preSyncRxPdus; ///< RX PDCP PDUs buffered prior to CHO SN STATUS TRANSFER sync
+        m_preSyncRxPdus; ///< RX PDCP PDUs buffered prior to X2 SN STATUS TRANSFER sync
 };
 
 } // namespace ns3

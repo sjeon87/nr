@@ -614,7 +614,7 @@ NrPdcp::DoReceivePdu(Ptr<Packet> p)
 
     if (m_awaitingSnStatusTransfer)
     {
-        NS_LOG_LOGIC("Buffering RX PDCP PDU while awaiting CHO SN STATUS TRANSFER");
+        NS_LOG_LOGIC("Buffering RX PDCP PDU while awaiting X2 SN STATUS TRANSFER");
         m_preSyncRxPdus.push_back(p);
         return;
     }
