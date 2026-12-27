@@ -781,10 +781,12 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
         if (k0Delay == 0)
         {
             if (m_ntnTa && m_currSlotAllocInfo.m_varTtiAllocInfo.empty() &&
-                Simulator::Now() >= m_lastSlotStart + GetSymbolPeriod() * m_dlCtrlSyms)
+                (Simulator::Now() >= m_lastSlotStart + GetSymbolPeriod() * m_dlCtrlSyms ||
+                 (!m_startVarTtiEvent.IsPending() && !m_endVarTtiEvent.IsPending())))
             {
                 // EndVarTti(dlCtrl) already completed (e.g. slight approaching-satellite Doppler
-                // drift): invoke DlData directly so AddExpectedTb is never missed.
+                // drift) or no VarTti loop is active in this partial post-resync slot: invoke
+                // DlData directly so AddExpectedTb is never missed.
                 [[maybe_unused]] Time dur = DlData(dciInfoElem);
             }
             else
@@ -1128,6 +1130,8 @@ NrUePhy::StartSlot(const SfnSf& s)
         {
             m_ntnTa->RecordOneWayDelaySample();
             const SfnSf restartSlot = ComputeNextNtnSlot(now);
+            const Time restartStart = GetNtnTargetSlotStart(restartSlot, now);
+            AlignActiveSlotStateToNtnTarget(restartSlot, restartStart, now);
             ScheduleNtnStartSlot(restartSlot);
         }
         else
@@ -3160,6 +3164,33 @@ NrUePhy::ComputeNextNtnSlot(Time now) const
 }
 
 void
+NrUePhy::AlignActiveSlotStateToNtnTarget(const SfnSf& nextSlot, Time nextStart, Time now)
+{
+    const uint64_t nextIdx = nextSlot.Normalize();
+    if (nextStart <= now)
+    {
+        m_currentSlot = nextSlot;
+        m_lastSlotStart = now;
+        m_hasStartedSlot = true;
+    }
+    else if (nextIdx > 0)
+    {
+        const SfnSf activeSlot = SfnSfFromIndex(nextIdx - 1, nextSlot.GetNumerology());
+        m_currentSlot = activeSlot;
+        m_lastSlotStart = GetNtnTargetSlotStart(activeSlot, now);
+        m_hasStartedSlot = true;
+    }
+    else
+    {
+        m_currentSlot = nextSlot;
+        m_lastSlotStart = Time(0);
+        m_hasStartedSlot = false;
+    }
+    m_currSlotAllocInfo.m_sfnSf = m_currentSlot;
+    m_currSlotAllocInfo.m_varTtiAllocInfo.clear();
+}
+
+void
 NrUePhy::ResyncNtnSlotTimeline()
 {
     NS_LOG_FUNCTION(this);
@@ -3188,27 +3219,7 @@ NrUePhy::ResyncNtnSlotTimeline()
     m_ntnTa->RecordOneWayDelaySample();
     const SfnSf nextSlot = ComputeNextNtnSlot(now);
     const Time nextStart = GetNtnTargetSlotStart(nextSlot, now);
-    const uint64_t nextIdx = nextSlot.Normalize();
-
-    if (nextStart == now)
-    {
-        m_currentSlot = nextSlot;
-        m_lastSlotStart = now;
-        m_hasStartedSlot = true;
-    }
-    else if (nextIdx > 0)
-    {
-        const SfnSf activeSlot = SfnSfFromIndex(nextIdx - 1, nextSlot.GetNumerology());
-        m_currentSlot = activeSlot;
-        m_lastSlotStart = GetNtnTargetSlotStart(activeSlot, now);
-        m_hasStartedSlot = true;
-    }
-    else
-    {
-        m_currentSlot = nextSlot;
-        m_lastSlotStart = Time(0);
-        m_hasStartedSlot = false;
-    }
+    AlignActiveSlotStateToNtnTarget(nextSlot, nextStart, now);
 
     ScheduleNtnStartSlot(nextSlot);
 }
@@ -3232,11 +3243,25 @@ NrUePhy::ScheduleNtnStartSlot(SfnSf targetSlot)
     uint64_t slotIdx = targetSlot.Normalize();
     Time targetStart = GetNtnTargetSlotStart(targetSlot, now);
 
+    // Anchor backward-jump detection to targetSlot's unperturbed expected start time rather than
+    // now: on DL-only BWPs and TDD DL slots without DL DATA, EndVarTti(DlCtrl) fires at
+    // m_lastSlotStart + m_dlCtrlSyms * T_sym (up to 13/14 of a slot early), so comparing against
+    // now + slotPeriod would spuriously rewind N+1 -> N on sub-slot upward steps >= m_dlCtrlSyms.
+    Time expectedStart = now;
+    if (m_hasStartedSlot && m_currentSlot.GetNumerology() == mu &&
+        targetSlot == m_currentSlot.GetFutureSfnSf(1))
+    {
+        expectedStart = std::max(now, m_lastSlotStart + slotPeriod);
+    }
+
+    bool resynced = false;
+
     // 1. Forward resynchronization: advance targetSlot when lagging by at least one full slot
     //    (e.g., far->near DL or near->far UL handover/switchover). Sub-slot Doppler contraction
     //    (< 1 slot) clamps to delay = 0 without skipping a slot index.
     if (targetStart + slotPeriod <= now)
     {
+        resynced = true;
         const int64_t lagSteps = (now - targetStart).GetTimeStep();
         const int64_t slotSteps = slotPeriod.GetTimeStep();
         const uint64_t coarseAdvance = static_cast<uint64_t>(lagSteps / slotSteps);
@@ -3258,36 +3283,45 @@ NrUePhy::ScheduleNtnStartSlot(SfnSf targetSlot)
     //    least one full slot (e.g., far->near UL, near->far DL/TDD, or gateway switchover /
     //    SIB19 TA common step). Clamps cleanly at SfnSf(0, 0, 0, mu) when now < timelineOffset,
     //    and preserves strictly monotonic +1 progression for sub-slot (< 1 slot) steps.
-    else if (slotIdx > 0 && targetStart >= now + slotPeriod)
+    else if (targetStart >= expectedStart + slotPeriod)
     {
-        const int64_t aheadSteps = (targetStart - now).GetTimeStep();
-        const int64_t slotSteps = slotPeriod.GetTimeStep();
-        const uint64_t coarseRewind = static_cast<uint64_t>(aheadSteps / slotSteps);
-        if (coarseRewind > 1)
+        resynced = true;
+        if (slotIdx > 0)
         {
-            const uint64_t rewindStep = coarseRewind - 1;
-            slotIdx = (slotIdx > rewindStep) ? (slotIdx - rewindStep) : 0;
-            targetSlot = SfnSfFromIndex(slotIdx, mu);
-            targetStart = GetNtnTargetSlotStart(targetSlot, now);
-        }
-        while (slotIdx > 0)
-        {
-            const SfnSf prevSlot = SfnSfFromIndex(slotIdx - 1, mu);
-            const Time prevStart = GetNtnTargetSlotStart(prevSlot, now);
-            if (prevStart < now)
+            const int64_t aheadSteps = (targetStart - now).GetTimeStep();
+            const int64_t slotSteps = slotPeriod.GetTimeStep();
+            const uint64_t coarseRewind = static_cast<uint64_t>(aheadSteps / slotSteps);
+            if (coarseRewind > 1)
             {
-                break;
+                const uint64_t rewindStep = coarseRewind - 1;
+                slotIdx = (slotIdx > rewindStep) ? (slotIdx - rewindStep) : 0;
+                targetSlot = SfnSfFromIndex(slotIdx, mu);
+                targetStart = GetNtnTargetSlotStart(targetSlot, now);
             }
-            --slotIdx;
-            targetSlot = prevSlot;
-            targetStart = prevStart;
+            while (slotIdx > 0)
+            {
+                const SfnSf prevSlot = SfnSfFromIndex(slotIdx - 1, mu);
+                const Time prevStart = GetNtnTargetSlotStart(prevSlot, now);
+                if (prevStart < now)
+                {
+                    break;
+                }
+                --slotIdx;
+                targetSlot = prevSlot;
+                targetStart = prevStart;
+            }
+            while (targetStart < now)
+            {
+                ++slotIdx;
+                targetSlot = SfnSfFromIndex(slotIdx, mu);
+                targetStart = GetNtnTargetSlotStart(targetSlot, now);
+            }
         }
-        while (targetStart < now)
-        {
-            ++slotIdx;
-            targetSlot = SfnSfFromIndex(slotIdx, mu);
-            targetStart = GetNtnTargetSlotStart(targetSlot, now);
-        }
+    }
+
+    if (resynced)
+    {
+        AlignActiveSlotStateToNtnTarget(targetSlot, targetStart, now);
     }
 
     const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);

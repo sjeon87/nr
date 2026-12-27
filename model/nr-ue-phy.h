@@ -1283,6 +1283,16 @@ class NR_EXPORT NrUePhy : public NrPhy
      */
     SfnSf ComputeNextNtnSlot(Time now) const;
     /**
+     * @brief Align m_currentSlot, m_lastSlotStart, m_hasStartedSlot, and m_currSlotAllocInfo
+     *        to the active target-timeline slot preceding (or equal to) @p nextSlot during a
+     *        multi-slot NTN resynchronization.
+     *
+     * @param nextSlot Next scheduled target-timeline SfnSf.
+     * @param nextStart Target wall-clock start timestamp of @p nextSlot.
+     * @param now Current simulation time.
+     */
+    void AlignActiveSlotStateToNtnTarget(const SfnSf& nextSlot, Time nextStart, Time now);
+    /**
      * @brief Guarded DL HARQ feedback dispatch dropping feedback queued before a PHY reset.
      *
      * @param msg Scheduled DL HARQ feedback message.
