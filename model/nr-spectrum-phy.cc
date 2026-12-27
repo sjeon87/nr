@@ -1463,8 +1463,10 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
     if (sameChannelType)
     {
         const Time startSkew = now - m_firstRxStart;
-        if (startSkew <= m_maxTaResidualTolerance && m_firstRxNominalDuration == duration &&
-            rem > cpTol)
+        const Time durationDiff = (m_firstRxNominalDuration >= duration)
+                                      ? (m_firstRxNominalDuration - duration)
+                                      : (duration - m_firstRxNominalDuration);
+        if (startSkew <= m_maxTaResidualTolerance && durationDiff <= cpTol && rem > cpTol)
         {
             // Simultaneous multi-UE UL reception within TA residual tolerance; do not flush.
             return;
@@ -1671,12 +1673,19 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
         // reaches this point while a reception is still open. Decline to decode it rather than
         // corrupting the interference window; its power is still accounted for, because
         // AddSignalMimo() has already registered it as interference in StartRx().
+        // On gNB UL, tolerate sub-normal-CP duration differences caused by per-UE NTN
+        // slot-boundary clipping (3GPP TS 38.211 Sec. 4.3.2); on UE DL, keep exact equality
+        // for handover rejection. Since normal CP is << 1 OFDM symbol, differing symbol counts
+        // are still rejected in both directions.
+        const Time maxDurationDiff = m_isGnb ? GetNormalCpDuration() : Time(0);
         if (!m_rxPacketBurstList.empty())
         {
             const Time startSkew =
                 (now >= m_firstRxStart) ? (now - m_firstRxStart) : (m_firstRxStart - now);
-            if ((startSkew > m_maxTaResidualTolerance) ||
-                (m_firstRxNominalDuration != params->duration))
+            const Time durationDiff = (m_firstRxNominalDuration >= params->duration)
+                                          ? (m_firstRxNominalDuration - params->duration)
+                                          : (params->duration - m_firstRxNominalDuration);
+            if ((startSkew > m_maxTaResidualTolerance) || (durationDiff > maxDurationDiff))
             {
                 NS_LOG_WARN("NrSpectrumPhy::StartRxData: discarding misaligned signal from cellId:"
                             << params->cellId << " rnti:" << params->rnti
@@ -1712,8 +1721,11 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
             // sanity check: simultaneous receptions must be aligned within m_maxTaResidualTolerance
             const Time startSkew =
                 (now >= m_firstRxStart) ? (now - m_firstRxStart) : (m_firstRxStart - now);
+            const Time durationDiff = (m_firstRxNominalDuration >= params->duration)
+                                          ? (m_firstRxNominalDuration - params->duration)
+                                          : (params->duration - m_firstRxNominalDuration);
             NS_ASSERT((startSkew <= m_maxTaResidualTolerance) &&
-                      (m_firstRxNominalDuration == params->duration));
+                      (durationDiff <= maxDurationDiff));
         }
 
         m_activeRxDataSignals.push_back(params);
@@ -1891,8 +1903,10 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
             const Time startSkew = (Simulator::Now() >= m_firstRxStart)
                                        ? (Simulator::Now() - m_firstRxStart)
                                        : (m_firstRxStart - Simulator::Now());
-            if (startSkew <= m_maxTaResidualTolerance &&
-                m_firstRxNominalDuration == params->duration)
+            const Time durationDiff = (m_firstRxNominalDuration >= params->duration)
+                                          ? (m_firstRxNominalDuration - params->duration)
+                                          : (params->duration - m_firstRxNominalDuration);
+            if (startSkew <= m_maxTaResidualTolerance && durationDiff <= GetNormalCpDuration())
             {
                 m_activeRxCtrlSignals.push_back(params);
                 m_rxControlMessageList.insert(m_rxControlMessageList.end(),
@@ -1902,7 +1916,8 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
             else
             {
                 NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL outside TA tolerance "
-                            "(skew=" << startSkew.As(Time::US) << ")");
+                            "(skew=" << startSkew.As(Time::US)
+                                     << ", durationDiff=" << durationDiff.As(Time::US) << ")");
             }
         }
         break;

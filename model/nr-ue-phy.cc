@@ -1140,8 +1140,15 @@ NrUePhy::StartSlot(const SfnSf& s)
         {
             restartSlot.Add(static_cast<uint32_t>(nextSlotIndex));
         }
-        const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);
-        Simulator::Schedule(delay, &NrUePhy::StartSlot, this, restartSlot);
+        if (m_ntnTa)
+        {
+            ScheduleNtnStartSlot(restartSlot);
+        }
+        else
+        {
+            const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);
+            Simulator::Schedule(delay, &NrUePhy::StartSlot, this, restartSlot);
+        }
         return;
     }
     if (m_ntnTa)
@@ -1240,7 +1247,8 @@ NrUePhy::FinishSlotProcessing(const SfnSf& s, bool nrAllocationExists)
     m_currSlotAllocInfo.m_varTtiAllocInfo.pop_front();
     m_inFlightVarTti = allocation.m_dci;
 
-    auto nextVarTtiStart = GetSymbolPeriod() * allocation.m_dci->m_symStart;
+    Time nextVarTtiStart =
+        BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * allocation.m_dci->m_symStart);
 
     auto ctrlMsgs = PopCurrentSlotCtrlMsgs();
     if (m_netDevice)
@@ -1264,7 +1272,7 @@ NrUePhy::DlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
 
-    Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
+    Time varTtiDuration = BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * dci->m_numSym);
 
     NS_LOG_DEBUG("UE" << m_rnti
                       << " RXing DL CTRL frame for"
@@ -1287,7 +1295,23 @@ NrUePhy::UlSrs(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
 
-    Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time nominalDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time varTtiDuration = BoundVarTtiDurationToNtnSlot(nominalDuration);
+    const Time truncation =
+        (nominalDuration > varTtiDuration) ? (nominalDuration - varTtiDuration) : Time(0);
+
+    if (varTtiDuration <= NanoSeconds(1) || truncation > GetNormalCpDuration())
+    {
+        NS_LOG_WARN("UE" << m_rnti << " skipping UL SRS in slot " << m_currentSlot
+                         << " because NTN slot-boundary truncation (" << truncation.As(Time::US)
+                         << ") exceeds normal OFDM CP");
+        if (m_inFlightVarTti == dci)
+        {
+            m_inFlightVarTti.reset();
+        }
+        ChannelAccessDenied();
+        return varTtiDuration;
+    }
 
     if (m_halfDuplexFdd)
     {
@@ -1337,7 +1361,10 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
 
-    Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time nominalDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time varTtiDuration = BoundVarTtiDurationToNtnSlot(nominalDuration);
+    const Time truncation =
+        (nominalDuration > varTtiDuration) ? (nominalDuration - varTtiDuration) : Time(0);
 
     if (m_ctrlMsgs.empty())
     {
@@ -1346,9 +1373,22 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
                           << "\t start " << Simulator::Now() << " end "
                           << (Simulator::Now() + varTtiDuration - NanoSeconds(1.0))
                           << " but no data to transmit");
+        m_lbtEvent.Cancel();
         m_cam->Cancel();
         // The grant covers this slot only; left GRANTED, the next slot
         // requests no access and an SRS there leaves its UL CTRL unsent
+        ChannelAccessDenied();
+        return varTtiDuration;
+    }
+    else if (varTtiDuration <= NanoSeconds(1) || truncation > GetNormalCpDuration())
+    {
+        DeferAutonomousUlCtrlMsgs("NTN slot-boundary truncation");
+        if (m_inFlightVarTti == dci)
+        {
+            m_inFlightVarTti.reset();
+        }
+        m_lbtEvent.Cancel();
+        m_cam->Cancel();
         ChannelAccessDenied();
         return varTtiDuration;
     }
@@ -1365,40 +1405,20 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
         const Time txEnd = txStart + varTtiDuration - NanoSeconds(1);
         if (HasHdFddDlRxConflict(txStart, txEnd))
         {
-            // Per 3GPP TS 38.213 Sec. 9.2.3 and Sec. 11.1, only autonomous UL CTRL messages
-            // may be deferred to a later conflict-free UL slot; fixed-timing UCI (e.g., DL_HARQ
-            // at n + K1) cannot be deferred to an unscheduled slot and is dropped with a warning.
-            std::list<Ptr<NrControlMessage>> deferredMsgs;
-            for (const auto& msg : m_ctrlMsgs)
+            DeferAutonomousUlCtrlMsgs("HD-FDD DL RX or switching guard conflict");
+            if (m_inFlightVarTti == dci)
             {
-                if (!msg)
-                {
-                    continue;
-                }
-                const auto msgType = msg->GetMessageType();
-                if (msgType == NrControlMessage::SR || msgType == NrControlMessage::DL_CQI ||
-                    msgType == NrControlMessage::NTN_TA_REPORT ||
-                    msgType == NrControlMessage::RACH_PREAMBLE)
-                {
-                    deferredMsgs.push_back(msg);
-                }
-                else
-                {
-                    NS_LOG_WARN("HD-FDD UE" << m_rnti
-                                            << " dropping fixed-timing UL CTRL msg type " << msgType
-                                            << " in slot " << m_currentSlot
-                                            << " due to DL RX or switching guard conflict");
-                }
+                m_inFlightVarTti.reset();
             }
-            m_ctrlMsgs = std::move(deferredMsgs);
-            DeduplicatePendingUlCtrlMsgs();
-            NS_LOG_DEBUG("HD-FDD UE" << m_rnti << " deferring " << m_ctrlMsgs.size()
-                                     << " autonomous UL CTRL msg(s) from slot " << m_currentSlot
-                                     << " due to DL RX or switching guard conflict");
             m_cam->Cancel();
             ChannelAccessDenied();
             return varTtiDuration;
         }
+        RecordHdFddUlTx(txStart, txEnd);
+    }
+
+    if (m_halfDuplexFdd || m_hasDeferredUlCtrlMsgs)
+    {
         DeduplicatePendingUlCtrlMsgs();
         // Refresh any deferred NTN_TA_REPORT with instantaneous TA at transmission time.
         if (m_ntnTa)
@@ -1416,7 +1436,7 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
                 }
             }
         }
-        RecordHdFddUlTx(txStart, txEnd);
+        m_hasDeferredUlCtrlMsgs = false;
     }
 
     for (const auto& msg : m_ctrlMsgs)
@@ -1465,7 +1485,7 @@ NrUePhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
 
-    Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
+    Time varTtiDuration = BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * dci->m_numSym);
 
     if (GetRbNum() / GetNumRbPerRbg() != dci->m_rbgBitmask.size())
     {
@@ -1525,10 +1545,31 @@ Time
 NrUePhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
-    Time varTtiDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time nominalDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time varTtiDuration = BoundVarTtiDurationToNtnSlot(nominalDuration);
+    const Time truncation =
+        (nominalDuration > varTtiDuration) ? (nominalDuration - varTtiDuration) : Time(0);
 
     if (GetRbNum() / GetNumRbPerRbg() != dci->m_rbgBitmask.size())
     {
+        return varTtiDuration;
+    }
+    if (varTtiDuration <= NanoSeconds(2) || truncation > GetNormalCpDuration())
+    {
+        NS_LOG_WARN("UE" << m_rnti << " skipping UL "
+                         << (dci->m_type == DciInfoElementTdma::MSG3 ? "MSG3" : "DATA")
+                         << " in slot " << m_currentSlot
+                         << " because NTN slot-boundary truncation (" << truncation.As(Time::US)
+                         << ") exceeds normal OFDM CP");
+        if (m_currentSlot.GetNumerology() == GetNumerology())
+        {
+            // Drain any queued MAC PDU so it does not leak in NrPhy::m_packetBurstMap.
+            GetPacketBurst(m_currentSlot, dci->m_symStart, dci->m_rnti);
+        }
+        if (m_inFlightVarTti == dci)
+        {
+            m_inFlightVarTti.reset();
+        }
         return varTtiDuration;
     }
     std::list<Ptr<NrControlMessage>> ctrlMsg;
@@ -1656,41 +1697,16 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
         SfnSf nextSlot = m_currentSlot;
         nextSlot.Add(1);
 
-        Time delay;
         if (m_currentSlot.GetNumerology() != GetNumerology())
         {
             // Numerology changed mid-slot: avoid mixing GetSlotPeriod() of the new numerology
             // with nextSlot.Normalize() of the abandoned numerology, and immediately trigger
             // StartSlot() to restart on the new numerology timeline.
-            delay = Time(0);
+            Simulator::Schedule(Time(0), &NrUePhy::StartSlot, this, nextSlot);
         }
         else if (m_ntnTa)
         {
-            const Time now = Simulator::Now();
-            m_ntnTa->RecordOneWayDelaySample();
-            const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
-            auto computeTargetStart = [&](const SfnSf& sfn) {
-                const Time tTx = GetSlotPeriod() * sfn.Normalize();
-                if (isUlOnlyFdd)
-                {
-                    const Time tp = m_ntnTa->GetTrueOneWayDelay();
-                    return tTx + (tp - m_ntnTa->GetTotalTa(now));
-                }
-                // MultiModelSpectrumChannel::StartTx() evaluates propagation delay at gNB TX time
-                // t_tx = N * T_slot; evaluate retarded Tp(t_tx) so DL slots align to physical
-                // arrival without advancing StartSlot(N+1) ahead of slot N's EndRxData.
-                return tTx + m_ntnTa->GetRetardedOneWayDelay(tTx);
-            };
-            Time targetStart = computeTargetStart(nextSlot);
-            // Only advance nextSlot when lagging by a full slot or more (e.g., handover to a
-            // much closer satellite). Sub-slot Doppler contraction (tens of ns when approaching)
-            // must clamp to delay=0 without skipping a slot index.
-            while (targetStart + GetSlotPeriod() <= now)
-            {
-                nextSlot.Add(1);
-                targetStart = computeTargetStart(nextSlot);
-            }
-            delay = (targetStart > now) ? (targetStart - now) : Time(0);
+            ScheduleNtnStartSlot(nextSlot);
         }
         else
         {
@@ -1701,16 +1717,15 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
             // stale boundary to the current instant so the slot machine keeps
             // running on the target BWP instead of asserting; StartSlot() detects
             // the numerology change and cleanly re-stamps the loop from there.
-            delay = m_lastSlotStart + GetSlotPeriod() - Simulator::Now();
+            Time delay = m_lastSlotStart + GetSlotPeriod() - Simulator::Now();
             if (delay.IsStrictlyNegative())
             {
                 NS_LOG_WARN("Clamping next-slot start "
                             << delay << " in the past to now, due to a BWP/numerology switch");
                 delay = Time(0);
             }
+            Simulator::Schedule(delay, &NrUePhy::StartSlot, this, nextSlot);
         }
-
-        Simulator::Schedule(delay, &NrUePhy::StartSlot, this, nextSlot);
     }
     else
     {
@@ -1735,6 +1750,7 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
                         << delay << " in the past to now, due to a BWP/numerology switch");
             delay = Time(0);
         }
+        delay = BoundVarTtiDurationToNtnSlot(delay);
 
         Simulator::Schedule(delay, &NrUePhy::StartVarTti, this, allocation.m_dci);
     }
@@ -1951,6 +1967,7 @@ NrUePhy::DoReset()
     m_lastSib19RxTime = Time::Min();
     m_sib19PeriodEst = Seconds(0);
     m_inFlightVarTti.reset();
+    m_hasDeferredUlCtrlMsgs = false;
     if (m_hdFddRfState)
     {
         m_hdFddRfState->recentUlTx.clear();
@@ -2328,23 +2345,13 @@ NrUePhy::StartEventLoop(uint16_t frame, uint8_t subframe, uint16_t slot)
     {
         const Time now = Simulator::Now();
         m_ntnTa->RecordOneWayDelaySample();
-        const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
-        auto computeTargetStart = [&](const SfnSf& sfn) {
-            const Time tTx = GetSlotPeriod() * sfn.Normalize();
-            if (isUlOnlyFdd)
-            {
-                const Time tp = m_ntnTa->GetTrueOneWayDelay();
-                return tTx + (tp - m_ntnTa->GetTotalTa(now));
-            }
-            return tTx + m_ntnTa->GetRetardedOneWayDelay(tTx);
-        };
-        Time targetStart = computeTargetStart(startSlot);
+        Time targetStart = GetNtnTargetSlotStart(startSlot, now);
         while (targetStart < now)
         {
             startSlot.Add(1);
-            targetStart = computeTargetStart(startSlot);
+            targetStart = GetNtnTargetSlotStart(startSlot, now);
         }
-        Simulator::Schedule(targetStart - now, &NrUePhy::StartSlot, this, startSlot);
+        ScheduleNtnStartSlot(startSlot);
         return;
     }
     StartSlot(startSlot);
@@ -3015,6 +3022,123 @@ NrUePhy::SendNtnTaReport()
     msg->SetReportedTa(reportedTa);
     msg->SetSourceBwpArfcn(targetUlPhy->DoGetArfcn());
     targetUlPhy->EncodeCtrlMsg(msg);
+}
+
+Time
+NrUePhy::GetNormalCpDuration() const
+{
+    // 3GPP TS 38.211 Sec. 4.3.2: normal OFDM cyclic prefix duration
+    // N_CP,l^mu * Tc = 144 * 64 * 2^(-mu) / (480e3 * 4096) s = 4687.5 / 2^mu ns.
+    const uint16_t mu = std::min<uint16_t>(GetNumerology(), 6);
+    return Seconds(144.0 / (2048.0 * 15000.0 * static_cast<double>(1U << mu)));
+}
+
+Time
+NrUePhy::GetNtnTargetSlotStart(const SfnSf& sfn, Time now) const
+{
+    const Time tTx = GetSlotPeriod() * sfn.Normalize();
+    if (!m_ntnTa)
+    {
+        return tTx;
+    }
+    const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
+    if (isUlOnlyFdd)
+    {
+        const Time tp = m_ntnTa->GetTrueOneWayDelay();
+        return tTx + (tp - m_ntnTa->GetTotalTa(now));
+    }
+    // MultiModelSpectrumChannel::StartTx() evaluates propagation delay at gNB TX time
+    // t_tx = N * T_slot; evaluate retarded Tp(t_tx) so DL slots align to physical
+    // arrival without advancing StartSlot(N+1) ahead of slot N's EndRxData.
+    return tTx + m_ntnTa->GetRetardedOneWayDelay(tTx);
+}
+
+Time
+NrUePhy::BoundVarTtiDurationToNtnSlot(Time nominalDuration) const
+{
+    if (!m_ntnTa || m_currentSlot.GetNumerology() != GetNumerology() || GetSlotPeriod().IsZero())
+    {
+        return nominalDuration;
+    }
+
+    const Time now = Simulator::Now();
+    SfnSf nextSlot = m_currentSlot;
+    nextSlot.Add(1);
+    const Time nextSlotTarget = GetNtnTargetSlotStart(nextSlot, now);
+    const Time remaining = (nextSlotTarget > now) ? (nextSlotTarget - now) : Time(0);
+    return std::min(nominalDuration, remaining);
+}
+
+void
+NrUePhy::ScheduleNtnStartSlot(SfnSf targetSlot)
+{
+    NS_LOG_FUNCTION(this << targetSlot);
+    if (!m_ntnTa || targetSlot.GetNumerology() != GetNumerology() || GetSlotPeriod().IsZero())
+    {
+        Simulator::Schedule(Time(0), &NrUePhy::StartSlot, this, targetSlot);
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    const Time slotPeriod = GetSlotPeriod();
+    m_ntnTa->RecordOneWayDelaySample();
+    Time targetStart = GetNtnTargetSlotStart(targetSlot, now);
+    // Only advance targetSlot when lagging by a full slot or more (e.g., handover to a
+    // much closer satellite). Sub-slot Doppler contraction must clamp to delay = 0
+    // without skipping a slot index.
+    while (targetStart + slotPeriod <= now)
+    {
+        targetSlot.Add(1);
+        targetStart = GetNtnTargetSlotStart(targetSlot, now);
+    }
+    const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);
+    if (delay > slotPeriod)
+    {
+        // Re-evaluate closer to the boundary so multi-slot waits (such as initial DL T_p
+        // acquisition or post-handover MEO/GEO alignment) track moving-satellite delay drift.
+        const Time margin = std::max(slotPeriod / 2, delay / 100);
+        const Time step = (delay > margin) ? (delay - margin) : (delay / 2);
+        if (step.IsStrictlyPositive())
+        {
+            Simulator::Schedule(step, &NrUePhy::ScheduleNtnStartSlot, this, targetSlot);
+            return;
+        }
+    }
+    Simulator::Schedule(delay, &NrUePhy::StartSlot, this, targetSlot);
+}
+
+void
+NrUePhy::DeferAutonomousUlCtrlMsgs(const std::string& reason)
+{
+    // Per 3GPP TS 38.213 Sec. 9.2.3 and Sec. 11.1, only autonomous UL CTRL messages
+    // may be deferred to a later UL slot; fixed-timing UCI (e.g., DL_HARQ at n + K1)
+    // cannot be deferred to an unscheduled slot and is dropped with a warning.
+    std::list<Ptr<NrControlMessage>> deferredMsgs;
+    for (const auto& msg : m_ctrlMsgs)
+    {
+        if (!msg)
+        {
+            continue;
+        }
+        const auto msgType = msg->GetMessageType();
+        if (msgType == NrControlMessage::SR || msgType == NrControlMessage::DL_CQI ||
+            msgType == NrControlMessage::NTN_TA_REPORT ||
+            msgType == NrControlMessage::RACH_PREAMBLE)
+        {
+            deferredMsgs.push_back(msg);
+        }
+        else
+        {
+            NS_LOG_WARN("UE" << m_rnti << " dropping fixed-timing UL CTRL msg type " << msgType
+                             << " in slot " << m_currentSlot << " due to " << reason);
+        }
+    }
+    m_ctrlMsgs = std::move(deferredMsgs);
+    DeduplicatePendingUlCtrlMsgs();
+    m_hasDeferredUlCtrlMsgs = !m_ctrlMsgs.empty();
+    NS_LOG_DEBUG("UE" << m_rnti << " deferring " << m_ctrlMsgs.size()
+                      << " autonomous UL CTRL msg(s) from slot " << m_currentSlot << " due to "
+                      << reason);
 }
 
 void
