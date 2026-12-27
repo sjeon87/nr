@@ -27,6 +27,7 @@
 #include "ns3/nr-gnb-phy.h"
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
+#include "ns3/nr-interference.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-mac-short-bsr-ce.h"
@@ -17955,6 +17956,1257 @@ class NrNtnGnbPhyUlCqiResidualTaE2eTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief RAII rig exercising NrInterference directly with both SISO and MIMO chunk processors.
+ */
+struct DirectMimoInterfRig
+{
+    Ptr<NrInterference> interf;                     ///< NrInterference instance under test
+    Ptr<NrChunkProcessor> sisoSinrProc;             ///< SISO SINR chunk processor
+    Ptr<NrMimoChunkProcessor> mimoProc;             ///< MIMO SINR/signal chunk processor
+    std::vector<Ptr<SpectrumValue>> sisoSinrReports; ///< Recorded SISO SINR chunks
+    std::vector<std::vector<MimoSinrChunk>> mimoSinrBatches; ///< Recorded MIMO SINR batches
+    std::vector<std::vector<MimoSignalChunk>> mimoSignalBatches; ///< Recorded MIMO signal batches
+
+    /**
+     * Constructor wiring SISO and MIMO chunk processors to NrInterference.
+     */
+    DirectMimoInterfRig()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        interf = CreateObject<NrInterference>();
+
+        sisoSinrProc = Create<NrChunkProcessor>();
+        sisoSinrProc->AddCallback(Callback<void, const SpectrumValue&>(
+            [this](const SpectrumValue& sinr) { sisoSinrReports.push_back(sinr.Copy()); }));
+        interf->AddSinrChunkProcessor(sisoSinrProc);
+
+        mimoProc = Create<NrMimoChunkProcessor>();
+        mimoProc->AddCallback(MimoSinrChunksCb(
+            [this](const std::vector<MimoSinrChunk>& chunks) {
+                mimoSinrBatches.push_back(chunks);
+            }));
+        mimoProc->AddCallback(MimoSignalChunksCb(
+            [this](const std::vector<MimoSignalChunk>& chunks) {
+                mimoSignalBatches.push_back(chunks);
+            }));
+        interf->AddMimoChunkProcessor(mimoProc);
+    }
+
+    /**
+     * RAII destructor: disposes NrInterference and destroys the simulator before member
+     * vectors destruct so assertion failures exit cleanly without SIGSEGV.
+     */
+    ~DirectMimoInterfRig()
+    {
+        if (interf)
+        {
+            interf->Dispose();
+            interf = nullptr;
+        }
+        sisoSinrProc = nullptr;
+        mimoProc = nullptr;
+        Simulator::Destroy();
+    }
+
+    DirectMimoInterfRig(const DirectMimoInterfRig&) = delete;
+    DirectMimoInterfRig& operator=(const DirectMimoInterfRig&) = delete;
+
+    /**
+     * Create a flat noise PSD on a SpectrumModel with @p numRbs bands and @p scsHz SCS.
+     *
+     * @param numRbs Number of resource blocks.
+     * @param scsHz Subcarrier spacing in Hz.
+     * @param centerFreqHz Carrier center frequency in Hz.
+     * @param noisePerRb Linear noise PSD value per RB.
+     * @return Allocated SpectrumValue for the noise PSD.
+     */
+    static Ptr<SpectrumValue> MakeNoisePsd(uint32_t numRbs,
+                                           double scsHz,
+                                           double centerFreqHz,
+                                           double noisePerRb)
+    {
+        Ptr<const SpectrumModel> sm =
+            NrSpectrumValueHelper::GetSpectrumModel(numRbs, centerFreqHz, scsHz);
+        Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(sm);
+        *noisePsd = noisePerRb;
+        return noisePsd;
+    }
+
+    /**
+     * Create a 1x1 MIMO data signal on @p sm with flat per-RB power @p powerPerRb.
+     *
+     * @param sm SpectrumModel matching the target RB count and numerology.
+     * @param powerPerRb Linear received PSD per RB.
+     * @param cellId Originating cell ID.
+     * @param rnti Target UE RNTI.
+     * @param withPrecoder True to attach a unit-norm 1x1 precoding matrix per RB.
+     * @return Allocated NrSpectrumSignalParametersDataFrame.
+     */
+    static Ptr<NrSpectrumSignalParametersDataFrame> MakeSignal(const Ptr<const SpectrumModel>& sm,
+                                                               double powerPerRb,
+                                                               uint16_t cellId,
+                                                               uint16_t rnti,
+                                                               bool withPrecoder = false)
+    {
+        const uint32_t numRbs = sm->GetNumBands();
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = powerPerRb;
+        auto chan = Create<ComplexMatrixArray>(1, 1, numRbs);
+        const std::complex<double> h(std::sqrt(powerPerRb), 0.0);
+        for (uint32_t rb = 0; rb < numRbs; ++rb)
+        {
+            chan->Elem(0, 0, rb) = h;
+        }
+        params->spectrumChannelMatrix = chan;
+        if (withPrecoder)
+        {
+            auto prec = Create<ComplexMatrixArray>(1, 1, numRbs);
+            for (uint32_t rb = 0; rb < numRbs; ++rb)
+            {
+                prec->Elem(0, 0, rb) = std::complex<double>(1.0, 0.0);
+            }
+            params->precodingMatrix = prec;
+        }
+        params->cellId = cellId;
+        params->rnti = rnti;
+        return params;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII rig wiring a real NrUePhy, NrSpectrumPhy, and MultiModelSpectrumChannel
+ *        (standalone NR, no aerospace dependency) to verify MIMO interference reset across
+ *        MIB bandwidth expansion (TS 38.331 Sec. 5.2.2) and inter-BW/inter-numerology HO
+ *        (TS 38.331 Sec. 5.3.5.5).
+ */
+struct UePhyBwSwitchMimoRig
+{
+    static constexpr uint16_t CELL_1 = 1;        ///< Initial serving cell ID
+    static constexpr uint16_t NEIGHBOR_CELL = 2; ///< Interfering neighbor cell ID
+    static constexpr uint16_t CELL_3 = 3;        ///< Target cell ID after inter-numerology HO
+    static constexpr uint16_t UE_RNTI = 7;       ///< UE C-RNTI
+    static constexpr uint8_t LCID = 3;           ///< Logical channel ID for NrRadioBearerTag
+    static constexpr uint32_t TB_SIZE = 256;     ///< DL transport block size in bytes
+    static constexpr uint8_t MCS = 4;            ///< Robust MCS for deterministic ACK at +20 dB
+    static constexpr double SNR_LINEAR = 100.0;  ///< +20 dB linear SNR over noise
+    static constexpr double INTERF_MULT = 50.0;  ///< Neighbor interferer power ratio over noise
+
+    Ptr<Node> ueNode;                               ///< Owning UE node
+    Ptr<ConstantPositionMobilityModel> ueMob;       ///< UE mobility model
+    Ptr<ConstantPositionMobilityModel> gnbMob;      ///< gNB stub mobility model
+    Ptr<MultiModelSpectrumChannel> channel;         ///< Spectrum channel
+    Ptr<NrUeNetDevice> ueDev;                       ///< UE NetDevice for IMSI trace reporting
+    Ptr<NrAmc> dlAmc;                               ///< DL AMC used by NrUePhy::ComputeCqi()
+    Ptr<NrUePhy> uePhy;                             ///< Real NrUePhy under test
+    Ptr<NrSpectrumPhy> ueSpecPhy;                   ///< Real UE NrSpectrumPhy under test
+    Ptr<NrSpectrumPhy> gnbTxStubPhy;                ///< Minimal gNB TX NrSpectrumPhy handle
+    Ptr<NrGnbPhy> gnbTxStubModel;                   ///< Minimal gNB TX NrPhy handle
+    Ptr<NrAlwaysOnAccessManager> cam;               ///< Always-on channel access manager
+    Ptr<NrChunkProcessor> dataSinrProc;             ///< Data SISO chunk processor
+    Ptr<NrChunkProcessor> dlCtrlSinrProc;           ///< DL CTRL SISO chunk processor
+    Ptr<NrMimoChunkProcessor> dataMimoProc;         ///< Data MIMO chunk processor
+    Ptr<NrMimoChunkProcessor> csiRsMimoProc;        ///< CSI-RS MIMO chunk processor
+    Ptr<NrMimoChunkProcessor> csiImMimoProc;        ///< CSI-IM MIMO chunk processor
+
+    std::vector<Ptr<SpectrumValue>> dataSisoSinrReports;         ///< Recorded data SISO SINRs
+    std::vector<std::vector<MimoSinrChunk>> dataMimoSinrBatches; ///< Recorded data MIMO SINRs
+    std::vector<std::vector<MimoSignalChunk>> dataMimoSignalBatches; ///< Recorded data MIMO covs
+    std::vector<std::vector<MimoSignalChunk>> csiRsMimoSignalBatches; ///< Recorded CSI-RS signals
+    std::vector<std::vector<MimoSignalChunk>> csiImMimoSignalBatches; ///< Recorded CSI-IM covs
+    uint32_t deliveredPackets{0};  ///< Count of decoded DL data packets
+    uint32_t dlCtrlRxCount{0};     ///< Count of received DL control messages
+    uint32_t dlHarqAckCount{0};    ///< Count of DL HARQ ACKs
+    uint32_t dlHarqNackCount{0};   ///< Count of DL HARQ NACKs
+
+    /**
+     * Construct and wire the real NrUePhy + NrSpectrumPhy MIMO test rig starting at
+     * initial 6 RBs (mu = 0) via SynchronizeWithGnb(CELL_1).
+     */
+    UePhyBwSwitchMimoRig()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        ueNode = CreateObject<Node>();
+        ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(ueMob);
+
+        gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(0.0, 0.0, 600000.0));
+
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        cam = CreateObject<NrAlwaysOnAccessManager>();
+
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetImsi(1);
+        ueDev->SetNode(ueNode);
+
+        dlAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+
+        uePhy = CreateObject<NrUePhy>();
+        uePhy->SetBwpId(0);
+        uePhy->SetDevice(ueDev);
+        uePhy->SetDlAmc(dlAmc);
+        uePhy->SetRbOverhead(0.0);
+        uePhy->InstallCentralFrequency(2.185e9);
+        uePhy->SetNumerology(0);
+        uePhy->SetCam(cam);
+
+        ueSpecPhy = CreateObject<NrSpectrumPhy>();
+        ueSpecPhy->SetIsGnb(false);
+        ueSpecPhy->InstallPhy(uePhy);
+        ueSpecPhy->SetDevice(ueDev);
+        ueSpecPhy->SetMobility(ueMob);
+        ueSpecPhy->SetChannel(channel);
+        ueSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        ueSpecPhy->SetDataErrorModelEnabled(true);
+        ueSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        ueSpecPhy->AssignStreams(1);
+        cam->SetNrSpectrumPhy(ueSpecPhy);
+        uePhy->InstallSpectrumPhy(ueSpecPhy);
+
+        gnbTxStubModel = CreateObject<NrGnbPhy>();
+        gnbTxStubModel->DoSetCellId(CELL_1);
+        gnbTxStubPhy = CreateObject<NrSpectrumPhy>();
+        gnbTxStubPhy->SetIsGnb(true);
+        gnbTxStubPhy->InstallPhy(gnbTxStubModel);
+        gnbTxStubPhy->SetMobility(gnbMob);
+        gnbTxStubPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+        dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, ueSpecPhy));
+        dataSinrProc->AddCallback(Callback<void, const SpectrumValue&>(
+            [this](const SpectrumValue& sinr) { dataSisoSinrReports.push_back(sinr.Copy()); }));
+        ueSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        dlCtrlSinrProc = Create<NrChunkProcessor>();
+        ueSpecPhy->AddDlCtrlSinrChunkProcessor(dlCtrlSinrProc);
+
+        dataMimoProc = Create<NrMimoChunkProcessor>();
+        dataMimoProc->AddCallback(
+            MakeCallback(&NrSpectrumPhy::UpdateMimoSinrPerceived, ueSpecPhy));
+        dataMimoProc->AddCallback(MimoSinrChunksCb(
+            [this](const std::vector<MimoSinrChunk>& chunks) {
+                dataMimoSinrBatches.push_back(chunks);
+            }));
+        dataMimoProc->AddCallback(MimoSignalChunksCb(
+            [this](const std::vector<MimoSignalChunk>& chunks) {
+                dataMimoSignalBatches.push_back(chunks);
+            }));
+        ueSpecPhy->AddDataMimoChunkProcessor(dataMimoProc);
+
+        csiRsMimoProc = Create<NrMimoChunkProcessor>();
+        csiRsMimoProc->AddCallback(MimoSignalChunksCb(
+            [this](const std::vector<MimoSignalChunk>& chunks) {
+                csiRsMimoSignalBatches.push_back(chunks);
+            }));
+        ueSpecPhy->AddCsiRsMimoChunkProcessor(csiRsMimoProc);
+
+        csiImMimoProc = Create<NrMimoChunkProcessor>();
+        csiImMimoProc->AddCallback(MimoSignalChunksCb(
+            [this](const std::vector<MimoSignalChunk>& chunks) {
+                csiImMimoSignalBatches.push_back(chunks);
+            }));
+        ueSpecPhy->AddCsiImMimoChunkProcessor(csiImMimoProc);
+
+        ueSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](UePhyBwSwitchMimoRig* rig, const Ptr<Packet>&) { ++rig->deliveredPackets; },
+            this));
+
+        ueSpecPhy->SetPhyRxCtrlEndOkCallback(
+            [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                dlCtrlRxCount += static_cast<uint32_t>(msgs.size());
+            });
+
+        ueSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](UePhyBwSwitchMimoRig* rig, const DlHarqInfo& info) {
+                if (info.m_harqStatus == DlHarqInfo::ACK)
+                {
+                    ++rig->dlHarqAckCount;
+                }
+                else
+                {
+                    ++rig->dlHarqNackCount;
+                }
+            },
+            this));
+
+        // Initial cell synchronization configures 6 RBs (mu = 0) via DoSetInitialBandwidth().
+        uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(CELL_1);
+        uePhy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+    }
+
+    /**
+     * RAII destructor: detaches callbacks, disposes ns-3 objects, and destroys the simulator
+     * before member containers destruct so assertion failures exit cleanly without SIGSEGV.
+     */
+    ~UePhyBwSwitchMimoRig()
+    {
+        if (ueSpecPhy)
+        {
+            ueSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            ueSpecPhy->SetPhyRxCtrlEndOkCallback(nullptr);
+            ueSpecPhy->SetPhyDlHarqFeedbackCallback(
+                NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            ueSpecPhy->Dispose();
+            ueSpecPhy = nullptr;
+        }
+        if (uePhy)
+        {
+            uePhy->Dispose();
+            uePhy = nullptr;
+        }
+        if (gnbTxStubPhy)
+        {
+            gnbTxStubPhy->Dispose();
+            gnbTxStubPhy = nullptr;
+        }
+        if (gnbTxStubModel)
+        {
+            gnbTxStubModel->Dispose();
+            gnbTxStubModel = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (cam)
+        {
+            cam->Dispose();
+            cam = nullptr;
+        }
+        if (ueNode)
+        {
+            ueNode->Dispose();
+            ueNode = nullptr;
+        }
+        dataSinrProc = nullptr;
+        dlCtrlSinrProc = nullptr;
+        dataMimoProc = nullptr;
+        csiRsMimoProc = nullptr;
+        csiImMimoProc = nullptr;
+        dlAmc = nullptr;
+        channel = nullptr;
+        ueMob = nullptr;
+        gnbMob = nullptr;
+        Simulator::Destroy();
+    }
+
+    UePhyBwSwitchMimoRig(const UePhyBwSwitchMimoRig&) = delete;
+    UePhyBwSwitchMimoRig& operator=(const UePhyBwSwitchMimoRig&) = delete;
+
+    /**
+     * Build a 1x1xN channel matrix matching a flat per-RB PSD value.
+     *
+     * @param numRbs Number of resource blocks (pages).
+     * @param psdVal Linear received PSD value per RB.
+     * @return Allocated Complex3DVector channel matrix.
+     */
+    static Ptr<MatrixBasedChannelModel::Complex3DVector> MakeFlatChannelMatrix(uint32_t numRbs,
+                                                                               double psdVal)
+    {
+        auto chan = Create<MatrixBasedChannelModel::Complex3DVector>(1, 1, numRbs);
+        const std::complex<double> h(std::sqrt(psdVal), 0.0);
+        for (uint32_t rb = 0; rb < numRbs; ++rb)
+        {
+            chan->Elem(0, 0, rb) = h;
+        }
+        return chan;
+    }
+
+    /**
+     * Compute the exact linear per-RB thermal noise PSD currently configured on uePhy.
+     *
+     * @return Noise PSD per RB matching NrPhy::GetNoisePowerSpectralDensity().
+     */
+    double CurrentNoisePerRb() const
+    {
+        return NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(uePhy->GetNoiseFigure(),
+                                                                      uePhy->GetSpectrumModel())
+            ->ValuesAt(0);
+    }
+
+    /**
+     * Build a DL DATA signal matching the current UE SpectrumModel and noise floor.
+     *
+     * @param cellId Originating cell ID.
+     * @param rnti Target UE RNTI.
+     * @param snrMultiplier Linear ratio of signal PSD to current UE noise PSD.
+     * @param duration Signal duration.
+     * @return Allocated NrSpectrumSignalParametersDataFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDataFrame> MakeCurrentDlData(uint16_t cellId,
+                                                               uint16_t rnti,
+                                                               double snrMultiplier,
+                                                               Time duration) const
+    {
+        Ptr<const SpectrumModel> sm = uePhy->GetSpectrumModel();
+        const double noiseVal = CurrentNoisePerRb();
+        const double psdVal = snrMultiplier * noiseVal;
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = duration;
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix = MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->rnti = rnti;
+
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(TB_SIZE);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, TB_SIZE));
+        pb->AddPacket(pkt);
+        params->packetBurst = pb;
+        return params;
+    }
+
+    /**
+     * Build a DL CTRL signal matching the current UE SpectrumModel and noise floor.
+     *
+     * @param cellId Originating cell ID.
+     * @param snrMultiplier Linear ratio of signal PSD to current UE noise PSD.
+     * @param duration Signal duration.
+     * @return Allocated NrSpectrumSignalParametersDlCtrlFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDlCtrlFrame> MakeCurrentDlCtrl(uint16_t cellId,
+                                                                 double snrMultiplier,
+                                                                 Time duration) const
+    {
+        Ptr<const SpectrumModel> sm = uePhy->GetSpectrumModel();
+        const double noiseVal = CurrentNoisePerRb();
+        const double psdVal = snrMultiplier * noiseVal;
+
+        auto params = Create<NrSpectrumSignalParametersDlCtrlFrame>();
+        params->duration = duration;
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix = MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->pss = false;
+        params->ctrlMsgList.push_back(Create<NrMibMessage>());
+        return params;
+    }
+
+    /**
+     * Build a DL CSI-RS signal matching the current UE SpectrumModel and noise floor.
+     *
+     * @param cellId Originating cell ID.
+     * @param rnti Target UE RNTI.
+     * @param snrMultiplier Linear ratio of signal PSD to current UE noise PSD.
+     * @param duration Signal duration.
+     * @return Allocated NrSpectrumSignalParametersCsiRs.
+     */
+    Ptr<NrSpectrumSignalParametersCsiRs> MakeCurrentCsiRs(uint16_t cellId,
+                                                          uint16_t rnti,
+                                                          double snrMultiplier,
+                                                          Time duration) const
+    {
+        Ptr<const SpectrumModel> sm = uePhy->GetSpectrumModel();
+        const double noiseVal = CurrentNoisePerRb();
+        const double psdVal = snrMultiplier * noiseVal;
+
+        auto params = Create<NrSpectrumSignalParametersCsiRs>();
+        params->duration = duration;
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix = MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->rnti = rnti;
+        params->beamId = 0;
+        return params;
+    }
+
+    /**
+     * Arm an expected DL transport block across all currently configured RBs.
+     *
+     * @param harqId HARQ process ID.
+     * @param slotIdx Monotonic slot index for SfnSf tagging.
+     */
+    void ArmCurrentDlTb(uint8_t harqId, uint32_t slotIdx)
+    {
+        const uint32_t numRbs = uePhy->GetRbNum();
+        std::vector<int> rbBitmap(numRbs);
+        std::iota(rbBitmap.begin(), rbBitmap.end(), 0);
+        ExpectedTb tb(1,
+                      TB_SIZE,
+                      MCS,
+                      1,
+                      UE_RNTI,
+                      rbBitmap,
+                      harqId,
+                      0,
+                      true,
+                      1,
+                      12,
+                      SfnSf(slotIdx / 10,
+                            static_cast<uint8_t>(slotIdx % 10),
+                            0,
+                            static_cast<uint8_t>(uePhy->GetNumerology())),
+                      false);
+        ueSpecPhy->AddExpectedTb(tb);
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Regression test verifying that NrInterference::SetNoisePowerSpectralDensity()
+ *        purges stale m_allSignalsMimo and cancels/clears m_pendingMimoSignals even when
+ *        the RB count is unchanged (3GPP TS 38.331 Sec. 5.2.2, Sec. 5.3.5.5).
+ *
+ * Without clearing m_allSignalsMimo and m_pendingMimoSignals, an in-flight interferer with
+ * the same RB count does not trigger a dimension mismatch but silently injects phantom
+ * out-of-cell interference into CalcOutOfCellInterfCov() (diverging from SISO SINR) and
+ * fires a stale DoSubtractSignalMimo() that splits subsequent receptions.
+ */
+class NrNtnInterferenceSetNoisePsdSameRbMimoResetTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnInterferenceSetNoisePsdSameRbMimoResetTestCase()
+        : TestCase("Verify NrInterference::SetNoisePowerSpectralDensity clears stale "
+                   "m_allSignalsMimo and m_pendingMimoSignals for same-RB reconfiguration "
+                   "(TS 38.331 Sec. 5.2.2, Sec. 5.3.5.5)")
+    {
+    }
+
+  private:
+    /**
+     * Same-RB-count SetNoisePowerSpectralDensity() (10 RBs, mu = 0 -> 10 RBs, mu = 1) with an
+     * in-flight MIMO interferer. Verifies stale m_allSignalsMimo does not inject phantom
+     * interference into subsequent MIMO SINR or cause SISO/MIMO divergence, and that the stale
+     * pending subtraction at t = 3 ms is cancelled so a straddling reception is not split.
+     */
+    void DoRun() override
+    {
+        DirectMimoInterfRig rig;
+        constexpr uint32_t NUM_RBS = 10;
+        constexpr double NOISE_1 = 1.0;
+        constexpr double NOISE_2 = 2.0;
+        constexpr double OLD_INTERF_PSD = 99.0;
+        constexpr double SERVING_PSD = 100.0;
+
+        auto noise1 = DirectMimoInterfRig::MakeNoisePsd(NUM_RBS, 15000.0, 2.185e9, NOISE_1);
+        auto noise2 = DirectMimoInterfRig::MakeNoisePsd(NUM_RBS, 30000.0, 2.185e9, NOISE_2);
+        auto oldInterf =
+            DirectMimoInterfRig::MakeSignal(noise1->GetSpectrumModel(), OLD_INTERF_PSD, 2, 0);
+        auto newServing1 =
+            DirectMimoInterfRig::MakeSignal(noise2->GetSpectrumModel(), SERVING_PSD, 1, 1);
+        auto newServing2 =
+            DirectMimoInterfRig::MakeSignal(noise2->GetSpectrumModel(), SERVING_PSD, 1, 1);
+
+        rig.interf->SetNoisePowerSpectralDensity(noise1);
+
+        // In-flight interferer [1.0 ms, 3.0 ms] before SpectrumModel/noise reset at 1.5 ms.
+        Simulator::Schedule(MilliSeconds(1),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            oldInterf,
+                            MilliSeconds(2));
+        Simulator::Schedule(MicroSeconds(1500),
+                            &NrInterference::SetNoisePowerSpectralDensity,
+                            rig.interf,
+                            noise2);
+
+        // Reception 1 [1.6 ms, 2.6 ms] completes before oldInterf's original 3.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(1600),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            newServing1,
+                            MilliSeconds(1));
+        Simulator::Schedule(MicroSeconds(1600),
+                            &NrInterference::StartRxMimo,
+                            rig.interf,
+                            newServing1);
+        Simulator::Schedule(MicroSeconds(2600), &NrInterference::EndRx, rig.interf);
+
+        // Reception 2 [2.8 ms, 3.8 ms] straddles oldInterf's original 3.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(2800),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            newServing2,
+                            MilliSeconds(1));
+        Simulator::Schedule(MicroSeconds(2800),
+                            &NrInterference::StartRxMimo,
+                            rig.interf,
+                            newServing2);
+        Simulator::Schedule(MicroSeconds(3800), &NrInterference::EndRx, rig.interf);
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        const double expectedSinr = SERVING_PSD / NOISE_2;
+        NS_TEST_ASSERT_MSG_EQ(rig.sisoSinrReports.size(),
+                              2u,
+                              "Both post-reset receptions must produce SISO SINR reports");
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrBatches.size(),
+                              2u,
+                              "Both post-reset receptions must produce MIMO SINR batches");
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSignalBatches.size(),
+                              2u,
+                              "Both post-reset receptions must produce MIMO signal batches");
+
+        for (size_t b = 0; b < 2; ++b)
+        {
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.mimoSinrBatches[b].size(),
+                1u,
+                "Post-reset reception " << b << " must produce a single uninterrupted MIMO chunk");
+            NS_TEST_EXPECT_MSG_EQ(rig.mimoSinrBatches[b][0].dur,
+                                  MilliSeconds(1),
+                                  "Post-reset reception " << b << " chunk duration must be 1 ms");
+            const auto& mimoSinr = rig.mimoSinrBatches[b][0].mimoSinr;
+            NS_TEST_ASSERT_MSG_EQ(mimoSinr.GetNumRbs(),
+                                  NUM_RBS,
+                                  "MIMO SINR RB count must remain 10");
+            const auto& cov = rig.mimoSignalBatches[b][0].interfNoiseCov;
+            NS_TEST_ASSERT_MSG_EQ(cov.GetNumPages(),
+                                  NUM_RBS,
+                                  "MIMO covariance page count must remain 10");
+            for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    rig.sisoSinrReports[b]->ValuesAt(rb),
+                    expectedSinr,
+                    1e-6,
+                    "Post-reset SISO SINR must match noise-only SINR on RB " << rb);
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    mimoSinr(0, rb),
+                    expectedSinr,
+                    1e-6,
+                    "Post-reset MIMO SINR must match SISO SINR with no stale interference on RB "
+                        << rb);
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    std::real(cov(0, 0, rb)),
+                    NOISE_2,
+                    1e-6,
+                    "Post-reset MIMO interference covariance must equal new noise floor on RB "
+                        << rb);
+            }
+        }
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Regression test verifying that NrInterference::SetNoisePowerSpectralDensity()
+ *        purges stale m_allSignalsMimo and cancels/clears m_pendingMimoSignals across
+ *        bandwidth and numerology changes (3GPP TS 38.331 Sec. 5.2.2 and Sec. 5.3.5.5).
+ *
+ * Covers:
+ * (1) Initial 6 RBs -> 52 RBs bandwidth expansion (MIB reception, TS 38.331 Sec. 5.2.2) with
+ *     both unprecoded and precoded in-flight 6-RB interferers, new 52-RB interference, and
+ *     straddling reception past old expiry,
+ * (2) Bandwidth shrink (52 RBs -> 6 RBs) with idle passage past old expiry and inter-numerology
+ *     HO (mu = 0 52 RBs -> mu = 2 13 RBs, TS 38.331 Sec. 5.3.5.5),
+ * (3) Mid-reception SetNoisePowerSpectralDensity() abort plus stale EndRx(), stale
+ *     StartRxMimo(oldSignal), and stale EndSignalMimoEarly(oldSignal), and
+ * (4) Real NrUePhy + NrSpectrumPhy (m_interferenceData, m_interferenceCtrl, m_interferenceCsiRs,
+ *     m_interferenceCsiIm) across SynchronizeWithGnb (6 RBs) -> SetDlBandwidth (52 RBs) ->
+ *     SetNumerology(2) (13 RBs).
+ */
+class NrNtnInterferenceSetNoisePsdBwSwitchMimoResetTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnInterferenceSetNoisePsdBwSwitchMimoResetTestCase()
+        : TestCase("Verify NrInterference::SetNoisePowerSpectralDensity prevents MIMO dimension "
+                   "mismatch on BW and numerology switch (TS 38.331 Sec. 5.2.2, Sec. 5.3.5.5)")
+    {
+    }
+
+  private:
+    /**
+     * Sub-test 1: Bandwidth expansion 6 RBs -> 52 RBs (MIB reception per TS 38.331 Sec. 5.2.2)
+     * with both unprecoded and precoded 6-RB in-flight interferers. Verifies CalcOutOfCellInterfCov
+     * does not crash in ValArray::AssertEqualDims, accurately accounts for a real new 52-RB
+     * interferer, and cancels both stale 6-RB subtraction events before a straddling 52-RB burst.
+     */
+    void RunBandwidthExpansion6To52RbMibCheck()
+    {
+        DirectMimoInterfRig rig;
+        constexpr uint32_t OLD_RBS = 6;
+        constexpr uint32_t NEW_RBS = 52;
+        constexpr double NOISE_PSD = 1.0;
+        constexpr double OLD_INTERF_PSD = 50.0;
+        constexpr double NEW_INTERF_PSD = 3.0;
+        constexpr double SERVING_PSD = 100.0;
+
+        auto noise6 = DirectMimoInterfRig::MakeNoisePsd(OLD_RBS, 15000.0, 2.185e9, NOISE_PSD);
+        auto noise52 = DirectMimoInterfRig::MakeNoisePsd(NEW_RBS, 15000.0, 2.185e9, NOISE_PSD);
+
+        auto oldInterfUnprecoded = DirectMimoInterfRig::MakeSignal(noise6->GetSpectrumModel(),
+                                                                   OLD_INTERF_PSD,
+                                                                   2,
+                                                                   0,
+                                                                   false);
+        auto oldInterfPrecoded =
+            DirectMimoInterfRig::MakeSignal(noise6->GetSpectrumModel(), OLD_INTERF_PSD, 3, 0, true);
+        auto newInterf52 = DirectMimoInterfRig::MakeSignal(noise52->GetSpectrumModel(),
+                                                           NEW_INTERF_PSD,
+                                                           4,
+                                                           0,
+                                                           false);
+        auto newServing1 =
+            DirectMimoInterfRig::MakeSignal(noise52->GetSpectrumModel(), SERVING_PSD, 1, 1, false);
+        auto newServing2 =
+            DirectMimoInterfRig::MakeSignal(noise52->GetSpectrumModel(), SERVING_PSD, 1, 1, false);
+
+        rig.interf->SetNoisePowerSpectralDensity(noise6);
+
+        // Two 6-RB interferers expiring at 3.0 ms and 3.5 ms.
+        Simulator::Schedule(MilliSeconds(1),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            oldInterfUnprecoded,
+                            MilliSeconds(2));
+        Simulator::Schedule(MilliSeconds(1),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            oldInterfPrecoded,
+                            MicroSeconds(2500));
+
+        // Switch 6 RBs -> 52 RBs at 1.4 ms while both 6-RB signals are in flight.
+        Simulator::Schedule(MicroSeconds(1400),
+                            &NrInterference::SetNoisePowerSpectralDensity,
+                            rig.interf,
+                            noise52);
+
+        // Reception 1 [1.5 ms, 2.5 ms] on 52 RBs with a real 52-RB out-of-cell interferer.
+        Simulator::Schedule(MicroSeconds(1500),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            newInterf52,
+                            MilliSeconds(1));
+        Simulator::Schedule(MicroSeconds(1500),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            newServing1,
+                            MilliSeconds(1));
+        Simulator::Schedule(MicroSeconds(1500),
+                            &NrInterference::StartRxMimo,
+                            rig.interf,
+                            newServing1);
+        Simulator::Schedule(MicroSeconds(2500), &NrInterference::EndRx, rig.interf);
+
+        // Reception 2 [2.8 ms, 3.8 ms] straddles both old 3.0 ms and 3.5 ms expiry times.
+        Simulator::Schedule(MicroSeconds(2800),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            newServing2,
+                            MilliSeconds(1));
+        Simulator::Schedule(MicroSeconds(2800),
+                            &NrInterference::StartRxMimo,
+                            rig.interf,
+                            newServing2);
+        Simulator::Schedule(MicroSeconds(3800), &NrInterference::EndRx, rig.interf);
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.sisoSinrReports.size(),
+                              2u,
+                              "Both 52-RB receptions must report SISO SINR");
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrBatches.size(),
+                              2u,
+                              "Both 52-RB receptions must report MIMO SINR");
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSignalBatches.size(),
+                              2u,
+                              "Both 52-RB receptions must report MIMO signal chunks");
+
+        // Reception 1: real 52-RB interferer included, stale 6-RB interferers purged.
+        const double expectedSinr1 = SERVING_PSD / (NOISE_PSD + NEW_INTERF_PSD);
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrBatches[0].size(),
+                              1u,
+                              "Reception 1 must contain 1 MIMO chunk");
+        const auto& sinr1 = rig.mimoSinrBatches[0][0].mimoSinr;
+        const auto& cov1 = rig.mimoSignalBatches[0][0].interfNoiseCov;
+        NS_TEST_ASSERT_MSG_EQ(sinr1.GetNumRbs(), NEW_RBS, "Reception 1 must span 52 RBs");
+        NS_TEST_ASSERT_MSG_EQ(cov1.GetNumPages(), NEW_RBS, "Reception 1 cov must have 52 pages");
+        for (uint32_t rb = 0; rb < NEW_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.sisoSinrReports[0]->ValuesAt(rb),
+                                      expectedSinr1,
+                                      1e-6,
+                                      "Reception 1 SISO SINR mismatch on RB " << rb);
+            NS_TEST_EXPECT_MSG_EQ_TOL(sinr1(0, rb),
+                                      expectedSinr1,
+                                      1e-6,
+                                      "Reception 1 MIMO SINR mismatch on RB " << rb);
+            NS_TEST_EXPECT_MSG_EQ_TOL(std::real(cov1(0, 0, rb)),
+                                      NOISE_PSD + NEW_INTERF_PSD,
+                                      1e-6,
+                                      "Reception 1 MIMO covariance mismatch on RB " << rb);
+        }
+
+        // Reception 2: straddles old 3.0 ms and 3.5 ms expiries cleanly as one 1 ms chunk.
+        const double expectedSinr2 = SERVING_PSD / NOISE_PSD;
+        NS_TEST_ASSERT_MSG_EQ(
+            rig.mimoSinrBatches[1].size(),
+            1u,
+            "Reception 2 must not be split by cancelled stale 6-RB DoSubtractSignalMimo events");
+        NS_TEST_EXPECT_MSG_EQ(rig.mimoSinrBatches[1][0].dur,
+                              MilliSeconds(1),
+                              "Reception 2 chunk duration must cover full 1 ms");
+        const auto& sinr2 = rig.mimoSinrBatches[1][0].mimoSinr;
+        NS_TEST_ASSERT_MSG_EQ(sinr2.GetNumRbs(), NEW_RBS, "Reception 2 must span 52 RBs");
+        for (uint32_t rb = 0; rb < NEW_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.sisoSinrReports[1]->ValuesAt(rb),
+                                      expectedSinr2,
+                                      1e-6,
+                                      "Reception 2 SISO SINR mismatch on RB " << rb);
+            NS_TEST_EXPECT_MSG_EQ_TOL(sinr2(0, rb),
+                                      expectedSinr2,
+                                      1e-6,
+                                      "Reception 2 MIMO SINR mismatch on RB " << rb);
+        }
+    }
+
+    /**
+     * Sub-test 2: Bandwidth shrink (52 RBs -> 6 RBs) with idle passage past old expiry and
+     * inter-numerology HO (mu = 0, 52 RBs -> mu = 2, 13 RBs) per TS 38.331 Sec. 5.3.5.5.
+     */
+    void RunBandwidthShrinkAndNumerologyChangeHoCheck()
+    {
+        // 3a: Bandwidth shrink 52 RBs -> 6 RBs, then completely idle across old 3.0 ms expiry.
+        {
+            DirectMimoInterfRig rig;
+            auto noise52 = DirectMimoInterfRig::MakeNoisePsd(52, 15000.0, 2.185e9, 1.0);
+            auto noise6 = DirectMimoInterfRig::MakeNoisePsd(6, 15000.0, 2.185e9, 1.0);
+            auto old52 = DirectMimoInterfRig::MakeSignal(noise52->GetSpectrumModel(), 40.0, 2, 0);
+            auto new6 = DirectMimoInterfRig::MakeSignal(noise6->GetSpectrumModel(), 80.0, 1, 1);
+
+            rig.interf->SetNoisePowerSpectralDensity(noise52);
+            Simulator::Schedule(MilliSeconds(1),
+                                &NrInterference::AddSignalMimo,
+                                rig.interf,
+                                old52,
+                                MilliSeconds(2));
+            Simulator::Schedule(MicroSeconds(1200),
+                                &NrInterference::SetNoisePowerSpectralDensity,
+                                rig.interf,
+                                noise6);
+            Simulator::Schedule(MicroSeconds(1300),
+                                &NrInterference::AddSignalMimo,
+                                rig.interf,
+                                new6,
+                                MicroSeconds(500));
+            Simulator::Schedule(MicroSeconds(1300),
+                                &NrInterference::StartRxMimo,
+                                rig.interf,
+                                new6);
+            Simulator::Schedule(MicroSeconds(1800), &NrInterference::EndRx, rig.interf);
+
+            // Runs idle across t = 3.0 ms (old52 original expiry) when m_allSignalsMimo is empty.
+            Simulator::Stop(MilliSeconds(4));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.sisoSinrReports.size(), 1u, "3a: expected 1 SISO report");
+            NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrBatches.size(), 1u, "3a: expected 1 MIMO batch");
+            const auto& sinr = rig.mimoSinrBatches[0][0].mimoSinr;
+            NS_TEST_ASSERT_MSG_EQ(sinr.GetNumRbs(), 6u, "3a: expected 6 RBs after shrink");
+            for (uint32_t rb = 0; rb < 6; ++rb)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.sisoSinrReports[0]->ValuesAt(rb),
+                                          80.0,
+                                          1e-6,
+                                          "3a: SISO SINR mismatch on RB " << rb);
+                NS_TEST_EXPECT_MSG_EQ_TOL(sinr(0, rb),
+                                          80.0,
+                                          1e-6,
+                                          "3a: MIMO SINR mismatch on RB " << rb);
+            }
+        }
+
+        // 3b: Inter-numerology HO (mu = 0, 52 RBs -> mu = 2, 13 RBs).
+        {
+            DirectMimoInterfRig rig;
+            auto noiseMu0 = DirectMimoInterfRig::MakeNoisePsd(52, 15000.0, 2.185e9, 1.0);
+            auto noiseMu2 = DirectMimoInterfRig::MakeNoisePsd(13, 60000.0, 2.185e9, 2.0);
+            auto oldMu0 =
+                DirectMimoInterfRig::MakeSignal(noiseMu0->GetSpectrumModel(), 60.0, 2, 0);
+            auto newMu2 =
+                DirectMimoInterfRig::MakeSignal(noiseMu2->GetSpectrumModel(), 60.0, 3, 1);
+
+            rig.interf->SetNoisePowerSpectralDensity(noiseMu0);
+            Simulator::Schedule(MilliSeconds(1),
+                                &NrInterference::AddSignalMimo,
+                                rig.interf,
+                                oldMu0,
+                                MilliSeconds(2));
+            Simulator::Schedule(MicroSeconds(1500),
+                                &NrInterference::SetNoisePowerSpectralDensity,
+                                rig.interf,
+                                noiseMu2);
+            Simulator::Schedule(MicroSeconds(1600),
+                                &NrInterference::AddSignalMimo,
+                                rig.interf,
+                                newMu2,
+                                MicroSeconds(250));
+            Simulator::Schedule(MicroSeconds(1600),
+                                &NrInterference::StartRxMimo,
+                                rig.interf,
+                                newMu2);
+            Simulator::Schedule(MicroSeconds(1850), &NrInterference::EndRx, rig.interf);
+
+            Simulator::Stop(MilliSeconds(4));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.sisoSinrReports.size(), 1u, "3b: expected 1 SISO report");
+            NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrBatches.size(), 1u, "3b: expected 1 MIMO batch");
+            const auto& sinr = rig.mimoSinrBatches[0][0].mimoSinr;
+            const auto& cov = rig.mimoSignalBatches[0][0].interfNoiseCov;
+            NS_TEST_ASSERT_MSG_EQ(sinr.GetNumRbs(), 13u, "3b: expected 13 RBs on mu = 2");
+            NS_TEST_ASSERT_MSG_EQ(cov.GetNumPages(), 13u, "3b: expected 13 cov pages on mu = 2");
+            for (uint32_t rb = 0; rb < 13; ++rb)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.sisoSinrReports[0]->ValuesAt(rb),
+                                          30.0,
+                                          1e-6,
+                                          "3b: SISO SINR mismatch on RB " << rb);
+                NS_TEST_EXPECT_MSG_EQ_TOL(sinr(0, rb),
+                                          30.0,
+                                          1e-6,
+                                          "3b: MIMO SINR mismatch on RB " << rb);
+                NS_TEST_EXPECT_MSG_EQ_TOL(std::real(cov(0, 0, rb)),
+                                          2.0,
+                                          1e-6,
+                                          "3b: MIMO cov mismatch on RB " << rb);
+            }
+        }
+    }
+
+    /**
+     * Sub-test 3: Mid-reception SetNoisePowerSpectralDensity() (m_receiving == true,
+     * m_usingMimoRx == true) followed by stale EndRx(), stale StartRxMimo(oldSignal),
+     * and stale EndSignalMimoEarly(oldSignal) both while idle and during a subsequent
+     * 52-RB reception.
+     */
+    void RunMidReceptionResetStaleStartRxAndEarlyEndCheck()
+    {
+        DirectMimoInterfRig rig;
+        constexpr uint32_t OLD_RBS = 6;
+        constexpr uint32_t NEW_RBS = 52;
+
+        auto noise6 = DirectMimoInterfRig::MakeNoisePsd(OLD_RBS, 15000.0, 2.185e9, 1.0);
+        auto noise52 = DirectMimoInterfRig::MakeNoisePsd(NEW_RBS, 15000.0, 2.185e9, 1.0);
+        auto oldInterf = DirectMimoInterfRig::MakeSignal(noise6->GetSpectrumModel(), 40.0, 2, 0);
+        auto oldServing = DirectMimoInterfRig::MakeSignal(noise6->GetSpectrumModel(), 50.0, 1, 1);
+        auto newServing =
+            DirectMimoInterfRig::MakeSignal(noise52->GetSpectrumModel(), 100.0, 1, 1);
+
+        rig.interf->SetNoisePowerSpectralDensity(noise6);
+
+        // Start an active 6-RB MIMO reception with an out-of-cell 6-RB interferer [1 ms, 4 ms].
+        Simulator::Schedule(MilliSeconds(1),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            oldInterf,
+                            MilliSeconds(3));
+        Simulator::Schedule(MilliSeconds(1),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            oldServing,
+                            MilliSeconds(3));
+        Simulator::Schedule(MilliSeconds(1),
+                            &NrInterference::StartRxMimo,
+                            rig.interf,
+                            oldServing);
+
+        // Reconfigure 6 RBs -> 52 RBs mid-reception at 1.5 ms.
+        Simulator::Schedule(MicroSeconds(1500),
+                            &NrInterference::SetNoisePowerSpectralDensity,
+                            rig.interf,
+                            noise52);
+
+        // Stale EndRx() from the aborted 6-RB reception must be ignored cleanly.
+        Simulator::Schedule(MicroSeconds(1600), &NrInterference::EndRx, rig.interf);
+
+        // Stale deferred StartRxMimo(oldInterf) must be rejected because oldInterf was purged.
+        Simulator::Schedule(MicroSeconds(1700),
+                            &NrInterference::StartRxMimo,
+                            rig.interf,
+                            oldInterf);
+
+        // Stale EndSignalMimoEarly(oldServing) while idle must be a safe no-op.
+        Simulator::Schedule(MicroSeconds(1800),
+                            &NrInterference::EndSignalMimoEarly,
+                            rig.interf,
+                            oldServing);
+
+        // New 52-RB serving reception [2.0 ms, 3.0 ms] before old 4.0 ms expiry.
+        Simulator::Schedule(MilliSeconds(2),
+                            &NrInterference::AddSignalMimo,
+                            rig.interf,
+                            newServing,
+                            MilliSeconds(1));
+        Simulator::Schedule(MilliSeconds(2),
+                            &NrInterference::StartRxMimo,
+                            rig.interf,
+                            newServing);
+
+        // Stale EndSignalMimoEarly(oldInterf) mid-new-reception must be a safe no-op.
+        Simulator::Schedule(MicroSeconds(2500),
+                            &NrInterference::EndSignalMimoEarly,
+                            rig.interf,
+                            oldInterf);
+
+        Simulator::Schedule(MilliSeconds(3), &NrInterference::EndRx, rig.interf);
+
+        Simulator::Stop(MilliSeconds(5));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.sisoSinrReports.size(),
+                              1u,
+                              "Only the post-reset 52-RB reception should emit a SISO report");
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrBatches.size(),
+                              1u,
+                              "Only the post-reset 52-RB reception should emit a MIMO batch");
+        NS_TEST_ASSERT_MSG_EQ(rig.mimoSinrBatches[0].size(),
+                              1u,
+                              "Post-reset 52-RB reception must not carry aborted 6-RB chunks or "
+                              "split on stale EndSignalMimoEarly");
+        NS_TEST_EXPECT_MSG_EQ(rig.mimoSinrBatches[0][0].dur,
+                              MilliSeconds(1),
+                              "Post-reset 52-RB chunk duration must be 1 ms");
+        NS_TEST_EXPECT_MSG_EQ(rig.mimoSinrBatches[0][0].cellId,
+                              1u,
+                              "Post-reset 52-RB chunk cellId must match serving cell");
+        NS_TEST_EXPECT_MSG_EQ(rig.mimoSinrBatches[0][0].rnti,
+                              1u,
+                              "Post-reset 52-RB chunk RNTI must match serving UE");
+
+        const auto& sinr = rig.mimoSinrBatches[0][0].mimoSinr;
+        const auto& cov = rig.mimoSignalBatches[0][0].interfNoiseCov;
+        NS_TEST_ASSERT_MSG_EQ(sinr.GetNumRbs(), NEW_RBS, "Post-reset MIMO SINR must span 52 RBs");
+        NS_TEST_ASSERT_MSG_EQ(cov.GetNumPages(), NEW_RBS, "Post-reset MIMO cov must have 52 pages");
+        for (uint32_t rb = 0; rb < NEW_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.sisoSinrReports[0]->ValuesAt(rb),
+                                      100.0,
+                                      1e-6,
+                                      "Post-reset SISO SINR mismatch on RB " << rb);
+            NS_TEST_EXPECT_MSG_EQ_TOL(sinr(0, rb),
+                                      100.0,
+                                      1e-6,
+                                      "Post-reset MIMO SINR mismatch on RB " << rb);
+            NS_TEST_EXPECT_MSG_EQ_TOL(std::real(cov(0, 0, rb)),
+                                      1.0,
+                                      1e-6,
+                                      "Post-reset MIMO cov mismatch on RB " << rb);
+        }
+    }
+
+    /**
+     * Sub-test 4: Real NrUePhy + NrSpectrumPhy + MultiModelSpectrumChannel across:
+     * (4a) TS 38.331 Sec. 5.2.2 MIB bandwidth expansion (SynchronizeWithGnb 6 RBs ->
+     *      SetDlBandwidth(94) 52 RBs) exercising m_interferenceData, m_interferenceCtrl,
+     *      m_interferenceCsiRs, and m_interferenceCsiIm, and
+     * (4b) TS 38.331 Sec. 5.3.5.5 inter-numerology HO (mu = 0 52 RBs -> mu = 2 13 RBs).
+     */
+    void RunUePhySpectrumPhyMibAndHoSwitchCheck()
+    {
+        UePhyBwSwitchMimoRig rig;
+        NS_TEST_ASSERT_MSG_EQ(rig.uePhy->GetRbNum(),
+                              6u,
+                              "Initial cell synchronization must configure 6 RBs");
+
+        // 4a: In-flight 6-RB signals [1.0 ms, 3.0 ms] populating data, ctrl, CSI-RS, and CSI-IM.
+        Simulator::Schedule(MilliSeconds(1), [&rig]() {
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlData(UePhyBwSwitchMimoRig::NEIGHBOR_CELL,
+                                                         99,
+                                                         UePhyBwSwitchMimoRig::INTERF_MULT,
+                                                         MilliSeconds(2)));
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlCtrl(UePhyBwSwitchMimoRig::NEIGHBOR_CELL,
+                                                         UePhyBwSwitchMimoRig::INTERF_MULT,
+                                                         MilliSeconds(2)));
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentCsiRs(UePhyBwSwitchMimoRig::CELL_1,
+                                                        UePhyBwSwitchMimoRig::UE_RNTI,
+                                                        UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                                        MilliSeconds(2)));
+        });
+
+        // MIB bandwidth expansion: 6 RBs -> 52 RBs at 1.3 ms while 6-RB signals are in flight.
+        Simulator::Schedule(MicroSeconds(1300), [&rig]() {
+            rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(94);
+        });
+
+        // Serving 52-RB DL CTRL [1.4 ms, 1.4 ms + 1 sym] before 3.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(1400), [&rig]() {
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlCtrl(UePhyBwSwitchMimoRig::CELL_1,
+                                                         UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                                         rig.uePhy->GetSymbolPeriod()));
+        });
+
+        // Serving 52-RB DL DATA burst #1 [1.5 ms, 2.0 ms] before 3.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(1500), [&rig]() {
+            rig.ArmCurrentDlTb(0, 1);
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlData(UePhyBwSwitchMimoRig::CELL_1,
+                                                         UePhyBwSwitchMimoRig::UE_RNTI,
+                                                         UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                                         MicroSeconds(500)));
+        });
+
+        // Serving 52-RB CSI-RS -> CSI-IM [2.1 ms, ~2.17 ms] before 3.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(2100), [&rig]() {
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentCsiRs(UePhyBwSwitchMimoRig::CELL_1,
+                                                        UePhyBwSwitchMimoRig::UE_RNTI,
+                                                        UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                                        rig.uePhy->GetSymbolPeriod()));
+        });
+
+        // Serving 52-RB DL DATA burst #2 [2.8 ms, 3.3 ms] straddling old 3.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(2800), [&rig]() {
+            rig.ArmCurrentDlTb(1, 2);
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlData(UePhyBwSwitchMimoRig::CELL_1,
+                                                         UePhyBwSwitchMimoRig::UE_RNTI,
+                                                         UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                                         MicroSeconds(500)));
+        });
+
+        // 4b: Inter-numerology HO (mu = 0, 52 RBs -> mu = 2, 13 RBs) per TS 38.331 Sec. 5.3.5.5.
+        Simulator::Schedule(MilliSeconds(5), [&rig]() {
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlData(UePhyBwSwitchMimoRig::NEIGHBOR_CELL,
+                                                         99,
+                                                         UePhyBwSwitchMimoRig::INTERF_MULT,
+                                                         MilliSeconds(2)));
+        });
+        Simulator::Schedule(MicroSeconds(5300), [&rig]() {
+            rig.uePhy->DoSetCellId(UePhyBwSwitchMimoRig::CELL_3);
+            rig.uePhy->GetUeCphySapProvider()->SetNumerology(2);
+        });
+
+        // Serving 13-RB DL DATA burst #3 [5.5 ms, 5.75 ms] before 7.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(5500), [&rig]() {
+            rig.ArmCurrentDlTb(2, 5);
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlData(UePhyBwSwitchMimoRig::CELL_3,
+                                                         UePhyBwSwitchMimoRig::UE_RNTI,
+                                                         UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                                         MicroSeconds(250)));
+        });
+
+        // Serving 13-RB DL DATA burst #4 [6.9 ms, 7.15 ms] straddling old 7.0 ms expiry.
+        Simulator::Schedule(MicroSeconds(6900), [&rig]() {
+            rig.ArmCurrentDlTb(3, 6);
+            rig.ueSpecPhy->StartRx(rig.MakeCurrentDlData(UePhyBwSwitchMimoRig::CELL_3,
+                                                         UePhyBwSwitchMimoRig::UE_RNTI,
+                                                         UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                                         MicroSeconds(250)));
+        });
+
+        Simulator::Stop(MilliSeconds(9));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetRbNum(),
+                              13u,
+                              "Inter-numerology HO to mu = 2 must yield 13 RBs");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlRxCount,
+                              1u,
+                              "Serving 52-RB DL CTRL after MIB BW switch must be received");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              4u,
+                              "All 4 post-switch DL DATA transport blocks must decode cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqAckCount,
+                              4u,
+                              "All 4 post-switch DL DATA transport blocks must emit HARQ ACK");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqNackCount,
+                              0u,
+                              "No post-switch DL DATA transport block may emit HARQ NACK");
+
+        NS_TEST_ASSERT_MSG_EQ(rig.dataSisoSinrReports.size(),
+                              4u,
+                              "Expected 4 DL DATA SISO SINR reports");
+        NS_TEST_ASSERT_MSG_EQ(rig.dataMimoSinrBatches.size(),
+                              4u,
+                              "Expected 4 DL DATA MIMO SINR batches");
+        const std::array<uint32_t, 4> expectedRbs{52u, 52u, 13u, 13u};
+        for (size_t i = 0; i < 4; ++i)
+        {
+            NS_TEST_ASSERT_MSG_EQ(rig.dataMimoSinrBatches[i].size(),
+                                  1u,
+                                  "DL DATA burst " << i << " must have 1 uninterrupted MIMO chunk");
+            const auto& mimoSinr = rig.dataMimoSinrBatches[i][0].mimoSinr;
+            NS_TEST_ASSERT_MSG_EQ(mimoSinr.GetNumRbs(),
+                                  expectedRbs[i],
+                                  "DL DATA burst " << i << " RB count mismatch");
+            for (uint32_t rb = 0; rb < expectedRbs[i]; ++rb)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.dataSisoSinrReports[i]->ValuesAt(rb),
+                                          UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                          1e-3,
+                                          "DL DATA burst " << i << " SISO SINR mismatch on RB "
+                                                           << rb);
+                NS_TEST_EXPECT_MSG_EQ_TOL(mimoSinr(0, rb),
+                                          UePhyBwSwitchMimoRig::SNR_LINEAR,
+                                          1e-3,
+                                          "DL DATA burst " << i << " MIMO SINR mismatch on RB "
+                                                           << rb);
+            }
+        }
+
+        // Verify post-switch 52-RB CSI-RS and CSI-IM chunks evaluated without stale 6-RB state.
+        NS_TEST_ASSERT_MSG_EQ(rig.csiRsMimoSignalBatches.size(),
+                              1u,
+                              "Expected 1 post-switch 52-RB CSI-RS MIMO signal batch");
+        NS_TEST_ASSERT_MSG_EQ(rig.csiRsMimoSignalBatches[0].empty(),
+                              false,
+                              "Post-switch CSI-RS MIMO signal batch must be non-empty");
+        NS_TEST_EXPECT_MSG_EQ(rig.csiRsMimoSignalBatches[0].back().interfNoiseCov.GetNumPages(),
+                              52u,
+                              "Post-switch CSI-RS covariance must have 52 pages");
+
+        NS_TEST_ASSERT_MSG_EQ(rig.csiImMimoSignalBatches.size(),
+                              2u,
+                              "Expected pre-switch 6-RB and post-switch 52-RB CSI-IM batches");
+        NS_TEST_ASSERT_MSG_EQ(rig.csiImMimoSignalBatches[1].empty(),
+                              false,
+                              "Post-switch CSI-IM MIMO signal batch must be non-empty");
+        const auto& postCsiImCov = rig.csiImMimoSignalBatches[1].back().interfNoiseCov;
+        NS_TEST_ASSERT_MSG_EQ(postCsiImCov.GetNumPages(),
+                              52u,
+                              "Post-switch CSI-IM covariance must have 52 pages");
+        const double noiseVal52 =
+            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(
+                rig.uePhy->GetNoiseFigure(),
+                NrSpectrumValueHelper::GetSpectrumModel(52, 2.185e9, 15000.0))
+                ->ValuesAt(0);
+        for (uint32_t rb = 0; rb < 52; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                std::real(postCsiImCov(0, 0, rb)),
+                noiseVal52,
+                1e-6 * noiseVal52,
+                "Post-switch CSI-IM covariance must contain only thermal noise on RB " << rb);
+        }
+    }
+
+    void DoRun() override
+    {
+        RunBandwidthExpansion6To52RbMibCheck();
+        RunBandwidthShrinkAndNumerologyChangeHoCheck();
+        RunMidReceptionResetStaleStartRxAndEarlyEndCheck();
+        RunUePhySpectrumPhyMibAndHoSwitchCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -18039,6 +19291,8 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnHoAndGatewaySwitchoverSlotResyncE2eTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbPhyUlCqiTimestampAndBindingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbPhyUlCqiResidualTaE2eTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnInterferenceSetNoisePsdSameRbMimoResetTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnInterferenceSetNoisePsdBwSwitchMimoResetTestCase(), Duration::QUICK);
     }
 };
 

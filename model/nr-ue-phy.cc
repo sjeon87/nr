@@ -2308,7 +2308,10 @@ NrUePhy::ReportUeMeasurements()
     }
 
     // report to RRC
-    m_ueCphySapUser->ReportUeMeasurements(ret);
+    if (m_ueCphySapUser)
+    {
+        m_ueCphySapUser->ReportUeMeasurements(ret);
+    }
 
     m_ueMeasurementsMap.clear();
     Simulator::Schedule(m_ueMeasurementsFilterPeriod, &NrUePhy::ReportUeMeasurements, this);
