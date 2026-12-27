@@ -221,12 +221,13 @@ NrNtnTimingAdvance::GetTrueOneWayDelay() const
 }
 
 void
-NrNtnTimingAdvance::RecordOneWayDelaySample(Time now) const
+NrNtnTimingAdvance::RecordOneWayDelaySample() const
 {
     if (!m_ueMob || !m_satMob)
     {
         return;
     }
+    const Time now = Simulator::Now();
     const Time tpNow = GetTrueOneWayDelay();
     if (!m_delayHistory.empty() && now < m_delayHistory.back().first)
     {
@@ -257,8 +258,8 @@ NrNtnTimingAdvance::GetRetardedOneWayDelay(Time txTime) const
     {
         return Time(0);
     }
+    RecordOneWayDelaySample();
     const Time now = Simulator::Now();
-    RecordOneWayDelaySample(now);
     const Time tpNow = m_delayHistory.back().second;
 
     if (txTime >= now || m_delayHistory.empty())
@@ -296,35 +297,13 @@ NrNtnTimingAdvance::GetRetardedOneWayDelay(Time txTime) const
         return Time(roundedSteps);
     }
 
-    // txTime precedes the earliest sample (e.g., immediately after handover or mid-sim start):
-    // backward-extrapolate using measured dTp/dt so both 1-hop and 2-hop links are covered.
-    const auto& [t0, tp0] = m_delayHistory.front();
-    if (m_delayHistory.size() >= 2)
-    {
-        auto anchorIt = m_delayHistory.begin() + 1;
-        while ((anchorIt + 1) != m_delayHistory.end() &&
-               (anchorIt->first - t0) < MilliSeconds(1))
-        {
-            ++anchorIt;
-        }
-        const double dtSec = (anchorIt->first - t0).GetSeconds();
-        if (dtSec > 0.0)
-        {
-            const double rate = (anchorIt->second - tp0).GetSeconds() / dtSec;
-            constexpr double kMaxPhysicalDelayRate = 1e-3;
-            if (std::abs(rate) <= kMaxPhysicalDelayRate)
-            {
-                const double extrapSec = tp0.GetSeconds() + rate * (txTime - t0).GetSeconds();
-                if (extrapSec >= 0.0)
-                {
-                    return Seconds(extrapSec);
-                }
-            }
-        }
-        return tp0;
-    }
+    // txTime precedes the earliest recorded sample (e.g., immediately after handover or
+    // mid-simulation startup). Guard extrapolation rate to orbital velocities (~60 km/s).
+    constexpr double kMaxPhysicalDelayRate = 2e-4;
 
-    // Single-sample fallback for direct speed-of-light propagation models.
+    // For direct speed-of-light propagation models, evaluate the quantization-free analytical
+    // radial velocity rate dTp/dt = (r . v) / (|r| * c) regardless of sample count so short
+    // post-handover baselines never suffer 1-ns Time quantization noise.
     const auto constSpeed = DynamicCast<const ConstantSpeedPropagationDelayModel>(m_delayModel);
     if (!m_delayModel || constSpeed)
     {
@@ -339,7 +318,42 @@ NrNtnTimingAdvance::GetRetardedOneWayDelay(Time txTime) const
             if (speed > 0.0)
             {
                 const double rate = radialVel / speed;
-                const double extrapSec = tpNow.GetSeconds() + rate * (txTime - now).GetSeconds();
+                if (std::abs(rate) <= kMaxPhysicalDelayRate)
+                {
+                    const double extrapSec =
+                        tpNow.GetSeconds() + rate * (txTime - now).GetSeconds();
+                    if (extrapSec >= 0.0)
+                    {
+                        return Seconds(extrapSec);
+                    }
+                }
+            }
+        }
+    }
+
+    // For opaque or two-hop delay models, estimate dTp/dt from recorded history only once the
+    // baseline spans at least 1 ms, preferring up to 20 ms when available to suppress 1-ns Time
+    // quantization amplification on MEO/GEO links. Before 1 ms accumulates, fall back cleanly to
+    // the earliest sample tp0 without quantized extrapolation blow-up.
+    const auto& [t0, tp0] = m_delayHistory.front();
+    if (m_delayHistory.size() >= 2)
+    {
+        const Time minBaseline = MilliSeconds(1);
+        const Time maxBaseline = MilliSeconds(20);
+        auto anchorIt = m_delayHistory.begin() + 1;
+        while ((anchorIt + 1) != m_delayHistory.end() &&
+               (((anchorIt->first - t0) < minBaseline) ||
+                (((anchorIt + 1)->first - t0) <= maxBaseline)))
+        {
+            ++anchorIt;
+        }
+        const Time baseline = anchorIt->first - t0;
+        if (baseline >= minBaseline)
+        {
+            const double rate = (anchorIt->second - tp0).GetSeconds() / baseline.GetSeconds();
+            if (std::abs(rate) <= kMaxPhysicalDelayRate)
+            {
+                const double extrapSec = tp0.GetSeconds() + rate * (txTime - t0).GetSeconds();
                 if (extrapSec >= 0.0)
                 {
                     return Seconds(extrapSec);
@@ -348,7 +362,7 @@ NrNtnTimingAdvance::GetRetardedOneWayDelay(Time txTime) const
         }
     }
 
-    return tpNow;
+    return tp0;
 }
 
 Time

@@ -143,11 +143,10 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     Time GetTrueOneWayDelay() const;
 
     /**
-     * @brief Record a propagation delay sample (t, Tp(t)) into the retarded-time history buffer.
-     *
-     * @param now Simulation timestamp at which to record the instantaneous one-way delay.
+     * @brief Record the instantaneous propagation delay sample (Simulator::Now(), Tp(now)) into
+     *        the retarded-time history buffer.
      */
-    void RecordOneWayDelaySample(Time now) const;
+    void RecordOneWayDelaySample() const;
 
     /**
      * @brief Evaluate one-way propagation delay Tp(txTime) at a retarded transmission instant.

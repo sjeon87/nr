@@ -1098,7 +1098,7 @@ NrUePhy::StartSlot(const SfnSf& s)
         Time timelineOffset(0);
         if (m_ntnTa)
         {
-            m_ntnTa->RecordOneWayDelaySample(now);
+            m_ntnTa->RecordOneWayDelaySample();
             const Time tp = m_ntnTa->GetTrueOneWayDelay();
             timelineOffset = isUlOnlyFdd ? (tp - m_ntnTa->GetTotalTa(now)) : tp;
         }
@@ -1146,7 +1146,7 @@ NrUePhy::StartSlot(const SfnSf& s)
     }
     if (m_ntnTa)
     {
-        m_ntnTa->RecordOneWayDelaySample(Simulator::Now());
+        m_ntnTa->RecordOneWayDelaySample();
     }
     m_currentSlot = s;
     m_lastSlotStart = Simulator::Now();
@@ -1667,7 +1667,7 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
         else if (m_ntnTa)
         {
             const Time now = Simulator::Now();
-            m_ntnTa->RecordOneWayDelaySample(now);
+            m_ntnTa->RecordOneWayDelaySample();
             const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
             auto computeTargetStart = [&](const SfnSf& sfn) {
                 const Time tTx = GetSlotPeriod() * sfn.Normalize();
@@ -2327,7 +2327,7 @@ NrUePhy::StartEventLoop(uint16_t frame, uint8_t subframe, uint16_t slot)
     if (m_ntnTa)
     {
         const Time now = Simulator::Now();
-        m_ntnTa->RecordOneWayDelaySample(now);
+        m_ntnTa->RecordOneWayDelaySample();
         const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
         auto computeTargetStart = [&](const SfnSf& sfn) {
             const Time tTx = GetSlotPeriod() * sfn.Normalize();
