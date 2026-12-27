@@ -2213,12 +2213,63 @@ NrSpectrumPhy::StartRxDlCtrl(const Ptr<NrSpectrumSignalParametersDlCtrlFrame>& p
 void
 NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params)
 {
+    StartRxUlCtrlInternal(params, Simulator::Now() + params->duration, false);
+}
+
+void
+NrSpectrumPhy::StartRxUlCtrlInternal(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params,
+                                     Time signalEnd,
+                                     bool isDeferred)
+{
     // The current code of this function assumes:
     // 1) that this function is called only when cellId = m_cellId
     // 2) this function should be only called for gNB, only gNB should enter into reception of
     // UL CTRL signals 3) gNB can receive simultaneously signals from various UEs
-    NS_LOG_FUNCTION(this);
+    NS_LOG_FUNCTION(this << signalEnd << isDeferred);
     NS_ASSERT(params->cellId == GetCellId() && m_isGnb);
+
+    const Time now = Simulator::Now();
+    if (isDeferred && signalEnd <= now)
+    {
+        NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL already ended during "
+                    "TA-tolerance deferral (signalEnd="
+                    << signalEnd.As(Time::US) << " now=" << now.As(Time::US) << ")");
+        return;
+    }
+
+    const Time remainingDuration = isDeferred ? (signalEnd - now) : params->duration;
+
+    auto tryDeferUlCtrl = [&](const char* activeLabel) -> bool {
+        if (!m_isGnb || m_maxTaResidualTolerance <= Time(0))
+        {
+            return false;
+        }
+        const Time rxEnd = m_firstRxStart + m_firstRxDuration;
+        const Time rem = (rxEnd >= now) ? (rxEnd - now) : Time(0);
+        if (rem <= m_maxTaResidualTolerance)
+        {
+            const Time wakeTime = now + rem + NanoSeconds(1);
+            if (wakeTime >= signalEnd)
+            {
+                NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL that expires before "
+                            "active "
+                            << activeLabel << " finishes (signalEnd=" << signalEnd.As(Time::US)
+                            << " wakeTime=" << wakeTime.As(Time::US) << ")");
+                return true;
+            }
+            TrackDeferredRxEvent(Simulator::Schedule(rem + NanoSeconds(1),
+                                                     &NrSpectrumPhy::StartRxUlCtrlInternal,
+                                                     this,
+                                                     params,
+                                                     signalEnd,
+                                                     true));
+            return true;
+        }
+        NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL overlapping "
+                    << activeLabel << " (rem=" << rem.As(Time::US) << ")");
+        return true;
+    };
+
     // RDF: method currently supports Uplink control only!
     switch (m_state)
     {
@@ -2226,39 +2277,15 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
         NS_FATAL_ERROR("Cannot RX UL CTRL while TX.");
         break;
     case RX_DATA:
-        if (m_isGnb && m_maxTaResidualTolerance > Time(0))
+        if (tryDeferUlCtrl("DATA"))
         {
-            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
-            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
-            if (rem <= m_maxTaResidualTolerance)
-            {
-                Simulator::Schedule(rem + NanoSeconds(1),
-                                    &NrSpectrumPhy::StartRxUlCtrl,
-                                    this,
-                                    params);
-                return;
-            }
-            NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL overlapping DATA "
-                        "(rem=" << rem.As(Time::US) << ")");
             return;
         }
         NS_FATAL_ERROR("Cannot RX UL CTRL while receiving DATA.");
         break;
     case RX_UL_SRS:
-        if (m_isGnb && m_maxTaResidualTolerance > Time(0))
+        if (tryDeferUlCtrl("SRS"))
         {
-            const Time rxEnd = m_firstRxStart + m_firstRxDuration;
-            const Time rem = (rxEnd >= Simulator::Now()) ? (rxEnd - Simulator::Now()) : Time(0);
-            if (rem <= m_maxTaResidualTolerance)
-            {
-                Simulator::Schedule(rem + NanoSeconds(1),
-                                    &NrSpectrumPhy::StartRxUlCtrl,
-                                    this,
-                                    params);
-                return;
-            }
-            NS_LOG_WARN("NrSpectrumPhy::StartRxUlCtrl: dropping UL CTRL overlapping SRS "
-                        "(rem=" << rem.As(Time::US) << ")");
             return;
         }
         NS_FATAL_ERROR("Cannot start RX UL CTRL while already receiving SRS.");
@@ -2277,24 +2304,23 @@ NrSpectrumPhy::StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& p
         {
             // first transmission, i.e., we're IDLE and we start RX
             NS_ASSERT(m_rxControlMessageList.empty());
-            m_firstRxStart = Simulator::Now();
-            m_firstRxDuration = params->duration;
+            m_firstRxStart = now;
+            m_firstRxDuration = remainingDuration;
             m_firstRxNominalDuration = params->duration;
             m_firstRxCellId = params->cellId;
             m_activeRxCtrlSignals.clear();
             m_activeRxCtrlSignals.push_back(params);
-            NS_LOG_LOGIC(this << " scheduling EndRx with delay " << params->duration);
+            NS_LOG_LOGIC(this << " scheduling EndRx with delay " << remainingDuration);
             // store the DCIs
             m_rxControlMessageList = params->ctrlMsgList;
             m_endRxCtrlEvent =
-                Simulator::Schedule(params->duration, &NrSpectrumPhy::EndRxCtrl, this);
-            ChangeState(RX_UL_CTRL, params->duration);
+                Simulator::Schedule(remainingDuration, &NrSpectrumPhy::EndRxCtrl, this);
+            ChangeState(RX_UL_CTRL, remainingDuration);
         }
         else // already in RX_UL_CTRL state, just add new CTRL messages from other UE
         {
-            const Time startSkew = (Simulator::Now() >= m_firstRxStart)
-                                       ? (Simulator::Now() - m_firstRxStart)
-                                       : (m_firstRxStart - Simulator::Now());
+            const Time startSkew =
+                (now >= m_firstRxStart) ? (now - m_firstRxStart) : (m_firstRxStart - now);
             const Time durationDiff = (m_firstRxNominalDuration >= params->duration)
                                           ? (m_firstRxNominalDuration - params->duration)
                                           : (params->duration - m_firstRxNominalDuration);

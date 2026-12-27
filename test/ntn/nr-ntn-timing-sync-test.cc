@@ -9,6 +9,7 @@
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/constant-velocity-mobility-model.h"
 #include "ns3/core-module.h"
+#include "ns3/default-simulator-impl.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
 #include "ns3/internet-module.h"
@@ -19207,6 +19208,1008 @@ class NrNtnInterferenceSetNoisePsdBwSwitchMimoResetTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify that NrSpectrumPhy::StartRxUlCtrl tracks signalEnd across TA-tolerance
+ *        deferral under RX_UL_SRS and RX_DATA, drops expired deferred bursts without ghost
+ *        RX_UL_CTRL overlap or wrong-slot RACH/HARQ/SR delivery, clamps non-expired deferred
+ *        receptions to remainingDuration = signalEnd - now, and registers deferred events
+ *        via TrackDeferredRxEvent() so DoDispose() cancels them cleanly without dereferencing
+ *        m_phy after disposal (3GPP TS 38.213 Sec. 4.2, TR 38.821 Sec. 6.1.1).
+ */
+class NrNtnSpectrumPhyStartRxUlCtrlDeferralTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnSpectrumPhyStartRxUlCtrlDeferralTestCase()
+        : TestCase("Verify NrSpectrumPhy::StartRxUlCtrl signalEnd clamping, expired-burst "
+                   "drop, and DoDispose deferred-event cancellation (TS 38.213 Sec. 4.2, "
+                   "TR 38.821 Sec. 6.1.1)")
+    {
+    }
+
+  private:
+    static constexpr int64_t SYM_NS_MU1 = 35714; ///< OFDM symbol duration at mu = 1 (500 us / 14)
+    static constexpr int64_t SYM_NS_MU2 = 17857; ///< OFDM symbol duration at mu = 2 (250 us / 14)
+
+    /**
+     * Timestamped delivery record for a non-SRS UL CTRL message.
+     */
+    struct CtrlDeliveryRecord
+    {
+        Time time;                             ///< Simulation time when EndRxCtrl delivered msg
+        NrControlMessage::messageType msgType; ///< Delivered NrControlMessage type
+    };
+
+    /**
+     * Timestamped ChannelOccupied trace record emitted by NrSpectrumPhy::ChangeState().
+     */
+    struct ChannelOccRecord
+    {
+        Time time;     ///< Simulation time when ChannelOccupied fired
+        Time duration; ///< Occupancy duration reported to ChannelOccupied
+    };
+
+    /**
+     * Observer struct declared ahead of GnbUlTaDeferralRig for safe RAII teardown.
+     */
+    struct CtrlObserver
+    {
+        std::vector<CtrlDeliveryRecord> nonSrsRecords; ///< Delivered non-SRS UL CTRL records
+        std::vector<ChannelOccRecord> channelOccRecords; ///< ChannelOccupied trace records
+        uint32_t srsCount{0};                          ///< Count of delivered SRS messages
+        std::function<void()> onSrsRx;                 ///< Optional hook invoked on EndRxSrs
+    };
+
+    /**
+     * Custom DefaultSimulatorImpl subclass detecting any uncancelled event that survives
+     * NrSpectrumPhy::DoDispose(). Cancels leaked events right before Invoke() so TDD Red
+     * fails cleanly via assertion (exit code 1) instead of SIGSEGV on m_phy->GetCellId().
+     */
+    class PostDisposeEventGuardSimulatorImpl : public DefaultSimulatorImpl
+    {
+      public:
+        /**
+         * Arm post-disposal leak detection for all events scheduled strictly after @p afterTime
+         * excluding the simulation stop event @p stopEventUid.
+         *
+         * @param afterTime Timestamp at which NrSpectrumPhy::Dispose() was called.
+         * @param stopEventUid Event UID returned by Simulator::Stop().
+         */
+        void ArmPostDisposeGuard(Time afterTime, uint32_t stopEventUid)
+        {
+            m_guardArmed = true;
+            m_guardAfterTs = static_cast<uint64_t>(afterTime.GetTimeStep());
+            m_stopEventUid = stopEventUid;
+        }
+
+        /**
+         * Inspect each event popped from the scheduler before Invoke().
+         *
+         * @param id Event about to execute.
+         */
+        void PreEventHook(const EventId& id) override
+        {
+            if (!m_guardArmed || id.GetTs() <= m_guardAfterTs || id.GetUid() == m_stopEventUid)
+            {
+                return;
+            }
+            EventImpl* impl = id.PeekEventImpl();
+            if (impl != nullptr && !impl->IsCancelled())
+            {
+                ++m_uncancelledPostDisposeEvents;
+                m_uncancelledEventTimes.push_back(TimeStep(static_cast<int64_t>(id.GetTs())));
+                impl->Cancel();
+            }
+        }
+
+        uint32_t m_uncancelledPostDisposeEvents{0}; ///< Count of leaked uncancelled events
+        std::vector<Time> m_uncancelledEventTimes;  ///< Timestamps of leaked uncancelled events
+
+      private:
+        bool m_guardArmed{false};                       ///< True after Dispose() is called
+        uint64_t m_guardAfterTs{0};                     ///< Disposal timestamp in time steps
+        uint32_t m_stopEventUid{EventId::UID::INVALID}; ///< Excluded Simulator::Stop() UID
+    };
+
+    /**
+     * RAII guard installing PostDisposeEventGuardSimulatorImpl before rig construction and
+     * ensuring Simulator::Destroy() resets the singleton simulator on scope exit.
+     */
+    struct ScopedPostDisposeSimGuard
+    {
+        Ptr<PostDisposeEventGuardSimulatorImpl> simImpl; ///< Installed custom simulator impl
+
+        /**
+         * Reset any prior simulator state and install PostDisposeEventGuardSimulatorImpl.
+         */
+        ScopedPostDisposeSimGuard()
+        {
+            Simulator::Destroy();
+            simImpl = CreateObject<PostDisposeEventGuardSimulatorImpl>();
+            Simulator::SetImplementation(simImpl);
+        }
+
+        /**
+         * Tear down the custom simulator implementation before releasing simImpl.
+         */
+        ~ScopedPostDisposeSimGuard()
+        {
+            Simulator::Destroy();
+            simImpl = nullptr;
+        }
+
+        ScopedPostDisposeSimGuard(const ScopedPostDisposeSimGuard&) = delete;
+        ScopedPostDisposeSimGuard& operator=(const ScopedPostDisposeSimGuard&) = delete;
+    };
+
+    /**
+     * Wire @p obs to record every UL CTRL delivery (with timestamp and message type), SRS
+     * completions, and ChannelOccupied transitions on @p rig.
+     *
+     * @param rig Target GnbUlTaDeferralRig instance.
+     * @param obs Observer struct (must outlive @p rig).
+     */
+    static void AttachObserver(GnbUlTaDeferralRig& rig, CtrlObserver& obs)
+    {
+        rig.gnbRxPhy->SetPhyRxCtrlEndOkCallback(
+            [&obs](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                bool sawSrs = false;
+                for (const auto& msg : msgs)
+                {
+                    if (!msg)
+                    {
+                        continue;
+                    }
+                    if (msg->GetMessageType() == NrControlMessage::SRS)
+                    {
+                        ++obs.srsCount;
+                        sawSrs = true;
+                    }
+                    else
+                    {
+                        obs.nonSrsRecords.push_back(
+                            CtrlDeliveryRecord{Simulator::Now(), msg->GetMessageType()});
+                    }
+                }
+                if (sawSrs && obs.onSrsRx)
+                {
+                    obs.onSrsRx();
+                }
+            });
+
+        rig.gnbRxPhy->TraceConnectWithoutContext(
+            "ChannelOccupied",
+            MakeBoundCallback(
+                +[](CtrlObserver* o, Time dur) {
+                    o->channelOccRecords.push_back(ChannelOccRecord{Simulator::Now(), dur});
+                },
+                &obs));
+    }
+
+    /**
+     * Build a non-SRS UL CTRL signal carrying RACH preamble, DL HARQ feedback, and SR messages.
+     *
+     * @param rig Rig providing spectrum model, PSD, channel matrix, and stub TX PHY.
+     * @param rnti Originating UE RNTI for HARQ and SR messages.
+     * @param rbs Active RB indices.
+     * @param psdVal Linear received PSD value on active RBs.
+     * @param duration Physical UL CTRL burst duration.
+     * @return Allocated NrSpectrumSignalParametersUlCtrlFrame.
+     */
+    static Ptr<NrSpectrumSignalParametersUlCtrlFrame> MakeUlCtrlBundleParams(
+        const GnbUlTaDeferralRig& rig,
+        uint16_t rnti,
+        const std::vector<int>& rbs,
+        double psdVal,
+        Time duration)
+    {
+        auto params = Create<NrSpectrumSignalParametersUlCtrlFrame>();
+        params->duration = duration;
+        params->txPhy = rig.ueTxStubPhy;
+        params->psd = rig.MakePsd(rbs, psdVal);
+        params->spectrumChannelMatrix = rig.MakeChannelMatrix(params->psd);
+        params->cellId = GnbUlTaDeferralRig::CELL_ID;
+
+        Ptr<NrRachPreambleMessage> rach = Create<NrRachPreambleMessage>();
+        rach->SetRapId(7);
+        params->ctrlMsgList.push_back(rach);
+
+        Ptr<NrDlHarqFeedbackMessage> harq = Create<NrDlHarqFeedbackMessage>();
+        DlHarqInfo dlHarq;
+        dlHarq.m_rnti = rnti;
+        dlHarq.m_harqProcessId = 0;
+        dlHarq.m_harqStatus = DlHarqInfo::ACK;
+        dlHarq.m_bwpIndex = 0;
+        harq->SetDlHarqFeedback(dlHarq);
+        params->ctrlMsgList.push_back(harq);
+
+        Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+        sr->SetRNTI(rnti);
+        params->ctrlMsgList.push_back(sr);
+        return params;
+    }
+
+    /**
+     * Build a single-message DL HARQ UL CTRL signal.
+     *
+     * @param rig Rig providing spectrum model, PSD, channel matrix, and stub TX PHY.
+     * @param rnti Originating UE RNTI.
+     * @param rbs Active RB indices.
+     * @param psdVal Linear received PSD value on active RBs.
+     * @param duration Physical UL CTRL burst duration.
+     * @return Allocated NrSpectrumSignalParametersUlCtrlFrame.
+     */
+    static Ptr<NrSpectrumSignalParametersUlCtrlFrame> MakeUlCtrlHarqParams(
+        const GnbUlTaDeferralRig& rig,
+        uint16_t rnti,
+        const std::vector<int>& rbs,
+        double psdVal,
+        Time duration)
+    {
+        auto params = Create<NrSpectrumSignalParametersUlCtrlFrame>();
+        params->duration = duration;
+        params->txPhy = rig.ueTxStubPhy;
+        params->psd = rig.MakePsd(rbs, psdVal);
+        params->spectrumChannelMatrix = rig.MakeChannelMatrix(params->psd);
+        params->cellId = GnbUlTaDeferralRig::CELL_ID;
+
+        Ptr<NrDlHarqFeedbackMessage> harq = Create<NrDlHarqFeedbackMessage>();
+        DlHarqInfo dlHarq;
+        dlHarq.m_rnti = rnti;
+        dlHarq.m_harqProcessId = 1;
+        dlHarq.m_harqStatus = DlHarqInfo::ACK;
+        dlHarq.m_bwpIndex = 0;
+        harq->SetDlHarqFeedback(dlHarq);
+        params->ctrlMsgList.push_back(harq);
+        return params;
+    }
+
+    /**
+     * Sub-test 1: Expired UL CTRL behind RX_UL_SRS.
+     * (1a) mu = 1, MaxTaResidualTolerance = 50 us: 1-sym SRS (35713 ns) co-arriving at the
+     *      last symbol of slot N with 1-sym UL CTRL (35713 ns, RACH + DL_HARQ + SR).
+     *      Verifies expired UL CTRL is dropped without ghost RX_UL_CTRL, zero wrong-slot
+     *      RACH/HARQ/SR delivery in slot N+1, and zero overlap/deferral of slot N+1 UL DATA.
+     * (1b) mu = 2, MaxTaResidualTolerance = 50 us: shorter 1-sym UL CTRL (17856 ns) behind
+     *      2-sym SRS (35713 ns) in an otherwise idle next slot.
+     */
+    void RunExpiredUlCtrlBehindSrsCheck()
+    {
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const std::vector<int> dataRbs{0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int> ctrlRbs{8, 9};
+
+        // 1a: mu = 1, 1-sym SRS + co-arriving 1-sym UL CTRL + next-slot UL DATA at tSlotNext.
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            const Time tSlotNext = MilliSeconds(1) + MicroSeconds(500);
+            const Time t0 = tSlotNext - NanoSeconds(SYM_NS_MU1);
+            const Time oneSymDur = NanoSeconds(SYM_NS_MU1 - 1);
+            const Time nextDataDur = NanoSeconds(12 * SYM_NS_MU1 - 2);
+
+            rig.gnbRxPhy->AddExpectedSrsRnti(1);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+
+            // Schedule slot-(N+1) UL DATA from t0 + 10 us so its event UID orders after any
+            // ghost StartRxUlCtrl deferral created at t0 for tSlotNext.
+            auto nextDataParams =
+                rig.MakeUlDataParams(2, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, nextDataDur);
+            Simulator::Schedule(t0 + MicroSeconds(10),
+                                [&rig, &dataRbs, tSlotNext, nextDataParams]() {
+                                    Simulator::Schedule(tSlotNext - Simulator::Now(),
+                                                        [&rig, &dataRbs, nextDataParams]() {
+                                                            rig.ArmUlExpectedTb(2,
+                                                                                dataRbs,
+                                                                                0,
+                                                                                0,
+                                                                                12,
+                                                                                3);
+                                                            rig.gnbRxPhy->StartRx(nextDataParams);
+                                                        });
+                                });
+
+            Time sampledDataStart = Time(0);
+            Time sampledDataDur = Time(0);
+            Simulator::Schedule(tSlotNext + MicroSeconds(1),
+                                [&rig, &sampledDataStart, &sampledDataDur]() {
+                                    sampledDataStart = rig.gnbRxPhy->GetFirstRxStart();
+                                    sampledDataDur = rig.gnbRxPhy->GetFirstRxDuration();
+                                });
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.srsCount, 1u, "1a: preceding 1-sym SRS must complete");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.nonSrsRecords.size(),
+                0u,
+                "1a: expired 1-sym UL CTRL behind 1-sym SRS must be dropped (zero wrong-slot "
+                "RACH/HARQ/SR delivery)");
+            NS_TEST_ASSERT_MSG_EQ(
+                obs.channelOccRecords.size(),
+                1u,
+                "1a: only slot-(N+1) UL DATA may occupy channel (zero ghost RX_UL_CTRL)");
+            if (!obs.channelOccRecords.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[0].time,
+                                      tSlotNext,
+                                      "1a: slot-(N+1) UL DATA must start immediately at tSlotNext");
+                NS_TEST_EXPECT_MSG_EQ(
+                    obs.channelOccRecords[0].duration,
+                    nextDataDur,
+                    "1a: slot-(N+1) UL DATA must not be truncated by ghost RX_UL_CTRL");
+            }
+            NS_TEST_EXPECT_MSG_EQ(sampledDataStart,
+                                  tSlotNext,
+                                  "1a: gnbRxPhy firstRxStart must equal tSlotNext (not deferred)");
+            NS_TEST_EXPECT_MSG_EQ(sampledDataDur,
+                                  nextDataDur,
+                                  "1a: gnbRxPhy firstRxDuration must equal full nextDataDur");
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2],
+                                  1u,
+                                  "1a: slot-(N+1) UL DATA must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                  1u,
+                                  "1a: slot-(N+1) UL DATA must emit UL HARQ ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false),
+                                  0u,
+                                  "1a: slot-(N+1) UL DATA must not emit UL HARQ NACK");
+        }
+
+        // 1b: mu = 2, shorter 1-sym UL CTRL behind 2-sym SRS (idle next slot).
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+            AttachObserver(rig, obs);
+
+            const Time t0 = MilliSeconds(1);
+            const Time twoSymDur = NanoSeconds(2 * SYM_NS_MU2 - 1);
+            const Time oneSymDur = NanoSeconds(SYM_NS_MU2 - 1);
+
+            rig.gnbRxPhy->AddExpectedSrsRnti(1);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.srsCount, 1u, "1b: preceding 2-sym SRS must complete");
+            NS_TEST_EXPECT_MSG_EQ(obs.nonSrsRecords.size(),
+                                  0u,
+                                  "1b: shorter expired UL CTRL behind 2-sym SRS must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.channelOccRecords.size(),
+                0u,
+                "1b: expired UL CTRL must never trigger ghost RX_UL_CTRL ChannelOccupied");
+        }
+    }
+
+    /**
+     * Sub-test 2: Expired UL CTRL behind RX_DATA.
+     * (2a) mu = 1, MaxTaResidualTolerance = 50 us: 1-sym UL DATA (35713 ns) co-arriving at the
+     *      last symbol of slot N with 1-sym UL CTRL (35713 ns, RACH + DL_HARQ + SR on orthogonal
+     *      PUCCH RBs), followed by slot-(N+1) UL DATA at tSlotNext.
+     * (2b) mu = 2, MaxTaResidualTolerance = 50 us: shorter 1-sym UL CTRL (17856 ns) behind
+     *      2-sym UL DATA (35713 ns) in an idle next slot.
+     */
+    void RunExpiredUlCtrlBehindDataCheck()
+    {
+        const std::vector<int> dataRbs{0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int> ctrlRbs{8, 9};
+
+        // 2a: mu = 1, 1-sym UL DATA + co-arriving 1-sym UL CTRL + next-slot UL DATA.
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            const Time tSlotNext = MilliSeconds(1) + MicroSeconds(500);
+            const Time t0 = tSlotNext - NanoSeconds(SYM_NS_MU1);
+            const Time oneSymDur = NanoSeconds(SYM_NS_MU1 - 1);
+            const Time nextDataDur = NanoSeconds(12 * SYM_NS_MU1 - 2);
+
+            rig.ScheduleArmUlExpectedTb(t0, 1, dataRbs, 0, 13, 1, 2);
+            rig.ScheduleRx(
+                t0,
+                rig.MakeUlDataParams(1, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+
+            auto nextDataParams =
+                rig.MakeUlDataParams(2, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, nextDataDur);
+            Simulator::Schedule(t0 + MicroSeconds(10),
+                                [&rig, &dataRbs, tSlotNext, nextDataParams]() {
+                                    Simulator::Schedule(tSlotNext - Simulator::Now(),
+                                                        [&rig, &dataRbs, nextDataParams]() {
+                                                            rig.ArmUlExpectedTb(2,
+                                                                                dataRbs,
+                                                                                1,
+                                                                                0,
+                                                                                12,
+                                                                                3);
+                                                            rig.gnbRxPhy->StartRx(nextDataParams);
+                                                        });
+                                });
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1],
+                                  1u,
+                                  "2a: preceding 1-sym UL DATA must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.nonSrsRecords.size(),
+                0u,
+                "2a: expired 1-sym UL CTRL behind 1-sym UL DATA must be dropped (zero wrong-slot "
+                "RACH/HARQ/SR delivery)");
+            NS_TEST_ASSERT_MSG_EQ(
+                obs.channelOccRecords.size(),
+                2u,
+                "2a: only slot-N UL DATA and slot-(N+1) UL DATA may occupy channel (zero ghost "
+                "RX_UL_CTRL)");
+            if (obs.channelOccRecords.size() >= 2)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[0].time,
+                                      t0,
+                                      "2a: first ChannelOccupied must be slot-N UL DATA at t0");
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[1].time,
+                                      tSlotNext,
+                                      "2a: second ChannelOccupied must be slot-(N+1) UL DATA at "
+                                      "tSlotNext");
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[1].duration,
+                                      nextDataDur,
+                                      "2a: slot-(N+1) UL DATA duration must be unclipped");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2],
+                                  1u,
+                                  "2a: slot-(N+1) UL DATA must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                  2u,
+                                  "2a: both UL DATA bursts must emit UL HARQ ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false),
+                                  0u,
+                                  "2a: neither UL DATA burst may emit UL HARQ NACK");
+        }
+
+        // 2b: mu = 2, shorter 1-sym UL CTRL behind 2-sym UL DATA (idle next slot).
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+            AttachObserver(rig, obs);
+
+            const Time t0 = MilliSeconds(1);
+            const Time twoSymDur = NanoSeconds(2 * SYM_NS_MU2 - 1);
+            const Time oneSymDur = NanoSeconds(SYM_NS_MU2 - 1);
+
+            rig.ScheduleArmUlExpectedTb(t0, 1, dataRbs, 0, 12, 2, 2);
+            rig.ScheduleRx(
+                t0,
+                rig.MakeUlDataParams(1, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1],
+                                  1u,
+                                  "2b: preceding 2-sym UL DATA must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(obs.nonSrsRecords.size(),
+                                  0u,
+                                  "2b: shorter expired UL CTRL behind 2-sym UL DATA must be "
+                                  "dropped");
+            NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords.size(),
+                                  1u,
+                                  "2b: only preceding UL DATA may emit ChannelOccupied");
+        }
+    }
+
+    /**
+     * Sub-test 3: Valid non-expired deferred UL CTRL must clamp EndRxCtrl, m_firstRxDuration,
+     * and ChannelOccupied to remainingDuration = signalEnd - now while keeping
+     * m_firstRxNominalDuration = params->duration for simultaneous multi-UE UL CTRL.
+     * (3a) RX_UL_SRS (1 sym) -> 2-sym UL CTRL (RACH + DL_HARQ + SR) + next-slot UL DATA.
+     * (3b) RX_DATA (1 sym) -> 2-sym UL CTRL (RACH + DL_HARQ + SR) + next-slot UL DATA.
+     * (3c) Multi-UE simultaneous 2x 2-sym UL CTRL deferred behind 1-sym SRS.
+     */
+    void RunPartialDeferredUlCtrlClampedToSignalEndCheck()
+    {
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const std::vector<int> dataRbs{0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int> ctrlRbs{8, 9};
+        const Time tSlotNext = MilliSeconds(1) + MicroSeconds(500);
+        const Time t0 = tSlotNext - NanoSeconds(2 * SYM_NS_MU1);
+        const Time oneSymDur = NanoSeconds(SYM_NS_MU1 - 1);
+        const Time twoSymDur = NanoSeconds(2 * SYM_NS_MU1 - 1);
+        const Time signalEnd = t0 + twoSymDur; // tSlotNext - 1 ns (strictly inside slot N)
+        const Time expectedWake = t0 + oneSymDur + NanoSeconds(1);
+        const Time expectedRemaining = signalEnd - expectedWake;
+        const Time nextDataArrival = tSlotNext + MicroSeconds(5);
+        const Time nextDataDur = NanoSeconds(12 * SYM_NS_MU1 - 2);
+
+        // 3a: RX_UL_SRS -> 2-sym UL CTRL clamped to signalEnd.
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            rig.gnbRxPhy->AddExpectedSrsRnti(1);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+
+            Time sampledStart = Time(0);
+            Time sampledDur = Time(0);
+            Simulator::Schedule(expectedWake + MicroSeconds(5),
+                                [&rig, &sampledStart, &sampledDur]() {
+                                    sampledStart = rig.gnbRxPhy->GetFirstRxStart();
+                                    sampledDur = rig.gnbRxPhy->GetFirstRxDuration();
+                                });
+
+            rig.ScheduleArmUlExpectedTb(nextDataArrival, 2, dataRbs, 0, 0, 12, 3);
+            rig.ScheduleRx(
+                nextDataArrival,
+                rig.MakeUlDataParams(2, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, nextDataDur));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.srsCount, 1u, "3a: preceding 1-sym SRS must complete");
+            NS_TEST_ASSERT_MSG_EQ(obs.nonSrsRecords.size(),
+                                  3u,
+                                  "3a: non-expired 2-sym UL CTRL must deliver RACH, HARQ, and SR");
+            for (const auto& rec : obs.nonSrsRecords)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rec.time,
+                    signalEnd,
+                    "3a: deferred UL CTRL must finish at exact signalEnd inside slot N (not "
+                    "overrun into slot N+1)");
+                NS_TEST_EXPECT_MSG_LT(rec.time,
+                                      tSlotNext,
+                                      "3a: deferred UL CTRL delivery must stay strictly in slot N");
+            }
+            NS_TEST_EXPECT_MSG_EQ(sampledStart,
+                                  expectedWake,
+                                  "3a: deferred UL CTRL must start at expectedWake");
+            NS_TEST_EXPECT_MSG_EQ(
+                sampledDur,
+                expectedRemaining,
+                "3a: deferred UL CTRL m_firstRxDuration must be clamped to remainingDuration");
+            NS_TEST_ASSERT_MSG_EQ(obs.channelOccRecords.size(),
+                                  2u,
+                                  "3a: expected ChannelOccupied for deferred UL CTRL and next "
+                                  "UL DATA");
+            if (obs.channelOccRecords.size() >= 2)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[0].time,
+                                      expectedWake,
+                                      "3a: deferred UL CTRL ChannelOccupied start mismatch");
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[0].duration,
+                                      expectedRemaining,
+                                      "3a: deferred UL CTRL ChannelOccupied must report "
+                                      "remainingDuration");
+                NS_TEST_EXPECT_MSG_EQ(
+                    obs.channelOccRecords[1].time,
+                    nextDataArrival,
+                    "3a: next-slot UL DATA must start unblocked at nextDataArrival");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2],
+                                  1u,
+                                  "3a: next-slot UL DATA must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true), 1u, "3a: next-slot UL DATA must ACK");
+        }
+
+        // 3b: RX_DATA -> 2-sym UL CTRL clamped to signalEnd.
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            rig.ScheduleArmUlExpectedTb(t0, 1, dataRbs, 0, 12, 1, 2);
+            rig.ScheduleRx(
+                t0,
+                rig.MakeUlDataParams(1, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+
+            Time sampledStart = Time(0);
+            Time sampledDur = Time(0);
+            Simulator::Schedule(expectedWake + MicroSeconds(5),
+                                [&rig, &sampledStart, &sampledDur]() {
+                                    sampledStart = rig.gnbRxPhy->GetFirstRxStart();
+                                    sampledDur = rig.gnbRxPhy->GetFirstRxDuration();
+                                });
+
+            rig.ScheduleArmUlExpectedTb(nextDataArrival, 2, dataRbs, 1, 0, 12, 3);
+            rig.ScheduleRx(
+                nextDataArrival,
+                rig.MakeUlDataParams(2, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, nextDataDur));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1],
+                                  1u,
+                                  "3b: preceding 1-sym UL DATA must decode cleanly");
+            NS_TEST_ASSERT_MSG_EQ(obs.nonSrsRecords.size(),
+                                  3u,
+                                  "3b: non-expired 2-sym UL CTRL behind RX_DATA must deliver "
+                                  "RACH, HARQ, and SR");
+            for (const auto& rec : obs.nonSrsRecords)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rec.time,
+                    signalEnd,
+                    "3b: deferred UL CTRL behind RX_DATA must finish at exact signalEnd in slot N");
+            }
+            NS_TEST_EXPECT_MSG_EQ(sampledStart,
+                                  expectedWake,
+                                  "3b: deferred UL CTRL behind RX_DATA must start at expectedWake");
+            NS_TEST_EXPECT_MSG_EQ(
+                sampledDur,
+                expectedRemaining,
+                "3b: deferred UL CTRL behind RX_DATA m_firstRxDuration must equal "
+                "remainingDuration");
+            NS_TEST_ASSERT_MSG_EQ(obs.channelOccRecords.size(),
+                                  3u,
+                                  "3b: expected ChannelOccupied for UL DATA 1, deferred UL CTRL, "
+                                  "and UL DATA 2");
+            if (obs.channelOccRecords.size() >= 2)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[1].duration,
+                                      expectedRemaining,
+                                      "3b: deferred UL CTRL behind RX_DATA ChannelOccupied must "
+                                      "report remainingDuration");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2],
+                                  1u,
+                                  "3b: next-slot UL DATA must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true), 2u, "3b: both UL DATA bursts must ACK");
+        }
+
+        // 3c: Multi-UE simultaneous 2x 2-sym UL CTRL deferred behind 1-sym SRS.
+        // Verifies m_firstRxNominalDuration remains params->duration (71427 ns) while
+        // m_firstRxDuration is clamped to remainingDuration (35713 ns) so UE 2 joins UE 1.
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), false);
+            AttachObserver(rig, obs);
+
+            rig.gnbRxPhy->AddExpectedSrsRnti(1);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(
+                t0,
+                rig.MakeUlCtrlParams(10, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlHarqParams(rig, 11, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.srsCount, 1u, "3c: preceding 1-sym SRS must complete");
+            NS_TEST_ASSERT_MSG_EQ(
+                obs.nonSrsRecords.size(),
+                2u,
+                "3c: both simultaneous deferred 2-sym UL CTRL bursts (SR + DL_HARQ) must be "
+                "accepted in the same RX_UL_CTRL window");
+            if (obs.nonSrsRecords.size() >= 2)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.nonSrsRecords[0].msgType,
+                                      NrControlMessage::SR,
+                                      "3c: first delivered UL CTRL must be SR");
+                NS_TEST_EXPECT_MSG_EQ(obs.nonSrsRecords[1].msgType,
+                                      NrControlMessage::DL_HARQ,
+                                      "3c: second delivered UL CTRL must be DL_HARQ");
+            }
+            for (const auto& rec : obs.nonSrsRecords)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rec.time,
+                                      signalEnd,
+                                      "3c: multi-UE deferred UL CTRL must complete at exact "
+                                      "signalEnd");
+            }
+            NS_TEST_ASSERT_MSG_EQ(obs.channelOccRecords.size(),
+                                  1u,
+                                  "3c: shared RX_UL_CTRL window must emit 1 ChannelOccupied");
+            if (!obs.channelOccRecords.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[0].duration,
+                                      expectedRemaining,
+                                      "3c: shared RX_UL_CTRL ChannelOccupied must equal "
+                                      "remainingDuration");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 4: Chained 2-hop UL CTRL deferral (RX_UL_SRS -> back-to-back RX_DATA -> UL CTRL)
+     * preserving original signalEnd across re-deferral (mu = 1, MaxTaResidualTolerance = 50 us).
+     * (4a) Surviving 3-sym UL CTRL (107141 ns): survives 2 hops (35713 ns SRS + 35713 ns DATA)
+     *      and clamps final reception to 35714 ns ending at exact signalEnd = tSlotNext - 1 ns,
+     *      leaving slot-(N+1) UL DATA at tSlotNext unblocked (without fix, 71.4 us ghost
+     *      RX_UL_CTRL overrun > 50 us drops slot-(N+1) UL DATA completely).
+     * (4b) Expiring 2-sym UL CTRL (71427 ns): survives hop-1 SRS but hits exact boundary
+     *      wakeTime == signalEnd on hop-2 DATA and must be dropped without scheduling a ghost
+     *      RX_UL_CTRL or dropping slot-(N+1) UL DATA.
+     */
+    void RunChainedTwoHopUlCtrlDeferralCheck()
+    {
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const std::vector<int> dataRbs{0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int> ctrlRbs{8, 9};
+        const Time tSlotNext = MilliSeconds(1) + MicroSeconds(500);
+        const Time oneSymDur = NanoSeconds(SYM_NS_MU1 - 1);
+        const Time nextDataDur = NanoSeconds(12 * SYM_NS_MU1 - 2);
+
+        // 4a: Surviving 2-hop 3-sym UL CTRL + slot-(N+1) UL DATA at tSlotNext.
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            const Time t0 = tSlotNext - NanoSeconds(3 * SYM_NS_MU1);
+            const Time threeSymDur = NanoSeconds(3 * SYM_NS_MU1 - 1);
+            const Time signalEnd = t0 + threeSymDur; // tSlotNext - 1 ns
+            const Time expectedHop2Wake = t0 + oneSymDur + oneSymDur + NanoSeconds(1);
+            const Time expectedRemaining = signalEnd - expectedHop2Wake;
+
+            auto hop2DataParams =
+                rig.MakeUlDataParams(1, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur);
+            bool hop2Scheduled = false;
+            obs.onSrsRx = [&rig, &dataRbs, hop2DataParams, &hop2Scheduled]() {
+                if (!hop2Scheduled)
+                {
+                    hop2Scheduled = true;
+                    // Fires at t0 + oneSymDur right after EndRxSrs transitions to IDLE and 1 ns
+                    // before hop-1 deferred StartRxUlCtrl wakes at t0 + oneSymDur + 1 ns.
+                    Simulator::ScheduleNow([&rig, &dataRbs, hop2DataParams]() {
+                        rig.ArmUlExpectedTb(1, dataRbs, 0, 12, 1, 2);
+                        rig.gnbRxPhy->StartRx(hop2DataParams);
+                    });
+                }
+            };
+
+            rig.gnbRxPhy->AddExpectedSrsRnti(10);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(t0,
+                           MakeUlCtrlBundleParams(rig,
+                                                  10,
+                                                  ctrlRbs,
+                                                  GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                                                  threeSymDur));
+
+            rig.ScheduleArmUlExpectedTb(tSlotNext, 2, dataRbs, 1, 0, 12, 3);
+            rig.ScheduleRx(
+                tSlotNext,
+                rig.MakeUlDataParams(2, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, nextDataDur));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.srsCount, 1u, "4a: hop-1 SRS must complete");
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1], 1u, "4a: hop-2 UL DATA must decode");
+            NS_TEST_ASSERT_MSG_EQ(
+                obs.nonSrsRecords.size(),
+                3u,
+                "4a: surviving 2-hop 3-sym UL CTRL must deliver RACH, HARQ, and SR");
+            for (const auto& rec : obs.nonSrsRecords)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rec.time,
+                                      signalEnd,
+                                      "4a: 2-hop deferred UL CTRL must complete at exact original "
+                                      "signalEnd in slot N");
+            }
+            NS_TEST_ASSERT_MSG_EQ(
+                obs.channelOccRecords.size(),
+                3u,
+                "4a: expected ChannelOccupied for hop-2 UL DATA, clamped 2-hop UL CTRL, and "
+                "slot-(N+1) UL DATA");
+            if (obs.channelOccRecords.size() >= 2)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[1].time,
+                                      expectedHop2Wake,
+                                      "4a: 2-hop deferred UL CTRL wakeup timestamp mismatch");
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[1].duration,
+                                      expectedRemaining,
+                                      "4a: 2-hop deferred UL CTRL must clamp duration to remaining "
+                                      "signalEnd - now");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.decodedByRnti[2],
+                1u,
+                "4a: slot-(N+1) UL DATA must decode cleanly (not dropped by ghost RX_UL_CTRL)");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                  2u,
+                                  "4a: both hop-2 and slot-(N+1) UL DATA must emit UL HARQ ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false), 0u, "4a: zero UL HARQ NACKs expected");
+        }
+
+        // 4b: Expiring 2-hop 2-sym UL CTRL (exact boundary wakeTime == signalEnd on hop 2).
+        {
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            const Time t0 = tSlotNext - NanoSeconds(2 * SYM_NS_MU1);
+            const Time twoSymDur = NanoSeconds(2 * SYM_NS_MU1 - 1);
+
+            auto hop2DataParams =
+                rig.MakeUlDataParams(1, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur);
+            bool hop2Scheduled = false;
+            obs.onSrsRx = [&rig, &dataRbs, hop2DataParams, &hop2Scheduled]() {
+                if (!hop2Scheduled)
+                {
+                    hop2Scheduled = true;
+                    Simulator::ScheduleNow([&rig, &dataRbs, hop2DataParams]() {
+                        rig.ArmUlExpectedTb(1, dataRbs, 0, 13, 1, 2);
+                        rig.gnbRxPhy->StartRx(hop2DataParams);
+                    });
+                }
+            };
+
+            rig.gnbRxPhy->AddExpectedSrsRnti(10);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(t0,
+                           MakeUlCtrlBundleParams(rig,
+                                                  10,
+                                                  ctrlRbs,
+                                                  GnbUlTaDeferralRig::HIGH_SNR_PSD,
+                                                  twoSymDur));
+
+            rig.ScheduleArmUlExpectedTb(tSlotNext, 2, dataRbs, 1, 0, 12, 3);
+            rig.ScheduleRx(
+                tSlotNext,
+                rig.MakeUlDataParams(2, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, nextDataDur));
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(obs.srsCount, 1u, "4b: hop-1 SRS must complete");
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1], 1u, "4b: hop-2 UL DATA must decode");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.nonSrsRecords.size(),
+                0u,
+                "4b: 2-sym UL CTRL reaching wakeTime == signalEnd on hop 2 must be dropped");
+            NS_TEST_ASSERT_MSG_EQ(obs.channelOccRecords.size(),
+                                  2u,
+                                  "4b: only hop-2 UL DATA and slot-(N+1) UL DATA may occupy "
+                                  "channel (zero ghost RX_UL_CTRL)");
+            if (obs.channelOccRecords.size() >= 2)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[1].time,
+                                      tSlotNext,
+                                      "4b: second ChannelOccupied must be slot-(N+1) UL DATA at "
+                                      "tSlotNext");
+                NS_TEST_EXPECT_MSG_EQ(obs.channelOccRecords[1].duration,
+                                      nextDataDur,
+                                      "4b: second ChannelOccupied must equal full nextDataDur");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.decodedByRnti[2],
+                1u,
+                "4b: slot-(N+1) UL DATA must decode cleanly (not dropped by ghost RX_UL_CTRL)");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                  2u,
+                                  "4b: both hop-2 and slot-(N+1) UL DATA must emit UL HARQ ACK");
+        }
+    }
+
+    /**
+     * Sub-test 5: Verify StartRxUlCtrl registers deferred events via TrackDeferredRxEvent() so
+     * NrSpectrumPhy::DoDispose() cancels them cleanly before wakeup for both RX_UL_SRS (5a)
+     * and RX_DATA (5b) deferrals, preventing null-pointer dereference on m_phy->GetCellId().
+     */
+    void RunDisposeCancelsTrackedDeferredUlCtrlEventsCheck()
+    {
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const std::vector<int> dataRbs{0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int> ctrlRbs{8, 9};
+        const Time t0 = MilliSeconds(1);
+        const Time oneSymDur = NanoSeconds(SYM_NS_MU1 - 1);
+        const Time twoSymDur = NanoSeconds(2 * SYM_NS_MU1 - 1);
+        const Time tDispose = t0 + MicroSeconds(10);
+
+        // 5a: Dispose while a valid non-expired deferred UL CTRL is pending behind RX_UL_SRS.
+        {
+            ScopedPostDisposeSimGuard simGuard;
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            rig.gnbRxPhy->AddExpectedSrsRnti(1);
+            rig.ScheduleRx(t0,
+                           rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+
+            const EventId stopEv = Simulator::Stop(MilliSeconds(5));
+            Simulator::Schedule(tDispose, [&rig, &simGuard, tDispose, stopEv]() {
+                rig.gnbRxPhy->Dispose();
+                simGuard.simImpl->ArmPostDisposeGuard(tDispose, stopEv.GetUid());
+            });
+
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                simGuard.simImpl->m_uncancelledPostDisposeEvents,
+                0u,
+                "5a (RX_UL_SRS->UL CTRL): DoDispose() must cancel tracked deferred StartRxUlCtrl "
+                "event so zero uncancelled events survive past disposal");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.nonSrsRecords.size(),
+                0u,
+                "5a (RX_UL_SRS->UL CTRL): disposed NrSpectrumPhy must deliver zero UL CTRL");
+        }
+
+        // 5b: Dispose while a valid non-expired deferred UL CTRL is pending behind RX_DATA.
+        {
+            ScopedPostDisposeSimGuard simGuard;
+            CtrlObserver obs;
+            GnbUlTaDeferralRig rig(1, MicroSeconds(50), true);
+            AttachObserver(rig, obs);
+
+            rig.ScheduleArmUlExpectedTb(t0, 1, dataRbs, 0, 12, 1, 2);
+            rig.ScheduleRx(
+                t0,
+                rig.MakeUlDataParams(1, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSymDur));
+            rig.ScheduleRx(
+                t0,
+                MakeUlCtrlBundleParams(rig, 1, ctrlRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, twoSymDur));
+
+            const EventId stopEv = Simulator::Stop(MilliSeconds(5));
+            Simulator::Schedule(tDispose, [&rig, &simGuard, tDispose, stopEv]() {
+                rig.gnbRxPhy->Dispose();
+                simGuard.simImpl->ArmPostDisposeGuard(tDispose, stopEv.GetUid());
+            });
+
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                simGuard.simImpl->m_uncancelledPostDisposeEvents,
+                0u,
+                "5b (RX_DATA->UL CTRL): DoDispose() must cancel tracked deferred StartRxUlCtrl "
+                "event so zero uncancelled events survive past disposal");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.nonSrsRecords.size(),
+                0u,
+                "5b (RX_DATA->UL CTRL): disposed NrSpectrumPhy must deliver zero UL CTRL");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunExpiredUlCtrlBehindSrsCheck();
+        RunExpiredUlCtrlBehindDataCheck();
+        RunPartialDeferredUlCtrlClampedToSignalEndCheck();
+        RunChainedTwoHopUlCtrlDeferralCheck();
+        RunDisposeCancelsTrackedDeferredUlCtrlEventsCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -19293,6 +20296,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnGnbPhyUlCqiResidualTaE2eTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnInterferenceSetNoisePsdSameRbMimoResetTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnInterferenceSetNoisePsdBwSwitchMimoResetTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSpectrumPhyStartRxUlCtrlDeferralTestCase(), Duration::QUICK);
     }
 };
 
