@@ -19,6 +19,112 @@ NS_LOG_COMPONENT_DEFINE("NrInterference");
 namespace ns3
 {
 
+namespace
+{
+
+/**
+ * Extracted NTN SINR penalty parameters for a received NR spectrum signal.
+ */
+struct NtnSignalPenaltyParams
+{
+    double residualCfoHz{0.0};       ///< Residual NTN Doppler CFO [Hz] (0 = none)
+    double subcarrierSpacingHz{0.0}; ///< Subcarrier spacing [Hz] for OFDM ICI
+    double feederSnrLinear{0.0};     ///< Transparent payload feeder SNR (linear, 0 = inf)
+
+    /**
+     * @return True if either residual Doppler ICI or feeder SNR cascade applies.
+     */
+    bool HasPenalty() const
+    {
+        return (residualCfoHz != 0.0 && subcarrierSpacingHz > 0.0) || (feederSnrLinear > 0.0);
+    }
+};
+
+/**
+ * Extract NTN residual Doppler and transparent feeder-link SNR parameters from any NR signal.
+ *
+ * @param signal Received spectrum signal parameters.
+ * @return Extracted NTN penalty parameters (all zero for non-NR or unpenalized signals).
+ */
+NtnSignalPenaltyParams
+ExtractNtnSignalPenaltyParams(const Ptr<const SpectrumSignalParameters>& signal)
+{
+    if (auto data = DynamicCast<const NrSpectrumSignalParametersDataFrame>(signal))
+    {
+        return {data->residualCfoHz, data->subcarrierSpacingHz, data->feederSnrLinear};
+    }
+    if (auto dlCtrl = DynamicCast<const NrSpectrumSignalParametersDlCtrlFrame>(signal))
+    {
+        return {dlCtrl->residualCfoHz, dlCtrl->subcarrierSpacingHz, dlCtrl->feederSnrLinear};
+    }
+    if (auto ulCtrl = DynamicCast<const NrSpectrumSignalParametersUlCtrlFrame>(signal))
+    {
+        return {ulCtrl->residualCfoHz, ulCtrl->subcarrierSpacingHz, ulCtrl->feederSnrLinear};
+    }
+    if (auto csiRs = DynamicCast<const NrSpectrumSignalParametersCsiRs>(signal))
+    {
+        return {csiRs->residualCfoHz, csiRs->subcarrierSpacingHz, csiRs->feederSnrLinear};
+    }
+    return {};
+}
+
+/**
+ * Apply NTN residual Doppler ICI and transparent feeder-link SNR cascade across a SISO
+ * SNR/SINR spectrum for the active desired receive signals.
+ *
+ * @param spectrum Per-RB linear SNR or SINR spectrum to update in place.
+ * @param rxSignals Desired signals contributing to @p spectrum.
+ */
+void
+ApplyNtnPenaltiesToSpectrumValue(SpectrumValue& spectrum,
+                                 const std::vector<Ptr<const SpectrumSignalParameters>>& rxSignals)
+{
+    if (rxSignals.empty())
+    {
+        return;
+    }
+    if (rxSignals.size() == 1)
+    {
+        const NtnSignalPenaltyParams ntn = ExtractNtnSignalPenaltyParams(rxSignals.front());
+        if (!ntn.HasPenalty())
+        {
+            return;
+        }
+        for (auto valIt = spectrum.ValuesBegin(); valIt != spectrum.ValuesEnd(); ++valIt)
+        {
+            *valIt = NrIntfNormChanMat::ApplyNtnSinrPenalties(*valIt,
+                                                             ntn.residualCfoHz,
+                                                             ntn.subcarrierSpacingHz,
+                                                             ntn.feederSnrLinear);
+        }
+        return;
+    }
+
+    const size_t numBands = spectrum.GetValuesN();
+    for (const auto& rxSig : rxSignals)
+    {
+        const NtnSignalPenaltyParams ntn = ExtractNtnSignalPenaltyParams(rxSig);
+        if (!ntn.HasPenalty() || !rxSig->psd || rxSig->psd->GetValuesN() != numBands)
+        {
+            continue;
+        }
+        auto valIt = spectrum.ValuesBegin();
+        auto psdIt = rxSig->psd->ConstValuesBegin();
+        for (; valIt != spectrum.ValuesEnd(); ++valIt, ++psdIt)
+        {
+            if (*psdIt > 0.0)
+            {
+                *valIt = NrIntfNormChanMat::ApplyNtnSinrPenalties(*valIt,
+                                                                 ntn.residualCfoHz,
+                                                                 ntn.subcarrierSpacingHz,
+                                                                 ntn.feederSnrLinear);
+            }
+        }
+    }
+}
+
+} // namespace
+
 NrInterference::NrInterference()
     : NrInterferenceBase(),
       m_firstPower(0.0)
@@ -46,6 +152,7 @@ NrInterference::DoDispose()
     m_pendingMimoSignals.clear();
     m_mimoChunkProcessors.clear();
     m_rxSignalsMimo.clear();
+    m_rxWindowSignalsMimo.clear();
     m_allSignalsMimo.clear();
     m_usingMimoRx = false;
 
@@ -107,6 +214,7 @@ NrInterference::SetNoisePowerSpectralDensity(Ptr<const SpectrumValue> noisePsd)
     m_pendingMimoSignals.clear();
     m_allSignalsMimo.clear();
     m_rxSignalsMimo.clear();
+    m_rxWindowSignalsMimo.clear();
     m_usingMimoRx = false;
     m_rxSignal = nullptr;
     for (auto& cp : m_mimoChunkProcessors)
@@ -127,6 +235,7 @@ NrInterference::EndRx()
     else
     {
         SpectrumValue snr = (*m_rxSignal) / (*m_noise);
+        ApplyNtnPenaltiesToSpectrumValue(snr, m_rxWindowSignalsMimo);
         double avgSnr = Sum(snr) / (snr.GetSpectrumModel()->GetNumBands());
         m_snrPerProcessedChunk(avgSnr);
 
@@ -135,6 +244,7 @@ NrInterference::EndRx()
         m_receiving = false;
         m_usingMimoRx = false;
         m_rxSignalsMimo.clear();
+        m_rxWindowSignalsMimo.clear();
         for (auto& it : m_rsPowerChunkProcessorList)
         {
             it->End();
@@ -196,24 +306,7 @@ NrInterference::ConditionallyEvaluateChunk()
         SpectrumValue sinr = (*activeRxSignal) / interf;
 
         // Apply NTN residual Doppler ICI & transparent feeder-link SNR cascade on SISO SINR
-        if (!m_rxSignalsMimo.empty())
-        {
-            auto firstData =
-                DynamicCast<const NrSpectrumSignalParametersDataFrame>(m_rxSignalsMimo.front());
-            if (firstData && ((firstData->residualCfoHz != 0.0 &&
-                               firstData->subcarrierSpacingHz > 0.0) ||
-                              firstData->feederSnrLinear > 0.0))
-            {
-                for (auto valIt = sinr.ValuesBegin(); valIt != sinr.ValuesEnd(); ++valIt)
-                {
-                    *valIt =
-                        NrIntfNormChanMat::ApplyNtnSinrPenalties(*valIt,
-                                                                 firstData->residualCfoHz,
-                                                                 firstData->subcarrierSpacingHz,
-                                                                 firstData->feederSnrLinear);
-                }
-            }
-        }
+        ApplyNtnPenaltiesToSpectrumValue(sinr, m_rxSignalsMimo);
 
         double rbWidth = (*activeRxSignal).GetSpectrumModel()->Begin()->fh -
                          (*activeRxSignal).GetSpectrumModel()->Begin()->fl;
@@ -248,24 +341,14 @@ NrInterference::ConditionallyEvaluateChunk()
                     // are reused, so the RNTI on its own does not identify the signal.
                     auto nrRxSignal =
                         DynamicCast<const NrSpectrumSignalParametersDataFrame>(rxSignal);
-                    auto csiRsSignal = DynamicCast<const NrSpectrumSignalParametersCsiRs>(rxSignal);
                     uint16_t rnti = nrRxSignal ? nrRxSignal->rnti : 0;
                     uint16_t cellId = nrRxSignal ? nrRxSignal->cellId : 0;
-                    const double residualCfoHz =
-                        nrRxSignal ? nrRxSignal->residualCfoHz
-                                   : (csiRsSignal ? csiRsSignal->residualCfoHz : 0.0);
-                    const double subcarrierSpacingHz =
-                        nrRxSignal ? nrRxSignal->subcarrierSpacingHz
-                                   : (csiRsSignal ? csiRsSignal->subcarrierSpacingHz : 0.0);
-                    const double feederSnrLinear =
-                        nrRxSignal ? nrRxSignal->feederSnrLinear
-                                   : (csiRsSignal ? csiRsSignal->feederSnrLinear : 0.0);
+                    const NtnSignalPenaltyParams ntn = ExtractNtnSignalPenaltyParams(rxSignal);
 
                     // MimoSinrChunk is used to store SINR and compute TBLER of the data
                     // transmission
                     auto sinrMatrix = ComputeSinr(outOfCellInterfCov, rxSignal);
-                    if ((residualCfoHz != 0.0 && subcarrierSpacingHz > 0.0) ||
-                        feederSnrLinear > 0.0)
+                    if (ntn.HasPenalty())
                     {
                         for (size_t r = 0; r < sinrMatrix.GetNumRows(); ++r)
                         {
@@ -273,9 +356,9 @@ NrInterference::ConditionallyEvaluateChunk()
                             {
                                 sinrMatrix(r, c) = NrIntfNormChanMat::ApplyNtnSinrPenalties(
                                     sinrMatrix(r, c),
-                                    residualCfoHz,
-                                    subcarrierSpacingHz,
-                                    feederSnrLinear);
+                                    ntn.residualCfoHz,
+                                    ntn.subcarrierSpacingHz,
+                                    ntn.feederSnrLinear);
                             }
                         }
                     }
@@ -289,9 +372,9 @@ NrInterference::ConditionallyEvaluateChunk()
                                                rnti,
                                                cellId,
                                                duration,
-                                               residualCfoHz,
-                                               subcarrierSpacingHz,
-                                               feederSnrLinear};
+                                               ntn.residualCfoHz,
+                                               ntn.subcarrierSpacingHz,
+                                               ntn.feederSnrLinear};
                     cp->EvaluateChunk(mimoSignal);
                 }
             }
@@ -489,6 +572,7 @@ NrInterference::StartRxMimo(Ptr<const SpectrumSignalParameters> params)
         // This must be the first receive signal, clear any lingering previous signals
         // and reset MIMO chunk processors only at the start of a new reception window.
         m_rxSignalsMimo.clear();
+        m_rxWindowSignalsMimo.clear();
         for (auto& cp : m_mimoChunkProcessors)
         {
             // Clear the list of stored chunks
@@ -506,6 +590,7 @@ NrInterference::StartRxMimo(Ptr<const SpectrumSignalParameters> params)
     {
         m_usingMimoRx = true;
         m_rxSignalsMimo.push_back(params);
+        m_rxWindowSignalsMimo.push_back(params);
     }
     else
     {

@@ -189,6 +189,9 @@ class NR_EXPORT NrInterference : public NrInterferenceBase
     /// Stores the params of all incoming signals intended for this receiver
     std::vector<Ptr<const SpectrumSignalParameters>> m_rxSignalsMimo;
 
+    /// Signals accepted during the active MIMO RX window (retained until EndRx for chunk SNR)
+    std::vector<Ptr<const SpectrumSignalParameters>> m_rxWindowSignalsMimo;
+
     /// Whether the current reception was started via StartRxMimo
     bool m_usingMimoRx{false};
 

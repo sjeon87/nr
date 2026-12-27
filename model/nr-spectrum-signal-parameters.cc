@@ -30,6 +30,8 @@ NrSpectrumSignalParametersDataFrame::NrSpectrumSignalParametersDataFrame(
     residualCfoHz = p.residualCfoHz;
     subcarrierSpacingHz = p.subcarrierSpacingHz;
     feederSnrLinear = p.feederSnrLinear;
+    txTime = p.txTime;
+    feederSwitchoverEpoch = p.feederSwitchoverEpoch;
     if (p.packetBurst)
     {
         packetBurst = p.packetBurst->Copy();
@@ -65,6 +67,11 @@ NrSpectrumSignalParametersDlCtrlFrame::NrSpectrumSignalParametersDlCtrlFrame(
     cellId = p.cellId;
     pss = p.pss;
     ctrlMsgList = p.ctrlMsgList;
+    residualCfoHz = p.residualCfoHz;
+    subcarrierSpacingHz = p.subcarrierSpacingHz;
+    feederSnrLinear = p.feederSnrLinear;
+    txTime = p.txTime;
+    feederSwitchoverEpoch = p.feederSwitchoverEpoch;
 }
 
 Ptr<SpectrumSignalParameters>
@@ -95,6 +102,11 @@ NrSpectrumSignalParametersUlCtrlFrame::NrSpectrumSignalParametersUlCtrlFrame(
     NS_LOG_FUNCTION(this << &p);
     cellId = p.cellId;
     ctrlMsgList = p.ctrlMsgList;
+    residualCfoHz = p.residualCfoHz;
+    subcarrierSpacingHz = p.subcarrierSpacingHz;
+    feederSnrLinear = p.feederSnrLinear;
+    txTime = p.txTime;
+    feederSwitchoverEpoch = p.feederSwitchoverEpoch;
 }
 
 Ptr<SpectrumSignalParameters>
@@ -129,6 +141,8 @@ NrSpectrumSignalParametersCsiRs::NrSpectrumSignalParametersCsiRs(
     residualCfoHz = p.residualCfoHz;
     subcarrierSpacingHz = p.subcarrierSpacingHz;
     feederSnrLinear = p.feederSnrLinear;
+    txTime = p.txTime;
+    feederSwitchoverEpoch = p.feederSwitchoverEpoch;
 }
 
 Ptr<SpectrumSignalParameters>

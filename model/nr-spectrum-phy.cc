@@ -108,6 +108,8 @@ NrSpectrumPhy::DoDispose()
     m_activeRxTbArmTimes.clear();
     m_deferredNdiHarqResets.clear();
     m_isEvaluatingEndRxData = false;
+    m_feederSwitchoverEpoch = 0;
+    m_lastFeederSwitchoverTime = Time::Min();
 
     if (m_channel)
     {
@@ -707,6 +709,51 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
     Ptr<NrSpectrumSignalParametersCsiRs> csiRsRxParams =
         DynamicCast<NrSpectrumSignalParametersCsiRs>(params);
 
+    // Discard pre-switchover bursts that were still in flight on the previous gateway's two-hop
+    // propagation delay when a transparent feeder-link switchover occurred (3GPP TR 38.821
+    // Sec. 5.1, Sec. 6.2.1). Without this check, switching to a closer gateway allows newer
+    // post-switchover bursts to overtake older pre-switchover bursts still queued in the channel.
+    auto isStalePreSwitchoverSignal = [this](Ptr<SpectrumPhy> txPhy,
+                                             Time txTime,
+                                             uint64_t signalEpoch) -> bool {
+        if (txTime == Time::Min())
+        {
+            return false;
+        }
+        Ptr<NrSpectrumPhy> txSpecPhy = DynamicCast<NrSpectrumPhy>(txPhy);
+        if (txSpecPhy && signalEpoch < txSpecPhy->GetFeederSwitchoverEpoch())
+        {
+            return true;
+        }
+        if (m_lastFeederSwitchoverTime != Time::Min() && txTime < m_lastFeederSwitchoverTime)
+        {
+            return true;
+        }
+        if (txSpecPhy && txSpecPhy->GetLastFeederSwitchoverTime() != Time::Min() &&
+            txTime < txSpecPhy->GetLastFeederSwitchoverTime())
+        {
+            return true;
+        }
+        return false;
+    };
+
+    if ((nrDataRxParams && isStalePreSwitchoverSignal(nrDataRxParams->txPhy,
+                                                      nrDataRxParams->txTime,
+                                                      nrDataRxParams->feederSwitchoverEpoch)) ||
+        (dlCtrlRxParams && isStalePreSwitchoverSignal(dlCtrlRxParams->txPhy,
+                                                      dlCtrlRxParams->txTime,
+                                                      dlCtrlRxParams->feederSwitchoverEpoch)) ||
+        (ulCtrlRxParams && isStalePreSwitchoverSignal(ulCtrlRxParams->txPhy,
+                                                      ulCtrlRxParams->txTime,
+                                                      ulCtrlRxParams->feederSwitchoverEpoch)) ||
+        (csiRsRxParams && isStalePreSwitchoverSignal(csiRsRxParams->txPhy,
+                                                     csiRsRxParams->txTime,
+                                                     csiRsRxParams->feederSwitchoverEpoch)))
+    {
+        NS_LOG_INFO("Dropping stale pre-switchover transparent feeder-link signal");
+        return;
+    }
+
     auto populateNtnSignalParams = [this](Ptr<SpectrumPhy> txPhy,
                                           double& residualCfoHz,
                                           double& subcarrierSpacingHz,
@@ -723,9 +770,17 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
         {
             residualCfoHz = dopplerModel->ComputeResidualCfoHz(txMob, rxMob);
         }
-        if (subcarrierSpacingHz <= 0.0 && m_phy)
+        if (subcarrierSpacingHz <= 0.0)
         {
-            subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
+            if (m_phy)
+            {
+                subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
+            }
+            else if (txSpecPhy && txSpecPhy->GetPhy())
+            {
+                subcarrierSpacingHz =
+                    static_cast<double>(txSpecPhy->GetPhy()->GetSubcarrierSpacing());
+            }
         }
 
         // Populate transparent-payload feeder SNR cascade (if configured on RX or TX)
@@ -746,6 +801,20 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
                                 nrDataRxParams->residualCfoHz,
                                 nrDataRxParams->subcarrierSpacingHz,
                                 nrDataRxParams->feederSnrLinear);
+    }
+    else if (dlCtrlRxParams)
+    {
+        populateNtnSignalParams(dlCtrlRxParams->txPhy,
+                                dlCtrlRxParams->residualCfoHz,
+                                dlCtrlRxParams->subcarrierSpacingHz,
+                                dlCtrlRxParams->feederSnrLinear);
+    }
+    else if (ulCtrlRxParams)
+    {
+        populateNtnSignalParams(ulCtrlRxParams->txPhy,
+                                ulCtrlRxParams->residualCfoHz,
+                                ulCtrlRxParams->subcarrierSpacingHz,
+                                ulCtrlRxParams->feederSnrLinear);
     }
     else if (csiRsRxParams)
     {
@@ -947,6 +1016,8 @@ NrSpectrumPhy::StartTxDataFrames(const Ptr<PacketBurst>& pb,
         txParams->ctrlMsgList = ctrlMsgList;
         txParams->rnti = dci->m_rnti;
         txParams->precodingMatrix = dci->m_precMats;
+        txParams->txTime = Simulator::Now();
+        txParams->feederSwitchoverEpoch = m_feederSwitchoverEpoch;
         if (m_phy)
         {
             txParams->subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
@@ -1025,6 +1096,12 @@ NrSpectrumPhy::StartTxDlControlFrames(const std::list<Ptr<NrControlMessage>>& ct
         txParams->cellId = GetCellId();
         txParams->pss = true;
         txParams->ctrlMsgList = ctrlMsgList;
+        txParams->txTime = Simulator::Now();
+        txParams->feederSwitchoverEpoch = m_feederSwitchoverEpoch;
+        if (m_phy)
+        {
+            txParams->subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
+        }
 
         m_txCtrlTrace(duration);
         if (m_channel)
@@ -1076,6 +1153,8 @@ NrSpectrumPhy::StartTxCsiRs(uint16_t rnti, uint16_t beamId)
         csiRs->cellId = GetCellId();
         csiRs->rnti = rnti;
         csiRs->beamId = beamId;
+        csiRs->txTime = Simulator::Now();
+        csiRs->feederSwitchoverEpoch = m_feederSwitchoverEpoch;
         if (m_phy)
         {
             csiRs->subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
@@ -1129,6 +1208,12 @@ NrSpectrumPhy::StartTxUlControlFrames(const std::list<Ptr<NrControlMessage>>& ct
         txParams->psd = m_txPsd;
         txParams->cellId = GetCellId();
         txParams->ctrlMsgList = ctrlMsgList;
+        txParams->txTime = Simulator::Now();
+        txParams->feederSwitchoverEpoch = m_feederSwitchoverEpoch;
+        if (m_phy)
+        {
+            txParams->subcarrierSpacingHz = static_cast<double>(m_phy->GetSubcarrierSpacing());
+        }
 
         m_txCtrlTrace(duration);
         if (m_channel)
@@ -2528,6 +2613,26 @@ NrSpectrumPhy::GetFeederSnrLinear(Ptr<const MobilityModel> txMob,
         return m_feederSnrCallback(txMob, rxMob);
     }
     return m_fixedFeederSnrLinear;
+}
+
+void
+NrSpectrumPhy::NotifyFeederSwitchover()
+{
+    NS_LOG_FUNCTION(this);
+    ++m_feederSwitchoverEpoch;
+    m_lastFeederSwitchoverTime = Simulator::Now();
+}
+
+uint64_t
+NrSpectrumPhy::GetFeederSwitchoverEpoch() const
+{
+    return m_feederSwitchoverEpoch;
+}
+
+Time
+NrSpectrumPhy::GetLastFeederSwitchoverTime() const
+{
+    return m_lastFeederSwitchoverTime;
 }
 
 void

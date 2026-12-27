@@ -47,6 +47,8 @@ struct NR_EXPORT NrSpectrumSignalParametersDataFrame : public SpectrumSignalPara
     double residualCfoHz{0.0};                    //!< Residual NTN Doppler CFO [Hz] (0 = none)
     double subcarrierSpacingHz{0.0};              //!< Subcarrier spacing [Hz] for OFDM ICI
     double feederSnrLinear{0.0};                  //!< Transparent payload feeder SNR (linear, 0 = inf)
+    Time txTime{Time::Min()};                     //!< TX timestamp (Time::Min() if unset)
+    uint64_t feederSwitchoverEpoch{0};            //!< TX feeder-link switchover epoch
 };
 
 /**
@@ -77,6 +79,11 @@ struct NR_EXPORT NrSpectrumSignalParametersDlCtrlFrame : public SpectrumSignalPa
     std::list<Ptr<NrControlMessage>> ctrlMsgList; //!< CTRL message list
     bool pss;                                     //!< PSS (?)
     uint16_t cellId;                              //!< cell id
+    double residualCfoHz{0.0};                    //!< Residual NTN Doppler CFO [Hz] (0 = none)
+    double subcarrierSpacingHz{0.0};              //!< Subcarrier spacing [Hz] for OFDM ICI
+    double feederSnrLinear{0.0};                  //!< Transparent payload feeder SNR (linear, 0 = inf)
+    Time txTime{Time::Min()};                     //!< TX timestamp (Time::Min() if unset)
+    uint64_t feederSwitchoverEpoch{0};            //!< TX feeder-link switchover epoch
 };
 
 /**
@@ -106,6 +113,11 @@ struct NR_EXPORT NrSpectrumSignalParametersUlCtrlFrame : public SpectrumSignalPa
 
     std::list<Ptr<NrControlMessage>> ctrlMsgList; //!< CTRL message list
     uint16_t cellId;                              //!< cell id
+    double residualCfoHz{0.0};                    //!< Residual NTN Doppler CFO [Hz] (0 = none)
+    double subcarrierSpacingHz{0.0};              //!< Subcarrier spacing [Hz] for OFDM ICI
+    double feederSnrLinear{0.0};                  //!< Transparent payload feeder SNR (linear, 0 = inf)
+    Time txTime{Time::Min()};                     //!< TX timestamp (Time::Min() if unset)
+    uint64_t feederSwitchoverEpoch{0};            //!< TX feeder-link switchover epoch
 };
 
 /**
@@ -132,12 +144,14 @@ struct NR_EXPORT NrSpectrumSignalParametersCsiRs : public SpectrumSignalParamete
      */
     NrSpectrumSignalParametersCsiRs(const NrSpectrumSignalParametersCsiRs& p);
 
-    uint16_t cellId;                 //!< cell id
-    uint16_t rnti;                   //!< RNTI
-    uint16_t beamId;                 //!< the beam ID to report to gNB
-    double residualCfoHz{0.0};       //!< Residual NTN Doppler CFO [Hz] (0 = none)
-    double subcarrierSpacingHz{0.0}; //!< Subcarrier spacing [Hz] for OFDM ICI
-    double feederSnrLinear{0.0};     //!< Transparent payload feeder SNR (linear, 0 = inf)
+    uint16_t cellId;                   //!< cell id
+    uint16_t rnti;                     //!< RNTI
+    uint16_t beamId;                   //!< the beam ID to report to gNB
+    double residualCfoHz{0.0};         //!< Residual NTN Doppler CFO [Hz] (0 = none)
+    double subcarrierSpacingHz{0.0};   //!< Subcarrier spacing [Hz] for OFDM ICI
+    double feederSnrLinear{0.0};       //!< Transparent payload feeder SNR (linear, 0 = inf)
+    Time txTime{Time::Min()};          //!< TX timestamp (Time::Min() if unset)
+    uint64_t feederSwitchoverEpoch{0}; //!< TX feeder-link switchover epoch
 };
 
 } // namespace ns3
