@@ -367,6 +367,10 @@ class NR_EXPORT NrMacSchedulerUeInfo
 
     NrMacHarqVector m_dlHarq; //!< HARQ process vector for DL
     NrMacHarqVector m_ulHarq; //!< HARQ process vector for UL
+    std::unordered_map<uint8_t, uint8_t>
+        m_dlHarqNdiToggle; ///< Per-PID 1-bit toggling NDI for DL (TS 38.321 Sec. 5.3.2.2)
+    std::unordered_map<uint8_t, uint8_t>
+        m_ulHarqNdiToggle; ///< Per-PID 1-bit toggling NDI for UL (TS 38.321 Sec. 5.4.2.2)
 
     uint32_t m_srsPeriodicity{0}; //!< SRS periodicity
     uint32_t m_srsOffset{0};      //!< SRS offset

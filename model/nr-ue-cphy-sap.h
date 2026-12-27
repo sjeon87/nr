@@ -40,6 +40,14 @@ class NR_EXPORT NrUeCphySapProvider
     virtual void Reset() = 0;
 
     /**
+     * @brief Flush the PHY HARQ soft-combining buffers, decoded flags, and stored NDI toggle
+     *        states (3GPP TS 38.321 Sec. 5.12).
+     */
+    virtual void ResetHarq()
+    {
+    }
+
+    /**
      * @brief Tell the PHY entity to listen to PSS from surrounding cells and
      *        measure the RSRP.
      * @param arfcn the downlink carrier frequency (ARFCN) to listen to
@@ -337,6 +345,7 @@ class MemberNrUeCphySapProvider : public NrUeCphySapProvider
     // inherited from NrUeCphySapProvider
     void SetNumerology(uint16_t numerology) override;
     void Reset() override;
+    void ResetHarq() override;
     void StartCellSearch(uint32_t arfcn) override;
     void SynchronizeWithGnb(uint16_t cellId) override;
     void SynchronizeWithGnb(uint16_t cellId, uint32_t arfcn) override;
@@ -378,6 +387,13 @@ void
 MemberNrUeCphySapProvider<C>::Reset()
 {
     m_owner->DoReset();
+}
+
+template <class C>
+void
+MemberNrUeCphySapProvider<C>::ResetHarq()
+{
+    m_owner->DoResetHarq();
 }
 
 template <class C>

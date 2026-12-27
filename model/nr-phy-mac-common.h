@@ -220,7 +220,9 @@ struct NR_EXPORT DciInfoElementTdma
           m_harqProcess(o.m_harqProcess),
           m_rbgBitmask(o.m_rbgBitmask),
           m_tpc(o.m_tpc),
-          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled)
+          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled),
+          m_hasNdiToggle(o.m_hasNdiToggle),
+          m_ndiToggle(o.m_ndiToggle)
     {
     }
 
@@ -250,7 +252,9 @@ struct NR_EXPORT DciInfoElementTdma
           m_harqProcess(o.m_harqProcess),
           m_rbgBitmask(rbgBitmask),
           m_tpc(o.m_tpc),
-          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled)
+          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled),
+          m_hasNdiToggle(o.m_hasNdiToggle),
+          m_ndiToggle(o.m_ndiToggle)
     {
     }
 
@@ -274,7 +278,9 @@ struct NR_EXPORT DciInfoElementTdma
           m_harqProcess(o.m_harqProcess),
           m_rbgBitmask(o.m_rbgBitmask),
           m_tpc(o.m_tpc),
-          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled)
+          m_harqFeedbackDisabled(o.m_harqFeedbackDisabled),
+          m_hasNdiToggle(o.m_hasNdiToggle),
+          m_ndiToggle(o.m_ndiToggle)
     {
     }
 
@@ -285,15 +291,17 @@ struct NR_EXPORT DciInfoElementTdma
     const uint8_t m_mcs{0};       //!< MCS
     const uint8_t m_rank{1};      //!< the rank number (the number of MIMO layers)
     Ptr<const ComplexMatrixArray> m_precMats{nullptr};
-    const uint32_t m_tbSize{0};       //!< TB size
-    const uint8_t m_ndi{0};           //!< New Data Indicator
-    const uint8_t m_rv{0};            //!< Redundancy Version
-    const VarTtiType m_type{SRS};     //!< Var TTI type
-    const uint8_t m_bwpIndex{0};      //!< BWP Index to identify to which BWP this DCI applies to.
-    uint8_t m_harqProcess{0};         //!< HARQ process id
-    std::vector<bool> m_rbgBitmask{}; //!< RBG mask: 0 if the RBG is not used, 1 otherwise
-    const uint8_t m_tpc{0};           //!< Tx power control command
+    const uint32_t m_tbSize{0};         //!< TB size
+    const uint8_t m_ndi{0};             //!< Legacy New Data Indicator (1 = new TX, 0 = retx)
+    const uint8_t m_rv{0};              //!< Redundancy Version
+    const VarTtiType m_type{SRS};       //!< Var TTI type
+    const uint8_t m_bwpIndex{0};        //!< BWP Index to identify to which BWP this DCI applies to.
+    uint8_t m_harqProcess{0};           //!< HARQ process id
+    std::vector<bool> m_rbgBitmask{};   //!< RBG mask: 0 if the RBG is not used, 1 otherwise
+    const uint8_t m_tpc{0};             //!< Tx power control command
     bool m_harqFeedbackDisabled{false}; //!< 3GPP Rel-17 NTN HARQ feedback disabled flag
+    bool m_hasNdiToggle{false};         ///< True when m_ndiToggle carries 3GPP 1-bit toggling NDI
+    uint8_t m_ndiToggle{0}; ///< Per-PID 1-bit toggling NDI (TS 38.321 Sec. 5.3.2.2/5.4.2.2)
 };
 
 /**
@@ -578,7 +586,9 @@ struct NR_EXPORT ExpectedTb
                uint8_t symStart,
                uint8_t numSym,
                const SfnSf& sfn,
-               bool harqFeedbackDisabled = false)
+               bool harqFeedbackDisabled = false,
+               bool hasNdiToggle = false,
+               uint8_t ndiToggle = 0)
         : m_ndi(ndi),
           m_tbSize(tbSize),
           m_mcs(mcs),
@@ -591,14 +601,16 @@ struct NR_EXPORT ExpectedTb
           m_symStart(symStart),
           m_numSym(numSym),
           m_sfn(sfn),
-          m_harqFeedbackDisabled(harqFeedbackDisabled)
+          m_harqFeedbackDisabled(harqFeedbackDisabled),
+          m_hasNdiToggle(hasNdiToggle),
+          m_ndiToggle(ndiToggle)
     {
     }
 
     ExpectedTb() = delete;
     ExpectedTb(const ExpectedTb& o) = default;
 
-    uint8_t m_ndi{0};                   //!< New data indicator
+    uint8_t m_ndi{0};                   //!< Legacy New Data Indicator (1 = new TX, 0 = retx)
     uint32_t m_tbSize{0};               //!< TBSize
     uint8_t m_mcs{0};                   //!< MCS
     uint8_t m_rank{1};                  //!< MIMO rank
@@ -611,6 +623,8 @@ struct NR_EXPORT ExpectedTb
     uint8_t m_numSym{0};                //!< Num sym
     SfnSf m_sfn;                        //!< SFN
     bool m_harqFeedbackDisabled{false}; //!< 3GPP Rel-17 NTN HARQ feedback disabled flag
+    bool m_hasNdiToggle{false};         ///< True when m_ndiToggle carries 3GPP 1-bit toggling NDI
+    uint8_t m_ndiToggle{0}; ///< Per-PID 1-bit toggling NDI (TS 38.321 Sec. 5.3.2.2/5.4.2.2)
 };
 
 struct NR_EXPORT TransportBlockInfo

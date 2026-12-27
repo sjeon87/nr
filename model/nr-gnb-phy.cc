@@ -2076,6 +2076,13 @@ NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 
     Time varTtiPeriod = GetSymbolPeriod() * dci->m_numSym;
 
+    if (dci->m_type != DciInfoElementTdma::MSG3 && m_ueRntiRegistryActive &&
+        m_ueAttachedRnti.find(dci->m_rnti) == m_ueAttachedRnti.end())
+    {
+        NS_LOG_INFO("Ignoring UL DATA allocation for unattached/removed RNTI " << dci->m_rnti);
+        return varTtiPeriod;
+    }
+
     m_spectrumPhy->AddExpectedTb({dci->m_ndi,
                                   dci->m_tbSize,
                                   dci->m_mcs,
@@ -2088,7 +2095,9 @@ NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
                                   dci->m_symStart,
                                   dci->m_numSym,
                                   m_currentSlot,
-                                  dci->m_harqFeedbackDisabled});
+                                  dci->m_harqFeedbackDisabled,
+                                  dci->m_hasNdiToggle,
+                                  dci->m_ndiToggle});
 
     bool found = false;
     for (auto& i : m_deviceMap)
@@ -2729,14 +2738,18 @@ NrGnbPhy::DoSetBandwidth(uint16_t ulBandwidth, uint16_t dlBandwidth)
 }
 
 void
-NrGnbPhy::DoAddUe([[maybe_unused]] uint16_t rnti)
+NrGnbPhy::DoAddUe(uint16_t rnti)
 {
     NS_LOG_FUNCTION(this << rnti);
-    std::set<uint16_t>::iterator it;
-    it = m_ueAttachedRnti.find(rnti);
+    m_ueRntiRegistryActive = true;
+    auto it = m_ueAttachedRnti.find(rnti);
     if (it == m_ueAttachedRnti.end())
     {
         m_ueAttachedRnti.insert(rnti);
+        if (m_spectrumPhy)
+        {
+            m_spectrumPhy->ResetHarqForRnti(rnti);
+        }
     }
 }
 
@@ -2750,6 +2763,10 @@ NrGnbPhy::DoRemoveUe(uint16_t rnti)
     {
         m_ueAttachedRnti.erase(it);
         ClearRntiSlotAllocInfo(rnti);
+        if (m_spectrumPhy)
+        {
+            m_spectrumPhy->ResetHarqForRnti(rnti);
+        }
     }
     else
     {

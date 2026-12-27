@@ -1962,6 +1962,12 @@ NrMacSchedulerNs3::DoScheduleDlData(PointInFTPlane* spoint,
                 }
             }
 
+            // Toggle the per-HARQ-process 1-bit NDI on each new DL TB (3GPP TS 38.321 Sec. 5.3.2.2)
+            uint8_t& dlNdiToggle = ue.first->m_dlHarqNdiToggle[dci->m_harqProcess];
+            dlNdiToggle ^= 1u;
+            dci->m_hasNdiToggle = true;
+            dci->m_ndiToggle = dlNdiToggle;
+
             slotAlloc->m_varTtiAllocInfo.emplace_back(slotInfo);
         }
         if (assigned)
@@ -2174,6 +2180,12 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
                                                  id);
                 }
             }
+
+            // Toggle the per-HARQ-process 1-bit NDI on each new UL TB (3GPP TS 38.321 Sec. 5.4.2.2)
+            uint8_t& ulNdiToggle = ue.first->m_ulHarqNdiToggle[dci->m_harqProcess];
+            ulNdiToggle ^= 1u;
+            dci->m_hasNdiToggle = true;
+            dci->m_ndiToggle = ulNdiToggle;
 
             slotAlloc->m_varTtiAllocInfo.emplace_front(slotInfo);
         }

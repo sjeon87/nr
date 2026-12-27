@@ -1049,6 +1049,11 @@ class NR_EXPORT NrUePhy : public NrPhy
 
     // SAP methods
     virtual void DoReset();
+    /**
+     * @brief Flush the UE PHY HARQ soft-combining buffers, decoded flags, stored NDI toggle
+     *        states, and K1 feedback mapping (3GPP TS 38.321 Sec. 5.12).
+     */
+    void DoResetHarq();
     void DoStartCellSearch(uint16_t arfcn);
     void DoSynchronizeWithGnb(uint16_t cellId);
     void DoSynchronizeWithGnb(uint16_t cellId, uint16_t arfcn);
