@@ -1989,6 +1989,7 @@ NrUeRrc::DoRecvRrcConnectionReject(NrRrcSap::RrcConnectionReject msg)
         if (i < m_cphySapProvider.size() && m_cphySapProvider.at(i) != nullptr)
         {
             m_cphySapProvider.at(i)->ResetHarq();
+            m_cphySapProvider.at(i)->SetRnti(0);
         }
     }
     m_hasReceivedSib2 = false; // invalidate the previously received SIB2
@@ -4633,6 +4634,7 @@ NrUeRrc::ConnectionTimeout()
             if (i < m_cphySapProvider.size() && m_cphySapProvider.at(i) != nullptr)
             {
                 m_cphySapProvider.at(i)->ResetHarq();
+                m_cphySapProvider.at(i)->SetRnti(0);
             }
         }
         m_hasReceivedSib2 = false; // invalidate the previously received SIB2

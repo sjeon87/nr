@@ -1690,6 +1690,11 @@ NrUePhy::StartVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
     {
         varTtiDuration = UlCtrl(dci);
     }
+    else if (m_inFlightVarTti != dci)
+    {
+        // Allocation was invalidated by DoReset() or DoResetHarq() while awaiting StartVarTti.
+        varTtiDuration = BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * dci->m_numSym);
+    }
     else if (dci->m_type == DciInfoElementTdma::SRS && dci->m_format == DciInfoElementTdma::UL)
     {
         varTtiDuration = UlSrs(dci);
@@ -2011,6 +2016,21 @@ NrUePhy::DoResetHarq()
     NS_LOG_FUNCTION(this);
     ++m_resetGeneration;
     m_harqIdToK1Map.clear();
+    m_sendDataChannelsEvent.Cancel();
+    m_packetBurstMap.clear();
+    if (m_rnti != 0)
+    {
+        ClearRntiSlotAllocInfo(m_rnti);
+        std::erase_if(m_currSlotAllocInfo.m_varTtiAllocInfo, [this](const VarTtiAllocInfo& alloc) {
+            return alloc.m_dci && alloc.m_dci->m_type != DciInfoElementTdma::CTRL &&
+                   alloc.m_dci->m_rnti == m_rnti;
+        });
+        if (m_inFlightVarTti && m_inFlightVarTti->m_type != DciInfoElementTdma::CTRL &&
+            m_inFlightVarTti->m_rnti == m_rnti)
+        {
+            m_inFlightVarTti.reset();
+        }
+    }
     if (m_spectrumPhy)
     {
         m_spectrumPhy->ResetHarq();
@@ -2509,7 +2529,10 @@ void
 NrUePhy::DoSetRnti(uint16_t rnti)
 {
     NS_LOG_FUNCTION(this << rnti);
-    GetSpectrumPhy()->SetRnti(rnti);
+    if (m_spectrumPhy)
+    {
+        m_spectrumPhy->SetRnti(rnti);
+    }
     m_rnti = rnti;
     if (m_rnti > 0 && m_ntnTa && HasUlSlot())
     {

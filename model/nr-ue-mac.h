@@ -384,11 +384,12 @@ class NR_EXPORT NrUeMac : public Object
      * @brief Send a Buffer Status Report
      * @param dataSfn data slot
      * @param symStart symStart
+     * @param isNewTx True if the UL grant triggered a new transmission, false for a retransmission
      *
      * Please note that the BSR is not saved in the HARQ buffer, so it will
      * not get retransmitted.
      */
-    void SendBufferStatusReport(const SfnSf& dataSfn, uint8_t symStart);
+    void SendBufferStatusReport(const SfnSf& dataSfn, uint8_t symStart, bool isNewTx);
     void RefreshHarqProcessesPacketBuffer();
 
     /**
@@ -502,6 +503,8 @@ class NR_EXPORT NrUeMac : public Object
     std::vector<UlHarqProcessInfo>
         m_miUlHarqProcessesPacket; //!< Packets under transmission of the UL HARQ processes
     std::vector<uint8_t> m_miUlHarqProcessesPacketTimer; //!< timer for packet life in the buffer
+    std::unordered_map<uint8_t, uint8_t>
+        m_ulHarqLastNdi; ///< Last observed 1-bit UL NDI per HARQ PID (TS 38.321 Sec. 5.4.2.2)
 
     struct NR_EXPORT LcInfo
     {
