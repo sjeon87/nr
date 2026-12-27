@@ -111,19 +111,31 @@ void
 NrUeNetDevice::DoDispose()
 {
     NS_LOG_FUNCTION(this);
-    m_rrc->Dispose();
-    m_rrc = nullptr;
+    if (m_rrc)
+    {
+        m_rrc->Dispose();
+        m_rrc = nullptr;
+    }
 
     m_targetGnb = nullptr;
-    m_nas->Dispose();
-    m_nas = nullptr;
+    if (m_nas)
+    {
+        m_nas->Dispose();
+        m_nas = nullptr;
+    }
     for (const auto& it : m_ccMap)
     {
-        it.second->Dispose();
+        if (it.second)
+        {
+            it.second->Dispose();
+        }
     }
     m_ccMap.clear();
-    m_componentCarrierManager->Dispose();
-    m_componentCarrierManager = nullptr;
+    if (m_componentCarrierManager)
+    {
+        m_componentCarrierManager->Dispose();
+        m_componentCarrierManager = nullptr;
+    }
     m_nrInitAcc = nullptr;
     NrNetDevice::DoDispose();
 }

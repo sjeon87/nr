@@ -97,8 +97,23 @@ NrInterference::SetNoisePowerSpectralDensity(Ptr<const SpectrumValue> noisePsd)
 {
     NS_LOG_FUNCTION(this << *noisePsd);
     NrInterferenceBase::SetNoisePowerSpectralDensity(noisePsd);
-    m_usingMimoRx = false;
+    for (auto& entry : m_pendingMimoSignals)
+    {
+        if (entry.subtractEvent.IsPending())
+        {
+            Simulator::Cancel(entry.subtractEvent);
+        }
+    }
+    m_pendingMimoSignals.clear();
+    m_allSignalsMimo.clear();
     m_rxSignalsMimo.clear();
+    m_usingMimoRx = false;
+    m_rxSignal = nullptr;
+    for (auto& cp : m_mimoChunkProcessors)
+    {
+        cp->Start();
+    }
+    EraseEvents();
 }
 
 void
@@ -506,6 +521,7 @@ NrInterference::StartRxMimo(Ptr<const SpectrumSignalParameters> params)
 void
 NrInterference::DoSubtractSignalMimo(Ptr<const SpectrumSignalParameters> params, uint32_t signalId)
 {
+    NS_LOG_FUNCTION(this << params << signalId);
     auto pendingIt = std::find_if(m_pendingMimoSignals.begin(),
                                   m_pendingMimoSignals.end(),
                                   [&params, signalId](const PendingMimoSignal& entry) {
@@ -516,10 +532,17 @@ NrInterference::DoSubtractSignalMimo(Ptr<const SpectrumSignalParameters> params,
         m_pendingMimoSignals.erase(pendingIt);
     }
 
+    int32_t deltaSignalId = static_cast<int32_t>(signalId - m_lastSignalIdBeforeReset);
+    if (deltaSignalId <= 0)
+    {
+        NS_LOG_INFO("ignoring MIMO signal scheduled for subtraction before last reset");
+        return;
+    }
+
     DoSubtractSignal(params->psd, signalId);
     auto numSignals = m_allSignalsMimo.size();
     // In many instances the signal subtracted is the last signal. Check first for speedup.
-    if (m_allSignalsMimo.back() == params)
+    if (!m_allSignalsMimo.empty() && m_allSignalsMimo.back() == params)
     {
         m_allSignalsMimo.pop_back();
     }

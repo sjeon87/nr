@@ -1187,9 +1187,9 @@ class NR_EXPORT NrUePhy : public NrPhy
      */
     void ProcessRar(const Ptr<NrRarMessage>& rarMsg);
 
-    NrUePhySapUser* m_phySapUser;             //!< SAP pointer
-    NrUeCphySapProvider* m_ueCphySapProvider; //!< SAP pointer
-    NrUeCphySapUser* m_ueCphySapUser;         //!< SAP pointer
+    NrUePhySapUser* m_phySapUser{nullptr};             //!< SAP pointer
+    NrUeCphySapProvider* m_ueCphySapProvider{nullptr}; //!< SAP pointer
+    NrUeCphySapUser* m_ueCphySapUser{nullptr};         //!< SAP pointer
 
     bool m_enableUplinkPowerControl{
         false};                           //!< Flag that indicates whether power control is enabled
