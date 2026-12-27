@@ -24,6 +24,8 @@
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/aerospace-satellite-attitude.h"
 #include "ns3/aerospace-sgp4-mobility-model.h"
+#include "ns3/point-to-point-channel.h"
+#include "ns3/point-to-point-net-device.h"
 #include "ns3/pointer.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/simulator.h"
@@ -41,6 +43,50 @@ namespace ns3
 
 NS_LOG_COMPONENT_DEFINE("NrNtnHelper");
 NS_OBJECT_ENSURE_REGISTERED(NrNtnHelper);
+
+namespace
+{
+
+/**
+ * Locate the S1-U PointToPointChannel connecting a satellite gNB node to the EPC SGW node.
+ *
+ * @param satNode Satellite node hosting the gNB.
+ * @param sgwNode EPC SGW node.
+ * @return Connecting PointToPointChannel, or nullptr if not found.
+ */
+Ptr<PointToPointChannel>
+FindS1uP2pChannel(Ptr<Node> satNode, Ptr<Node> sgwNode)
+{
+    if (!satNode || !sgwNode)
+    {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < satNode->GetNDevices(); ++i)
+    {
+        Ptr<PointToPointNetDevice> p2pDev =
+            DynamicCast<PointToPointNetDevice>(satNode->GetDevice(i));
+        if (!p2pDev)
+        {
+            continue;
+        }
+        Ptr<PointToPointChannel> ch = DynamicCast<PointToPointChannel>(p2pDev->GetChannel());
+        if (!ch || ch->GetNDevices() < 2)
+        {
+            continue;
+        }
+        for (uint32_t d = 0; d < ch->GetNDevices(); ++d)
+        {
+            Ptr<NetDevice> peerDev = ch->GetDevice(d);
+            if (peerDev && peerDev->GetNode() == sgwNode)
+            {
+                return ch;
+            }
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
 
 TypeId
 NrNtnHelper::GetTypeId()
@@ -417,7 +463,7 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         res.delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
     }
 
-    // 5. Compute worst-case RTT & CellSpecificKoffset
+    // 5. Compute worst-case RTT & CellSpecificKoffset (3GPP TS 38.213 Sec. 4.1)
     Time maxObservedOneWay = Seconds(0);
     for (uint32_t s = 0; s < nSats; ++s)
     {
@@ -434,14 +480,17 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
             }
         }
     }
-    if (maxObservedOneWay.IsZero())
-    {
-        maxObservedOneWay = NrNtnTerminalPresets::ComputeMaxOneWayDelay(m_orbitPreset.altitudeKm,
-                                                                         minElevDeg,
-                                                                         isTransparent);
-    }
+    const double worstGwElevDeg = std::min(minElevDeg, 10.0);
+    const Time transponderProcDelay = isTransparent ? MicroSeconds(20) : Seconds(0);
+    const Time worstCaseOrbitOneWay =
+        NrNtnTerminalPresets::ComputeMaxOneWayDelay(m_orbitPreset.altitudeKm,
+                                                    minElevDeg,
+                                                    isTransparent,
+                                                    worstGwElevDeg) +
+        transponderProcDelay;
+    const Time worstCaseOneWay = std::max(maxObservedOneWay, worstCaseOrbitOneWay);
     const Time slotPeriod = MicroSeconds(1000 >> m_terminalPreset.numerology);
-    const Time designRtt = std::max(maxObservedOneWay * 2, MilliSeconds(4));
+    const Time designRtt = std::max(worstCaseOneWay * 2, MilliSeconds(4));
     res.kOffsetSlots = NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(
         designRtt + MilliSeconds(16),
         slotPeriod,
@@ -515,13 +564,36 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
 
     // 7. Protocol Timers, RLC/PDCP, EPC & NrHelper
     const Time rrcTimeout = std::max(Seconds(2), designRtt * 6);
+    const Time ueRrcTimeout = std::min(rrcTimeout, Seconds(10));
+    const Time hoJoiningTimeout = std::max(Seconds(2), designRtt * 6);
+    const Time hoLeavingTimeout = (m_payloadType == NrNtnPayloadType::REGENERATIVE_FULL_GNB)
+                                      ? std::max(Seconds(2), designRtt * 8)
+                                      : hoJoiningTimeout;
+    const Time hoPrepTimeout = std::max(Seconds(1), designRtt * 4);
     Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration", TimeValue(rrcTimeout));
     Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration", TimeValue(rrcTimeout));
-    Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(rrcTimeout));
+    Config::SetDefault("ns3::NrGnbRrc::HandoverJoiningTimeoutDuration",
+                       TimeValue(hoJoiningTimeout));
+    Config::SetDefault("ns3::NrGnbRrc::HandoverLeavingTimeoutDuration",
+                       TimeValue(hoLeavingTimeout));
+    Config::SetDefault("ns3::NrGnbRrc::HandoverPreparationTimeoutDuration",
+                       TimeValue(hoPrepTimeout));
+    Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(ueRrcTimeout));
+    Config::SetDefault("ns3::NrUeRrc::T301", TimeValue(ueRrcTimeout));
+    Config::SetDefault("ns3::NrUeRrc::T304", TimeValue(std::min(hoJoiningTimeout, Seconds(10))));
     Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
                        TimeValue(std::max(Seconds(1), designRtt * 3)));
     Config::SetDefault("ns3::NrGnbRrc::EnableRachLessHandover", BooleanValue(m_enableRachLessHo));
     Config::SetDefault("ns3::NrUeRrc::EnableRachLessHandover", BooleanValue(m_enableRachLessHo));
+
+    // SRB1 unconditionally uses NrRlcAm on both UE and gNB (and AM DRBs use NrRlcAm when
+    // useNtnRlcAm is false). Scale t-PollRetransmit beyond RTT + K_offset so STATUS ACKs
+    // arrive before polling hits MaxRetxThreshold (3GPP TS 38.322 Sec. 5.3.3.4).
+    const Time kOffsetDuration = slotPeriod * res.kOffsetSlots;
+    const Time rlcPollRetxTimer = std::max(MilliSeconds(200), designRtt * 2 + kOffsetDuration);
+    const Time rlcReorderingTimer = std::max(MilliSeconds(100), designRtt);
+    Config::SetDefault("ns3::NrRlcAm::PollRetransmitTimer", TimeValue(rlcPollRetxTimer));
+    Config::SetDefault("ns3::NrRlcAm::ReorderingTimer", TimeValue(rlcReorderingTimer));
 
     if (useNtnRlcAm)
     {
@@ -531,10 +603,8 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         Config::SetDefault("ns3::NrNtnRlcAm::MaxTxBufferSize",
                            UintegerValue(m_terminalPreset.rlcMaxTxBufferBytes));
         Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(18));
-        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer",
-                           TimeValue(std::max(MilliSeconds(200), designRtt * 2)));
-        Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer",
-                           TimeValue(std::max(MilliSeconds(100), designRtt)));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(rlcPollRetxTimer));
+        Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer", TimeValue(rlcReorderingTimer));
     }
     if (m_terminalPreset.use18BitPdcp)
     {
@@ -545,7 +615,22 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     }
 
     res.epcHelper = CreateObject<NrPointToPointEpcHelper>();
-    const Time s1uDelay = isTransparent ? Seconds(0) : MilliSeconds(2);
+    Time s1uDelay = Seconds(0);
+    if (m_payloadType == NrNtnPayloadType::REGENERATIVE_FULL_GNB)
+    {
+        // Onboard full gNB traverses the satellite-to-gateway feeder link on S1-U (3GPP TR 38.821
+        // Sec. 5.2). Seed with satellite 0 feeder delay; per-satellite channels are bound to their
+        // AerospaceFeederLinkController after device installation.
+        const double d0 = CalculateDistance(
+            aerospace::GetEcefPosition(satNodes.Get(0)->GetObject<MobilityModel>()),
+            aerospace::GetEcefPosition(gwNodes.Get(0)->GetObject<MobilityModel>()));
+        s1uDelay = Seconds(d0 / aerospace::SPEED_OF_LIGHT_MPS);
+    }
+    else if (m_payloadType == NrNtnPayloadType::REGENERATIVE_DU)
+    {
+        // Split CU/DU carries the feeder hop on F1-C/F1-U; CU-to-SGW S1-U is terrestrial.
+        s1uDelay = MilliSeconds(2);
+    }
     res.epcHelper->SetAttribute("S1uLinkDelay", TimeValue(s1uDelay));
 
     res.bfHelper = CreateObject<IdealBeamformingHelper>();
@@ -684,10 +769,18 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         Ptr<MobilityModel> satMob = satNodes.Get(g)->GetObject<MobilityModel>();
         Ptr<MobilityModel> gwMob = gwNodes.Get(g % gwNodes.GetN())->GetObject<MobilityModel>();
 
+        Ptr<PointToPointChannel> s1uChannel =
+            (m_payloadType == NrNtnPayloadType::REGENERATIVE_FULL_GNB)
+                ? FindS1uP2pChannel(satNodes.Get(g), res.epcHelper->GetSgwNode())
+                : nullptr;
         Ptr<AerospaceFeederLinkController> feederCtrl = CreateObject<AerospaceFeederLinkController>();
         constexpr double feederCarrierFreqHz = 30.0e9;
         feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(feederCarrierFreqHz));
-        feederCtrl->Configure(satMob, gwMob);
+        feederCtrl->Configure(satMob, gwMob, s1uChannel);
+        if (s1uChannel && m_sib19Periodicity > Time(0))
+        {
+            feederCtrl->Start(m_sib19Periodicity);
+        }
         if (m_rainRateMmHr > 0.0)
         {
             Ptr<AerospaceImpairmentPropagationLossModel> feederImpairment =
