@@ -751,6 +751,16 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
             return; // DCI not for me
         }
 
+        if (m_spectrumPhy && dciInfoElem->m_type == DciInfoElementTdma::DATA &&
+            dciInfoElem->m_rnti != 0 && dciInfoElem->m_rnti == m_rnti)
+        {
+            m_spectrumPhy->NotifyDlDciNdi(dciInfoElem->m_rnti,
+                                          dciInfoElem->m_harqProcess,
+                                          dciInfoElem->m_hasNdiToggle,
+                                          dciInfoElem->m_ndiToggle,
+                                          dciInfoElem->m_ndi);
+        }
+
         SfnSf dciSfn = m_currentSlot;
         uint32_t k0Delay = dciMsg->GetKDelay();
         dciSfn.Add(k0Delay);
@@ -1550,7 +1560,9 @@ NrUePhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
                                   dci->m_symStart,
                                   dci->m_numSym,
                                   m_currentSlot,
-                                  dci->m_harqFeedbackDisabled});
+                                  dci->m_harqFeedbackDisabled,
+                                  dci->m_hasNdiToggle,
+                                  dci->m_ndiToggle});
     m_reportDlTbSize(m_netDevice->GetObject<NrUeNetDevice>()->GetImsi(), dci->m_tbSize);
     NS_LOG_INFO("UE" << m_rnti << " RXing DL DATA frame for symbols " << +dci->m_symStart << "-"
                      << +(dci->m_symStart + dci->m_numSym - 1) << " num of rbg assigned: "
@@ -1677,6 +1689,11 @@ NrUePhy::StartVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
     else if (dci->m_type == DciInfoElementTdma::CTRL && dci->m_format == DciInfoElementTdma::UL)
     {
         varTtiDuration = UlCtrl(dci);
+    }
+    else if (m_inFlightVarTti != dci)
+    {
+        // Allocation was invalidated by DoReset() or DoResetHarq() while awaiting StartVarTti.
+        varTtiDuration = BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * dci->m_numSym);
     }
     else if (dci->m_type == DciInfoElementTdma::SRS && dci->m_format == DciInfoElementTdma::UL)
     {
@@ -1994,10 +2011,37 @@ NrUePhy::GetRnti() const
 }
 
 void
-NrUePhy::DoReset()
+NrUePhy::DoResetHarq()
 {
     NS_LOG_FUNCTION(this);
     ++m_resetGeneration;
+    m_harqIdToK1Map.clear();
+    m_sendDataChannelsEvent.Cancel();
+    m_packetBurstMap.clear();
+    if (m_rnti != 0)
+    {
+        ClearRntiSlotAllocInfo(m_rnti);
+        std::erase_if(m_currSlotAllocInfo.m_varTtiAllocInfo, [this](const VarTtiAllocInfo& alloc) {
+            return alloc.m_dci && alloc.m_dci->m_type != DciInfoElementTdma::CTRL &&
+                   alloc.m_dci->m_rnti == m_rnti;
+        });
+        if (m_inFlightVarTti && m_inFlightVarTti->m_type != DciInfoElementTdma::CTRL &&
+            m_inFlightVarTti->m_rnti == m_rnti)
+        {
+            m_inFlightVarTti.reset();
+        }
+    }
+    if (m_spectrumPhy)
+    {
+        m_spectrumPhy->ResetHarq();
+    }
+}
+
+void
+NrUePhy::DoReset()
+{
+    NS_LOG_FUNCTION(this);
+    DoResetHarq();
     m_raPreambleId = 255; // value out of range
     m_isConnected = false;
     m_monitorsRadioLink = false;
@@ -2485,7 +2529,10 @@ void
 NrUePhy::DoSetRnti(uint16_t rnti)
 {
     NS_LOG_FUNCTION(this << rnti);
-    GetSpectrumPhy()->SetRnti(rnti);
+    if (m_spectrumPhy)
+    {
+        m_spectrumPhy->SetRnti(rnti);
+    }
     m_rnti = rnti;
     if (m_rnti > 0 && m_ntnTa && HasUlSlot())
     {
@@ -2527,7 +2574,6 @@ void
 NrUePhy::DoResetPhyAfterRlf()
 {
     NS_LOG_FUNCTION(this);
-    // m_spectrumPhy->m_harqPhyModule->ClearDlHarqBuffer(m_rnti); // flush HARQ buffers
     ClearRntiSlotAllocInfo(m_rnti);
     DoSetCellId(0);
     DoReset();

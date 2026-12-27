@@ -482,6 +482,40 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     void AddExpectedTb(ExpectedTb expectedTb);
 
     /**
+     * @brief Process the 1-bit toggling NDI carried on a received DL DATA DCI immediately upon
+     *        PDCCH reception, flushing stale HARQ soft-combining history and decoded status if
+     *        NDI toggled even when the scheduled PDSCH is later dropped or HD-FDD-suppressed
+     *        before AddExpectedTb() (3GPP TS 38.321 Sec. 5.3.2.2).
+     *
+     * @param rnti UE RNTI addressed by the DL DCI.
+     * @param harqProcessId HARQ process identifier.
+     * @param hasNdiToggle True if @p ndiToggle carries a 3GPP 1-bit toggling NDI.
+     * @param ndiToggle 1-bit toggling NDI value from the DL DCI.
+     * @param legacyNdi Legacy NDI value (1 = new TX, 0 = retx).
+     */
+    void NotifyDlDciNdi(uint16_t rnti,
+                        uint8_t harqProcessId,
+                        bool hasNdiToggle,
+                        uint8_t ndiToggle,
+                        uint8_t legacyNdi);
+
+    /**
+     * @brief Flush all HARQ soft-combining buffers, decoded-TB flags, stored NDI toggle states,
+     *        pending expected TBs, and deferred NDI resets across all RNTIs (3GPP TS 38.321
+     *        Sec. 5.12).
+     */
+    void ResetHarq();
+
+    /**
+     * @brief Flush HARQ soft-combining buffers, decoded-TB flags, stored NDI toggle states,
+     *        pending/active expected TBs, and deferred NDI resets for a single RNTI without
+     *        affecting any other RNTI.
+     *
+     * @param rnti UE RNTI whose HARQ state is flushed.
+     */
+    void ResetHarqForRnti(uint16_t rnti);
+
+    /**
      * @brief Check whether a downlink transport block is currently expected and being received
      *        for the given RNTI.
      *
@@ -896,13 +930,20 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     void BindPendingTbToActiveRx(uint16_t rnti, Time origSignalStart, Time nominalDuration);
 
     /**
-     * @brief Reset a HARQ process soft-combining buffer and decoded flag immediately.
+     * @brief Reset a HARQ process soft-combining buffer and decoded flag immediately and update
+     *        its stored NDI toggle state.
      *
      * @param isDownlink True for DL HARQ, false for UL HARQ.
      * @param rnti UE RNTI.
      * @param harqProcessId HARQ process identifier.
+     * @param hasNdiToggle True if @p ndiToggle carries a 3GPP 1-bit toggling NDI.
+     * @param ndiToggle 1-bit toggling NDI value to store when @p hasNdiToggle is true.
      */
-    void ResetHarqProcess(bool isDownlink, uint16_t rnti, uint8_t harqProcessId);
+    void ResetHarqProcess(bool isDownlink,
+                          uint16_t rnti,
+                          uint8_t harqProcessId,
+                          bool hasNdiToggle = false,
+                          uint8_t ndiToggle = 0);
 
     /**
      * @brief Complete an active reception early when a consecutive burst arrives before the
@@ -1102,8 +1143,18 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
         m_activeRxTransportBlocks; ///< Bound UL transport blocks for the open RX_DATA window
     std::unordered_map<uint16_t, Time>
         m_activeRxTbArmTimes; ///< Arming timestamps for bound entries in m_activeRxTransportBlocks
-    std::set<std::tuple<bool, uint16_t, uint8_t>>
-        m_deferredNdiHarqResets; ///< Deferred (isDownlink, rnti, harqProcessId) NDI==1 resets
+    /**
+     * Metadata for a deferred NDI-triggered HARQ process reset waiting for an in-flight burst on
+     * the same (isDownlink, rnti, harqProcessId) to finish.
+     */
+    struct DeferredNdiHarqReset
+    {
+        bool hasNdiToggle{false}; ///< True when ndiToggle carries a 3GPP 1-bit toggling NDI
+        uint8_t ndiToggle{0};     ///< 1-bit toggling NDI to store when the reset executes
+    };
+
+    std::map<std::tuple<bool, uint16_t, uint8_t>, DeferredNdiHarqReset>
+        m_deferredNdiHarqResets; ///< Deferred (isDownlink, rnti, harqProcessId) new-TB resets
     bool m_isEvaluatingEndRxData{
         false}; ///< True while EndRxDataInternal() is evaluating a completed data reception
     std::list<Ptr<PacketBurst>> m_rxPacketBurstList; //!< the list of received packets

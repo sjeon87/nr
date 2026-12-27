@@ -1986,6 +1986,11 @@ NrUeRrc::DoRecvRrcConnectionReject(NrRrcSap::RrcConnectionReject msg)
     for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
     {
         m_cmacSapProvider.at(i)->Reset(); // reset the MAC
+        if (i < m_cphySapProvider.size() && m_cphySapProvider.at(i) != nullptr)
+        {
+            m_cphySapProvider.at(i)->ResetHarq();
+            m_cphySapProvider.at(i)->SetRnti(0);
+        }
     }
     m_hasReceivedSib2 = false; // invalidate the previously received SIB2
     SwitchToState(IDLE_CAMPED_NORMALLY);
@@ -4626,6 +4631,11 @@ NrUeRrc::ConnectionTimeout()
         for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
         {
             m_cmacSapProvider.at(i)->Reset(); // reset the MAC
+            if (i < m_cphySapProvider.size() && m_cphySapProvider.at(i) != nullptr)
+            {
+                m_cphySapProvider.at(i)->ResetHarq();
+                m_cphySapProvider.at(i)->SetRnti(0);
+            }
         }
         m_hasReceivedSib2 = false; // invalidate the previously received SIB2
         SwitchToState(IDLE_CAMPED_NORMALLY);
@@ -4809,6 +4819,13 @@ NrUeRrc::RadioLinkFailureDetected(RadioLinkFailureCause cause)
             << m_imsi << " rnti: " << m_rnti << " cellId: " << m_cellId);
         m_rrcSapUser->SendIdealUeContextRemoveRequest(m_rnti);
         m_asSapUser->NotifyConnectionReleased();
+        for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
+        {
+            if (i < m_cphySapProvider.size() && m_cphySapProvider.at(i) != nullptr)
+            {
+                m_cphySapProvider.at(i)->ResetHarq();
+            }
+        }
         ResetRlfParams();
         SwitchToState(IDLE_CELL_SEARCH);
     }

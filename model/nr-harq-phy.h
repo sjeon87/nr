@@ -130,6 +130,108 @@ class NR_EXPORT NrHarqPhy
      */
     bool IsHarqProcessDecoded(bool dl, uint16_t rnti, uint8_t harqProcId) const;
 
+    /**
+     * @brief Check whether an incoming 1-bit toggling NDI indicates a new transmission
+     *        compared with the last observed NDI on this HARQ process (3GPP TS 38.321
+     *        Sec. 5.3.2.2, 5.4.2.2, and 5.12).
+     *
+     * Returns true when no previous NDI is stored (initial reception or after a lifecycle
+     * flush) or when the 1-bit NDI differs from the previously stored value.
+     *
+     * @param dl True for downlink, false for uplink.
+     * @param rnti UE RNTI.
+     * @param harqProcId HARQ process ID.
+     * @param ndiToggle 1-bit toggling NDI carried on PDCCH DCI / ExpectedTb.
+     * @return True if NDI is considered toggled (new transmission); false otherwise.
+     */
+    bool IsNdiToggled(bool dl, uint16_t rnti, uint8_t harqProcId, uint8_t ndiToggle) const;
+
+    /**
+     * @brief Record the latest observed 1-bit toggling NDI for a HARQ process.
+     *
+     * @param dl True for downlink, false for uplink.
+     * @param rnti UE RNTI.
+     * @param harqProcId HARQ process ID.
+     * @param ndiToggle 1-bit toggling NDI value (masked to 0 or 1).
+     */
+    void UpdateHarqProcessNdi(bool dl, uint16_t rnti, uint8_t harqProcId, uint8_t ndiToggle);
+
+    /**
+     * @brief Clear the stored 1-bit toggling NDI for a HARQ process so the next reception
+     *        has no previous NDI (3GPP TS 38.321 Sec. 5.12).
+     *
+     * @param dl True for downlink, false for uplink.
+     * @param rnti UE RNTI.
+     * @param harqProcId HARQ process ID.
+     */
+    void ResetHarqProcessNdi(bool dl, uint16_t rnti, uint8_t harqProcId);
+
+    /**
+     * @brief Determine whether an incoming DCI / ExpectedTb represents a new transmission,
+     *        using protocol-level 1-bit NDI toggle when present and falling back to legacy
+     *        NDI == 1 semantics otherwise.
+     *
+     * @param dl True for downlink, false for uplink.
+     * @param rnti UE RNTI.
+     * @param harqProcId HARQ process ID.
+     * @param hasNdiToggle True if @p ndiToggle carries a 3GPP 1-bit toggling NDI.
+     * @param ndiToggle 1-bit toggling NDI value (used when @p hasNdiToggle is true).
+     * @param legacyNdi Legacy NDI flag (1 = new TX, 0 = retx; used when @p hasNdiToggle is false).
+     * @return True if the reception starts a new TB; false if it is a retransmission.
+     */
+    bool IsNewTransmission(bool dl,
+                           uint16_t rnti,
+                           uint8_t harqProcId,
+                           bool hasNdiToggle,
+                           uint8_t ndiToggle,
+                           uint8_t legacyNdi) const;
+
+    /**
+     * @brief Flush the soft-combining buffer and decoded flag for a HARQ process and update
+     *        its stored NDI state for a new transmission.
+     *
+     * @param dl True for downlink, false for uplink.
+     * @param rnti UE RNTI.
+     * @param harqProcId HARQ process ID.
+     * @param hasNdiToggle True if @p ndiToggle carries a 3GPP 1-bit toggling NDI.
+     * @param ndiToggle 1-bit toggling NDI value to store when @p hasNdiToggle is true.
+     */
+    void ResetHarqProcessForNewTx(bool dl,
+                                  uint16_t rnti,
+                                  uint8_t harqProcId,
+                                  bool hasNdiToggle,
+                                  uint8_t ndiToggle);
+
+    /**
+     * @brief Flush all DL and UL HARQ soft-combining buffers, decoded flags, and stored NDI
+     *        toggle states across all RNTIs (3GPP TS 38.321 Sec. 5.12).
+     */
+    void ClearAllHarqBuffers();
+
+    /**
+     * @brief Flush all DL and UL HARQ soft-combining buffers, decoded flags, and stored NDI
+     *        toggle states for a single RNTI without affecting any other RNTI.
+     *
+     * @param rnti UE RNTI whose HARQ state is flushed.
+     */
+    void ClearHarqBuffersForRnti(uint16_t rnti);
+
+    /**
+     * @brief Flush DL HARQ soft-combining buffers, decoded flags, and stored NDI toggle states
+     *        for a single RNTI.
+     *
+     * @param rnti UE RNTI whose DL HARQ state is flushed.
+     */
+    void ClearDlHarqBuffer(uint16_t rnti);
+
+    /**
+     * @brief Flush UL HARQ soft-combining buffers, decoded flags, and stored NDI toggle states
+     *        for a single RNTI.
+     *
+     * @param rnti UE RNTI whose UL HARQ state is flushed.
+     */
+    void ClearUlHarqBuffer(uint16_t rnti);
+
   protected:
     /**
      * @brief Map between a process id and its HARQ history (a vector of pointers)
@@ -190,11 +292,17 @@ class NR_EXPORT NrHarqPhy
      * @brief Map between an RNTI and HARQ process IDs whose current TB is already decoded
      */
     typedef std::unordered_map<uint16_t, std::unordered_set<uint8_t>> DecodedProcessMap;
+    /**
+     * @brief Map between an RNTI and per-HARQ-process last observed 1-bit toggling NDI
+     */
+    typedef std::unordered_map<uint16_t, std::unordered_map<uint8_t, uint8_t>> LastNdiMap;
 
     HistoryMap m_dlHistory;        ///< HARQ history map for DL
     HistoryMap m_ulHistory;        ///< HARQ history map for UL
     DecodedProcessMap m_dlDecoded; ///< Decoded current-TB process map for DL
     DecodedProcessMap m_ulDecoded; ///< Decoded current-TB process map for UL
+    LastNdiMap m_dlLastNdi;        ///< Last observed 1-bit toggling NDI map for DL
+    LastNdiMap m_ulLastNdi;        ///< Last observed 1-bit toggling NDI map for UL
 };
 
 } // namespace ns3

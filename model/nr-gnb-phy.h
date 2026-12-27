@@ -977,6 +977,7 @@ class NR_EXPORT NrGnbPhy : public NrPhy
 
     std::set<uint64_t> m_ueAttached;             //!< Set of attached UE (by IMSI)
     std::set<uint16_t> m_ueAttachedRnti;         //!< Set of attached UE (by RNTI)
+    bool m_ueRntiRegistryActive{false};          ///< True once DoAddUe() has been invoked
     std::vector<Ptr<NrUeNetDevice>> m_deviceMap; //!< Vector of UE devices
 
     NrRrcSap::SystemInformationBlockType1 m_sib1; //!< SIB1 message

@@ -107,6 +107,7 @@ NrSpectrumPhy::DoDispose()
     m_activeRxTransportBlocks.clear();
     m_activeRxTbArmTimes.clear();
     m_deferredNdiHarqResets.clear();
+    m_harqPhyModule.ClearAllHarqBuffers();
     m_isEvaluatingEndRxData = false;
     m_feederSwitchoverEpoch = 0;
     m_lastFeederSwitchoverTime = Time::Min();
@@ -1358,17 +1359,87 @@ NrSpectrumPhy::GetNrInterference() const
 }
 
 void
-NrSpectrumPhy::ResetHarqProcess(bool isDownlink, uint16_t rnti, uint8_t harqProcessId)
+NrSpectrumPhy::ResetHarqProcess(bool isDownlink,
+                                uint16_t rnti,
+                                uint8_t harqProcessId,
+                                bool hasNdiToggle,
+                                uint8_t ndiToggle)
 {
-    if (isDownlink)
+    m_harqPhyModule.ResetHarqProcessForNewTx(isDownlink,
+                                             rnti,
+                                             harqProcessId,
+                                             hasNdiToggle,
+                                             ndiToggle);
+}
+
+void
+NrSpectrumPhy::NotifyDlDciNdi(uint16_t rnti,
+                              uint8_t harqProcessId,
+                              bool hasNdiToggle,
+                              uint8_t ndiToggle,
+                              uint8_t legacyNdi)
+{
+    NS_LOG_FUNCTION(this << rnti << +harqProcessId << hasNdiToggle << +ndiToggle << +legacyNdi);
+
+    if (!m_harqPhyModule.IsNewTransmission(true,
+                                           rnti,
+                                           harqProcessId,
+                                           hasNdiToggle,
+                                           ndiToggle,
+                                           legacyNdi))
     {
-        m_harqPhyModule.ResetDlHarqProcessStatus(rnti, harqProcessId);
+        return;
+    }
+
+    auto activeTbIt = m_transportBlocks.find(rnti);
+    const bool sameHarqProcInFlight =
+        (m_state == RX_DATA) && (activeTbIt != m_transportBlocks.end()) &&
+        activeTbIt->second.m_expected.m_isDownlink &&
+        (activeTbIt->second.m_expected.m_harqProcessId == harqProcessId);
+    const auto resetKey = std::make_tuple(true, rnti, harqProcessId);
+    if (sameHarqProcInFlight)
+    {
+        m_deferredNdiHarqResets[resetKey] = DeferredNdiHarqReset{hasNdiToggle, ndiToggle};
     }
     else
     {
-        m_harqPhyModule.ResetUlHarqProcessStatus(rnti, harqProcessId);
+        ResetHarqProcess(true, rnti, harqProcessId, hasNdiToggle, ndiToggle);
+        m_deferredNdiHarqResets.erase(resetKey);
     }
-    m_harqPhyModule.ResetHarqProcessDecoded(isDownlink, rnti, harqProcessId);
+}
+
+void
+NrSpectrumPhy::ResetHarq()
+{
+    NS_LOG_FUNCTION(this);
+    m_harqPhyModule.ClearAllHarqBuffers();
+    m_deferredNdiHarqResets.clear();
+    m_transportBlocks.clear();
+    m_pendingTbArmTimes.clear();
+    m_activeRxTransportBlocks.clear();
+    m_activeRxTbArmTimes.clear();
+}
+
+void
+NrSpectrumPhy::ResetHarqForRnti(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    m_harqPhyModule.ClearHarqBuffersForRnti(rnti);
+    m_transportBlocks.erase(rnti);
+    m_pendingTbArmTimes.erase(rnti);
+    m_activeRxTransportBlocks.erase(rnti);
+    m_activeRxTbArmTimes.erase(rnti);
+    for (auto it = m_deferredNdiHarqResets.begin(); it != m_deferredNdiHarqResets.end();)
+    {
+        if (std::get<1>(it->first) == rnti)
+        {
+            it = m_deferredNdiHarqResets.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }
 
 void
@@ -1384,15 +1455,25 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
         NS_ASSERT_MSG(m_rnti == expectedTb.m_rnti,
                       "RNTI of the receiving UE must match the RNTI of the TB");
 
-        // Per 3GPP TS 38.321 clauses 5.3.2.2 and 5.4.2.2, arming a new transmission (NDI == 1)
-        // immediately resets both the soft-combining buffer and the decoded-TB flag so that even
-        // if this initial burst is dropped or never arrives, a subsequent retransmission (NDI == 0)
-        // neither combines with stale history nor gets falsely suppressed by a prior TB.
-        if (expectedTb.m_ndi == 1)
+        // Per 3GPP TS 38.321 clauses 5.3.2.2 and 5.4.2.2, arming a new transmission (toggled
+        // 1-bit NDI or legacy NDI == 1) resets both the soft-combining buffer and the decoded-TB
+        // flag so a subsequent retransmission neither combines with stale history nor gets falsely
+        // suppressed by a prior TB.
+        if (m_harqPhyModule.IsNewTransmission(expectedTb.m_isDownlink,
+                                              expectedTb.m_rnti,
+                                              expectedTb.m_harqProcessId,
+                                              expectedTb.m_hasNdiToggle,
+                                              expectedTb.m_ndiToggle,
+                                              expectedTb.m_ndi))
         {
             ResetHarqProcess(expectedTb.m_isDownlink,
                              expectedTb.m_rnti,
-                             expectedTb.m_harqProcessId);
+                             expectedTb.m_harqProcessId,
+                             expectedTb.m_hasNdiToggle,
+                             expectedTb.m_ndiToggle);
+            m_deferredNdiHarqResets.erase(std::make_tuple(expectedTb.m_isDownlink,
+                                                          expectedTb.m_rnti,
+                                                          expectedTb.m_harqProcessId));
         }
 
         auto it = m_transportBlocks.find(expectedTb.m_rnti);
@@ -1453,11 +1534,18 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
 
             if (shouldBindToActive)
             {
-                if (expectedTb.m_ndi == 1)
+                if (m_harqPhyModule.IsNewTransmission(expectedTb.m_isDownlink,
+                                                      expectedTb.m_rnti,
+                                                      expectedTb.m_harqProcessId,
+                                                      expectedTb.m_hasNdiToggle,
+                                                      expectedTb.m_ndiToggle,
+                                                      expectedTb.m_ndi))
                 {
                     ResetHarqProcess(expectedTb.m_isDownlink,
                                      expectedTb.m_rnti,
-                                     expectedTb.m_harqProcessId);
+                                     expectedTb.m_harqProcessId,
+                                     expectedTb.m_hasNdiToggle,
+                                     expectedTb.m_ndiToggle);
                     m_deferredNdiHarqResets.erase(std::make_tuple(expectedTb.m_isDownlink,
                                                                   expectedTb.m_rnti,
                                                                   expectedTb.m_harqProcessId));
@@ -1478,32 +1566,39 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
         }
     }
 
-    // Per 3GPP TS 38.321 clause 5.4.2.2, arming a new transmission (NDI == 1) resets the HARQ
-    // process soft buffer and decoded flag. If an earlier burst on the exact same (rnti, pid) is
-    // still in-flight in m_activeRxTransportBlocks, defer the reset until that in-flight burst
-    // finishes so its soft combining / decode is not clobbered, while guaranteeing the reset still
-    // executes even if the newly armed NDI == 1 burst never arrives.
-    if (expectedTb.m_ndi == 1)
+    // Per 3GPP TS 38.321 clause 5.4.2.2, arming a new transmission (toggled 1-bit NDI or legacy
+    // NDI == 1) resets the HARQ process soft buffer and decoded flag. If an earlier burst on the
+    // exact same (rnti, pid) is still in-flight in m_activeRxTransportBlocks, defer the reset
+    // until that in-flight burst finishes so its soft combining / decode is not clobbered, while
+    // guaranteeing the reset still executes even if the newly armed burst never arrives.
+    if (m_harqPhyModule.IsNewTransmission(expectedTb.m_isDownlink,
+                                          expectedTb.m_rnti,
+                                          expectedTb.m_harqProcessId,
+                                          expectedTb.m_hasNdiToggle,
+                                          expectedTb.m_ndiToggle,
+                                          expectedTb.m_ndi))
     {
         auto activeTbIt = m_activeRxTransportBlocks.find(expectedTb.m_rnti);
         const bool sameHarqProcInFlight =
             (activeTbIt != m_activeRxTransportBlocks.end()) &&
             (activeTbIt->second.m_expected.m_isDownlink == expectedTb.m_isDownlink) &&
             (activeTbIt->second.m_expected.m_harqProcessId == expectedTb.m_harqProcessId);
+        const auto resetKey = std::make_tuple(expectedTb.m_isDownlink,
+                                              expectedTb.m_rnti,
+                                              expectedTb.m_harqProcessId);
         if (sameHarqProcInFlight)
         {
-            m_deferredNdiHarqResets.emplace(expectedTb.m_isDownlink,
-                                            expectedTb.m_rnti,
-                                            expectedTb.m_harqProcessId);
+            m_deferredNdiHarqResets[resetKey] =
+                DeferredNdiHarqReset{expectedTb.m_hasNdiToggle, expectedTb.m_ndiToggle};
         }
         else
         {
             ResetHarqProcess(expectedTb.m_isDownlink,
                              expectedTb.m_rnti,
-                             expectedTb.m_harqProcessId);
-            m_deferredNdiHarqResets.erase(std::make_tuple(expectedTb.m_isDownlink,
-                                                          expectedTb.m_rnti,
-                                                          expectedTb.m_harqProcessId));
+                             expectedTb.m_harqProcessId,
+                             expectedTb.m_hasNdiToggle,
+                             expectedTb.m_ndiToggle);
+            m_deferredNdiHarqResets.erase(resetKey);
         }
     }
 
@@ -2742,22 +2837,23 @@ NrSpectrumPhy::CheckTransportBlockCorruptionStatus()
 
         tbInfo.UpdatePerceivedSinr(m_sinrPerceived, tbInfo.m_expected.m_rbBitmap);
 
-        // A new transmission (NDI set) must not soft-combine with history left
-        // on this HARQ process by an earlier corrupted transport block, and must
-        // clear any prior decoded status so the new TB can be delivered. Keep
-        // this reset idempotent ahead of the empty-burst check so empty-burst
-        // EndRxData() calls and direct unit tests always flush stale state.
-        if (tbInfo.m_expected.m_ndi == 1)
+        // A new transmission (toggled 1-bit NDI or legacy NDI == 1) must not soft-combine with
+        // history left on this HARQ process by an earlier corrupted transport block, and must
+        // clear any prior decoded status so the new TB can be delivered. Keep this reset ahead
+        // of the empty-burst check so empty-burst EndRxData() calls and direct unit tests always
+        // flush stale state.
+        if (m_harqPhyModule.IsNewTransmission(isDl,
+                                              rnti,
+                                              harqProcId,
+                                              tbInfo.m_expected.m_hasNdiToggle,
+                                              tbInfo.m_expected.m_ndiToggle,
+                                              tbInfo.m_expected.m_ndi))
         {
-            if (isDl)
-            {
-                m_harqPhyModule.ResetDlHarqProcessStatus(rnti, harqProcId);
-            }
-            else
-            {
-                m_harqPhyModule.ResetUlHarqProcessStatus(rnti, harqProcId);
-            }
-            m_harqPhyModule.ResetHarqProcessDecoded(isDl, rnti, harqProcId);
+            ResetHarqProcess(isDl,
+                             rnti,
+                             harqProcId,
+                             tbInfo.m_expected.m_hasNdiToggle,
+                             tbInfo.m_expected.m_ndiToggle);
             tbInfo.m_isAlreadyDecoded = false;
         }
 
@@ -2766,10 +2862,9 @@ NrSpectrumPhy::CheckTransportBlockCorruptionStatus()
             continue;
         }
 
-        if (tbInfo.m_expected.m_ndi != 1 &&
-            m_harqPhyModule.IsHarqProcessDecoded(isDl, rnti, harqProcId))
+        if (m_harqPhyModule.IsHarqProcessDecoded(isDl, rnti, harqProcId))
         {
-            // 3GPP TS 38.321 clause 5.3.2.2 / 5.4.2.2: a retransmission (NDI == 0) of an
+            // 3GPP TS 38.321 clause 5.3.2.2 / 5.4.2.2: a retransmission (untoggled NDI) of an
             // already-decoded TB is not re-decoded, does not modify the soft buffer, and
             // must not be re-delivered to upper layers.
             tbInfo.m_isAlreadyDecoded = true;
@@ -3036,16 +3131,21 @@ NrSpectrumPhy::ProcessReceivedPacketBurst()
                     UpdateHarqProcessStatus(rnti, tbInfo);
                 }
 
-                // Execute any deferred NDI == 1 reset armed while this burst was in-flight now
+                // Execute any deferred new-TB NDI reset armed while this burst was in-flight now
                 // that this burst's HARQ status update has completed.
                 const auto resetKey = std::make_tuple(tbInfo.m_expected.m_isDownlink,
                                                       rnti,
                                                       tbInfo.m_expected.m_harqProcessId);
-                if (m_deferredNdiHarqResets.erase(resetKey) > 0)
+                if (auto deferredIt = m_deferredNdiHarqResets.find(resetKey);
+                    deferredIt != m_deferredNdiHarqResets.end())
                 {
+                    const auto deferredReset = deferredIt->second;
+                    m_deferredNdiHarqResets.erase(deferredIt);
                     ResetHarqProcess(tbInfo.m_expected.m_isDownlink,
                                      rnti,
-                                     tbInfo.m_expected.m_harqProcessId);
+                                     tbInfo.m_expected.m_harqProcessId,
+                                     deferredReset.hasNdiToggle,
+                                     deferredReset.ndiToggle);
                 }
 
                 if (tbInfo.m_expected.m_harqFeedbackDisabled)
@@ -3125,6 +3225,20 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
                 m_rxControlMessageList.clear();
                 m_transportBlocks.clear();
                 m_pendingTbArmTimes.clear();
+                if (!m_deferredNdiHarqResets.empty())
+                {
+                    auto deferredResets = std::move(m_deferredNdiHarqResets);
+                    m_deferredNdiHarqResets.clear();
+                    for (const auto& [key, deferredReset] : deferredResets)
+                    {
+                        const auto& [isDl, resetRnti, resetPid] = key;
+                        ResetHarqProcess(isDl,
+                                         resetRnti,
+                                         resetPid,
+                                         deferredReset.hasNdiToggle,
+                                         deferredReset.ndiToggle);
+                    }
+                }
                 if (m_unlicensedMode)
                 {
                     MaybeCcaBusy();
@@ -3147,15 +3261,20 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
     // trace packet bursts, then receive non-corrupted and send harq feedback
     ProcessReceivedPacketBurst();
 
-    // Flush any remaining deferred NDI == 1 HARQ resets (e.g., empty-burst completion or when
-    // the newly armed NDI == 1 burst never arrives).
+    // Flush any remaining deferred new-TB NDI HARQ resets (e.g., empty-burst completion or when
+    // the newly armed burst never arrives).
     if (!m_deferredNdiHarqResets.empty())
     {
         auto deferredResets = std::move(m_deferredNdiHarqResets);
         m_deferredNdiHarqResets.clear();
-        for (const auto& [isDl, resetRnti, resetPid] : deferredResets)
+        for (const auto& [key, deferredReset] : deferredResets)
         {
-            ResetHarqProcess(isDl, resetRnti, resetPid);
+            const auto& [isDl, resetRnti, resetPid] = key;
+            ResetHarqProcess(isDl,
+                             resetRnti,
+                             resetPid,
+                             deferredReset.hasNdiToggle,
+                             deferredReset.ndiToggle);
         }
     }
 

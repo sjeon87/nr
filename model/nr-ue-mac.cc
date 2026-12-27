@@ -345,6 +345,7 @@ NrUeMac::DoDispose()
 {
     m_miUlHarqProcessesPacket.clear();
     m_miUlHarqProcessesPacketTimer.clear();
+    m_ulHarqLastNdi.clear();
     m_ulBsrReceived.clear();
     m_lcInfoMap.clear();
     m_raPreambleUniformVariable = nullptr;
@@ -580,7 +581,7 @@ NrUeMac::DoTransmitBufferStatusReport(NrMacSapProvider::BufferStatusReportParame
 }
 
 void
-NrUeMac::SendBufferStatusReport(const SfnSf& dataSfn, uint8_t symStart)
+NrUeMac::SendBufferStatusReport(const SfnSf& dataSfn, uint8_t symStart, bool isNewTx)
 {
     NS_LOG_FUNCTION(this);
 
@@ -691,7 +692,7 @@ NrUeMac::SendBufferStatusReport(const SfnSf& dataSfn, uint8_t symStart)
                         GetBwpId(),
                         m_srState,
                         m_ulBsrReceived,
-                        m_ulDci->m_ndi,
+                        isNewTx ? 1 : 0,
                         "SendBufferStatusReport");
 }
 
@@ -965,7 +966,33 @@ NrUeMac::ProcessUlDci(const Ptr<NrUlDciMessage>& dciMsg)
                 << dataSfn << " Harq Process " << +m_ulDci->m_harqProcess << " TBS "
                 << m_ulDci->m_tbSize << " total queue " << GetTotalBufSize());
 
-    if (m_ulDci->m_ndi == 0)
+    const uint8_t harqPid = m_ulDci->m_harqProcess;
+    bool isNewTx = false;
+    if (m_ulDci->m_hasNdiToggle)
+    {
+        const uint8_t ndiBit = static_cast<uint8_t>(m_ulDci->m_ndiToggle & 1u);
+        auto it = m_ulHarqLastNdi.find(harqPid);
+        isNewTx = (it == m_ulHarqLastNdi.end()) || (it->second != ndiBit);
+        // Update stored NDI before SendNewData() so a re-entrant DoReset() (e.g., RLC
+        // max-retx triggering RLF) cannot be overwritten by stale NDI state.
+        m_ulHarqLastNdi[harqPid] = ndiBit;
+    }
+    else if (m_ulDci->m_ndi == 1)
+    {
+        isNewTx = true;
+        m_ulHarqLastNdi.erase(harqPid);
+    }
+    else if (m_ulDci->m_ndi == 0)
+    {
+        isNewTx = false;
+    }
+    else
+    {
+        return;
+    }
+
+    const int stateMachineNewTxFlag = isNewTx ? 1 : 0;
+    if (!isNewTx)
     {
         // This method will retransmit the data saved in the harq buffer
         TransmitRetx();
@@ -976,13 +1003,13 @@ NrUeMac::ProcessUlDci(const Ptr<NrUlDciMessage>& dciMsg)
                             GetBwpId(),
                             m_srState,
                             m_ulBsrReceived,
-                            m_ulDci->m_ndi,
+                            stateMachineNewTxFlag,
                             "ProcessUlDci");
 
         // This method will transmit a new BSR.
-        SendBufferStatusReport(dataSfn, m_ulDci->m_symStart);
+        SendBufferStatusReport(dataSfn, m_ulDci->m_symStart, isNewTx);
     }
-    else if (m_ulDci->m_ndi == 1)
+    else
     {
         SendNewData();
         m_macUeStateMachine(m_imsi,
@@ -992,14 +1019,14 @@ NrUeMac::ProcessUlDci(const Ptr<NrUlDciMessage>& dciMsg)
                             GetBwpId(),
                             m_srState,
                             m_ulBsrReceived,
-                            m_ulDci->m_ndi,
+                            stateMachineNewTxFlag,
                             "ProcessUlDci");
 
         NS_LOG_INFO("After sending NewData, bufSize " << GetTotalBufSize());
 
         // Send a new BSR. SendNewData() already took into account the size of
         // the BSR.
-        SendBufferStatusReport(dataSfn, m_ulDci->m_symStart);
+        SendBufferStatusReport(dataSfn, m_ulDci->m_symStart, isNewTx);
 
         NS_LOG_INFO("UL DCI processing done, sent to PHY a total of "
                     << m_ulDciTotalUsed << " B out of " << m_ulDci->m_tbSize
@@ -1643,6 +1670,13 @@ NrUeMac::DoReset()
     m_srState = INACTIVE;
     m_lastSrSent = Time::Min();
     m_srCounter = 0;
+    for (auto& harqProc : m_miUlHarqProcessesPacket)
+    {
+        harqProc.m_pktBurst = nullptr;
+        harqProc.m_lcidList.clear();
+    }
+    std::fill(m_miUlHarqProcessesPacketTimer.begin(), m_miUlHarqProcessesPacketTimer.end(), 0);
+    m_ulHarqLastNdi.clear();
 }
 
 //////////////////////////////////////////////
