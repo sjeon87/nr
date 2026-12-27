@@ -8,6 +8,7 @@
 #include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace ns3
 {
@@ -16,6 +17,50 @@ NS_LOG_COMPONENT_DEFINE("NrNtnRlcAm");
 
 NS_OBJECT_ENSURE_REGISTERED(NrNtnRlcAmHeader);
 NS_OBJECT_ENSURE_REGISTERED(NrNtnRlcAm);
+
+namespace
+{
+/// Maximum single MAC SDU payload representable by a 16-bit L field (3GPP TS 38.321 Sec. 6.2.1).
+constexpr uint32_t MAX_MAC_SUBPDU_PAYLOAD_BYTES = 65535U;
+
+/**
+ * Compute the 3GPP TS 38.321 Sec. 6.2.1 variable-size MAC subheader overhead (R/F/LCID/L)
+ * for an RLC PDU of @p rlcPduBytes bytes (matches NrMacHeaderVs::GetSerializedSize()).
+ *
+ * @param rlcPduBytes Serialized RLC PDU size in bytes.
+ * @return MAC subheader size in bytes (2 for <= 127 B, 3 for > 127 B).
+ */
+constexpr uint32_t
+MacSubheaderBytesForRlcPdu(uint32_t rlcPduBytes)
+{
+    return (rlcPduBytes > 127U) ? 3U : 2U;
+}
+
+/**
+ * Compute the largest RLC PDU size that fits within @p remainingMacBytes of MAC TB room
+ * including its 3GPP TS 38.321 Sec. 6.2.1 variable-size MAC subheader.
+ *
+ * @param remainingMacBytes Remaining MAC transport block bytes available (subheader included).
+ * @return Maximum RLC PDU size in bytes (0 if no valid subPDU fits).
+ */
+constexpr uint32_t
+MaxRlcPduSizeForMacRoom(uint32_t remainingMacBytes)
+{
+    if (remainingMacBytes <= 2U)
+    {
+        return 0U;
+    }
+    if (remainingMacBytes <= 129U)
+    {
+        return remainingMacBytes - 2U;
+    }
+    if (remainingMacBytes == 130U)
+    {
+        return 127U;
+    }
+    return std::min<uint32_t>(remainingMacBytes - 3U, MAX_MAC_SUBPDU_PAYLOAD_BYTES);
+}
+} // namespace
 
 TypeId
 NrNtnRlcAmHeader::GetTypeId()
@@ -418,14 +463,20 @@ NrNtnRlcAm::SendBufferStatusReport()
     m_macSapProvider->BufferStatusReport(r);
 }
 
-void
-NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes, NrMacSapUser::TxOpportunityParameters& txOpParams)
+uint32_t
+NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes,
+                          const NrMacSapUser::TxOpportunityParameters& txOpParams)
 {
+    if (!m_macSapProvider)
+    {
+        return 0;
+    }
+
     NrNtnRlcAmHeader hdr;
     hdr.SetControlPdu(m_snFieldLength >= 18);
     if (hdr.GetSerializedSize() > maxBytes)
     {
-        return;
+        return 0;
     }
 
     const uint32_t mod = GetSnModulus();
@@ -454,6 +505,13 @@ NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes, NrMacSapUser::TxOpportunityParamete
     rlcTag.SetTxEntityId(m_rlcEntityId);
     pkt->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
 
+    // Capture RLC PDU size before MAC prepends its variable-size subheader in-place.
+    const uint32_t pduBytes = pkt->GetSize();
+    m_statusTriggered = false;
+    m_statusProhibitTimer.Cancel();
+    m_statusProhibitTimer =
+        Simulator::Schedule(m_statusProhibitTimerVal, &NrNtnRlcAm::ExpireStatusProhibitTimer, this);
+
     NrMacSapProvider::TransmitPduParameters macTx{};
     macTx.pdu = pkt;
     macTx.rnti = m_rnti;
@@ -461,13 +519,10 @@ NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes, NrMacSapUser::TxOpportunityParamete
     macTx.layer = txOpParams.layer;
     macTx.harqProcessId = txOpParams.harqId;
     macTx.componentCarrierId = txOpParams.componentCarrierId;
-    m_txPdu(m_rnti, m_lcid, pkt->GetSize());
+    m_txPdu(m_rnti, m_lcid, pduBytes);
     m_macSapProvider->TransmitPdu(macTx);
 
-    m_statusTriggered = false;
-    m_statusProhibitTimer.Cancel();
-    m_statusProhibitTimer =
-        Simulator::Schedule(m_statusProhibitTimerVal, &NrNtnRlcAm::ExpireStatusProhibitTimer, this);
+    return pduBytes;
 }
 
 void
@@ -475,22 +530,49 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
 {
     NS_LOG_FUNCTION(this << txOpParams.bytes);
 
-    // 1. Highest priority: STATUS PDU
-    if (m_statusTriggered && !m_statusProhibitTimer.IsPending() && txOpParams.bytes >= 6)
+    if (!m_macSapProvider || txOpParams.bytes == 0)
     {
-        SendStatusPdu(txOpParams.bytes, txOpParams);
         return;
+    }
+
+    // Track remaining MAC TB room (RLC PDU + per-subPDU TS 38.321 Sec. 6.2.1 NrMacHeaderVs).
+    // MAC allocates txOpParams.bytes plus one variable-size subheader; bounding cumulative
+    // (pdu_i + macHdr(pdu_i)) by txOpParams.bytes + macHdr(txOpParams.bytes) ensures neither
+    // the MAC TB budget nor txOpParams.bytes is exceeded across multiple subPDUs.
+    const uint32_t initMacHdr = MacSubheaderBytesForRlcPdu(txOpParams.bytes);
+    uint32_t remainingMacBytes =
+        (txOpParams.bytes <= std::numeric_limits<uint32_t>::max() - initMacHdr)
+            ? (txOpParams.bytes + initMacHdr)
+            : std::numeric_limits<uint32_t>::max();
+
+    bool transmittedAny = false;
+    bool scheduleMaxRetxCallback = false;
+
+    // 1. Highest priority (3GPP TS 38.322 Sec. 5.2.3.1): STATUS PDU.
+    // Continue packing RETX and NEW DATA PDUs into any remaining TB room.
+    if (m_statusTriggered && !m_statusProhibitTimer.IsPending())
+    {
+        const uint32_t maxStatusBytes = MaxRlcPduSizeForMacRoom(remainingMacBytes);
+        if (maxStatusBytes >= 6)
+        {
+            const uint32_t sentBytes = SendStatusPdu(maxStatusBytes, txOpParams);
+            if (sentBytes > 0)
+            {
+                const uint32_t macUsed = sentBytes + MacSubheaderBytesForRlcPdu(sentBytes);
+                remainingMacBytes =
+                    (remainingMacBytes >= macUsed) ? (remainingMacBytes - macUsed) : 0;
+                transmittedAny = true;
+            }
+        }
     }
 
     const bool is18 = (m_snFieldLength >= 18);
     const uint32_t minHeader = is18 ? 6 : 5;
-    if (txOpParams.bytes < minHeader + 1)
-    {
-        return;
-    }
+    const uint32_t minDataPduBytes = minHeader + 1;
 
-    // 2. Retransmissions (with full byte-level re-segmentation if grant < remaining SDU size)
-    while (!m_retxSnQueue.empty())
+    // 2. Second priority (3GPP TS 38.322 Sec. 5.2.3.1): Retransmissions with byte-level
+    // re-segmentation when the remaining TB room is smaller than the remaining SDU size.
+    while (!m_retxSnQueue.empty() && m_macSapProvider)
     {
         uint32_t sn = m_retxSnQueue.front();
         auto it = m_txedMap.find(sn);
@@ -509,13 +591,19 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
             continue;
         }
 
+        const uint32_t maxRlcPdu = MaxRlcPduSizeForMacRoom(remainingMacBytes);
+        if (maxRlcPdu < minDataPduBytes)
+        {
+            break;
+        }
+
         const bool isFirstSeg = (entry.retxOffset == 0);
         const uint32_t hdrOverhead = (is18 ? 4 : 3) + (isFirstSeg ? 0 : 2);
-        if (txOpParams.bytes <= hdrOverhead)
+        if (maxRlcPdu <= hdrOverhead)
         {
-            return;
+            break;
         }
-        const uint32_t segLen = std::min(remLen, txOpParams.bytes - hdrOverhead);
+        const uint32_t segLen = std::min(remLen, maxRlcPdu - hdrOverhead);
         const bool isLastSeg = (entry.retxOffset + segLen >= totalLen);
 
         NrNtnRlcAmHeader hdr;
@@ -544,7 +632,6 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         entry.retxOffset += segLen;
         m_retxBytes = (m_retxBytes >= segLen) ? (m_retxBytes - segLen) : 0;
 
-        bool scheduleMaxRetxCallback = false;
         if (isLastSeg)
         {
             entry.retxOffset = 0;
@@ -587,6 +674,7 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         rlcTag.SetTxEntityId(m_rlcEntityId);
         seg->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
 
+        const uint32_t pduBytes = seg->GetSize();
         NrMacSapProvider::TransmitPduParameters macTx{};
         macTx.pdu = seg;
         macTx.rnti = m_rnti;
@@ -594,116 +682,140 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         macTx.layer = txOpParams.layer;
         macTx.harqProcessId = txOpParams.harqId;
         macTx.componentCarrierId = txOpParams.componentCarrierId;
-        m_txPdu(m_rnti, m_lcid, seg->GetSize());
+        m_txPdu(m_rnti, m_lcid, pduBytes);
         m_macSapProvider->TransmitPdu(macTx);
-        SendBufferStatusReport();
 
-        if (scheduleMaxRetxCallback)
+        const uint32_t macUsed = pduBytes + MacSubheaderBytesForRlcPdu(pduBytes);
+        remainingMacBytes = (remainingMacBytes >= macUsed) ? (remainingMacBytes - macUsed) : 0;
+        transmittedAny = true;
+    }
+
+    // 3. Third priority (3GPP TS 38.322 Sec. 5.2.3.1): New transmissions (only after the
+    // retransmission queue is drained, respecting the 12/18-bit TX window).
+    while (m_retxSnQueue.empty() && !m_txQueue.empty() && m_macSapProvider)
+    {
+        const uint32_t inFlight = SnDist(m_txNext, m_txNextAck);
+        if (inFlight >= GetWindowSize())
         {
-            // TS 38.331 Sec. 5.3.10.3 / TS 38.322 Sec. 5.3.2: defer the upper-layer
-            // max-retx indication via ScheduleNow so retransmission assembly, MAC
-            // TransmitPdu/BSR, and UE MAC UL-DCI dispatch complete before RLF teardown.
-            m_maxRetxReachedEvent = Simulator::ScheduleNow(&NrNtnRlcAm::NotifyMaxRetxReached, this);
+            NS_LOG_DEBUG("NrNtnRlcAm TX window stalled (inFlight=" << inFlight << ")");
+            break;
         }
-        return;
+
+        PendingSdu& front = m_txQueue.front();
+        const uint32_t totalLen = front.pdu->GetSize();
+        if (totalLen <= front.offset)
+        {
+            m_txQueue.pop_front();
+            continue;
+        }
+
+        const uint32_t maxRlcPdu = MaxRlcPduSizeForMacRoom(remainingMacBytes);
+        if (maxRlcPdu < minDataPduBytes)
+        {
+            break;
+        }
+
+        const uint32_t remLen = totalLen - front.offset;
+        const bool isFirstSeg = (front.offset == 0);
+        const uint32_t hdrOverhead = (is18 ? 4 : 3) + (isFirstSeg ? 0 : 2);
+        if (maxRlcPdu <= hdrOverhead)
+        {
+            break;
+        }
+        const uint32_t segLen = std::min(remLen, maxRlcPdu - hdrOverhead);
+        const bool isLastSeg = (front.offset + segLen >= totalLen);
+
+        const uint32_t sn = m_txNext;
+        NrNtnRlcAmHeader hdr;
+        hdr.SetDataPdu(is18);
+        hdr.SetSequenceNumber(sn);
+        if (isFirstSeg && isLastSeg)
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
+        }
+        else if (isFirstSeg)
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_FIRST);
+        }
+        else if (isLastSeg)
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_LAST);
+            hdr.SetSegmentOffset(static_cast<uint16_t>(front.offset));
+        }
+        else
+        {
+            hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_MIDDLE);
+            hdr.SetSegmentOffset(static_cast<uint16_t>(front.offset));
+        }
+
+        Ptr<Packet> seg = front.pdu->CreateFragment(front.offset, segLen);
+        front.offset += segLen;
+        m_txQueueBytes = (m_txQueueBytes >= segLen) ? (m_txQueueBytes - segLen) : 0;
+
+        if (isLastSeg)
+        {
+            SentPdu sent{};
+            sent.sdu = front.pdu->Copy();
+            sent.waitingSince = front.arrivalTime;
+            m_txedMap[sn] = sent;
+            m_txNext = (m_txNext + 1) % GetSnModulus();
+            m_txQueue.pop_front();
+        }
+
+        m_pduWithoutPoll++;
+        m_byteWithoutPoll += segLen;
+        const bool windowFull = (SnDist(m_txNext, m_txNextAck) >= GetWindowSize());
+        const bool setPoll = (m_pduWithoutPoll >= m_pollPdu) ||
+                             (m_byteWithoutPoll >= m_pollByte) ||
+                             (m_txQueue.empty() && m_retxSnQueue.empty()) || windowFull ||
+                             m_pollRetransmitPending;
+        hdr.SetPollingBit(setPoll);
+        if (setPoll)
+        {
+            m_pollRetransmitPending = false;
+            m_pduWithoutPoll = 0;
+            m_byteWithoutPoll = 0;
+            const bool partialFront = (!m_txQueue.empty() && m_txQueue.front().offset > 0);
+            m_pollSn = partialFront ? m_txNext : ((m_txNext + GetSnModulus() - 1) % GetSnModulus());
+            m_pollRetransmitTimer.Cancel();
+            m_pollRetransmitTimer = Simulator::Schedule(m_pollRetransmitTimerVal,
+                                                        &NrNtnRlcAm::ExpirePollRetransmitTimer,
+                                                        this);
+        }
+
+        seg->AddHeader(hdr);
+        NrRlcTag rlcTag(Simulator::Now());
+        rlcTag.SetTxEntityId(m_rlcEntityId);
+        seg->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
+
+        const uint32_t pduBytes = seg->GetSize();
+        NrMacSapProvider::TransmitPduParameters macTx{};
+        macTx.pdu = seg;
+        macTx.rnti = m_rnti;
+        macTx.lcid = m_lcid;
+        macTx.layer = txOpParams.layer;
+        macTx.harqProcessId = txOpParams.harqId;
+        macTx.componentCarrierId = txOpParams.componentCarrierId;
+        m_txPdu(m_rnti, m_lcid, pduBytes);
+        m_macSapProvider->TransmitPdu(macTx);
+
+        const uint32_t macUsed = pduBytes + MacSubheaderBytesForRlcPdu(pduBytes);
+        remainingMacBytes = (remainingMacBytes >= macUsed) ? (remainingMacBytes - macUsed) : 0;
+        transmittedAny = true;
     }
 
-    // 3. New transmissions (respecting 12/18-bit TX window)
-    if (m_txQueue.empty())
+    if (transmittedAny)
     {
-        return;
-    }
-    const uint32_t inFlight = SnDist(m_txNext, m_txNextAck);
-    if (inFlight >= GetWindowSize())
-    {
-        NS_LOG_DEBUG("NrNtnRlcAm TX window stalled (inFlight=" << inFlight << ")");
-        return;
+        SendBufferStatusReport();
     }
 
-    PendingSdu& front = m_txQueue.front();
-    const uint32_t totalLen = front.pdu->GetSize();
-    const uint32_t remLen = totalLen - front.offset;
-    const bool isFirstSeg = (front.offset == 0);
-    const uint32_t hdrOverhead = (is18 ? 4 : 3) + (isFirstSeg ? 0 : 2);
-    if (txOpParams.bytes <= hdrOverhead)
+    if (scheduleMaxRetxCallback)
     {
-        return;
+        // TS 38.331 Sec. 5.3.10.3 / TS 38.322 Sec. 5.3.2: defer the upper-layer
+        // max-retx indication via ScheduleNow so retransmission assembly, MAC
+        // TransmitPdu/BSR, and UE MAC UL-DCI dispatch complete before RLF teardown.
+        m_maxRetxReachedEvent = Simulator::ScheduleNow(&NrNtnRlcAm::NotifyMaxRetxReached, this);
     }
-    const uint32_t segLen = std::min(remLen, txOpParams.bytes - hdrOverhead);
-    const bool isLastSeg = (front.offset + segLen >= totalLen);
-
-    const uint32_t sn = m_txNext;
-    NrNtnRlcAmHeader hdr;
-    hdr.SetDataPdu(is18);
-    hdr.SetSequenceNumber(sn);
-    if (isFirstSeg && isLastSeg)
-    {
-        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
-    }
-    else if (isFirstSeg)
-    {
-        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_FIRST);
-    }
-    else if (isLastSeg)
-    {
-        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_LAST);
-        hdr.SetSegmentOffset(static_cast<uint16_t>(front.offset));
-    }
-    else
-    {
-        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_MIDDLE);
-        hdr.SetSegmentOffset(static_cast<uint16_t>(front.offset));
-    }
-
-    Ptr<Packet> seg = front.pdu->CreateFragment(front.offset, segLen);
-    front.offset += segLen;
-    m_txQueueBytes = (m_txQueueBytes >= segLen) ? (m_txQueueBytes - segLen) : 0;
-
-    if (isLastSeg)
-    {
-        SentPdu sent{};
-        sent.sdu = front.pdu->Copy();
-        sent.waitingSince = front.arrivalTime;
-        m_txedMap[sn] = sent;
-        m_txNext = (m_txNext + 1) % GetSnModulus();
-        m_txQueue.pop_front();
-    }
-
-    m_pduWithoutPoll++;
-    m_byteWithoutPoll += segLen;
-    const bool windowFull = (SnDist(m_txNext, m_txNextAck) >= GetWindowSize());
-    const bool setPoll = (m_pduWithoutPoll >= m_pollPdu) || (m_byteWithoutPoll >= m_pollByte) ||
-                         (m_txQueue.empty() && m_retxSnQueue.empty()) || windowFull ||
-                         m_pollRetransmitPending;
-    hdr.SetPollingBit(setPoll);
-    if (setPoll)
-    {
-        m_pollRetransmitPending = false;
-        m_pduWithoutPoll = 0;
-        m_byteWithoutPoll = 0;
-        const bool partialFront = (!m_txQueue.empty() && m_txQueue.front().offset > 0);
-        m_pollSn = partialFront ? m_txNext : ((m_txNext + GetSnModulus() - 1) % GetSnModulus());
-        m_pollRetransmitTimer.Cancel();
-        m_pollRetransmitTimer = Simulator::Schedule(m_pollRetransmitTimerVal,
-                                                    &NrNtnRlcAm::ExpirePollRetransmitTimer,
-                                                    this);
-    }
-
-    seg->AddHeader(hdr);
-    NrRlcTag rlcTag(Simulator::Now());
-    rlcTag.SetTxEntityId(m_rlcEntityId);
-    seg->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
-
-    NrMacSapProvider::TransmitPduParameters macTx{};
-    macTx.pdu = seg;
-    macTx.rnti = m_rnti;
-    macTx.lcid = m_lcid;
-    macTx.layer = txOpParams.layer;
-    macTx.harqProcessId = txOpParams.harqId;
-    macTx.componentCarrierId = txOpParams.componentCarrierId;
-    m_txPdu(m_rnti, m_lcid, seg->GetSize());
-    m_macSapProvider->TransmitPdu(macTx);
-    SendBufferStatusReport();
 }
 
 void
@@ -872,12 +984,18 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         {
             entry.assembledSdu = p->Copy();
             entry.complete = true;
+            entry.segments.clear();
         }
         else
         {
-            const uint16_t so =
-                (hdr.GetSegmentationInfo() == NrNtnRlcAmHeader::SI_FIRST) ? 0 : hdr.GetSegmentOffset();
-            entry.segments[so] = p->Copy();
+            const uint16_t so = (hdr.GetSegmentationInfo() == NrNtnRlcAmHeader::SI_FIRST)
+                                    ? 0
+                                    : hdr.GetSegmentOffset();
+            auto segIt = entry.segments.find(so);
+            if (segIt == entry.segments.end() || p->GetSize() > segIt->second->GetSize())
+            {
+                entry.segments[so] = p->Copy();
+            }
             if (hdr.GetSegmentationInfo() == NrNtnRlcAmHeader::SI_LAST)
             {
                 entry.hasLast = true;
@@ -885,18 +1003,34 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             }
             if (entry.hasLast)
             {
+                // Merge byte segments in offset order, trimming overlaps produced by
+                // re-segmentation across differing grant sizes (TS 38.322 Sec. 5.2.3.2.2).
                 uint32_t cursor = 0;
                 Ptr<Packet> assembled = Create<Packet>();
                 bool contiguous = true;
                 for (const auto& [off, segPkt] : entry.segments)
                 {
-                    if (off != cursor)
+                    const uint32_t segSize = segPkt->GetSize();
+                    if (off > cursor)
                     {
                         contiguous = false;
                         break;
                     }
-                    assembled->AddAtEnd(segPkt->Copy());
-                    cursor += segPkt->GetSize();
+                    const uint32_t segEnd = static_cast<uint32_t>(off) + segSize;
+                    if (segEnd <= cursor)
+                    {
+                        continue;
+                    }
+                    const uint32_t skip = cursor - static_cast<uint32_t>(off);
+                    if (skip == 0)
+                    {
+                        assembled->AddAtEnd(segPkt->Copy());
+                    }
+                    else
+                    {
+                        assembled->AddAtEnd(segPkt->CreateFragment(skip, segSize - skip));
+                    }
+                    cursor = segEnd;
                 }
                 if (contiguous && cursor == entry.expectedTotalBytes)
                 {
