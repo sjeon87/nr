@@ -126,10 +126,12 @@ class NR_EXPORT NrRlcAm : public NrRlc
          * @brief TxPdu default constructor
          * @param pdu the PDU
          * @param time the arrival time
+         * @param sduId monotonic SDU identifier for AM delivery confirmation
          */
-        TxPdu(const Ptr<Packet>& pdu, const Time& time)
+        TxPdu(const Ptr<Packet>& pdu, const Time& time, uint64_t sduId = 0)
             : m_pdu(pdu),
-              m_waitingSince(time)
+              m_waitingSince(time),
+              m_sduId(sduId)
         {
         }
 
@@ -137,6 +139,7 @@ class NR_EXPORT NrRlcAm : public NrRlc
 
         Ptr<Packet> m_pdu;   ///< PDU
         Time m_waitingSince; ///< Layer arrival time
+        uint64_t m_sduId{0}; ///< Monotonic RLC SDU identifier
     };
 
     std::vector<TxPdu> m_txonBuffer; ///< Transmission buffer
@@ -242,6 +245,21 @@ class NR_EXPORT NrRlcAm : public NrRlc
 
     ReassemblingState_t m_reassemblingState; ///< reassembling state
     Ptr<Packet> m_keepS0;                    ///< keep S0
+
+    /**
+     * @brief Tracks lower-layer positive acknowledgement of a transmitted RLC SDU
+     *        (3GPP TS 38.322 Sec. 5.2.3.1.1) across one or more AMD PDUs.
+     */
+    struct PendingSduAck
+    {
+        Ptr<Packet> sdu;              ///< Copy of original PDCP PDU submitted to RLC
+        uint32_t unackedRlcPduCount;  ///< Number of in-flight AMD PDUs carrying bytes of this SDU
+        bool fullySegmented;          ///< True once the final byte of this SDU entered an AMD PDU
+    };
+
+    uint64_t m_nextSduId{0};                           ///< Monotonic RLC SDU identifier counter
+    std::map<uint64_t, PendingSduAck> m_pendingSduAcks; ///< Pending SDU ACK tracking keyed by sduId
+    std::vector<std::vector<uint64_t>> m_rlcSnSduIds;  ///< SDU IDs carried in each AMD PDU SN
 
     /**
      * Expected Sequence Number

@@ -216,6 +216,16 @@ NrUeRrc::DoDispose()
     m_cmacSapProvider.erase(m_cmacSapProvider.begin(), m_cmacSapProvider.end());
     m_cmacSapProvider.clear();
     m_drbMap.clear();
+    for (auto& [drbid, preservedPdcp] : m_preservedAmPdcpMap)
+    {
+        if (preservedPdcp)
+        {
+            preservedPdcp->Dispose();
+        }
+    }
+    m_preservedAmPdcpMap.clear();
+    m_pendingAmDrbReestablishIds.clear();
+    m_hoSuspendedUlSdus.clear();
     // These callbacks capture a Ptr to the BWP manager, which in turn holds a callback capturing
     // this RRC. Release them to break the reference cycle.
     m_updateBwpOutputLinkFn = nullptr;
@@ -890,6 +900,17 @@ NrUeRrc::DoSendData(Ptr<Packet> packet, uint8_t qfi)
 {
     NS_LOG_FUNCTION(this << packet << qfi);
 
+    if (m_state == CONNECTED_HANDOVER)
+    {
+        // 3GPP TS 38.323 Sec. 5.1.2: suspend/buffer UL SDU submission during handover RA
+        // so newly arrived SDUs do not jump ahead of pre-HO unconfirmed AM SDUs or get
+        // submitted twice when ReestablishAmDrb() runs on DoNotifyRandomAccessSuccessful().
+        NS_LOG_LOGIC(this << " buffering UL SDU during CONNECTED_HANDOVER (QFI "
+                          << static_cast<uint32_t>(qfi) << ", " << packet->GetSize() << " bytes)");
+        m_hoSuspendedUlSdus.emplace_back(qfi, packet);
+        return;
+    }
+
     uint8_t drbid = Qfi2Drbid(qfi);
 
     if (drbid != 0)
@@ -1001,6 +1022,31 @@ NrUeRrc::DoNotifyRandomAccessSuccessful()
         SwitchToState(CONNECTED_NORMALLY);
         // RA successful during handover
         NotifyPrimaryCarriersConnected();
+
+        // 3GPP TS 38.323 Sec. 5.1.2: re-establish preserved AM DRB PDCP entities
+        // (retransmitting pre-HO unconfirmed SDUs in ascending SN order), then flush
+        // UL SDUs buffered during CONNECTED_HANDOVER so they follow in ascending SN order.
+        for (uint8_t drbid : m_pendingAmDrbReestablishIds)
+        {
+            auto it = m_drbMap.find(drbid);
+            if (it != m_drbMap.end() && it->second && it->second->m_pdcp)
+            {
+                it->second->m_pdcp->ReestablishAmDrb();
+            }
+        }
+        m_pendingAmDrbReestablishIds.clear();
+
+        auto suspendedUlSdus = std::move(m_hoSuspendedUlSdus);
+        m_hoSuspendedUlSdus.clear();
+        for (auto& [qfi, pkt] : suspendedUlSdus)
+        {
+            const uint8_t drbid = Qfi2Drbid(qfi);
+            if (drbid != 0 && m_drbMap.find(drbid) != m_drbMap.end())
+            {
+                DoSendData(pkt, qfi);
+            }
+        }
+
         m_handoverEndOkTrace(m_imsi, m_cellId, m_rnti);
         m_lastHoSuccessTime = Simulator::Now();
         if (m_mseEnable)
@@ -1053,6 +1099,8 @@ NrUeRrc::DoNotifyRandomAccessFailed()
     break;
 
     case CONNECTED_HANDOVER: {
+        m_pendingAmDrbReestablishIds.clear();
+        m_hoSuspendedUlSdus.clear();
         m_handoverEndErrorTrace(m_imsi, m_cellId, m_rnti);
         /**
          * @todo After a handover failure because of a random access failure,
@@ -1723,8 +1771,45 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
     Simulator::ScheduleNow(&NrUeRrc::DisposeOldSrb1, this);
     m_srb1 = nullptr;
 
+    // 3GPP TS 38.323 Sec. 5.1.2 / TS 38.331 Sec. 5.3.5.5.2: preserve AM DRB PDCP entities
+    // across handover/CHO so TX_NEXT, RX_NEXT, RX_DELIV, and unconfirmed TX SDUs survive
+    // while lower-layer RLC entities are re-created for the target cell. UM DRBs reset to SN=0.
+    m_preservedAmPdcpMap.clear();
+    m_pendingAmDrbReestablishIds.clear();
+    for (auto& [drbid, oldDrbInfo] : m_drbMap)
+    {
+        if (!oldDrbInfo)
+        {
+            continue;
+        }
+        const bool isOldAm = oldDrbInfo->m_rlc &&
+                             (oldDrbInfo->m_rlc->GetObject<NrRlcAm>() != nullptr ||
+                              oldDrbInfo->m_rlc->GetObject<NrNtnRlcAm>() != nullptr);
+        if (oldDrbInfo->m_rlc)
+        {
+            oldDrbInfo->m_rlc->SetNrRlcSapUser(nullptr);
+            oldDrbInfo->m_rlc->SetMaxRetxReachedCallback(MakeNullCallback<void>());
+            oldDrbInfo->m_rlc->Dispose();
+        }
+        if (isOldAm && oldDrbInfo->m_pdcp)
+        {
+            m_preservedAmPdcpMap[drbid] = oldDrbInfo->m_pdcp;
+        }
+        else if (oldDrbInfo->m_pdcp)
+        {
+            oldDrbInfo->m_pdcp->Dispose();
+        }
+    }
     m_drbMap.clear();
     ApplyRadioResourceConfigDedicated(msg.radioResourceConfigDedicated);
+    for (auto& [drbid, unusedPdcp] : m_preservedAmPdcpMap)
+    {
+        if (unusedPdcp)
+        {
+            unusedPdcp->Dispose();
+        }
+    }
+    m_preservedAmPdcpMap.clear();
     if (msg.haveNonCriticalExtension)
     {
         NS_LOG_DEBUG(this << "RNTI " << m_rnti << " Handover. Configuring secondary carriers");
@@ -2727,7 +2812,24 @@ NrUeRrc::ApplyRadioResourceConfigDedicated(NrRrcSap::RadioResourceConfigDedicate
             // if we are using RLC/SM we don't care of anything above RLC
             if (rlcTypeId != NrRlcSm::GetTypeId())
             {
-                Ptr<NrPdcp> pdcp = CreateObject<NrPdcp>();
+                const bool isAmDrb =
+                    (rlcTypeId == NrRlcAm::GetTypeId() || rlcTypeId == NrNtnRlcAm::GetTypeId());
+                Ptr<NrPdcp> pdcp;
+                if (isAmDrb)
+                {
+                    auto preservedIt = m_preservedAmPdcpMap.find(dtamIt->drbIdentity);
+                    if (preservedIt != m_preservedAmPdcpMap.end())
+                    {
+                        pdcp = preservedIt->second;
+                        m_preservedAmPdcpMap.erase(preservedIt);
+                        m_pendingAmDrbReestablishIds.push_back(dtamIt->drbIdentity);
+                    }
+                }
+                if (!pdcp)
+                {
+                    pdcp = CreateObject<NrPdcp>();
+                }
+                pdcp->SetAmDrb(isAmDrb);
                 pdcp->SetRnti(m_rnti);
                 pdcp->SetLcId(dtamIt->logicalChannelIdentity);
                 pdcp->SetNrPdcpSapUser(m_drbPdcpSapUser);
@@ -4454,6 +4556,16 @@ NrUeRrc::LeaveConnectedMode()
     }
 
     m_drbMap.clear();
+    for (auto& [drbid, preservedPdcp] : m_preservedAmPdcpMap)
+    {
+        if (preservedPdcp)
+        {
+            preservedPdcp->Dispose();
+        }
+    }
+    m_preservedAmPdcpMap.clear();
+    m_pendingAmDrbReestablishIds.clear();
+    m_hoSuspendedUlSdus.clear();
     m_qfi2DrbidMap.clear();
     m_srb1 = nullptr;
     m_hasReceivedMib = false;

@@ -840,9 +840,9 @@ NrEpcX2SnStatusTransferHeader::Serialize(Buffer::Iterator start) const
             i.WriteHtonU64(statusValue);
         }
 
-        i.WriteHtonU16(item.ulPdcpSn);
+        i.WriteHtonU32(item.ulPdcpSn);
         i.WriteHtonU32(item.ulHfn);
-        i.WriteHtonU16(item.dlPdcpSn);
+        i.WriteHtonU32(item.dlPdcpSn);
         i.WriteHtonU32(item.dlHfn);
     }
 }
@@ -857,7 +857,7 @@ NrEpcX2SnStatusTransferHeader::Deserialize(Buffer::Iterator start)
     int sz = i.ReadNtohU16();
 
     m_numberOfIes = 3;
-    m_headerLength = 6 + sz * (14 + (NrEpcX2Sap::m_maxPdcpSn / 8));
+    m_headerLength = 6 + sz * (18 + (NrEpcX2Sap::m_maxPdcpSn / 8));
 
     for (int j = 0; j < sz; j++)
     {
@@ -874,9 +874,9 @@ NrEpcX2SnStatusTransferHeader::Deserialize(Buffer::Iterator start)
             }
         }
 
-        ErabItem.ulPdcpSn = i.ReadNtohU16();
+        ErabItem.ulPdcpSn = i.ReadNtohU32();
         ErabItem.ulHfn = i.ReadNtohU32();
-        ErabItem.dlPdcpSn = i.ReadNtohU16();
+        ErabItem.dlPdcpSn = i.ReadNtohU32();
         ErabItem.dlHfn = i.ReadNtohU32();
 
         m_erabsSubjectToStatusTransferList.push_back(ErabItem);
@@ -946,7 +946,7 @@ void
 NrEpcX2SnStatusTransferHeader::SetErabsSubjectToStatusTransferList(
     std::vector<NrEpcX2Sap::ErabsSubjectToStatusTransferItem> erabs)
 {
-    m_headerLength += erabs.size() * (14 + (NrEpcX2Sap::m_maxPdcpSn / 8));
+    m_headerLength = 6 + erabs.size() * (18 + (NrEpcX2Sap::m_maxPdcpSn / 8));
     m_erabsSubjectToStatusTransferList = erabs;
 }
 

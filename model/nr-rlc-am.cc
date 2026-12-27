@@ -32,6 +32,7 @@ NrRlcAm::NrRlcAm()
     m_retxBufferSize = 0;
     m_txedBuffer.resize(1024);
     m_txedBufferSize = 0;
+    m_rlcSnSduIds.resize(1024);
 
     m_statusPduRequested = false;
     m_statusPduBufferSize = 0;
@@ -150,6 +151,8 @@ NrRlcAm::DoDispose()
     m_txedBufferSize = 0;
     m_retxBuffer.clear();
     m_retxBufferSize = 0;
+    m_pendingSduAcks.clear();
+    m_rlcSnSduIds.clear();
     m_rxonBuffer.clear();
     m_sdusBuffer.clear();
     m_keepS0 = nullptr;
@@ -168,13 +171,16 @@ NrRlcAm::DoTransmitPdcpPdu(Ptr<Packet> p)
 
     if (m_txonBufferSize + p->GetSize() <= m_maxTxBufferSize || (m_maxTxBufferSize == 0))
     {
+        const uint64_t sduId = ++m_nextSduId;
+        m_pendingSduAcks[sduId] = PendingSduAck{p->Copy(), 0, false};
+
         /** Store PDCP PDU */
         NrRlcSduStatusTag tag;
         tag.SetStatus(NrRlcSduStatusTag::FULL_SDU);
         p->AddPacketTag(tag);
 
         NS_LOG_LOGIC("Txon Buffer: New packet added");
-        m_txonBuffer.emplace_back(p, Simulator::Now());
+        m_txonBuffer.emplace_back(p, Simulator::Now(), sduId);
         m_txonBufferSize += p->GetSize();
         NS_LOG_LOGIC("NumOfBuffers = " << m_txonBuffer.size());
         NS_LOG_LOGIC("txonBufferSize = " << m_txonBufferSize);
@@ -492,6 +498,7 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
     uint32_t nextSegmentId = 1;
     uint32_t dataFieldAddedSize = 0;
     std::vector<Ptr<Packet>> dataField;
+    std::vector<uint64_t> pduSduIds;
 
     // Remove the first packet from the transmission buffer.
     // If only a segment of the packet is taken, then the remaining is given back later
@@ -507,6 +514,7 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
     NS_LOG_LOGIC("Next segment size = " << nextSegmentSize);
     NS_LOG_LOGIC("Remove SDU from TxBuffer");
     Time firstSegmentTime = m_txonBuffer.begin()->m_waitingSince;
+    uint64_t firstSegmentSduId = m_txonBuffer.begin()->m_sduId;
     Ptr<Packet> firstSegment = m_txonBuffer.begin()->m_pdu->Copy();
     m_txonBufferSize -= m_txonBuffer.begin()->m_pdu->GetSize();
     NS_LOG_LOGIC("txBufferSize      = " << m_txonBufferSize);
@@ -559,7 +567,8 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
             {
                 firstSegment->AddPacketTag(oldTag);
 
-                m_txonBuffer.insert(m_txonBuffer.begin(), TxPdu(firstSegment, firstSegmentTime));
+                m_txonBuffer.insert(m_txonBuffer.begin(),
+                                    TxPdu(firstSegment, firstSegmentTime, firstSegmentSduId));
                 m_txonBufferSize += m_txonBuffer.begin()->m_pdu->GetSize();
 
                 NS_LOG_LOGIC("    Txon buffer: Give back the remaining segment");
@@ -578,6 +587,15 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
                 {
                     newTag.SetStatus(NrRlcSduStatusTag::LAST_SEGMENT);
                 }
+                if (auto ackIt = m_pendingSduAcks.find(firstSegmentSduId);
+                    ackIt != m_pendingSduAcks.end())
+                {
+                    ackIt->second.fullySegmented = true;
+                }
+            }
+            if (firstSegmentSduId != 0)
+            {
+                pduSduIds.push_back(firstSegmentSduId);
             }
             // Segment is completely taken or
             // the remaining segment is given back to the transmission buffer
@@ -609,6 +627,16 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
             NS_LOG_LOGIC(
                 "    IF nextSegmentSize - firstSegment->GetSize () <= 2 || txonBuffer.size == 0");
 
+            if (firstSegmentSduId != 0)
+            {
+                pduSduIds.push_back(firstSegmentSduId);
+                if (auto ackIt = m_pendingSduAcks.find(firstSegmentSduId);
+                    ackIt != m_pendingSduAcks.end())
+                {
+                    ackIt->second.fullySegmented = true;
+                }
+            }
+
             // Add txBuffer.FirstBuffer to DataField
             dataFieldAddedSize = firstSegment->GetSize();
             dataField.push_back(firstSegment);
@@ -639,6 +667,16 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
         else // (firstSegment->GetSize () < m_nextSegmentSize) && (m_txBuffer.size () > 0)
         {
             NS_LOG_LOGIC("    IF firstSegment < NextSegmentSize && txonBuffer.size > 0");
+            if (firstSegmentSduId != 0)
+            {
+                pduSduIds.push_back(firstSegmentSduId);
+                if (auto ackIt = m_pendingSduAcks.find(firstSegmentSduId);
+                    ackIt != m_pendingSduAcks.end())
+                {
+                    ackIt->second.fullySegmented = true;
+                }
+            }
+
             // Add txBuffer.FirstBuffer to DataField
             dataFieldAddedSize = firstSegment->GetSize();
             dataField.push_back(firstSegment);
@@ -665,6 +703,7 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
             // (more segments)
             firstSegment = m_txonBuffer.begin()->m_pdu->Copy();
             firstSegmentTime = m_txonBuffer.begin()->m_waitingSince;
+            firstSegmentSduId = m_txonBuffer.begin()->m_sduId;
             m_txonBufferSize -= m_txonBuffer.begin()->m_pdu->GetSize();
             m_txonBuffer.erase(m_txonBuffer.begin());
             NS_LOG_LOGIC("        txBufferSize = " << m_txonBufferSize);
@@ -785,10 +824,19 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
 
     // Store new PDU into the Transmitted PDU Buffer
     NS_LOG_LOGIC("Put transmitted PDU in the txedBuffer");
+    const uint16_t rlcSnVal = rlcAmHeader.GetSequenceNumber().GetValue();
     m_txedBufferSize += packet->GetSize();
-    m_txedBuffer.at(rlcAmHeader.GetSequenceNumber().GetValue()).m_pdu = packet->Copy();
-    m_txedBuffer.at(rlcAmHeader.GetSequenceNumber().GetValue()).m_retxCount = 0;
-    m_txedBuffer.at(rlcAmHeader.GetSequenceNumber().GetValue()).m_waitingSince = Simulator::Now();
+    m_txedBuffer.at(rlcSnVal).m_pdu = packet->Copy();
+    m_txedBuffer.at(rlcSnVal).m_retxCount = 0;
+    m_txedBuffer.at(rlcSnVal).m_waitingSince = Simulator::Now();
+    for (uint64_t sduId : pduSduIds)
+    {
+        if (auto ackIt = m_pendingSduAcks.find(sduId); ackIt != m_pendingSduAcks.end())
+        {
+            ++ackIt->second.unackedRlcPduCount;
+        }
+    }
+    m_rlcSnSduIds.at(rlcSnVal) = std::move(pduSduIds);
 
     m_txPdu(m_rnti, m_lcid, packet->GetSize());
 
@@ -1118,6 +1166,7 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         }
 
         bool incrementVtA = true;
+        std::vector<Ptr<Packet>> ackedSdus;
 
         for (sn = m_vtA; sn < ackSn && sn < m_vtS; sn++)
         {
@@ -1194,6 +1243,32 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
                     m_retxBuffer.at(seqNumberValue).m_retxCount = 0;
                     m_retxBuffer.at(seqNumberValue).m_waitingSince = MilliSeconds(0);
                 }
+
+                if (!m_rlcSnSduIds.at(seqNumberValue).empty())
+                {
+                    auto sduIds = std::move(m_rlcSnSduIds.at(seqNumberValue));
+                    m_rlcSnSduIds.at(seqNumberValue).clear();
+                    for (uint64_t sduId : sduIds)
+                    {
+                        auto ackIt = m_pendingSduAcks.find(sduId);
+                        if (ackIt == m_pendingSduAcks.end())
+                        {
+                            continue;
+                        }
+                        if (ackIt->second.unackedRlcPduCount > 0)
+                        {
+                            --ackIt->second.unackedRlcPduCount;
+                        }
+                        if (ackIt->second.unackedRlcPduCount == 0 && ackIt->second.fullySegmented)
+                        {
+                            if (ackIt->second.sdu)
+                            {
+                                ackedSdus.push_back(ackIt->second.sdu);
+                            }
+                            m_pendingSduAcks.erase(ackIt);
+                        }
+                    }
+                }
             }
 
             NS_LOG_LOGIC("retxBufferSize = " << m_retxBufferSize);
@@ -1212,6 +1287,14 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             }
 
         } // loop over SN : VT(A) <= SN < ACK SN
+
+        if (m_rlcSapUser != nullptr)
+        {
+            for (const auto& sdu : ackedSdus)
+            {
+                m_rlcSapUser->NotifyTxPduDelivered(sdu);
+            }
+        }
 
         return;
     }
@@ -1261,6 +1344,8 @@ NrRlcAm::Reestablish()
     m_txedBufferSize = 0;
     m_retxBuffer.assign(1024, RetxPdu{nullptr, 0, MilliSeconds(0)});
     m_retxBufferSize = 0;
+    m_pendingSduAcks.clear();
+    m_rlcSnSduIds.assign(1024, {});
 
     // Assign fresh SequenceNumber10 objects so modulus bases also reset to 0.
     m_vtA = nr::SequenceNumber10(0);
