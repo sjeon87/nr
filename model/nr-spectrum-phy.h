@@ -767,6 +767,18 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
      * @param params holds UL CTRL frame signal parameters structure
      */
     void StartRxUlCtrl(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params);
+
+    /**
+     * @brief Internal implementation of StartRxUlCtrl tracking the original physical signal end
+     *        time.
+     *
+     * @param params UL CTRL frame signal parameters.
+     * @param signalEnd Absolute simulation time when DoSubtractSignalMimo ends this signal.
+     * @param isDeferred True when invoked from a TA-tolerance deferral callback.
+     */
+    void StartRxUlCtrlInternal(const Ptr<NrSpectrumSignalParametersUlCtrlFrame>& params,
+                               Time signalEnd,
+                               bool isDeferred);
     /**
      * @brief Function that is called when is being received CSI-RS signal
      * @param csiRsParams holds CSI-RS signal parameters
