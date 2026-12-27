@@ -35,6 +35,7 @@
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-doppler-model.h"
+#include "ns3/nr-ntn-f1-split.h"
 #include "ns3/nr-ntn-rlc-am.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-pdcp-header.h"
@@ -8183,6 +8184,1678 @@ class NrRlcMaxRetxDeferredRlfTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Captured NrNtnRlcAm PDU metadata including NrRlcTag transmitting entity ID.
+ */
+struct NtnRlcEpochTxRecord
+{
+    Time time{Seconds(0)};  ///< Transmission timestamp
+    bool hasRlcTag{false};  ///< True if NrRlcTag found
+    uint32_t txEntityId{0}; ///< NrRlcTag txEntityId
+    bool isData{false};     ///< True for DATA PDU
+    uint32_t sn{0};         ///< DATA PDU SN
+    NrNtnRlcAmHeader::SegmentationInfo si{NrNtnRlcAmHeader::SI_COMPLETE}; ///< Segmentation info
+    uint16_t so{0};                                                       ///< Segment offset
+    bool poll{false};                                                     ///< DATA PDU polling bit
+    uint32_t ackSn{0};                                                    ///< STATUS PDU ACK_SN
+    std::vector<uint32_t> nacks;                                          ///< STATUS PDU NACK list
+    Ptr<Packet> packetCopy;                                               ///< Deep copy of raw PDU
+};
+
+/**
+ * @ingroup tests
+ * @brief Deterministic mock MAC SAP provider inspecting NrRlcTag entity IDs and NrNtnRlcAm headers.
+ */
+class NtnRlcEpochMacProvider : public NrMacSapProvider
+{
+  public:
+    /**
+     * Record NrRlcTag/header fields and optionally forward or drop the PDU.
+     *
+     * @param params MAC transmit parameters containing the serialized NrNtnRlcAm PDU.
+     */
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        NtnRlcEpochTxRecord rec;
+        rec.time = Simulator::Now();
+        rec.packetCopy = params.pdu->Copy();
+
+        NrRlcTag rlcTag;
+        rec.hasRlcTag = params.pdu->FindFirstMatchingByteTag(rlcTag);
+        if (rec.hasRlcTag)
+        {
+            rec.txEntityId = rlcTag.GetTxEntityId();
+        }
+
+        Ptr<Packet> inspect = params.pdu->Copy();
+        NrNtnRlcAmHeader hdr;
+        inspect->RemoveHeader(hdr);
+        rec.isData = hdr.IsDataPdu();
+        if (rec.isData)
+        {
+            rec.sn = hdr.GetSequenceNumber();
+            rec.si = hdr.GetSegmentationInfo();
+            rec.so = hdr.GetSegmentOffset();
+            rec.poll = hdr.GetPollingBit();
+            txDatas.push_back(rec);
+        }
+        else
+        {
+            rec.ackSn = hdr.GetAckSn();
+            rec.nacks = hdr.GetNacks();
+            txStatuses.push_back(rec);
+        }
+        txRecords.push_back(rec);
+
+        if (dropAll)
+        {
+            return;
+        }
+        if (rec.isData)
+        {
+            if (dropNextDataCount > 0)
+            {
+                --dropNextDataCount;
+                return;
+            }
+            if (dropOnceDataSns.count(rec.sn) > 0)
+            {
+                dropOnceDataSns.erase(rec.sn);
+                return;
+            }
+        }
+        else if (dropAllStatuses)
+        {
+            return;
+        }
+
+        if (peer != nullptr)
+        {
+            NrMacSapUser::ReceivePduParameters rx{};
+            rx.p = params.pdu;
+            rx.rnti = params.rnti;
+            rx.lcid = params.lcid;
+            Simulator::Schedule(delay, &NrMacSapUser::ReceivePdu, peer, rx);
+        }
+    }
+
+    /**
+     * Record the latest buffer status report and peak retransmission queue bytes.
+     *
+     * @param params Buffer status report parameters from RLC.
+     */
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        lastBsr = params;
+        if (params.retxQueueSize > maxRetxBsrBytes)
+        {
+            maxRetxBsrBytes = params.retxQueueSize;
+        }
+    }
+
+    NrMacSapUser* peer{nullptr};                 ///< Peer RLC MAC SAP user
+    Time delay{MilliSeconds(5)};                 ///< One-way propagation delay
+    bool dropAll{false};                         ///< Drop all transmitted PDUs when true
+    bool dropAllStatuses{false};                 ///< Drop all transmitted STATUS PDUs when true
+    uint32_t dropNextDataCount{0};               ///< Drop the next N transmitted DATA PDUs
+    std::set<uint32_t> dropOnceDataSns;          ///< Drop first DATA PDU for each listed SN
+    uint32_t maxRetxBsrBytes{0};                 ///< Peak retxQueueSize observed in BSR
+    BufferStatusReportParameters lastBsr{};      ///< Most recent BSR parameters
+    std::vector<NtnRlcEpochTxRecord> txRecords;  ///< All captured transmitted PDUs in order
+    std::vector<NtnRlcEpochTxRecord> txDatas;    ///< Captured transmitted DATA PDUs
+    std::vector<NtnRlcEpochTxRecord> txStatuses; ///< Captured transmitted STATUS PDUs
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal RLC SAP user recording delivered SDU sizes and leading marker bytes.
+ */
+class NtnRlcEpochSduUser : public NrRlcSapUser
+{
+  public:
+    /**
+     * Record delivered SDU size and first payload byte.
+     *
+     * @param p Reassembled SDU delivered by RLC.
+     */
+    void ReceivePdcpPdu(Ptr<Packet> p) override
+    {
+        rxSizes.push_back(p->GetSize());
+        uint8_t firstByte = 0;
+        if (p->GetSize() > 0)
+        {
+            p->CopyData(&firstByte, 1);
+        }
+        rxFirstBytes.push_back(firstByte);
+    }
+
+    std::vector<uint32_t> rxSizes;     ///< Delivered SDU byte sizes in arrival order
+    std::vector<uint8_t> rxFirstBytes; ///< Delivered SDU leading bytes in arrival order
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal PDCP SAP user recording delivered PDCP SDU sizes and leading marker bytes.
+ */
+class NtnRlcEpochPdcpUser : public NrPdcpSapUser
+{
+  public:
+    /**
+     * Record delivered PDCP SDU size and first payload byte.
+     *
+     * @param params PDCP SDU reception parameters.
+     */
+    void ReceivePdcpSdu(ReceivePdcpSduParameters params) override
+    {
+        if (!params.pdcpSdu)
+        {
+            return;
+        }
+        rxSizes.push_back(params.pdcpSdu->GetSize());
+        uint8_t firstByte = 0;
+        if (params.pdcpSdu->GetSize() > 0)
+        {
+            params.pdcpSdu->CopyData(&firstByte, 1);
+        }
+        rxFirstBytes.push_back(firstByte);
+    }
+
+    std::vector<uint32_t> rxSizes;     ///< Delivered PDCP SDU byte sizes in arrival order
+    std::vector<uint8_t> rxFirstBytes; ///< Delivered PDCP SDU leading bytes in arrival order
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.322 Sec. 5.1.2 entity-epoch tagging, peer entity filtering, and
+ *        ReestablishRxSide() invocation in NrNtnRlcAm.
+ *
+ * Covers:
+ *  1. NrRlcTag::SetTxEntityId(m_rlcEntityId) across all 3 transmit paths (new DATA complete and
+ *     segmented, retransmitted DATA complete and re-segmented, and STATUS PDU), monotonic entity
+ *     IDs across instances, and epoch bump after Reestablish().
+ *  2. Intra-CU Inter-DU handover via NrNtnF1UProxy::SwitchDuBearer() after 500 pre-HO SDUs
+ *     (UE m_rxNext = 500) where DU 2 starts at SN = 0 (SnDist(0, 500) = 261644 >= 131072):
+ *     AcceptPduFromPeerEntity() triggers ReestablishRxSide(), preventing permanent RX blackout.
+ *  3. Full RX state cleanup in ReestablishRxSide(): clears stale m_rxMap complete entries and
+ *     partial segments (even at m_rxNext = 0), and cancels pending t-Reassembly and
+ *     t-StatusProhibit timers.
+ *  4. In-flight old-epoch DATA PDUs delayed over long NTN propagation are discarded after peer
+ *     switch and cannot corrupt RX delivery, m_rxMap, or STATUS triggers.
+ *  5. In-flight old-epoch STATUS PDUs delayed over long NTN propagation are discarded after peer
+ *     re-establishment and cannot falsely ACK or falsely NACK new-epoch TX SDUs.
+ *  6. Same-entity Reestablish() in 12-bit SN mode triggers peer ReestablishRxSide() while
+ *     untagged PDUs (txEntityId == 0) remain accepted without overwriting m_peerRlcEntityId.
+ */
+class NrNtnRlcAmEntityEpochAndDuSwitchTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnRlcAmEntityEpochAndDuSwitchTestCase()
+        : TestCase("NrNtnRlcAm entity epoch tagging, AcceptPduFromPeerEntity, ReestablishRxSide, "
+                   "and Intra-CU Inter-DU handover continuity (TS 38.322 Sec. 5.1.2)")
+    {
+    }
+
+  private:
+    /**
+     * Create a packet filled with a single marker byte for payload identity checks.
+     *
+     * @param size Payload size in bytes.
+     * @param marker Fill byte written to every position.
+     * @return Newly allocated Packet.
+     */
+    static Ptr<Packet> MakeMarkedPacket(uint32_t size, uint8_t marker)
+    {
+        std::vector<uint8_t> buf(size, marker);
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * Build a synthetic NrNtnRlcAm STATUS PDU carrying an explicit NrRlcTag txEntityId.
+     *
+     * @param is18Bit True for 18-bit SN format, false for 12-bit.
+     * @param ackSn STATUS PDU ACK_SN field.
+     * @param nacks List of NACKed sequence numbers.
+     * @param txEntityId Transmitting RLC entity ID stamped in NrRlcTag (0 = untagged).
+     * @return Serialized STATUS PDU packet with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeSyntheticStatusPdu(bool is18Bit,
+                                              uint32_t ackSn,
+                                              const std::vector<uint32_t>& nacks,
+                                              uint32_t txEntityId)
+    {
+        NrNtnRlcAmHeader hdr;
+        hdr.SetControlPdu(is18Bit);
+        hdr.SetAckSn(ackSn);
+        for (uint32_t nack : nacks)
+        {
+            hdr.PushNack(nack);
+        }
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(hdr);
+        NrRlcTag tag(Simulator::Now());
+        tag.SetTxEntityId(txEntityId);
+        pkt->AddByteTag(tag);
+        return pkt;
+    }
+
+    /**
+     * Build a synthetic complete NrNtnRlcAm DATA PDU carrying an explicit NrRlcTag txEntityId.
+     *
+     * @param is18Bit True for 18-bit SN format, false for 12-bit.
+     * @param sn Sequence number.
+     * @param payloadSize Payload byte length.
+     * @param marker Leading fill byte.
+     * @param poll Polling bit.
+     * @param txEntityId Transmitting RLC entity ID stamped in NrRlcTag (0 = untagged).
+     * @return Serialized DATA PDU packet with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeSyntheticDataPdu(bool is18Bit,
+                                            uint32_t sn,
+                                            uint32_t payloadSize,
+                                            uint8_t marker,
+                                            bool poll,
+                                            uint32_t txEntityId)
+    {
+        NrNtnRlcAmHeader hdr;
+        hdr.SetDataPdu(is18Bit);
+        hdr.SetSequenceNumber(sn);
+        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
+        hdr.SetPollingBit(poll);
+        Ptr<Packet> pkt = MakeMarkedPacket(payloadSize, marker);
+        pkt->AddHeader(hdr);
+        NrRlcTag tag(Simulator::Now());
+        tag.SetTxEntityId(txEntityId);
+        pkt->AddByteTag(tag);
+        return pkt;
+    }
+
+    /**
+     * Subtest 1: Verify NrRlcTag::SetTxEntityId(m_rlcEntityId) across all 3 NrNtnRlcAm transmit
+     * paths (new DATA, retx DATA including re-segmentation, and STATUS PDU) before and after
+     * Reestablish().
+     */
+    void RunTxEntityIdTaggingAllPathsAndReestablish()
+    {
+        Config::Reset();
+
+        NtnRlcEpochMacProvider aMac;
+        NtnRlcEpochMacProvider bMac;
+        NtnRlcEpochSduUser aUser;
+        NtnRlcEpochSduUser bUser;
+
+        Ptr<NrNtnRlcAm> aRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> bRlc = CreateObject<NrNtnRlcAm>();
+        ScopedCleanupGuard cleanup([&]() {
+            aMac.peer = nullptr;
+            bMac.peer = nullptr;
+            if (aRlc)
+            {
+                aRlc->SetNrMacSapProvider(nullptr);
+                aRlc->SetNrRlcSapUser(nullptr);
+                aRlc->Dispose();
+                aRlc = nullptr;
+            }
+            if (bRlc)
+            {
+                bRlc->SetNrMacSapProvider(nullptr);
+                bRlc->SetNrRlcSapUser(nullptr);
+                bRlc->Dispose();
+                bRlc = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        aRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        bRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+        aRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+        bRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+        aRlc->SetNrMacSapProvider(&aMac);
+        bRlc->SetNrMacSapProvider(&bMac);
+        aRlc->SetNrRlcSapUser(&aUser);
+        bRlc->SetNrRlcSapUser(&bUser);
+        aRlc->SetRnti(1);
+        aRlc->SetLcId(3);
+        bRlc->SetRnti(1);
+        bRlc->SetLcId(3);
+
+        // Capture all transmitted PDUs directly without auto-forwarding.
+        aMac.peer = nullptr;
+        bMac.peer = nullptr;
+
+        auto grantTxOp = [](Ptr<NrNtnRlcAm> rlc, uint32_t bytes) {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = bytes;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        };
+
+        auto enqueueSdu = [](Ptr<NrNtnRlcAm> rlc, uint32_t bytes, uint8_t marker) {
+            NrRlcSapProvider::TransmitPdcpPduParameters tp{};
+            tp.pdcpPdu = MakeMarkedPacket(bytes, marker);
+            tp.rnti = 1;
+            tp.lcid = 3;
+            rlc->GetNrRlcSapProvider()->TransmitPdcpPdu(tp);
+        };
+
+        // 1. Pre-Reestablish new DATA: complete (SN 0) and segmented (SN 1: SI_FIRST + SI_LAST).
+        enqueueSdu(aRlc, 100, 0x10);
+        enqueueSdu(aRlc, 100, 0x11);
+        grantTxOp(aRlc, 120); // SN 0: SI_COMPLETE
+        grantTxOp(aRlc, 54);  // SN 1: SI_FIRST (4 B hdr + 50 B)
+        grantTxOp(aRlc, 56);  // SN 1: SI_LAST  (6 B hdr + 50 B, SO=50)
+
+        // 2. Pre-Reestablish retx DATA: complete (SN 0) and re-segmented (SN 1: FIRST/MIDDLE/LAST).
+        // NACK both SN 0 and SN 1 together so SN 1 stays in m_txedMap while SN 0 retransmits.
+        aRlc->GetNrMacSapUser()->ReceivePdu({MakeSyntheticStatusPdu(true, 2, {0, 1}, 0), 1, 3});
+        grantTxOp(aRlc, 120); // Retx SN 0: SI_COMPLETE
+        grantTxOp(aRlc, 44);  // Retx SN 1: SI_FIRST  (4 B hdr + 40 B)
+        grantTxOp(aRlc, 36);  // Retx SN 1: SI_MIDDLE (6 B hdr + 30 B, SO=40)
+        grantTxOp(aRlc, 36);  // Retx SN 1: SI_LAST   (6 B hdr + 30 B, SO=70)
+
+        // 3. Pre-Reestablish STATUS PDU on aRlc triggered by a real polled DATA PDU from bRlc.
+        enqueueSdu(bRlc, 40, 0x20);
+        grantTxOp(bRlc, 80); // bRlc SN 0 with P=1 (txQueue becomes empty)
+        NS_TEST_ASSERT_MSG_EQ(bMac.txDatas.size(), 1u, "bRlc must emit 1 initial DATA PDU");
+        aRlc->GetNrMacSapUser()->ReceivePdu({bMac.txDatas[0].packetCopy->Copy(), 1, 3});
+        grantTxOp(aRlc, 64); // aRlc STATUS PDU
+
+        const std::size_t preReestCount = aMac.txRecords.size();
+        NS_TEST_EXPECT_MSG_EQ(preReestCount,
+                              8u,
+                              "aRlc must emit 8 pre-Reestablish PDUs (3 new, 4 retx, 1 STATUS)");
+        NS_TEST_EXPECT_MSG_EQ(aMac.txStatuses.size(),
+                              1u,
+                              "aRlc must emit 1 pre-Reestablish STATUS PDU");
+        if (preReestCount != 8u || bMac.txDatas.empty())
+        {
+            return;
+        }
+
+        const uint32_t idA1 = aMac.txRecords[0].txEntityId;
+        const uint32_t idB1 = bMac.txDatas[0].txEntityId;
+
+        NS_TEST_EXPECT_MSG_EQ(aMac.txRecords[0].hasRlcTag,
+                              true,
+                              "New DATA PDU must carry NrRlcTag");
+        NS_TEST_EXPECT_MSG_GT(idA1,
+                              0u,
+                              "NrNtnRlcAm new DATA PDU must set non-zero NrRlcTag txEntityId");
+        NS_TEST_EXPECT_MSG_GT(idB1,
+                              idA1,
+                              "Distinct NrNtnRlcAm instances must emit strictly increasing "
+                              "m_rlcEntityId values");
+
+        for (std::size_t i = 0; i < preReestCount; ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(aMac.txRecords[i].hasRlcTag,
+                                  true,
+                                  "Pre-Reestablish PDU #" << i << " must carry NrRlcTag");
+            NS_TEST_EXPECT_MSG_EQ(aMac.txRecords[i].txEntityId,
+                                  idA1,
+                                  "All pre-Reestablish new DATA, retx DATA, re-segmented DATA, "
+                                  "and STATUS PDUs must carry the same m_rlcEntityId (idx="
+                                      << i << ")");
+        }
+        NS_TEST_EXPECT_MSG_EQ(aMac.txRecords[5].si,
+                              NrNtnRlcAmHeader::SI_MIDDLE,
+                              "Re-segmented retx must exercise SI_MIDDLE path");
+        NS_TEST_EXPECT_MSG_EQ(aMac.txRecords[7].isData,
+                              false,
+                              "Final pre-Reestablish PDU must be a STATUS control PDU");
+
+        // 4. Reestablish aRlc: ResetEntityEpoch() must bump m_rlcEntityId across all 3 TX paths.
+        aRlc->Reestablish();
+
+        enqueueSdu(aRlc, 100, 0x30);
+        grantTxOp(aRlc, 120); // Post-Reestablish new DATA SN 0
+        aRlc->GetNrMacSapUser()->ReceivePdu({MakeSyntheticStatusPdu(true, 1, {0}, 0), 1, 3});
+        grantTxOp(aRlc, 54); // Post-Reestablish retx SN 0: SI_FIRST
+        grantTxOp(aRlc, 56); // Post-Reestablish retx SN 0: SI_LAST
+
+        enqueueSdu(bRlc, 40, 0x21);
+        grantTxOp(bRlc, 80); // bRlc SN 1 with P=1
+        NS_TEST_EXPECT_MSG_EQ(bMac.txDatas.size(), 2u, "bRlc must emit 2nd DATA PDU");
+        if (bMac.txDatas.size() < 2u)
+        {
+            return;
+        }
+        aRlc->GetNrMacSapUser()->ReceivePdu({bMac.txDatas[1].packetCopy->Copy(), 1, 3});
+        grantTxOp(aRlc, 64); // Post-Reestablish STATUS PDU on aRlc
+
+        NS_TEST_EXPECT_MSG_EQ(aMac.txRecords.size(),
+                              preReestCount + 4u,
+                              "aRlc must emit 4 post-Reestablish PDUs (1 new, 2 retx, 1 STATUS)");
+        if (aMac.txRecords.size() != preReestCount + 4u)
+        {
+            return;
+        }
+
+        const uint32_t idA2 = aMac.txRecords[preReestCount].txEntityId;
+        NS_TEST_EXPECT_MSG_GT(idA2,
+                              idB1,
+                              "NrNtnRlcAm::Reestablish() must bump local m_rlcEntityId above all "
+                              "previously allocated entities");
+        for (std::size_t i = preReestCount; i < aMac.txRecords.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(aMac.txRecords[i].hasRlcTag,
+                                  true,
+                                  "Post-Reestablish PDU #" << i << " must carry NrRlcTag");
+            NS_TEST_EXPECT_MSG_EQ(aMac.txRecords[i].txEntityId,
+                                  idA2,
+                                  "All post-Reestablish new DATA, retx DATA, and STATUS PDUs must "
+                                  "carry bumped m_rlcEntityId (idx="
+                                      << i << ")");
+        }
+        NS_TEST_EXPECT_MSG_EQ(aMac.txRecords.back().isData,
+                              false,
+                              "Final post-Reestablish PDU must be a STATUS control PDU");
+    }
+
+    /**
+     * Subtest 2: Verify Intra-CU Inter-DU handover via NrNtnF1UProxy::SwitchDuBearer() after 500
+     * pre-HO SDUs (UE m_rxNext = 500) where DU 2 starts fresh at SN = 0.
+     *
+     * Without AcceptPduFromPeerEntity() + SetTxEntityId(), UE computes
+     * SnDist(0, 500) = 261644 >= 131072 and silently discards every DU 2 PDU (permanent blackout).
+     */
+    void RunIntraCuInterDuHandoverNoRxBlackout()
+    {
+        Config::Reset();
+
+        NtnRlcEpochMacProvider du1Mac;
+        NtnRlcEpochMacProvider du2Mac;
+        NtnRlcEpochMacProvider ueMac;
+        NtnRlcEpochPdcpUser cuPdcpUser;
+        NtnRlcEpochPdcpUser uePdcpUser;
+
+        Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+        Ptr<NrPdcp> uePdcp = CreateObject<NrPdcp>();
+        Ptr<NrNtnRlcAm> du1Rlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> du2Rlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            du1Mac.peer = nullptr;
+            du2Mac.peer = nullptr;
+            ueMac.peer = nullptr;
+            if (f1u)
+            {
+                f1u->Dispose();
+                f1u = nullptr;
+            }
+            if (cuPdcp)
+            {
+                cuPdcp->SetNrPdcpSapUser(nullptr);
+                cuPdcp->SetNrRlcSapProvider(nullptr);
+                cuPdcp->Dispose();
+                cuPdcp = nullptr;
+            }
+            if (uePdcp)
+            {
+                uePdcp->SetNrPdcpSapUser(nullptr);
+                uePdcp->SetNrRlcSapProvider(nullptr);
+                uePdcp->Dispose();
+                uePdcp = nullptr;
+            }
+            for (Ptr<NrNtnRlcAm>* rlcPtr : {&du1Rlc, &ueRlc, &du2Rlc})
+            {
+                if (*rlcPtr)
+                {
+                    (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                    (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                    (*rlcPtr)->Dispose();
+                    *rlcPtr = nullptr;
+                }
+            }
+            Simulator::Destroy();
+        });
+
+        cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+        cuPdcp->SetAttribute("DiscardTimer", TimeValue(MilliSeconds(40)));
+        cuPdcp->SetRnti(1);
+        cuPdcp->SetLcId(3);
+        cuPdcp->SetNrPdcpSapUser(&cuPdcpUser);
+
+        uePdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+        uePdcp->SetAttribute("EnableReordering", BooleanValue(true));
+        uePdcp->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(100)));
+        uePdcp->SetRnti(1);
+        uePdcp->SetLcId(3);
+        uePdcp->SetNrPdcpSapUser(&uePdcpUser);
+
+        for (Ptr<NrNtnRlcAm> rlc : {du1Rlc, ueRlc, du2Rlc})
+        {
+            rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(600)));
+            rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(100)));
+            rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+            rlc->SetAttribute("PollPdu", UintegerValue(64));
+            rlc->SetAttribute("PollByte", UintegerValue(1000000));
+            rlc->SetLcId(3);
+        }
+        du1Rlc->SetRnti(1);
+        ueRlc->SetRnti(1);
+        du2Rlc->SetRnti(7);
+
+        du1Mac.peer = ueRlc->GetNrMacSapUser();
+        du2Mac.peer = ueRlc->GetNrMacSapUser();
+        ueMac.peer = du1Rlc->GetNrMacSapUser();
+        du1Mac.delay = MilliSeconds(10);
+        du2Mac.delay = MilliSeconds(10);
+        ueMac.delay = MilliSeconds(10);
+
+        du1Rlc->SetNrMacSapProvider(&du1Mac);
+        du2Rlc->SetNrMacSapProvider(&du2Mac);
+        ueRlc->SetNrMacSapProvider(&ueMac);
+        ueRlc->SetNrRlcSapUser(uePdcp->GetNrRlcSapUser());
+
+        f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+        f1u->SetFixedOneWayDelay(MilliSeconds(5));
+        f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+        constexpr uint32_t kPreHoSdus = 500;
+        constexpr uint32_t kForwardedSdus = 3;
+        constexpr uint32_t kNewPostHoSdus = 17;
+        constexpr uint32_t kTotalPostHoSdus = kForwardedSdus + kNewPostHoSdus;
+
+        // Phase 1: Deliver 500 SDUs over DU 1 so UE NrNtnRlcAm advances m_rxNext to 500.
+        Simulator::Schedule(MilliSeconds(1), [cuPdcp]() {
+            for (uint32_t i = 0; i < kPreHoSdus; ++i)
+            {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{};
+                p.pdcpSdu = MakeMarkedPacket(32, static_cast<uint8_t>(i & 0xFFU));
+                p.rnti = 1;
+                p.lcid = 3;
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            }
+        });
+
+        Simulator::Schedule(MilliSeconds(7), [du1Rlc]() {
+            for (uint32_t i = 0; i < kPreHoSdus; ++i)
+            {
+                NrMacSapUser::TxOpportunityParameters opp{};
+                opp.bytes = 64;
+                opp.rnti = 1;
+                opp.lcid = 3;
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+            }
+        });
+
+        Simulator::Schedule(MilliSeconds(20), [ueRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 64;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            ueRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // Phase 2: At t=92 ms (after pre-HO DiscardTimer expired at 41 ms), transmit 3 SDUs
+        // (PDCP SN 500..502) that are lost on DU 1 air link, leaving UE m_rxNext == 500.
+        uint32_t ueRxBeforeSwitch = 0;
+        uint32_t du1TxAckBeforeSwitch = 0;
+        Simulator::Schedule(MilliSeconds(90), [&]() {
+            ueRxBeforeSwitch = static_cast<uint32_t>(uePdcpUser.rxSizes.size());
+            du1TxAckBeforeSwitch = du1Rlc->GetTxNextAck();
+            du1Mac.dropAll = true;
+        });
+
+        Simulator::Schedule(MilliSeconds(92), [cuPdcp]() {
+            for (uint32_t i = 0; i < kForwardedSdus; ++i)
+            {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{};
+                p.pdcpSdu = MakeMarkedPacket(40, static_cast<uint8_t>(0xC0U + i));
+                p.rnti = 1;
+                p.lcid = 3;
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            }
+        });
+
+        Simulator::Schedule(MilliSeconds(98), [du1Rlc]() {
+            for (uint32_t i = 0; i < kForwardedSdus; ++i)
+            {
+                NrMacSapUser::TxOpportunityParameters opp{};
+                opp.bytes = 64;
+                opp.rnti = 1;
+                opp.lcid = 3;
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+            }
+        });
+
+        // Phase 3: Intra-CU Inter-DU handover at t=100 ms: DU 2 starts fresh at RLC SN = 0.
+        Simulator::Schedule(MilliSeconds(100), [&]() {
+            ueMac.peer = du2Rlc->GetNrMacSapUser();
+            f1u->SwitchDuBearer(du2Rlc, NrNtnF1UProxy::DelayProviderCallback(), 7, 3);
+            cuPdcp->SetRnti(7);
+        });
+
+        Simulator::Schedule(MilliSeconds(101), [cuPdcp]() {
+            for (uint32_t i = 0; i < kNewPostHoSdus; ++i)
+            {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{};
+                p.pdcpSdu = MakeMarkedPacket(40, static_cast<uint8_t>(0xC0U + kForwardedSdus + i));
+                p.rnti = 7;
+                p.lcid = 3;
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            }
+        });
+
+        Simulator::Schedule(MilliSeconds(107), [du2Rlc]() {
+            for (uint32_t i = 0; i < kTotalPostHoSdus; ++i)
+            {
+                NrMacSapUser::TxOpportunityParameters opp{};
+                opp.bytes = 64;
+                opp.rnti = 7;
+                opp.lcid = 3;
+                du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+            }
+        });
+
+        Simulator::Schedule(MilliSeconds(125), [ueRlc]() {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = 64;
+            opp.rnti = 1;
+            opp.lcid = 3;
+            ueRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(ueRxBeforeSwitch,
+                              kPreHoSdus,
+                              "Precondition: all 500 pre-HO SDUs must reach UE over DU 1");
+        NS_TEST_EXPECT_MSG_EQ(du1TxAckBeforeSwitch,
+                              kPreHoSdus,
+                              "Precondition: DU 1 must receive STATUS ACK for all 500 pre-HO SDUs");
+        NS_TEST_EXPECT_MSG_EQ(f1u->GetStats().duSwitchCount,
+                              1u,
+                              "F1-U proxy must record exactly 1 DU switch");
+        NS_TEST_EXPECT_MSG_EQ(f1u->GetStats().forwardedTxSduCount,
+                              kForwardedSdus,
+                              "F1-U SwitchDuBearer must forward 3 unacked PDCP SDUs to DU 2");
+        NS_TEST_EXPECT_MSG_EQ(du2Rlc->GetTxNext(),
+                              kTotalPostHoSdus,
+                              "DU 2 NrNtnRlcAm must transmit SN 0..19 after DU switch");
+
+        if (!du1Mac.txDatas.empty() && !du2Mac.txDatas.empty())
+        {
+            NS_TEST_EXPECT_MSG_GT(du1Mac.txDatas[0].txEntityId,
+                                  0u,
+                                  "DU 1 PDUs must carry non-zero m_rlcEntityId");
+            NS_TEST_EXPECT_MSG_GT(du2Mac.txDatas[0].txEntityId,
+                                  du1Mac.txDatas[0].txEntityId,
+                                  "DU 2 NrNtnRlcAm must carry a higher m_rlcEntityId than DU 1");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(
+            uePdcpUser.rxSizes.size(),
+            kPreHoSdus + kTotalPostHoSdus,
+            "UE NrNtnRlcAm must invoke ReestablishRxSide() on DU 2 epoch change and deliver all "
+            "20 post-HO SDUs instead of blacking out at SnDist(0, 500) = 261644 >= 131072");
+
+        if (uePdcpUser.rxSizes.size() == kPreHoSdus + kTotalPostHoSdus)
+        {
+            for (uint32_t i = 0; i < kTotalPostHoSdus; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(uePdcpUser.rxSizes[kPreHoSdus + i],
+                                      40u,
+                                      "Post-HO SDU #" << i << " size mismatch");
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(uePdcpUser.rxFirstBytes[kPreHoSdus + i]),
+                    static_cast<uint32_t>(0xC0U + i),
+                    "Post-HO SDU #" << i << " payload ordering mismatch");
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(du2Rlc->GetTxNextAck(),
+                              kTotalPostHoSdus,
+                              "Post-HO STATUS PDU from UE must acknowledge DU 2 SN 0..19 "
+                              "(not report stale ACK_SN = 500)");
+    }
+
+    /**
+     * Subtest 3: Verify ReestablishRxSide() clears full RX state (out-of-order m_rxMap entries,
+     * partial segments at m_rxNext == 0, pending t-Reassembly, and pending t-StatusProhibit).
+     */
+    void RunReestablishRxSideFullStateReset()
+    {
+        // --- Part A: Out-of-order m_rxMap + active t-Reassembly + active t-StatusProhibit ---
+        {
+            Config::Reset();
+
+            NtnRlcEpochMacProvider du1Mac;
+            NtnRlcEpochMacProvider du2Mac;
+            NtnRlcEpochMacProvider ueMac;
+            NtnRlcEpochSduUser du1User;
+            NtnRlcEpochSduUser du2User;
+            NtnRlcEpochSduUser ueUser;
+
+            Ptr<NrNtnRlcAm> du1Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> du2Rlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                du1Mac.peer = nullptr;
+                du2Mac.peer = nullptr;
+                ueMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* rlcPtr : {&du1Rlc, &ueRlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            for (Ptr<NrNtnRlcAm> rlc : {du1Rlc, ueRlc, du2Rlc})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+                rlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(5)));
+                rlc->SetAttribute("PollPdu", UintegerValue(64));
+                rlc->SetAttribute("PollByte", UintegerValue(1000000));
+                rlc->SetRnti(1);
+                rlc->SetLcId(3);
+            }
+            ueRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(40)));
+            ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(120)));
+
+            du1Mac.peer = ueRlc->GetNrMacSapUser();
+            du2Mac.peer = ueRlc->GetNrMacSapUser();
+            ueMac.peer = du1Rlc->GetNrMacSapUser();
+            du1Mac.delay = MilliSeconds(5);
+            du2Mac.delay = MilliSeconds(5);
+            ueMac.delay = MilliSeconds(5);
+
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+            ueRlc->SetNrMacSapProvider(&ueMac);
+            du1Rlc->SetNrRlcSapUser(&du1User);
+            du2Rlc->SetNrRlcSapUser(&du2User);
+            ueRlc->SetNrRlcSapUser(&ueUser);
+
+            // t=0 ms: DU 1 sends SN 0 (P=1) -> UE delivers SN 0 at t=5 ms, learns E_du1.
+            Simulator::Schedule(MilliSeconds(0), [du1Rlc]() {
+                du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(60, 0xA0), 1, 3});
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({100, 0, 0, 0, 1, 3});
+            });
+
+            // t=10 ms: UE emits STATUS #0 to DU 1, arming 120 ms t-StatusProhibit (until t=130 ms).
+            Simulator::Schedule(MilliSeconds(10), [ueRlc]() {
+                ueRlc->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+            });
+
+            // t=15 ms: DU 1 drops SN 1, delivers SN 2 complete (77 B, 0xA2) and SN 3 SI_FIRST
+            // -> UE buffers m_rxMap[2], m_rxMap[3] and arms 40 ms t-Reassembly (due at t=60 ms).
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                du1Mac.dropOnceDataSns = {1};
+                du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(77, 0xA1), 1, 3});
+                du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(77, 0xA2), 1, 3});
+                du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(80, 0xA3), 1, 3});
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({100, 0, 0, 0, 1, 3}); // SN 1 drop
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({100, 0, 0, 0, 1, 3}); // SN 2 ok
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({44, 0, 0, 0, 1, 3});  // SN 3 first
+            });
+
+            // t=30 ms: DU 2 takes over and transmits SN 0 (111 B, 0xB0) and SN 1 (112 B, 0xB1, P=1)
+            // -> arrive at UE at t=35 ms, triggering ReestablishRxSide() before either DU 1 timer
+            // expires.
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                ueMac.peer = du2Rlc->GetNrMacSapUser();
+                du2Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(111, 0xB0), 1, 3});
+                du2Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(112, 0xB1), 1, 3});
+                du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({150, 0, 0, 0, 1, 3});
+                du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({150, 0, 0, 0, 1, 3});
+            });
+
+            // t=40 ms (still 90 ms before DU 1's old t-StatusProhibit expires at t=130 ms!):
+            // ReestablishRxSide() cancelled t-StatusProhibit, so UE must emit STATUS #1
+            // immediately.
+            Simulator::Schedule(MilliSeconds(40), [ueRlc]() {
+                ueRlc->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+            });
+
+            // t=170 ms (after both DU 1's old t-Reassembly at t=60 ms and DU 2's new 120 ms
+            // t-StatusProhibit at t=160 ms): no stale STATUS PDU may fire.
+            Simulator::Schedule(MilliSeconds(170), [ueRlc]() {
+                ueRlc->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(200));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueUser.rxSizes.size(),
+                3u,
+                "UE must deliver exactly 3 SDUs (DU1 SN 0 + DU2 SN 0,1) without leaking DU1 "
+                "stale buffered m_rxMap[2]");
+            if (ueUser.rxSizes.size() == 3u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[0], 60u, "SDU 0 must be DU1 SN 0");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxFirstBytes[0]),
+                                      0xA0u,
+                                      "SDU 0 marker mismatch");
+                NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[1], 111u, "SDU 1 must be DU2 SN 0");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxFirstBytes[1]),
+                                      0xB0u,
+                                      "SDU 1 marker mismatch");
+                NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[2], 112u, "SDU 2 must be DU2 SN 1");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxFirstBytes[2]),
+                                      0xB1u,
+                                      "SDU 2 marker mismatch");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueMac.txStatuses.size(),
+                2u,
+                "ReestablishRxSide() must cancel old t-StatusProhibit (allowing STATUS #1 at "
+                "t=40 ms) and old t-Reassembly (preventing stale STATUS at t=170 ms)");
+            if (ueMac.txStatuses.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueMac.txStatuses[1].time,
+                                      MilliSeconds(40),
+                                      "DU 2 STATUS PDU must be sent immediately at t=40 ms");
+                NS_TEST_EXPECT_MSG_EQ(ueMac.txStatuses[1].ackSn,
+                                      2u,
+                                      "DU 2 STATUS PDU ACK_SN must equal 2");
+                NS_TEST_EXPECT_MSG_EQ(ueMac.txStatuses[1].nacks.size(),
+                                      0u,
+                                      "DU 2 STATUS PDU must report zero stale NACKs from DU 1");
+            }
+            NS_TEST_EXPECT_MSG_EQ(du2Rlc->GetTxNextAck(),
+                                  2u,
+                                  "DU 2 TX_Next_Ack must reach 2 after post-reset STATUS PDU");
+        }
+
+        // --- Part B: Partial SI_LAST segment in m_rxMap[0] while m_rxNext == 0 ---
+        {
+            Config::Reset();
+
+            NtnRlcEpochMacProvider du1Mac;
+            NtnRlcEpochMacProvider du2Mac;
+            NtnRlcEpochMacProvider ueMac;
+            NtnRlcEpochSduUser du1User;
+            NtnRlcEpochSduUser du2User;
+            NtnRlcEpochSduUser ueUser;
+
+            Ptr<NrNtnRlcAm> du1Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> du2Rlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                du1Mac.peer = nullptr;
+                du2Mac.peer = nullptr;
+                ueMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* rlcPtr : {&du1Rlc, &ueRlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            for (Ptr<NrNtnRlcAm> rlc : {du1Rlc, ueRlc, du2Rlc})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+                rlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(5)));
+                rlc->SetRnti(1);
+                rlc->SetLcId(3);
+            }
+            du1Mac.peer = ueRlc->GetNrMacSapUser();
+            du2Mac.peer = ueRlc->GetNrMacSapUser();
+            du1Mac.delay = MilliSeconds(2);
+            du2Mac.delay = MilliSeconds(2);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+            ueRlc->SetNrMacSapProvider(&ueMac);
+            du1Rlc->SetNrRlcSapUser(&du1User);
+            du2Rlc->SetNrRlcSapUser(&du2User);
+            ueRlc->SetNrRlcSapUser(&ueUser);
+
+            // DU 1 drops SI_FIRST (40 B) and delivers SI_LAST (SO=40, 40 B) of an 80 B SN 0,
+            // contaminating m_rxMap[0] with segments[40] while m_rxNext remains 0.
+            Simulator::Schedule(MilliSeconds(0), [&]() {
+                du1Mac.dropNextDataCount = 1;
+                du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(80, 0xAA), 1, 3});
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({44, 0, 0, 0, 1, 3}); // drop FIRST
+                du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({46, 0, 0, 0, 1, 3}); // send LAST
+            });
+
+            // DU 2 sends a 60 B SN 0 segmented as SI_FIRST (30 B) + SI_LAST (SO=30, 30 B).
+            // Without ReestablishRxSide() clearing m_rxMap[0], stale segments[40] breaks
+            // contiguity and SN 0 can never reassemble.
+            Simulator::Schedule(MilliSeconds(10), [du2Rlc]() {
+                du2Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(60, 0xC5), 1, 3});
+                du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({34, 0, 0, 0, 1, 3}); // SI_FIRST
+                du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({36, 0, 0, 0, 1, 3}); // SI_LAST
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueUser.rxSizes.size(),
+                1u,
+                "ReestablishRxSide() must purge partial m_rxMap[0] segment from DU 1 even when "
+                "m_rxNext == 0 so DU 2 segmented SN 0 reassembles cleanly");
+            if (ueUser.rxSizes.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[0], 60u, "Reassembled DU 2 SN 0 must be 60 B");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxFirstBytes[0]),
+                                      0xC5u,
+                                      "Reassembled DU 2 SN 0 payload must belong to DU 2");
+            }
+        }
+    }
+
+    /**
+     * Subtest 4: Verify in-flight old-epoch DATA PDUs delayed by 240 ms NTN propagation are
+     * discarded after DU switch and cannot corrupt RX delivery, m_rxMap, or STATUS polling.
+     */
+    void RunOldEpochInFlightDataPduDiscarded()
+    {
+        Config::Reset();
+
+        NtnRlcEpochMacProvider du1Mac;
+        NtnRlcEpochMacProvider du2Mac;
+        NtnRlcEpochMacProvider ueMac;
+        NtnRlcEpochSduUser du1User;
+        NtnRlcEpochSduUser du2User;
+        NtnRlcEpochSduUser ueUser;
+
+        Ptr<NrNtnRlcAm> du1Rlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> du2Rlc = CreateObject<NrNtnRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            du1Mac.peer = nullptr;
+            du2Mac.peer = nullptr;
+            ueMac.peer = nullptr;
+            for (Ptr<NrNtnRlcAm>* rlcPtr : {&du1Rlc, &ueRlc, &du2Rlc})
+            {
+                if (*rlcPtr)
+                {
+                    (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                    (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                    (*rlcPtr)->Dispose();
+                    *rlcPtr = nullptr;
+                }
+            }
+            Simulator::Destroy();
+        });
+
+        for (Ptr<NrNtnRlcAm> rlc : {du1Rlc, ueRlc, du2Rlc})
+        {
+            rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            rlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(5)));
+            rlc->SetAttribute("PollPdu", UintegerValue(64));
+            rlc->SetAttribute("PollByte", UintegerValue(1000000));
+            rlc->SetRnti(1);
+            rlc->SetLcId(3);
+        }
+        ueRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(40)));
+        ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+
+        du1Mac.peer = ueRlc->GetNrMacSapUser();
+        du2Mac.peer = ueRlc->GetNrMacSapUser();
+        ueMac.peer = du2Rlc->GetNrMacSapUser();
+        du1Mac.delay = MilliSeconds(10);
+        du2Mac.delay = MilliSeconds(10);
+        ueMac.delay = MilliSeconds(10);
+
+        du1Rlc->SetNrMacSapProvider(&du1Mac);
+        du2Rlc->SetNrMacSapProvider(&du2Mac);
+        ueRlc->SetNrMacSapProvider(&ueMac);
+        du1Rlc->SetNrRlcSapUser(&du1User);
+        du2Rlc->SetNrRlcSapUser(&du2User);
+        ueRlc->SetNrRlcSapUser(&ueUser);
+
+        // t=0 ms: DU 1 sends SN 0 (50 B, 0xA0) -> arrives at UE at t=10 ms, learning E_du1.
+        // Enqueue SN 0..3; send SN 0 immediately so SN 0 has P=0, then capture SN 1 and SN 3 (P=1)
+        // to replay after a 240 ms GEO propagation delay (at t=250 ms).
+        Ptr<Packet> delayedOldSn1;
+        Ptr<Packet> delayedOldSn3Polled;
+
+        Simulator::Schedule(MilliSeconds(0), [du1Rlc]() {
+            du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(50, 0xA0), 1, 3});
+            du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(99, 0xE1), 1, 3});
+            du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(99, 0xE2), 1, 3});
+            du1Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(99, 0xE3), 1, 3});
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 0 -> UE
+        });
+
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            du1Mac.dropAll = true;
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 1 (0xE1)
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 2 (drop)
+            du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3}); // SN 3 (P=1)
+            if (du1Mac.txDatas.size() >= 4u)
+            {
+                delayedOldSn1 = du1Mac.txDatas[1].packetCopy->Copy();
+                delayedOldSn3Polled = du1Mac.txDatas[3].packetCopy->Copy();
+            }
+        });
+
+        // t=50 ms: DU 2 takes over and transmits SN 0 (150 B, 0xD0, P=0) -> arrives at UE t=60 ms.
+        Simulator::Schedule(MilliSeconds(50), [du2Rlc]() {
+            du2Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(150, 0xD0), 1, 3});
+            du2Rlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(150, 0xD1), 1, 3});
+            du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({200, 0, 0, 0, 1, 3}); // SN 0 (P=0)
+        });
+
+        // t=250 ms: Delayed old-epoch DU 1 PDUs (SN 1 aliasing DU 2 SN 1, and SN 3 with P=1)
+        // arrive after 240 ms GEO propagation delay -> both must be discarded.
+        uint32_t ueRxCountAt245 = 0;
+        uint32_t ueRxCountAt265 = 0;
+        uint32_t ueStatusCountAt265 = 0;
+        Simulator::Schedule(MilliSeconds(245), [&]() {
+            ueRxCountAt245 = static_cast<uint32_t>(ueUser.rxSizes.size());
+        });
+
+        Simulator::Schedule(MilliSeconds(250), [&]() {
+            if (delayedOldSn1)
+            {
+                ueRlc->GetNrMacSapUser()->ReceivePdu({delayedOldSn1, 1, 3});
+            }
+            if (delayedOldSn3Polled)
+            {
+                ueRlc->GetNrMacSapUser()->ReceivePdu({delayedOldSn3Polled, 1, 3});
+            }
+        });
+
+        // t=260 ms: Grant UE TX opportunity; old-epoch P=1 must NOT trigger any STATUS PDU.
+        Simulator::Schedule(MilliSeconds(260), [ueRlc]() {
+            ueRlc->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+        });
+
+        Simulator::Schedule(MilliSeconds(265), [&]() {
+            ueRxCountAt265 = static_cast<uint32_t>(ueUser.rxSizes.size());
+            ueStatusCountAt265 = static_cast<uint32_t>(ueMac.txStatuses.size());
+        });
+
+        // t=280 ms: DU 2 sends its real SN 1 (150 B, 0xD1, P=1) -> arrives at UE at t=290 ms.
+        Simulator::Schedule(MilliSeconds(280), [du2Rlc]() {
+            du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity({200, 0, 0, 0, 1, 3}); // SN 1 (P=1)
+        });
+
+        // t=300 ms: UE emits STATUS for DU 2 (ACK_SN=2, 0 NACKs).
+        // t=360 ms: Past t-Reassembly from t=250 ms; verify no stale NACK STATUS is emitted.
+        Simulator::Schedule(MilliSeconds(300), [ueRlc]() {
+            ueRlc->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+        });
+        Simulator::Schedule(MilliSeconds(360), [ueRlc]() {
+            ueRlc->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+        });
+
+        Simulator::Stop(MilliSeconds(400));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ueRxCountAt245,
+            2u,
+            "DU 2 SN 0 must trigger ReestablishRxSide() and deliver before old-epoch PDUs arrive");
+        NS_TEST_EXPECT_MSG_EQ(
+            ueRxCountAt265,
+            2u,
+            "Delayed old-epoch DATA SN 1 from DU 1 must be discarded and not delivered");
+        NS_TEST_EXPECT_MSG_EQ(
+            ueStatusCountAt265,
+            0u,
+            "Delayed old-epoch DATA SN 3 (P=1) from DU 1 must be discarded without triggering "
+            "a STATUS PDU");
+        NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes.size(),
+                              3u,
+                              "UE must deliver exactly DU1 SN 0, DU2 SN 0, and real DU2 SN 1");
+        if (ueUser.rxSizes.size() == 3u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[0], 50u, "SDU 0 must be DU1 SN 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxFirstBytes[0]),
+                                  0xA0u,
+                                  "SDU 0 marker mismatch");
+            NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[1], 150u, "SDU 1 must be DU2 SN 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxFirstBytes[1]),
+                                  0xD0u,
+                                  "SDU 1 marker mismatch");
+            NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes[2],
+                                  150u,
+                                  "SDU 2 must be real DU2 SN 1 (not 0xE1)");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.rxFirstBytes[2]),
+                                  0xD1u,
+                                  "SDU 2 marker must be 0xD1");
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            ueMac.txStatuses.size(),
+            1u,
+            "Only 1 STATUS PDU (for real DU 2 SN 1 poll) may be sent; old-epoch SN 3 must not "
+            "pollute m_rxMap or arm t-Reassembly");
+        if (!ueMac.txStatuses.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(ueMac.txStatuses[0].ackSn,
+                                  2u,
+                                  "STATUS PDU for DU 2 must report ACK_SN = 2");
+            NS_TEST_EXPECT_MSG_EQ(ueMac.txStatuses[0].nacks.size(),
+                                  0u,
+                                  "STATUS PDU for DU 2 must have zero NACKs");
+        }
+        NS_TEST_EXPECT_MSG_EQ(du2Rlc->GetTxNextAck(), 2u, "DU 2 TX_Next_Ack must advance to 2");
+    }
+
+    /**
+     * Subtest 5: Verify in-flight old-epoch STATUS PDUs delayed by long NTN propagation are
+     * discarded and cannot corrupt TX state via either false ACK (Part A) or false NACK (Part B).
+     */
+    void RunOldEpochInFlightStatusPduDiscarded()
+    {
+        // --- Part A: Delayed old-epoch STATUS PDU attempting false ACK ---
+        {
+            Config::Reset();
+
+            NtnRlcEpochMacProvider txMac;
+            NtnRlcEpochMacProvider rxOldMac;
+            NtnRlcEpochMacProvider rxNewMac;
+            NtnRlcEpochSduUser txUser;
+            NtnRlcEpochSduUser rxOldUser;
+            NtnRlcEpochSduUser rxNewUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxOld = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxNew = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                rxOldMac.peer = nullptr;
+                rxNewMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* rlcPtr : {&txRlc, &rxOld, &rxNew})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            for (Ptr<NrNtnRlcAm> rlc : {txRlc, rxOld, rxNew})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+                rlc->SetAttribute("PollPdu", UintegerValue(64));
+                rlc->SetAttribute("PollByte", UintegerValue(1000000));
+                rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+                rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+                rlc->SetRnti(1);
+                rlc->SetLcId(3);
+            }
+            txRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(150)));
+
+            txMac.peer = rxOld->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(2);
+            rxOldMac.peer = txRlc->GetNrMacSapUser();
+            rxOldMac.dropAllStatuses = true; // Capture old STATUS to replay after 245 ms delay
+            rxNewMac.peer = txRlc->GetNrMacSapUser();
+            rxNewMac.delay = MilliSeconds(5);
+
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxOld->SetNrMacSapProvider(&rxOldMac);
+            rxNew->SetNrMacSapProvider(&rxNewMac);
+            txRlc->SetNrRlcSapUser(&txUser);
+            rxOld->SetNrRlcSapUser(&rxOldUser);
+            rxNew->SetNrRlcSapUser(&rxNewUser);
+
+            Ptr<Packet> delayedOldAckStatus;
+
+            // Phase 1: Old epoch rxOld receives SN 0..2 and generates real STATUS (ACK_SN=3).
+            Simulator::Schedule(MilliSeconds(0), [txRlc]() {
+                for (uint32_t i = 0; i < 3; ++i)
+                {
+                    txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                        {MakeMarkedPacket(80, static_cast<uint8_t>(0x10U + i)), 1, 3});
+                    txRlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3});
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rxOld->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+                if (!rxOldMac.txStatuses.empty())
+                {
+                    delayedOldAckStatus = rxOldMac.txStatuses[0].packetCopy->Copy();
+                }
+            });
+
+            // Phase 2: Re-establish txRlc and bind to new peer rxNew (E_rxNew > E_rxOld).
+            // Deliver SN 0 and receive real STATUS (ACK_SN=1, E_rxNew) so txRlc learns E_rxNew.
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                txRlc->Reestablish();
+                txMac.peer = rxNew->GetNrMacSapUser();
+                txMac.delay = MilliSeconds(5);
+            });
+
+            Simulator::Schedule(MilliSeconds(25), [txRlc]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(100, 0xF0), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({140, 0, 0, 0, 1, 3}); // SN 0 (P=1)
+            });
+
+            Simulator::Schedule(MilliSeconds(35), [rxNew]() {
+                rxNew->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3}); // ACK_SN=1
+            });
+
+            // At t=200 ms: transmit SN 1 (dropped once) and SN 2 (P=1, delivered to rxNew),
+            // arming txRlc's 150 ms t-PollRetransmit (due at t=350 ms).
+            Simulator::Schedule(MilliSeconds(200), [&]() {
+                txMac.dropOnceDataSns = {1};
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(100, 0xF1), 1, 3});
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(100, 0xF2), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({140, 0, 0, 0, 1, 3}); // SN 1 drop
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({140, 0, 0, 0, 1, 3}); // SN 2 P=1
+            });
+
+            // Phase 3: At t=250 ms, delayed old-epoch STATUS (ACK_SN=3, E_rxOld < E_rxNew)
+            // arrives at txRlc -> must be discarded without advancing TX_Next_Ack or cancelling
+            // t-PollRetransmit.
+            uint32_t txNextAckAt255 = 0;
+            Simulator::Schedule(MilliSeconds(250), [&]() {
+                if (delayedOldAckStatus)
+                {
+                    txRlc->GetNrMacSapUser()->ReceivePdu({delayedOldAckStatus, 1, 3});
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(255),
+                                [&]() { txNextAckAt255 = txRlc->GetTxNextAck(); });
+
+            // Phase 4: After t-PollRetransmit expires at t=350 ms, grant txRlc at t=355 ms to
+            // retransmit SN 1, then grant rxNew at t=380 ms for final real STATUS (ACK_SN=3).
+            Simulator::Schedule(MilliSeconds(355), [txRlc]() {
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({140, 0, 0, 0, 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(380), [rxNew]() {
+                rxNew->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(420));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rxOldMac.txStatuses.size(),
+                                  1u,
+                                  "Precondition: rxOld must emit 1 old-epoch STATUS PDU");
+            if (!rxOldMac.txStatuses.empty() && !rxNewMac.txStatuses.empty())
+            {
+                NS_TEST_EXPECT_MSG_GT(rxOldMac.txStatuses[0].txEntityId,
+                                      0u,
+                                      "rxOld STATUS PDU must carry non-zero txEntityId");
+                NS_TEST_EXPECT_MSG_GT(rxNewMac.txStatuses[0].txEntityId,
+                                      rxOldMac.txStatuses[0].txEntityId,
+                                      "rxNew STATUS PDU must carry higher txEntityId than rxOld");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                txNextAckAt255,
+                1u,
+                "Delayed old-epoch STATUS PDU (ACK_SN=3) must be discarded and must NOT falsely "
+                "ACK unacknowledged new-epoch SN 1 and SN 2");
+            NS_TEST_EXPECT_MSG_EQ(
+                rxNewUser.rxSizes.size(),
+                3u,
+                "txRlc must retain SN 1 and keep t-PollRetransmit alive after discarding old "
+                "STATUS PDU so SN 1 recovers and rxNew delivers all 3 SDUs");
+            if (rxNewUser.rxSizes.size() == 3u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxNewUser.rxFirstBytes[0]),
+                                      0xF0u,
+                                      "rxNew SDU 0 mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxNewUser.rxFirstBytes[1]),
+                                      0xF1u,
+                                      "rxNew SDU 1 mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxNewUser.rxFirstBytes[2]),
+                                      0xF2u,
+                                      "rxNew SDU 2 mismatch");
+            }
+            NS_TEST_EXPECT_MSG_EQ(txRlc->GetTxNextAck(),
+                                  3u,
+                                  "txRlc TX_Next_Ack must reach 3 after real rxNew STATUS PDU");
+        }
+
+        // --- Part B: Delayed old-epoch STATUS PDU attempting false NACK ---
+        {
+            Config::Reset();
+
+            NtnRlcEpochMacProvider txMac;
+            NtnRlcEpochMacProvider rxOldMac;
+            NtnRlcEpochMacProvider rxNewMac;
+            NtnRlcEpochSduUser txUser;
+            NtnRlcEpochSduUser rxOldUser;
+            NtnRlcEpochSduUser rxNewUser;
+
+            Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxOld = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> rxNew = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                txMac.peer = nullptr;
+                rxOldMac.peer = nullptr;
+                rxNewMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* rlcPtr : {&txRlc, &rxOld, &rxNew})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            for (Ptr<NrNtnRlcAm> rlc : {txRlc, rxOld, rxNew})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+                rlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(600)));
+                rlc->SetAttribute("PollPdu", UintegerValue(64));
+                rlc->SetAttribute("PollByte", UintegerValue(1000000));
+                rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+                rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(10)));
+                rlc->SetRnti(1);
+                rlc->SetLcId(3);
+            }
+
+            txMac.peer = rxOld->GetNrMacSapUser();
+            txMac.delay = MilliSeconds(5);
+            txMac.dropOnceDataSns = {1};
+            rxOldMac.peer = txRlc->GetNrMacSapUser();
+            rxOldMac.dropAllStatuses = true;
+            rxNewMac.peer = txRlc->GetNrMacSapUser();
+            rxNewMac.delay = MilliSeconds(5);
+
+            txRlc->SetNrMacSapProvider(&txMac);
+            rxOld->SetNrMacSapProvider(&rxOldMac);
+            rxNew->SetNrMacSapProvider(&rxNewMac);
+            txRlc->SetNrRlcSapUser(&txUser);
+            rxOld->SetNrRlcSapUser(&rxOldUser);
+            rxNew->SetNrRlcSapUser(&rxNewUser);
+
+            Ptr<Packet> delayedOldNackStatus;
+
+            // Phase 1: Old epoch rxOld misses SN 1, receives SN 0 and SN 2 -> after t-Reassembly
+            // at t=15 ms, emits real STATUS (ACK_SN=3, NACK={1}, E_rxOld).
+            Simulator::Schedule(MilliSeconds(0), [txRlc]() {
+                for (uint32_t i = 0; i < 3; ++i)
+                {
+                    txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                        {MakeMarkedPacket(80, static_cast<uint8_t>(0x20U + i)), 1, 3});
+                    txRlc->GetNrMacSapUser()->NotifyTxOpportunity({120, 0, 0, 0, 1, 3});
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                rxOld->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+                if (!rxOldMac.txStatuses.empty())
+                {
+                    delayedOldNackStatus = rxOldMac.txStatuses[0].packetCopy->Copy();
+                }
+            });
+
+            // Phase 2: Re-establish txRlc and bind to rxNew (50 ms air delay so SN 1..2 are in
+            // flight when the delayed old-epoch NACK STATUS arrives).
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                txRlc->Reestablish();
+                txMac.peer = rxNew->GetNrMacSapUser();
+                txMac.delay = MilliSeconds(50);
+            });
+
+            Simulator::Schedule(MilliSeconds(45), [txRlc]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(100, 0xE0), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({140, 0, 0, 0, 1, 3}); // SN 0
+            });
+
+            Simulator::Schedule(MilliSeconds(100), [rxNew]() {
+                rxNew->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3}); // ACK_SN=1
+            });
+
+            std::size_t txDatasAt255 = 0;
+            Simulator::Schedule(MilliSeconds(250), [txRlc]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(100, 0xE1), 1, 3});
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeMarkedPacket(100, 0xE2), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({140, 0, 0, 0, 1, 3}); // SN 1
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({140, 0, 0, 0, 1, 3}); // SN 2
+            });
+
+            Simulator::Schedule(MilliSeconds(255), [&]() {
+                txDatasAt255 = txMac.txDatas.size();
+                txMac.maxRetxBsrBytes = 0;
+            });
+
+            // Phase 3: At t=265 ms (240 ms delay), deliver old-epoch STATUS (ACK_SN=3, NACK={1}).
+            // Grant txRlc at t=270 ms to verify zero spurious retransmission is triggered.
+            std::size_t txDatasAt275 = 0;
+            uint32_t retxBsrAt275 = 0;
+            uint32_t txNextAckAt275 = 0;
+            Simulator::Schedule(MilliSeconds(265), [&]() {
+                if (delayedOldNackStatus)
+                {
+                    txRlc->GetNrMacSapUser()->ReceivePdu({delayedOldNackStatus, 1, 3});
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(270), [txRlc]() {
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({200, 0, 0, 0, 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(275), [&]() {
+                txDatasAt275 = txMac.txDatas.size();
+                retxBsrAt275 = txMac.maxRetxBsrBytes;
+                txNextAckAt275 = txRlc->GetTxNextAck();
+            });
+
+            // Phase 4: SN 1 and SN 2 arrive cleanly at rxNew at t=300 ms; real STATUS at t=310 ms.
+            Simulator::Schedule(MilliSeconds(310), [rxNew]() {
+                rxNew->GetNrMacSapUser()->NotifyTxOpportunity({64, 0, 0, 0, 1, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(350));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rxOldMac.txStatuses.size(),
+                                  1u,
+                                  "Precondition: rxOld must emit 1 old-epoch NACK STATUS PDU");
+            if (!rxOldMac.txStatuses.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxOldMac.txStatuses[0].nacks.size(),
+                                      1u,
+                                      "Precondition: old-epoch STATUS PDU must carry NACK(1)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                retxBsrAt275,
+                0u,
+                "Delayed old-epoch NACK STATUS PDU must be discarded without queueing retx BSR");
+            NS_TEST_EXPECT_MSG_EQ(
+                txDatasAt275,
+                txDatasAt255,
+                "Delayed old-epoch NACK STATUS PDU must NOT trigger spurious retransmission");
+            NS_TEST_EXPECT_MSG_EQ(txNextAckAt275,
+                                  1u,
+                                  "TX_Next_Ack must stay 1 until real rxNew STATUS arrives");
+            NS_TEST_EXPECT_MSG_EQ(rxNewUser.rxSizes.size(),
+                                  3u,
+                                  "rxNew must deliver all 3 new-epoch SDUs cleanly");
+            NS_TEST_EXPECT_MSG_EQ(txRlc->GetTxNextAck(),
+                                  3u,
+                                  "TX_Next_Ack must reach 3 after real rxNew STATUS PDU");
+        }
+    }
+
+    /**
+     * Subtest 6: Verify same-entity Reestablish() triggers peer ReestablishRxSide() in 12-bit SN
+     * mode and untagged PDUs (txEntityId == 0) remain accepted without resetting m_peerRlcEntityId.
+     */
+    void RunSameEntityReestablish12BitAndUntaggedCompat()
+    {
+        Config::Reset();
+
+        NtnRlcEpochMacProvider txMac;
+        NtnRlcEpochMacProvider rxMac;
+        NtnRlcEpochSduUser txUser;
+        NtnRlcEpochSduUser rxUser;
+
+        Ptr<NrNtnRlcAm> txRlc = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> rxRlc = CreateObject<NrNtnRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            txMac.peer = nullptr;
+            rxMac.peer = nullptr;
+            if (txRlc)
+            {
+                txRlc->SetNrMacSapProvider(nullptr);
+                txRlc->SetNrRlcSapUser(nullptr);
+                txRlc->Dispose();
+                txRlc = nullptr;
+            }
+            if (rxRlc)
+            {
+                rxRlc->SetNrMacSapProvider(nullptr);
+                rxRlc->SetNrRlcSapUser(nullptr);
+                rxRlc->Dispose();
+                rxRlc = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        txRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+        rxRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(5)));
+        txRlc->SetNrMacSapProvider(&txMac);
+        rxRlc->SetNrMacSapProvider(&rxMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+        rxRlc->SetNrRlcSapUser(&rxUser);
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(3);
+        rxRlc->SetRnti(1);
+        rxRlc->SetLcId(3);
+
+        txMac.peer = rxRlc->GetNrMacSapUser();
+        txMac.delay = MilliSeconds(2);
+        rxMac.peer = txRlc->GetNrMacSapUser();
+        rxMac.delay = MilliSeconds(2);
+
+        constexpr uint32_t kPreSdus = 100;
+        constexpr uint32_t kPostSdus = 5;
+
+        // Phase 1: Deliver 100 12-bit SDUs (SN 0..99) so rxRlc m_rxNext == 100
+        // (SnDist(0, 100) = 3996 >= 2048).
+        Ptr<Packet> capturedOldSn1;
+        uint32_t preReestEntityId = 0;
+
+        Simulator::Schedule(MilliSeconds(0), [&]() {
+            for (uint32_t i = 0; i < kPreSdus; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeMarkedPacket(40, static_cast<uint8_t>(i & 0xFFU)), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({80, 0, 0, 0, 1, 3});
+            }
+            if (txMac.txDatas.size() >= 2u)
+            {
+                preReestEntityId = txMac.txDatas[0].txEntityId;
+                capturedOldSn1 = txMac.txDatas[1].packetCopy->Copy();
+            }
+        });
+
+        // Phase 2: Re-establish the SAME txRlc entity (bumps m_rlcEntityId via ResetEntityEpoch)
+        // and send 5 post-Reestablish SDUs starting at SN 0.
+        Simulator::Schedule(MilliSeconds(20), [txRlc]() {
+            txRlc->Reestablish();
+            for (uint32_t i = 0; i < kPostSdus; ++i)
+            {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeMarkedPacket(60, static_cast<uint8_t>(0x70U + i)), 1, 3});
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({80, 0, 0, 0, 1, 3});
+            }
+        });
+
+        // Phase 3: Replay captured old-epoch SN 1 (must be discarded), deliver untagged SN 5
+        // (txEntityId == 0, must be accepted), then deliver synthetic old-epoch SN 6 (must still
+        // be discarded, proving untagged PDU did not clobber m_peerRlcEntityId).
+        Simulator::Schedule(MilliSeconds(40), [&]() {
+            if (capturedOldSn1)
+            {
+                rxRlc->GetNrMacSapUser()->ReceivePdu({capturedOldSn1, 1, 3});
+            }
+            rxRlc->GetNrMacSapUser()->ReceivePdu(
+                {MakeSyntheticDataPdu(false, kPostSdus, 60, 0x75, false, 0), 1, 3});
+            if (preReestEntityId > 0)
+            {
+                rxRlc->GetNrMacSapUser()->ReceivePdu(
+                    {MakeSyntheticDataPdu(false, kPostSdus + 1, 60, 0x16, false, preReestEntityId),
+                     1,
+                     3});
+            }
+        });
+
+        Simulator::Stop(MilliSeconds(60));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(rxRlc->GetWindowSize(),
+                              2048u,
+                              "12-bit NrNtnRlcAm window size must be 2048");
+        NS_TEST_EXPECT_MSG_GT(preReestEntityId,
+                              0u,
+                              "12-bit pre-Reestablish DATA PDU must carry non-zero txEntityId");
+        if (txMac.txDatas.size() >= kPreSdus + kPostSdus)
+        {
+            NS_TEST_EXPECT_MSG_GT(txMac.txDatas[kPreSdus].txEntityId,
+                                  preReestEntityId,
+                                  "Same-entity Reestablish() must bump txEntityId on subsequent "
+                                  "12-bit DATA PDUs");
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            rxUser.rxSizes.size(),
+            kPreSdus + kPostSdus + 1u,
+            "rxRlc must deliver 100 pre-Reestablish SDUs + 5 post-Reestablish SDUs + 1 untagged "
+            "SN 5 while discarding both old-epoch PDUs");
+        if (rxUser.rxSizes.size() == kPreSdus + kPostSdus + 1u)
+        {
+            for (uint32_t i = 0; i < kPostSdus; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[kPreSdus + i],
+                                      60u,
+                                      "12-bit post-Reestablish SDU #" << i << " size mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxFirstBytes[kPreSdus + i]),
+                                      static_cast<uint32_t>(0x70U + i),
+                                      "12-bit post-Reestablish SDU #" << i << " marker mismatch");
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxFirstBytes[kPreSdus + kPostSdus]),
+                                  0x75u,
+                                  "Untagged (txEntityId == 0) 12-bit DATA PDU SN 5 must be "
+                                  "accepted for backward compatibility");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunTxEntityIdTaggingAllPathsAndReestablish();
+        RunIntraCuInterDuHandoverNoRxBlackout();
+        RunReestablishRxSideFullStateReset();
+        RunOldEpochInFlightDataPduDiscarded();
+        RunOldEpochInFlightStatusPduDiscarded();
+        RunSameEntityReestablish12BitAndUntaggedCompat();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -8201,6 +9874,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnUeSideHdFddTaDivergenceTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnMimoCsiFeederCascadeTestCase(), Duration::QUICK);
         AddTestCase(new NrRlcMaxRetxDeferredRlfTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnRlcAmEntityEpochAndDuSwitchTestCase(), Duration::QUICK);
     }
 };
 

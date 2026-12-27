@@ -451,7 +451,8 @@ NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes, NrMacSapUser::TxOpportunityParamete
     Ptr<Packet> pkt = Create<Packet>();
     pkt->AddHeader(hdr);
     NrRlcTag rlcTag(Simulator::Now());
-    pkt->AddByteTag(rlcTag);
+    rlcTag.SetTxEntityId(m_rlcEntityId);
+    pkt->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
 
     NrMacSapProvider::TransmitPduParameters macTx{};
     macTx.pdu = pkt;
@@ -583,7 +584,8 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
 
         seg->AddHeader(hdr);
         NrRlcTag rlcTag(Simulator::Now());
-        seg->AddByteTag(rlcTag);
+        rlcTag.SetTxEntityId(m_rlcEntityId);
+        seg->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
 
         NrMacSapProvider::TransmitPduParameters macTx{};
         macTx.pdu = seg;
@@ -689,7 +691,8 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
 
     seg->AddHeader(hdr);
     NrRlcTag rlcTag(Simulator::Now());
-    seg->AddByteTag(rlcTag);
+    rlcTag.SetTxEntityId(m_rlcEntityId);
+    seg->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
 
     NrMacSapProvider::TransmitPduParameters macTx{};
     macTx.pdu = seg;
@@ -820,11 +823,19 @@ NrNtnRlcAm::DeliverContiguousRxSdus()
 void
 NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
 {
+    NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid) << rxPduParams.p->GetSize());
+
     Ptr<Packet> p = rxPduParams.p;
     NrRlcTag rlcTag;
     Time delay(0);
     if (p->FindFirstMatchingByteTag(rlcTag))
     {
+        // Discard old-epoch PDUs and re-establish the RX side on peer epoch change
+        // (3GPP TS 38.322 Sec. 5.1.2).
+        if (!AcceptPduFromPeerEntity(rlcTag.GetTxEntityId()))
+        {
+            return;
+        }
         delay = Simulator::Now() - rlcTag.GetSenderTimestamp();
     }
     m_rxPdu(m_rnti, m_lcid, p->GetSize(), delay.GetNanoSeconds());
@@ -978,6 +989,8 @@ NrNtnRlcAm::Reestablish()
 void
 NrNtnRlcAm::ReestablishRxSide()
 {
+    NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
+
     m_rxMap.clear();
     m_rxNext = 0;
     m_rxHighestStatus = 0;
