@@ -33,6 +33,7 @@
 #include "ns3/nr-mac-header-vs.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-mimo-matrices.h"
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-doppler-model.h"
 #include "ns3/nr-ntn-f1-split.h"
@@ -60,6 +61,7 @@
 #include "ns3/point-to-point-helper.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
+#include "ns3/uniform-planar-array.h"
 
 #include <cmath>
 #include <deque>
@@ -11845,6 +11847,1002 @@ class NrNtnRlcAmMultiPduTxOpportunityTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TR 38.821 Sec. 5.1 / Sec. 6.1.1 and TS 38.213 Sec. 5 transparent
+ *        feeder-link SNR cascade and residual Doppler ICI on DL CTRL (RLM/RLF) and UL SRS
+ *        in standalone NR builds (without contrib/aerospace).
+ */
+class NrNtnTransparentDlCtrlAndUlSrsCascadeTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnTransparentDlCtrlAndUlSrsCascadeTestCase()
+        : TestCase("Standalone transparent feeder-link SNR cascade and Doppler ICI on DL CTRL "
+                   "RLM-RLF and UL SRS")
+    {
+    }
+
+  private:
+    static constexpr uint16_t CELL_ID = 1;           ///< Serving cell ID for isolated rigs
+    static constexpr uint16_t NEIGHBOR_CELL_ID = 2;  ///< Neighbor cell ID for interference checks
+    static constexpr uint16_t UE_RNTI = 7;           ///< UE C-RNTI for isolated rigs
+    static constexpr uint32_t NUM_RBS = 6;           ///< Initial 6-RB grid for isolated rigs
+    static constexpr double NOISE_PSD = 1e-17;       ///< Uniform noise PSD [W/Hz]
+    static constexpr double SCS_HZ = 15000.0;        ///< Numerology 0 subcarrier spacing [Hz]
+
+    /**
+     * RAII guard destroying ns-3 simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Minimal NrUeCphySapUser mock recording RLM out-of-sync, in-sync, and reset calls.
+     */
+    class RlmRecordingCphySapUser : public NrUeCphySapUser
+    {
+      public:
+        void RecvMasterInformationBlock(uint16_t,
+                                        uint32_t,
+                                        NrRrcSap::MasterInformationBlock) override
+        {
+        }
+
+        void RecvSystemInformationBlockType1(uint16_t,
+                                             uint32_t,
+                                             NrRrcSap::SystemInformationBlockType1) override
+        {
+        }
+
+        void ReportUeMeasurements(UeMeasurementsParameters) override
+        {
+        }
+
+        void NotifyOutOfSync() override
+        {
+            ++outOfSyncCount;
+        }
+
+        void NotifyInSync() override
+        {
+            ++inSyncCount;
+        }
+
+        void ResetSyncIndicationCounter() override
+        {
+            ++resetCount;
+        }
+
+        uint32_t outOfSyncCount{0}; ///< Number of PHY out-of-sync indications
+        uint32_t inSyncCount{0};    ///< Number of PHY in-sync indications
+        uint32_t resetCount{0};     ///< Number of sync indication counter resets
+    };
+
+    /**
+     * Compute independent 3GPP TR 38.821 Sec. 6.1.1 reference post-penalty SINR (linear).
+     *
+     * @param serviceSinrLinear Service-link SINR in linear scale.
+     * @param residualCfoHz Residual Doppler CFO [Hz] (0 = none).
+     * @param scsHz Subcarrier spacing [Hz].
+     * @param feederSnrLinear Transparent feeder-link SNR in linear scale (<= 0 = inf).
+     * @return Expected effective cascaded linear SINR.
+     */
+    static double ComputeExpectedCascadedSinr(double serviceSinrLinear,
+                                              double residualCfoHz,
+                                              double scsHz,
+                                              double feederSnrLinear)
+    {
+        double eff = serviceSinrLinear;
+        if (residualCfoHz != 0.0 && scsHz > 0.0)
+        {
+            const double x = M_PI * std::abs(residualCfoHz) / scsHz;
+            const double sinc = (x > 1e-12) ? (std::sin(x) / x) : 1.0;
+            const double alpha = sinc * sinc;
+            eff = (alpha * eff) / (1.0 + (1.0 - alpha) * eff);
+        }
+        if (feederSnrLinear > 0.0)
+        {
+            eff = (eff * feederSnrLinear) / (eff + feederSnrLinear);
+        }
+        return eff;
+    }
+
+    /**
+     * Isolated UE DL CTRL NrSpectrumPhy + NrUePhy harness with RAII disposal.
+     */
+    struct IsolatedDlCtrlRig
+    {
+        RlmRecordingCphySapUser cphyUser;        ///< Mock CPHY SAP user capturing RLM calls
+        std::vector<double> dlCtrlTraceSinrs;    ///< Linear SINRs reported on NrUePhy DlCtrlSinr
+        std::vector<Ptr<SpectrumValue>> spectra; ///< Per-RB SINR spectra from m_interferenceCtrl
+
+        Ptr<Node> ueNode;                        ///< UE host node
+        Ptr<ConstantPositionMobilityModel> ueMob;  ///< Stationary UE mobility
+        Ptr<ConstantPositionMobilityModel> gnbMob; ///< Stationary gNB mobility
+        Ptr<MultiModelSpectrumChannel> channel;  ///< Spectrum channel
+        Ptr<NrAlwaysOnAccessManager> cam;        ///< Channel access manager
+        Ptr<NrUeNetDevice> ueDev;                ///< UE net device
+        Ptr<NrUePhy> uePhy;                      ///< Real NrUePhy under test
+        Ptr<NrSpectrumPhy> ueSpecPhy;            ///< UE DL NrSpectrumPhy under test
+        Ptr<NrGnbPhy> gnbTxPhy;                  ///< Minimal gNB TX NrPhy
+        Ptr<NrSpectrumPhy> gnbTxSpecPhy;         ///< gNB DL TX NrSpectrumPhy
+        Ptr<NrSpectrumPhy> nbrTxSpecPhy;         ///< Neighbor gNB TX NrSpectrumPhy
+        Ptr<NrChunkProcessor> ctrlSinrProc;      ///< DL CTRL SINR chunk processor
+        Ptr<const SpectrumModel> spectrumModel;  ///< DL spectrum model
+
+        /**
+         * Construct and wire the isolated UE DL CTRL + RLM rig.
+         */
+        IsolatedDlCtrlRig()
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            ueNode = CreateObject<Node>();
+            ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ueNode->AggregateObject(ueMob);
+
+            gnbMob = CreateObject<ConstantPositionMobilityModel>();
+            gnbMob->SetPosition(Vector(0.0, 0.0, 600000.0));
+
+            channel = CreateObject<MultiModelSpectrumChannel>();
+            cam = CreateObject<NrAlwaysOnAccessManager>();
+
+            ueDev = CreateObject<NrUeNetDevice>();
+            ueDev->SetImsi(1);
+            ueDev->SetNode(ueNode);
+
+            uePhy = CreateObject<NrUePhy>();
+            uePhy->SetBwpId(0);
+            uePhy->SetDevice(ueDev);
+            uePhy->SetRbOverhead(0.0);
+            uePhy->InstallCentralFrequency(2.0e9);
+            uePhy->SetNumerology(0);
+            uePhy->SetCam(cam);
+            uePhy->SetUeCphySapUser(&cphyUser);
+
+            ueSpecPhy = CreateObject<NrSpectrumPhy>();
+            ueSpecPhy->SetIsGnb(false);
+            ueSpecPhy->InstallPhy(uePhy);
+            ueSpecPhy->SetDevice(ueDev);
+            ueSpecPhy->SetMobility(ueMob);
+            ueSpecPhy->SetChannel(channel);
+            ueSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+            cam->SetNrSpectrumPhy(ueSpecPhy);
+            uePhy->InstallSpectrumPhy(ueSpecPhy);
+
+            gnbTxPhy = CreateObject<NrGnbPhy>();
+            gnbTxPhy->DoSetCellId(CELL_ID);
+            gnbTxPhy->SetBwpId(0);
+            gnbTxPhy->SetAttribute("Numerology", UintegerValue(0));
+
+            gnbTxSpecPhy = CreateObject<NrSpectrumPhy>();
+            gnbTxSpecPhy->SetIsGnb(true);
+            gnbTxSpecPhy->InstallPhy(gnbTxPhy);
+            gnbTxSpecPhy->SetMobility(gnbMob);
+            gnbTxSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+            nbrTxSpecPhy = CreateObject<NrSpectrumPhy>();
+            nbrTxSpecPhy->SetIsGnb(true);
+            nbrTxSpecPhy->SetMobility(gnbMob);
+            nbrTxSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+            ctrlSinrProc = Create<NrChunkProcessor>();
+            ctrlSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::ReportDlCtrlSinr, ueSpecPhy));
+            ctrlSinrProc->AddCallback(MakeBoundCallback(
+                +[](std::vector<Ptr<SpectrumValue>>* out, const SpectrumValue& sinr) {
+                    out->push_back(sinr.Copy());
+                },
+                &spectra));
+            ueSpecPhy->AddDlCtrlSinrChunkProcessor(ctrlSinrProc);
+
+            uePhy->TraceConnectWithoutContext(
+                "DlCtrlSinr",
+                MakeBoundCallback(
+                    +[](std::vector<double>* out, uint16_t, uint16_t, double avgSinr, uint16_t) {
+                        out->push_back(avgSinr);
+                    },
+                    &dlCtrlTraceSinrs));
+
+            uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(CELL_ID);
+            uePhy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+
+            spectrumModel = NrSpectrumValueHelper::GetSpectrumModel(NUM_RBS, 2.0e9, SCS_HZ);
+            Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(spectrumModel);
+            *noisePsd = NOISE_PSD;
+            ueSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+        }
+
+        /**
+         * RAII destructor detaching raw SAP pointers and destroying ns-3 objects cleanly.
+         */
+        ~IsolatedDlCtrlRig()
+        {
+            if (uePhy)
+            {
+                uePhy->SetUeCphySapUser(nullptr);
+            }
+            if (ueSpecPhy)
+            {
+                ueSpecPhy->Dispose();
+                ueSpecPhy = nullptr;
+            }
+            if (uePhy)
+            {
+                uePhy->Dispose();
+                uePhy = nullptr;
+            }
+            if (gnbTxSpecPhy)
+            {
+                gnbTxSpecPhy->Dispose();
+                gnbTxSpecPhy = nullptr;
+            }
+            if (gnbTxPhy)
+            {
+                gnbTxPhy->Dispose();
+                gnbTxPhy = nullptr;
+            }
+            if (nbrTxSpecPhy)
+            {
+                nbrTxSpecPhy->Dispose();
+                nbrTxSpecPhy = nullptr;
+            }
+            if (channel)
+            {
+                channel->Dispose();
+                channel = nullptr;
+            }
+            Simulator::Destroy();
+        }
+
+        /**
+         * Schedule one serving DL CTRL burst (and optional co-channel neighbor-cell interferer).
+         *
+         * @param at Simulation time to start reception.
+         * @param rxSnrLinear Desired signal-to-noise ratio in linear scale.
+         * @param interfInrLinear Neighbor interferer-to-noise ratio (0 = none).
+         */
+        void ScheduleDlCtrlBurst(Time at, double rxSnrLinear, double interfInrLinear = 0.0)
+        {
+            const Time dur = MicroSeconds(70);
+            if (interfInrLinear > 0.0)
+            {
+                Ptr<SpectrumValue> intPsd = Create<SpectrumValue>(spectrumModel);
+                *intPsd = NOISE_PSD * interfInrLinear;
+                Ptr<NrSpectrumSignalParametersDlCtrlFrame> intSig =
+                    Create<NrSpectrumSignalParametersDlCtrlFrame>();
+                intSig->duration = dur;
+                intSig->txPhy = nbrTxSpecPhy;
+                intSig->psd = intPsd;
+                intSig->cellId = NEIGHBOR_CELL_ID;
+                intSig->pss = false;
+                Simulator::Schedule(at, &NrSpectrumPhy::StartRx, ueSpecPhy, intSig);
+            }
+
+            Ptr<SpectrumValue> rxPsd = Create<SpectrumValue>(spectrumModel);
+            *rxPsd = NOISE_PSD * rxSnrLinear;
+            Ptr<NrSpectrumSignalParametersDlCtrlFrame> sig =
+                Create<NrSpectrumSignalParametersDlCtrlFrame>();
+            sig->duration = dur;
+            sig->txPhy = gnbTxSpecPhy;
+            sig->psd = rxPsd;
+            sig->cellId = CELL_ID;
+            sig->pss = true;
+            Simulator::Schedule(at, &NrSpectrumPhy::StartRx, ueSpecPhy, sig);
+        }
+    };
+
+    /**
+     * Isolated gNB UL SRS NrSpectrumPhy + NrGnbPhy harness with RAII disposal.
+     */
+    struct IsolatedUlSrsRig
+    {
+        std::vector<double> srsCallbackSinrs;    ///< Band-averaged SINRs from UpdateSrsSinrPerceived
+        std::vector<Ptr<SpectrumValue>> spectra; ///< Per-RB SINR spectra from m_interferenceSrs
+
+        Ptr<ConstantPositionMobilityModel> gnbMob; ///< Stationary gNB mobility
+        Ptr<ConstantPositionMobilityModel> ueMob;  ///< Stationary UE mobility
+        Ptr<MultiModelSpectrumChannel> channel;    ///< Spectrum channel
+        Ptr<NrGnbPhy> gnbPhy;                      ///< Minimal gNB UL NrPhy
+        Ptr<NrSpectrumPhy> gnbRxSpecPhy;           ///< gNB UL NrSpectrumPhy under test
+        Ptr<NrSpectrumPhy> ueTxSpecPhy;            ///< UE UL TX NrSpectrumPhy
+        Ptr<NrSpectrumPhy> nbrUeTxSpecPhy;         ///< Interfering neighbor UE TX NrSpectrumPhy
+        Ptr<NrChunkProcessor> srsSinrProc;         ///< UL SRS SINR chunk processor
+        Ptr<const SpectrumModel> spectrumModel;    ///< UL spectrum model
+
+        /**
+         * Construct and wire the isolated gNB UL SRS rig.
+         */
+        IsolatedUlSrsRig()
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            spectrumModel = NrSpectrumValueHelper::GetSpectrumModel(NUM_RBS, 1.9e9, SCS_HZ);
+            gnbMob = CreateObject<ConstantPositionMobilityModel>();
+            gnbMob->SetPosition(Vector(0.0, 0.0, 600000.0));
+            ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+            channel = CreateObject<MultiModelSpectrumChannel>();
+
+            gnbPhy = CreateObject<NrGnbPhy>();
+            gnbPhy->DoSetCellId(CELL_ID);
+            gnbPhy->SetBwpId(1);
+            gnbPhy->SetAttribute("Numerology", UintegerValue(0));
+
+            ueTxSpecPhy = CreateObject<NrSpectrumPhy>();
+            ueTxSpecPhy->SetIsGnb(false);
+            ueTxSpecPhy->SetMobility(ueMob);
+            ueTxSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+            nbrUeTxSpecPhy = CreateObject<NrSpectrumPhy>();
+            nbrUeTxSpecPhy->SetIsGnb(false);
+            nbrUeTxSpecPhy->SetMobility(ueMob);
+            nbrUeTxSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+            gnbRxSpecPhy = CreateObject<NrSpectrumPhy>();
+            gnbRxSpecPhy->SetIsGnb(true);
+            gnbRxSpecPhy->InstallPhy(gnbPhy);
+            // SetDevice after SetIsGnb(true) initializes m_interferenceSrs.
+            gnbRxSpecPhy->SetDevice(nullptr);
+            gnbRxSpecPhy->SetMobility(gnbMob);
+            gnbRxSpecPhy->SetChannel(channel);
+            gnbRxSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+            Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(spectrumModel);
+            *noisePsd = NOISE_PSD;
+            gnbRxSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+            srsSinrProc = Create<NrChunkProcessor>();
+            srsSinrProc->AddCallback(
+                MakeCallback(&NrSpectrumPhy::UpdateSrsSinrPerceived, gnbRxSpecPhy));
+            srsSinrProc->AddCallback(MakeBoundCallback(
+                +[](std::vector<Ptr<SpectrumValue>>* out, const SpectrumValue& sinr) {
+                    out->push_back(sinr.Copy());
+                },
+                &spectra));
+            gnbRxSpecPhy->AddSrsSinrChunkProcessor(srsSinrProc);
+
+            gnbRxSpecPhy->AddSrsSinrReportCallback(MakeBoundCallback(
+                +[](std::vector<double>* out, uint16_t, uint16_t, double avgSinr) {
+                    out->push_back(avgSinr);
+                },
+                &srsCallbackSinrs));
+        }
+
+        /**
+         * RAII destructor disposing ns-3 objects before stack members unwind.
+         */
+        ~IsolatedUlSrsRig()
+        {
+            if (gnbRxSpecPhy)
+            {
+                gnbRxSpecPhy->Dispose();
+                gnbRxSpecPhy = nullptr;
+            }
+            if (gnbPhy)
+            {
+                gnbPhy->Dispose();
+                gnbPhy = nullptr;
+            }
+            if (ueTxSpecPhy)
+            {
+                ueTxSpecPhy->Dispose();
+                ueTxSpecPhy = nullptr;
+            }
+            if (nbrUeTxSpecPhy)
+            {
+                nbrUeTxSpecPhy->Dispose();
+                nbrUeTxSpecPhy = nullptr;
+            }
+            if (channel)
+            {
+                channel->Dispose();
+                channel = nullptr;
+            }
+            Simulator::Destroy();
+        }
+
+        /**
+         * Schedule one serving UL SRS burst (and optional co-channel neighbor UL interferer).
+         *
+         * @param at Simulation time to start reception.
+         * @param rxSnrLinear Desired SRS signal-to-noise ratio in linear scale.
+         * @param interfInrLinear Neighbor interferer-to-noise ratio (0 = none).
+         */
+        void ScheduleUlSrsBurst(Time at, double rxSnrLinear, double interfInrLinear = 0.0)
+        {
+            const Time dur = MicroSeconds(70);
+            if (interfInrLinear > 0.0)
+            {
+                Ptr<SpectrumValue> intPsd = Create<SpectrumValue>(spectrumModel);
+                *intPsd = NOISE_PSD * interfInrLinear;
+                Ptr<NrSpectrumSignalParametersUlCtrlFrame> intSig =
+                    Create<NrSpectrumSignalParametersUlCtrlFrame>();
+                intSig->duration = dur;
+                intSig->txPhy = nbrUeTxSpecPhy;
+                intSig->psd = intPsd;
+                intSig->cellId = NEIGHBOR_CELL_ID;
+                intSig->ctrlMsgList.push_back(Create<NrSrsMessage>());
+                Simulator::Schedule(at, &NrSpectrumPhy::StartRx, gnbRxSpecPhy, intSig);
+            }
+
+            Ptr<SpectrumValue> rxPsd = Create<SpectrumValue>(spectrumModel);
+            *rxPsd = NOISE_PSD * rxSnrLinear;
+            Ptr<NrSpectrumSignalParametersUlCtrlFrame> sig =
+                Create<NrSpectrumSignalParametersUlCtrlFrame>();
+            sig->duration = dur;
+            sig->txPhy = ueTxSpecPhy;
+            sig->psd = rxPsd;
+            sig->cellId = CELL_ID;
+            sig->ctrlMsgList.push_back(Create<NrSrsMessage>());
+            Simulator::Schedule(at, [this, sig]() {
+                gnbRxSpecPhy->AddExpectedSrsRnti(UE_RNTI);
+                gnbRxSpecPhy->StartRx(sig);
+            });
+        }
+    };
+
+    /**
+     * Sub-test 1: Verify exact harmonic feeder-link SNR cascade, RX/TX fallback resolution,
+     * residual Doppler OFDM ICI, co-channel interference ordering, and RLM out-of-sync /
+     * in-sync state transitions on DL CTRL (m_interferenceCtrl -> ReportDlCtrlSinr -> RlfDetection).
+     */
+    void VerifyDlCtrlFeederCascadeAndDopplerIciExact()
+    {
+        IsolatedDlCtrlRig rig;
+
+        auto nullFeederCb =
+            MakeNullCallback<double, Ptr<const MobilityModel>, Ptr<const MobilityModel>>();
+        auto makeConstFeederCb = [](double val) {
+            return MakeBoundCallback(
+                +[](double v, Ptr<const MobilityModel>, Ptr<const MobilityModel>) { return v; },
+                val);
+        };
+
+        Ptr<NrNtnDopplerModel> doppler = CreateObject<NrNtnDopplerModel>();
+        doppler->SetPreCompensationMode(NrNtnDopplerModel::EPHEMERIS_GNSS);
+        doppler->SetAttribute("FixedResidualCfoHz", DoubleValue(3750.0));
+
+        // Burst 0 (t=1 ms): Regenerative baseline (feeder = 0, no Doppler) -> exact 100.0 (+20 dB)
+        rig.ScheduleDlCtrlBurst(MilliSeconds(1), 100.0);
+
+        // Burst 1 (t=2 ms): RX-side fixed feeder SNR = 10.0 (+10 dB) -> harmonic 100*10/110
+        Simulator::Schedule(MilliSeconds(2) - MicroSeconds(10), [&rig]() {
+            rig.ueSpecPhy->SetFixedFeederSnrLinear(10.0);
+        });
+        rig.ScheduleDlCtrlBurst(MilliSeconds(2), 100.0);
+
+        // Burst 2 (t=3 ms): TX-side-only feeder SNR callback = 2.5 (+4 dB), UE RX cleared
+        Simulator::Schedule(MilliSeconds(3) - MicroSeconds(10), [&rig, &makeConstFeederCb]() {
+            rig.ueSpecPhy->SetFixedFeederSnrLinear(0.0);
+            rig.gnbTxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(2.5));
+        });
+        rig.ScheduleDlCtrlBurst(MilliSeconds(3), 100.0);
+
+        // Burst 3 (t=4 ms): TX-side feeder blackout = 1e-5 (-50 dB)
+        Simulator::Schedule(MilliSeconds(4) - MicroSeconds(10), [&rig, &makeConstFeederCb]() {
+            rig.gnbTxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(1e-5));
+        });
+        rig.ScheduleDlCtrlBurst(MilliSeconds(4), 100.0);
+
+        // Burst 4 (t=5 ms): RX-side residual Doppler CFO = 3750 Hz on 15 kHz SCS (feeder = 0)
+        Simulator::Schedule(MilliSeconds(5) - MicroSeconds(10), [&rig, &nullFeederCb, doppler]() {
+            rig.gnbTxSpecPhy->SetFeederSnrCallback(nullFeederCb);
+            rig.ueSpecPhy->SetNtnDopplerModel(doppler);
+        });
+        rig.ScheduleDlCtrlBurst(MilliSeconds(5), 100.0);
+
+        // Burst 5 (t=6 ms): TX-side-only residual Doppler CFO = 3750 Hz (UE Doppler cleared)
+        Simulator::Schedule(MilliSeconds(6) - MicroSeconds(10), [&rig, doppler]() {
+            rig.ueSpecPhy->SetNtnDopplerModel(nullptr);
+            rig.gnbTxSpecPhy->SetNtnDopplerModel(doppler);
+        });
+        rig.ScheduleDlCtrlBurst(MilliSeconds(6), 100.0);
+
+        // Burst 6 (t=7 ms): Combined Doppler CFO (3750 Hz) + feeder SNR (5.0) + co-channel
+        // neighbor-cell DL CTRL interferer (INR = 9.0 -> service SINR = 100 / 10 = 10.0)
+        Simulator::Schedule(MilliSeconds(7) - MicroSeconds(10), [&rig, &makeConstFeederCb]() {
+            rig.gnbTxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(5.0));
+        });
+        rig.ScheduleDlCtrlBurst(MilliSeconds(7), 100.0, 9.0);
+
+        // Phase B (t=10..209 ms): Enable RLM with TX-side -50 dB feeder blackout (no Doppler)
+        // for 200 DL CTRL slots -> must emit 1 NotifyOutOfSync() indication (Qout = -5 dB).
+        Simulator::Schedule(MilliSeconds(9), [&rig, &makeConstFeederCb]() {
+            rig.gnbTxSpecPhy->SetNtnDopplerModel(nullptr);
+            rig.gnbTxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(1e-5));
+            rig.uePhy->GetUeCphySapProvider()->StartRadioLinkMonitoring();
+        });
+        for (uint32_t i = 0; i < 200; ++i)
+        {
+            rig.ScheduleDlCtrlBurst(MilliSeconds(10 + i), 100.0);
+        }
+
+        // Phase C (t=220..319 ms): Start in-sync detection and restore feeder SNR to +50 dB
+        // for 100 DL CTRL slots -> must emit 1 NotifyInSync() indication (Qin = -3.9 dB).
+        Simulator::Schedule(MilliSeconds(215), [&rig, &makeConstFeederCb]() {
+            rig.uePhy->GetUeCphySapProvider()->StartInSyncDetection();
+            rig.gnbTxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(1e5));
+        });
+        for (uint32_t i = 0; i < 100; ++i)
+        {
+            rig.ScheduleDlCtrlBurst(MilliSeconds(220 + i), 100.0);
+        }
+
+        Simulator::Stop(MilliSeconds(330));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.dlCtrlTraceSinrs.size(),
+                              307u,
+                              "All 7 diagnostic + 300 RLM DL CTRL bursts must report DlCtrlSinr");
+        NS_TEST_ASSERT_MSG_EQ(rig.spectra.size(),
+                              307u,
+                              "DL CTRL chunk processor must record all 307 spectra");
+
+        const double exp0 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 0.0);
+        const double exp1 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 10.0);
+        const double exp2 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 2.5);
+        const double exp3 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 1e-5);
+        const double exp4 = ComputeExpectedCascadedSinr(100.0, 3750.0, SCS_HZ, 0.0);
+        const double exp6 = ComputeExpectedCascadedSinr(10.0, 3750.0, SCS_HZ, 5.0);
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(rig.dlCtrlTraceSinrs[0],
+                                  exp0,
+                                  1e-5,
+                                  "DL CTRL regenerative baseline must remain unpenalized (100.0)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.dlCtrlTraceSinrs[1],
+            exp1,
+            1e-5,
+            "DL CTRL RX-side +10 dB feeder must match exact harmonic cascade 100*10/(100+10)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.dlCtrlTraceSinrs[2],
+            exp2,
+            1e-5,
+            "DL CTRL TX-side-only +4 dB feeder fallback must match harmonic cascade");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.dlCtrlTraceSinrs[3],
+            exp3,
+            1e-9,
+            "DL CTRL TX-side -50 dB feeder blackout must plunge SINR to ~1e-5");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.dlCtrlTraceSinrs[4],
+            exp4,
+            1e-5,
+            "DL CTRL RX-side Doppler CFO (3750 Hz / 15 kHz) must apply OFDM ICI penalty");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.dlCtrlTraceSinrs[5],
+            exp4,
+            1e-5,
+            "DL CTRL TX-side Doppler CFO fallback must apply identical OFDM ICI penalty");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.dlCtrlTraceSinrs[6],
+            exp6,
+            1e-5,
+            "DL CTRL combined Doppler ICI + feeder cascade + co-channel interference must match "
+            "ApplyNtnSinrPenalties");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.dlCtrlTraceSinrs[6],
+            NrIntfNormChanMat::ApplyNtnSinrPenalties(10.0, 3750.0, SCS_HZ, 5.0),
+            1e-9,
+            "Reference formula must match NrIntfNormChanMat::ApplyNtnSinrPenalties");
+
+        // Verify every RB in the blackout spectrum is cascaded (not just RB 0).
+        for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.spectra[3]->ValuesAt(rb),
+                                      exp3,
+                                      1e-9,
+                                      "Blackout DL CTRL cascade must apply to every RB (rb="
+                                          << rb << ")");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(rig.cphyUser.outOfSyncCount,
+                              1u,
+                              "200 DL CTRL slots during -50 dB feeder blackout must emit 1 "
+                              "RLM NotifyOutOfSync indication");
+        NS_TEST_EXPECT_MSG_EQ(rig.cphyUser.inSyncCount,
+                              1u,
+                              "100 DL CTRL slots after feeder recovery to +50 dB must emit 1 "
+                              "RLM NotifyInSync indication");
+    }
+
+    /**
+     * Sub-test 2: Verify exact harmonic feeder-link SNR cascade, RX/TX fallback resolution,
+     * residual Doppler OFDM ICI, and co-channel interference on gNB UL SRS
+     * (m_interferenceSrs -> UpdateSrsSinrPerceived -> AddSrsSinrReportCallback).
+     */
+    void VerifyUlSrsFeederCascadeAndDopplerIciExact()
+    {
+        IsolatedUlSrsRig rig;
+
+        auto nullFeederCb =
+            MakeNullCallback<double, Ptr<const MobilityModel>, Ptr<const MobilityModel>>();
+        auto makeConstFeederCb = [](double val) {
+            return MakeBoundCallback(
+                +[](double v, Ptr<const MobilityModel>, Ptr<const MobilityModel>) { return v; },
+                val);
+        };
+
+        Ptr<NrNtnDopplerModel> doppler = CreateObject<NrNtnDopplerModel>();
+        doppler->SetPreCompensationMode(NrNtnDopplerModel::EPHEMERIS_GNSS);
+        doppler->SetAttribute("FixedResidualCfoHz", DoubleValue(3750.0));
+
+        // Burst 0 (t=1 ms): Regenerative baseline -> exact 100.0 (+20 dB)
+        rig.ScheduleUlSrsBurst(MilliSeconds(1), 100.0);
+
+        // Burst 1 (t=2 ms): RX-side gNB UL feeder SNR callback = 10.0 (+10 dB)
+        Simulator::Schedule(MilliSeconds(2) - MicroSeconds(10), [&rig, &makeConstFeederCb]() {
+            rig.gnbRxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(10.0));
+        });
+        rig.ScheduleUlSrsBurst(MilliSeconds(2), 100.0);
+
+        // Burst 2 (t=3 ms): TX-side UE UL feeder fallback = 2.5 (+4 dB), gNB RX cleared
+        Simulator::Schedule(MilliSeconds(3) - MicroSeconds(10), [&rig, &nullFeederCb]() {
+            rig.gnbRxSpecPhy->SetFeederSnrCallback(nullFeederCb);
+            rig.ueTxSpecPhy->SetFixedFeederSnrLinear(2.5);
+        });
+        rig.ScheduleUlSrsBurst(MilliSeconds(3), 100.0);
+
+        // Burst 3 (t=4 ms): RX-side gNB UL feeder blackout = 1e-5 (-50 dB)
+        Simulator::Schedule(MilliSeconds(4) - MicroSeconds(10), [&rig, &makeConstFeederCb]() {
+            rig.ueTxSpecPhy->SetFixedFeederSnrLinear(0.0);
+            rig.gnbRxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(1e-5));
+        });
+        rig.ScheduleUlSrsBurst(MilliSeconds(4), 100.0);
+
+        // Burst 4 (t=5 ms): RX-side gNB Doppler CFO = 3750 Hz on 15 kHz SCS (feeder = 0)
+        Simulator::Schedule(MilliSeconds(5) - MicroSeconds(10), [&rig, &nullFeederCb, doppler]() {
+            rig.gnbRxSpecPhy->SetFeederSnrCallback(nullFeederCb);
+            rig.gnbRxSpecPhy->SetNtnDopplerModel(doppler);
+        });
+        rig.ScheduleUlSrsBurst(MilliSeconds(5), 100.0);
+
+        // Burst 5 (t=6 ms): TX-side UE Doppler CFO fallback = 3750 Hz
+        Simulator::Schedule(MilliSeconds(6) - MicroSeconds(10), [&rig, doppler]() {
+            rig.gnbRxSpecPhy->SetNtnDopplerModel(nullptr);
+            rig.ueTxSpecPhy->SetNtnDopplerModel(doppler);
+        });
+        rig.ScheduleUlSrsBurst(MilliSeconds(6), 100.0);
+
+        // Burst 6 (t=7 ms): Combined Doppler CFO (3750 Hz) + gNB feeder SNR (5.0) + co-channel
+        // neighbor UL interferer (INR = 9.0 -> service SINR = 100 / 10 = 10.0)
+        Simulator::Schedule(MilliSeconds(7) - MicroSeconds(10), [&rig, &makeConstFeederCb]() {
+            rig.gnbRxSpecPhy->SetFeederSnrCallback(makeConstFeederCb(5.0));
+        });
+        rig.ScheduleUlSrsBurst(MilliSeconds(7), 100.0, 9.0);
+
+        Simulator::Stop(MilliSeconds(15));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.srsCallbackSinrs.size(),
+                              7u,
+                              "All 7 UL SRS bursts must invoke UpdateSrsSinrPerceived callbacks");
+        NS_TEST_ASSERT_MSG_EQ(rig.spectra.size(),
+                              7u,
+                              "UL SRS chunk processor must record all 7 spectra");
+
+        const double exp0 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 0.0);
+        const double exp1 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 10.0);
+        const double exp2 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 2.5);
+        const double exp3 = ComputeExpectedCascadedSinr(100.0, 0.0, SCS_HZ, 1e-5);
+        const double exp4 = ComputeExpectedCascadedSinr(100.0, 3750.0, SCS_HZ, 0.0);
+        const double exp6 = ComputeExpectedCascadedSinr(10.0, 3750.0, SCS_HZ, 5.0);
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(rig.srsCallbackSinrs[0],
+                                  exp0,
+                                  1e-5,
+                                  "UL SRS regenerative baseline must remain unpenalized (100.0)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.srsCallbackSinrs[1],
+            exp1,
+            1e-5,
+            "UL SRS RX-side +10 dB feeder must match exact harmonic cascade 100*10/(100+10)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.srsCallbackSinrs[2],
+            exp2,
+            1e-5,
+            "UL SRS TX-side +4 dB feeder fallback must match harmonic cascade");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.srsCallbackSinrs[3],
+            exp3,
+            1e-9,
+            "UL SRS RX-side -50 dB feeder blackout must plunge SINR to ~1e-5");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.srsCallbackSinrs[4],
+            exp4,
+            1e-5,
+            "UL SRS RX-side Doppler CFO (3750 Hz / 15 kHz) must apply OFDM ICI penalty");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.srsCallbackSinrs[5],
+            exp4,
+            1e-5,
+            "UL SRS TX-side Doppler CFO fallback must apply identical OFDM ICI penalty");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rig.srsCallbackSinrs[6],
+            exp6,
+            1e-5,
+            "UL SRS combined Doppler ICI + feeder cascade + co-channel interference must match "
+            "ApplyNtnSinrPenalties");
+
+        for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.spectra[3]->ValuesAt(rb),
+                                      exp3,
+                                      1e-9,
+                                      "Blackout UL SRS cascade must apply to every RB (rb="
+                                          << rb << ")");
+        }
+    }
+
+    /**
+     * Sub-test 3: Live standalone NR FDD LEO-600 link (no contrib/aerospace) with feeder SNR
+     * attached on gNB DL TX and UL RX. Plunging feeder SNR to -50 dB (blackout) while service
+     * link remains overhead must crush DL CTRL SINR and UL SRS SINR to ~ -50 dB and trigger
+     * RLF_T310_EXPIRY so the UE leaves CONNECTED_NORMALLY.
+     */
+    void VerifyStandaloneLiveLinkFeederBlackoutTriggersRlfAndDegradesSrs()
+    {
+        struct LiveAudit
+        {
+            Time blackoutStart{MilliSeconds(300)}; ///< Time when feeder blackout begins
+            double preDlCtrlDbSum{0.0};            ///< Pre-blackout DL CTRL SINR sum [dB]
+            uint32_t preDlCtrlCount{0};            ///< Pre-blackout DL CTRL sample count
+            double postDlCtrlDbSum{0.0};           ///< Blackout DL CTRL SINR sum [dB]
+            uint32_t postDlCtrlCount{0};           ///< Blackout DL CTRL sample count
+            double preSrsDbSum{0.0};               ///< Pre-blackout UL SRS SINR sum [dB]
+            uint32_t preSrsCount{0};               ///< Pre-blackout UL SRS sample count
+            double postSrsDbSum{0.0};              ///< Blackout UL SRS SINR sum [dB]
+            uint32_t postSrsCount{0};              ///< Blackout UL SRS sample count
+            uint32_t outOfSyncCount{0};            ///< RRC PhySyncDetection out-of-sync count
+            uint32_t rlfCount{0};                  ///< RRC RadioLinkFailure trace count
+            uint32_t t310ExpiryCount{0};           ///< RLF count with cause T310_EXPIRY
+            Time rlfTime{Seconds(0)};              ///< Time of first RLF
+        };
+
+        LiveAudit audit;
+        audit.blackoutStart = MilliSeconds(350);
+        SimDestroyGuard simGuard;
+
+        auto s = BuildFddNtnLink(600000.0, false, false, false, false);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+        DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+
+        // Configure fast deterministic RLM/RLF thresholds directly on the installed UE RRC/PHY
+        // (BuildFddNtnLink resets Config defaults and sets T310=5 s). Standard Qout=-5 dB,
+        // Qin=-3.9 dB, 200 sf Qout eval, N310=2, T310=300 ms, RlcMaxRetxTriggersRlf=false.
+        ueDev->GetRrc()->SetAttribute("N310", UintegerValue(2));
+        ueDev->GetRrc()->SetAttribute("N311", UintegerValue(1));
+        ueDev->GetRrc()->SetAttribute("T310", TimeValue(MilliSeconds(300)));
+        ueDev->GetRrc()->SetAttribute("RlcMaxRetxTriggersRlf", BooleanValue(false));
+        ueDev->GetPhy(0)->SetAttribute("EnableRlfDetection", BooleanValue(true));
+
+        UintegerValue n310Val;
+        TimeValue t310Val;
+        ueDev->GetRrc()->GetAttribute("N310", n310Val);
+        ueDev->GetRrc()->GetAttribute("T310", t310Val);
+        NS_TEST_ASSERT_MSG_EQ(n310Val.Get(), 2u, "Standalone live test must use N310=2");
+        NS_TEST_ASSERT_MSG_EQ(t310Val.Get(),
+                              MilliSeconds(300),
+                              "Standalone live test must use T310=300 ms");
+
+        // Attach clear-sky (+50 dB) feeder SNR on gNB DL TX and gNB UL RX (matching
+        // NrNtnTransparentRelay attachment points).
+        gnbDev->GetPhy(0)->GetSpectrumPhy()->SetFixedFeederSnrLinear(1e5);
+        gnbDev->GetPhy(1)->GetSpectrumPhy()->SetFixedFeederSnrLinear(1e5);
+
+        // Plunge transparent feeder link into -50 dB blackout at t = 300 ms while service link
+        // remains directly overhead.
+        Simulator::Schedule(audit.blackoutStart, [gnbDev]() {
+            gnbDev->GetPhy(0)->GetSpectrumPhy()->SetFixedFeederSnrLinear(1e-5);
+            gnbDev->GetPhy(1)->GetSpectrumPhy()->SetFixedFeederSnrLinear(1e-5);
+        });
+
+        ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "DlCtrlSinr",
+            MakeBoundCallback(
+                +[](LiveAudit* a, uint16_t, uint16_t, double avgSinrLinear, uint16_t) {
+                    if (avgSinrLinear <= 0.0)
+                    {
+                        return;
+                    }
+                    const Time now = Simulator::Now();
+                    const double sinrDb = 10.0 * std::log10(avgSinrLinear);
+                    if (now >= MilliSeconds(160) && now < a->blackoutStart - MilliSeconds(10))
+                    {
+                        a->preDlCtrlDbSum += sinrDb;
+                        ++a->preDlCtrlCount;
+                    }
+                    else if (now >= a->blackoutStart + MilliSeconds(20) && a->rlfCount == 0)
+                    {
+                        a->postDlCtrlDbSum += sinrDb;
+                        ++a->postDlCtrlCount;
+                    }
+                },
+                &audit));
+
+        gnbDev->GetPhy(1)->GetSpectrumPhy()->AddSrsSinrReportCallback(MakeBoundCallback(
+            +[](LiveAudit* a, uint16_t, uint16_t, double avgSinrLinear) {
+                if (avgSinrLinear <= 0.0)
+                {
+                    return;
+                }
+                const Time now = Simulator::Now();
+                const double sinrDb = 10.0 * std::log10(avgSinrLinear);
+                if (now >= MilliSeconds(160) && now < a->blackoutStart - MilliSeconds(10))
+                {
+                    a->preSrsDbSum += sinrDb;
+                    ++a->preSrsCount;
+                }
+                else if (now >= a->blackoutStart + MilliSeconds(20) && a->rlfCount == 0)
+                {
+                    a->postSrsDbSum += sinrDb;
+                    ++a->postSrsCount;
+                }
+            },
+            &audit));
+
+        ueDev->GetRrc()->TraceConnectWithoutContext(
+            "PhySyncDetection",
+            MakeBoundCallback(
+                +[](LiveAudit* a,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string type,
+                    uint8_t) {
+                    if (type == "Notify out of sync")
+                    {
+                        ++a->outOfSyncCount;
+                    }
+                },
+                &audit));
+
+        ueDev->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(
+                +[](LiveAudit* a, uint64_t, uint16_t, uint16_t) {
+                    if (a->rlfCount == 0)
+                    {
+                        a->rlfTime = Simulator::Now();
+                    }
+                    ++a->rlfCount;
+                },
+                &audit));
+
+        ueDev->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailureCause",
+            MakeBoundCallback(
+                +[](LiveAudit* a,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string causeStr,
+                    int64_t,
+                    int64_t) {
+                    if (causeStr == "T310_EXPIRY")
+                    {
+                        ++a->t310ExpiryCount;
+                    }
+                },
+                &audit));
+
+        const uint16_t dlPort = 7150;
+        const uint16_t ulPort = 7151;
+        PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSinkHelper.Install(s.ueNodes.Get(0));
+        auto ulSinkApps = ulSinkHelper.Install(s.remoteHost);
+        dlSinkApps.Start(Seconds(0.05));
+        dlSinkApps.Stop(Seconds(1.50));
+        ulSinkApps.Start(Seconds(0.05));
+        ulSinkApps.Stop(Seconds(1.50));
+
+        UdpClientHelper dlClient(s.ueIpIface.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(2000));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(200));
+        auto dlClientApps = dlClient.Install(s.remoteHost);
+        dlClientApps.Start(Seconds(0.15));
+        dlClientApps.Stop(Seconds(1.45));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(400));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(120));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.15));
+        ulClientApps.Stop(Seconds(1.45));
+
+        Simulator::Stop(Seconds(1.50));
+        Simulator::Run();
+
+        const double preDlCtrlDb =
+            (audit.preDlCtrlCount > 0) ? (audit.preDlCtrlDbSum / audit.preDlCtrlCount) : -999.0;
+        const double postDlCtrlDb =
+            (audit.postDlCtrlCount > 0) ? (audit.postDlCtrlDbSum / audit.postDlCtrlCount) : 999.0;
+        const double preSrsDb =
+            (audit.preSrsCount > 0) ? (audit.preSrsDbSum / audit.preSrsCount) : -999.0;
+        const double postSrsDb =
+            (audit.postSrsCount > 0) ? (audit.postSrsDbSum / audit.postSrsCount) : 999.0;
+
+        NS_TEST_ASSERT_MSG_GT(audit.preDlCtrlCount,
+                              10u,
+                              "Pre-blackout window must collect DL CTRL SINR samples");
+        NS_TEST_ASSERT_MSG_GT(audit.postDlCtrlCount,
+                              400u,
+                              "Blackout window must collect >400 DL CTRL SINR samples for N310=2");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(
+            audit.preSrsCount,
+            2u,
+            "Pre-blackout window must collect at least 2 gNB UL SRS SINR reports");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(
+            audit.postSrsCount,
+            5u,
+            "Blackout window must collect at least 5 gNB UL SRS SINR reports");
+
+        NS_TEST_EXPECT_MSG_GT(preDlCtrlDb,
+                              10.0,
+                              "Pre-blackout DL CTRL SINR must be high (> +10 dB, got="
+                                  << preDlCtrlDb << " dB)");
+        NS_TEST_EXPECT_MSG_LT(postDlCtrlDb,
+                              -45.0,
+                              "Blackout DL CTRL SINR must plunge to ~ -50 dB (<< Qout=-5 dB; got="
+                                  << postDlCtrlDb << " dB)");
+        NS_TEST_EXPECT_MSG_GT(preSrsDb,
+                              10.0,
+                              "Pre-blackout gNB UL SRS SINR must be high (> +10 dB, got="
+                                  << preSrsDb << " dB)");
+        NS_TEST_EXPECT_MSG_LT(postSrsDb,
+                              -45.0,
+                              "Blackout gNB UL SRS SINR must plunge to ~ -50 dB (got="
+                                  << postSrsDb << " dB)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.outOfSyncCount,
+            2u,
+            "Feeder blackout must trigger at least N310=2 PHY out-of-sync indications");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(audit.rlfCount,
+                                    1u,
+                                    "Feeder blackout must trigger RadioLinkFailure via T310");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.t310ExpiryCount,
+            1u,
+            "Feeder blackout RadioLinkFailure cause must be T310_EXPIRY");
+        NS_TEST_EXPECT_MSG_NE(ueDev->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must not remain wedged in CONNECTED_NORMALLY after feeder "
+                              "blackout RLF");
+    }
+
+    void DoRun() override
+    {
+        VerifyDlCtrlFeederCascadeAndDopplerIciExact();
+        VerifyUlSrsFeederCascadeAndDopplerIciExact();
+        VerifyStandaloneLiveLinkFeederBlackoutTriggersRlfAndDegradesSrs();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -11865,6 +12863,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrRlcMaxRetxDeferredRlfTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmEntityEpochAndDuSwitchTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmMultiPduTxOpportunityTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnTransparentDlCtrlAndUlSrsCascadeTestCase(), Duration::QUICK);
     }
 };
 

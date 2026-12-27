@@ -6398,6 +6398,1105 @@ class NrNtnHelperS1uKoffsetSrb1HoConfigTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TR 38.821 Sec. 5.1 / Sec. 6.1.1 and TS 38.213 Sec. 5 transparent
+ *        bent-pipe feeder-link SNR cascade on DL CTRL (RLM/RLF) and UL SRS across
+ *        NrNtnTransparentRelay and AerospaceFeederLinkController:
+ *        (1) Gateway elevation drop below MinGatewayElevationDeg (5 deg, -50 dB feeder blackout)
+ *            crushes DL CTRL and UL SRS SINR and triggers RLF_T310_EXPIRY under default 3GPP
+ *            RLM/RLF timers instead of leaving UEs permanently wedged in CONNECTED_NORMALLY;
+ *        (2) Ka-band ITU-R P.618 deep rain fade below Qout (-5 dB) while gateway remains visible
+ *            tracks the exact cascaded feeder SNR on DL CTRL and UL SRS and triggers T310 RLF;
+ *        (3) Gateway switchover to a healthy backup gateway before T310 expiry restores DL CTRL
+ *            above Qin (-3.9 dB) and UL SRS SINR, emits N311 in-sync indications, cancels T310,
+ *            and preserves CONNECTED_NORMALLY;
+ *        (4) Multi-satellite transparent isolation: feeder blackout on Sat 1 triggers RLF and
+ *            UL SRS degradation only on Sat 1 / UE 1 while healthy Sat 0 / UE 0 stays unaffected.
+ */
+class NrNtnTransparentFeederRlmRlfAndSrsTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnTransparentFeederRlmRlfAndSrsTestCase()
+        : TestCase("Transparent bent-pipe feeder blackout, deep rain fade, switchover recovery, "
+                   "and multi-sat isolation for DL CTRL RLM-RLF and UL SRS")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard destroying ns-3 simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Per-link live telemetry for DL CTRL, PDSCH BLER, UL SRS, and RRC RLM/RLF state.
+     */
+    struct TransparentLinkAudit
+    {
+        Time eventTime{MilliSeconds(300)};  ///< Feeder impairment onset time
+        Time recoverTime{Time::Max()};      ///< Optional feeder recovery time (Max = none)
+
+        double preDlCtrlDbSum{0.0};         ///< Pre-event DL CTRL SINR sum [dB]
+        uint32_t preDlCtrlCount{0};         ///< Pre-event DL CTRL sample count
+        double fadedDlCtrlDbSum{0.0};       ///< Impaired-window DL CTRL SINR sum [dB]
+        uint32_t fadedDlCtrlCount{0};       ///< Impaired-window DL CTRL sample count
+        double postRecDlCtrlDbSum{0.0};     ///< Post-recovery DL CTRL SINR sum [dB]
+        uint32_t postRecDlCtrlCount{0};     ///< Post-recovery DL CTRL sample count
+
+        double preSrsDbSum{0.0};            ///< Pre-event gNB UL SRS SINR sum [dB]
+        uint32_t preSrsCount{0};            ///< Pre-event gNB UL SRS sample count
+        double fadedSrsDbSum{0.0};          ///< Impaired-window gNB UL SRS SINR sum [dB]
+        uint32_t fadedSrsCount{0};          ///< Impaired-window gNB UL SRS sample count
+        double postRecSrsDbSum{0.0};        ///< Post-recovery gNB UL SRS SINR sum [dB]
+        uint32_t postRecSrsCount{0};        ///< Post-recovery gNB UL SRS sample count
+
+        uint32_t fadedPdschTotal{0};        ///< PDSCH TBs decoded during impaired window
+        uint32_t fadedPdschCorrupt{0};      ///< Corrupted PDSCH TBs during impaired window
+
+        uint32_t preOutOfSyncCount{0};      ///< Out-of-sync indications before eventTime
+        uint32_t outOfSyncCount{0};         ///< Total PHY out-of-sync indications at RRC
+        uint32_t inSyncCount{0};            ///< Total PHY in-sync indications at RRC
+        uint32_t rlfCount{0};               ///< Total RadioLinkFailure firings
+        uint32_t t310ExpiryCount{0};        ///< RadioLinkFailure firings with cause T310_EXPIRY
+        Time firstRlfTime{Seconds(0)};      ///< Timestamp of first RadioLinkFailure
+
+        /**
+         * Record one NrUePhy DlCtrlSinr trace sample.
+         *
+         * @param now Current simulation time.
+         * @param sinrLinear Averaged linear DL CTRL SINR.
+         */
+        void RecordDlCtrl(Time now, double sinrLinear)
+        {
+            if (sinrLinear <= 0.0)
+            {
+                return;
+            }
+            const double sinrDb = 10.0 * std::log10(sinrLinear);
+            if (now >= MilliSeconds(160) && now < eventTime - MilliSeconds(10))
+            {
+                preDlCtrlDbSum += sinrDb;
+                ++preDlCtrlCount;
+            }
+            else if (now >= eventTime + MilliSeconds(25) && now < recoverTime && rlfCount == 0)
+            {
+                fadedDlCtrlDbSum += sinrDb;
+                ++fadedDlCtrlCount;
+            }
+            else if (recoverTime < Time::Max() && now >= recoverTime + MilliSeconds(30))
+            {
+                postRecDlCtrlDbSum += sinrDb;
+                ++postRecDlCtrlCount;
+            }
+        }
+
+        /**
+         * Record one gNB UL SRS SINR report callback sample.
+         *
+         * @param now Current simulation time.
+         * @param sinrLinear Band-averaged linear UL SRS SINR.
+         */
+        void RecordSrs(Time now, double sinrLinear)
+        {
+            if (sinrLinear <= 0.0)
+            {
+                return;
+            }
+            const double sinrDb = 10.0 * std::log10(sinrLinear);
+            if (now >= MilliSeconds(160) && now < eventTime - MilliSeconds(10))
+            {
+                preSrsDbSum += sinrDb;
+                ++preSrsCount;
+            }
+            else if (now >= eventTime + MilliSeconds(25) && now < recoverTime && rlfCount == 0)
+            {
+                fadedSrsDbSum += sinrDb;
+                ++fadedSrsCount;
+            }
+            else if (recoverTime < Time::Max() && now >= recoverTime + MilliSeconds(30))
+            {
+                postRecSrsDbSum += sinrDb;
+                ++postRecSrsCount;
+            }
+        }
+
+        /**
+         * Record one UE PDSCH RxPacketTraceUe sample during the impaired window.
+         *
+         * @param now Current simulation time.
+         * @param p Received packet trace parameters.
+         */
+        void RecordPdsch(Time now, const RxPacketTraceParams& p)
+        {
+            if (now >= eventTime + MilliSeconds(25) && now < recoverTime && rlfCount == 0)
+            {
+                ++fadedPdschTotal;
+                if (p.m_corrupt)
+                {
+                    ++fadedPdschCorrupt;
+                }
+            }
+        }
+
+        /**
+         * @return Mean pre-event DL CTRL SINR [dB].
+         */
+        double PreDlCtrlDb() const
+        {
+            return (preDlCtrlCount > 0) ? (preDlCtrlDbSum / preDlCtrlCount) : -999.0;
+        }
+
+        /**
+         * @return Mean impaired-window DL CTRL SINR [dB].
+         */
+        double FadedDlCtrlDb() const
+        {
+            return (fadedDlCtrlCount > 0) ? (fadedDlCtrlDbSum / fadedDlCtrlCount) : 999.0;
+        }
+
+        /**
+         * @return Mean post-recovery DL CTRL SINR [dB].
+         */
+        double PostRecDlCtrlDb() const
+        {
+            return (postRecDlCtrlCount > 0) ? (postRecDlCtrlDbSum / postRecDlCtrlCount) : -999.0;
+        }
+
+        /**
+         * @return Mean pre-event gNB UL SRS SINR [dB].
+         */
+        double PreSrsDb() const
+        {
+            return (preSrsCount > 0) ? (preSrsDbSum / preSrsCount) : -999.0;
+        }
+
+        /**
+         * @return Mean impaired-window gNB UL SRS SINR [dB].
+         */
+        double FadedSrsDb() const
+        {
+            return (fadedSrsCount > 0) ? (fadedSrsDbSum / fadedSrsCount) : 999.0;
+        }
+
+        /**
+         * @return Mean post-recovery gNB UL SRS SINR [dB].
+         */
+        double PostRecSrsDb() const
+        {
+            return (postRecSrsCount > 0) ? (postRecSrsDbSum / postRecSrsCount) : -999.0;
+        }
+
+        /**
+         * @return Impaired-window PDSCH BLER.
+         */
+        double FadedPdschBler() const
+        {
+            return (fadedPdschTotal > 0)
+                       ? (static_cast<double>(fadedPdschCorrupt) /
+                          static_cast<double>(fadedPdschTotal))
+                       : 0.0;
+        }
+    };
+
+    /**
+     * Connect DL CTRL, UL SRS, PDSCH, and RRC RLM/RLF traces to @p audit.
+     *
+     * @param gnb Satellite gNB NetDevice.
+     * @param ue UE NetDevice.
+     * @param audit Telemetry accumulator to populate.
+     */
+    static void ConnectLinkTraces(Ptr<NrGnbNetDevice> gnb,
+                                  Ptr<NrUeNetDevice> ue,
+                                  TransparentLinkAudit* audit)
+    {
+        ue->GetPhy(0)->TraceConnectWithoutContext(
+            "DlCtrlSinr",
+            MakeBoundCallback(
+                +[](TransparentLinkAudit* a, uint16_t, uint16_t, double avgSinr, uint16_t) {
+                    a->RecordDlCtrl(Simulator::Now(), avgSinr);
+                },
+                audit));
+
+        gnb->GetPhy(1)->GetSpectrumPhy()->AddSrsSinrReportCallback(MakeBoundCallback(
+            +[](TransparentLinkAudit* a, uint16_t, uint16_t, double avgSinr) {
+                a->RecordSrs(Simulator::Now(), avgSinr);
+            },
+            audit));
+
+        ue->GetPhy(0)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceUe",
+            MakeBoundCallback(
+                +[](TransparentLinkAudit* a, RxPacketTraceParams p) {
+                    a->RecordPdsch(Simulator::Now(), p);
+                },
+                audit));
+
+        ue->GetRrc()->TraceConnectWithoutContext(
+            "PhySyncDetection",
+            MakeBoundCallback(
+                +[](TransparentLinkAudit* a,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string type,
+                    uint8_t) {
+                    if (type == "Notify out of sync")
+                    {
+                        if (Simulator::Now() < a->eventTime)
+                        {
+                            ++a->preOutOfSyncCount;
+                        }
+                        ++a->outOfSyncCount;
+                    }
+                    else if (type == "Notify in sync")
+                    {
+                        ++a->inSyncCount;
+                    }
+                },
+                audit));
+
+        ue->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(
+                +[](TransparentLinkAudit* a, uint64_t, uint16_t, uint16_t) {
+                    if (a->rlfCount == 0)
+                    {
+                        a->firstRlfTime = Simulator::Now();
+                    }
+                    ++a->rlfCount;
+                },
+                audit));
+
+        ue->GetRrc()->TraceConnectWithoutContext(
+            "RadioLinkFailureCause",
+            MakeBoundCallback(
+                +[](TransparentLinkAudit* a,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string causeStr,
+                    int64_t,
+                    int64_t) {
+                    if (causeStr == "T310_EXPIRY")
+                    {
+                        ++a->t310ExpiryCount;
+                    }
+                },
+                audit));
+    }
+
+    /**
+     * Sub-test 1: Gateway elevation drop below MinGatewayElevationDeg (5 deg) in a live
+     * LEO-600 Transparent scenario with default 3GPP RLM/RLF timers (Qout=-5 dB, Qin=-3.9 dB,
+     * NumQoutEvalSf=200, N310=6, T310=1000 ms). Verifies 100% PDSCH BLER, DL CTRL SINR and
+     * UL SRS SINR plunging from > +10 dB to ~ -50 dB, N310 out-of-sync indications, and
+     * T310_EXPIRY RLF so the UE does not stay wedged in CONNECTED_NORMALLY.
+     */
+    void VerifyGatewayBlackoutTriggersRlfAndDegradesSrs()
+    {
+        TransparentLinkAudit audit;
+        audit.eventTime = MilliSeconds(300);
+        uint64_t preBlackoutDlRx = 0;
+        bool blackoutVisible = true;
+        double blackoutFeederDb = 100.0;
+        double blackoutGwElevDeg = 90.0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        // Keep default 3GPP RLM/RLF timers (N310=6, N311=2, T310=1000 ms, Qout=-5 dB);
+        // keep RlcMaxRetxTriggersRlf=false so only DL CTRL RLM T310 expiry can trigger RLF.
+        Config::SetDefault("ns3::NrUeRrc::RlcMaxRetxTriggersRlf", BooleanValue(false));
+        Config::SetDefault("ns3::NrUePhy::EnableRlfDetection", BooleanValue(true));
+        Config::SetDefault("ns3::NrMacSchedulerSrsDefault::StartingPeriodicity", UintegerValue(20));
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gwMob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(20.0);
+        helper->SetUseIdealRrc(false);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<AerospaceFeederLinkController> feederCtrl = res.feederControllers.at(0);
+        Ptr<NrNtnTransparentRelay> relay = res.relays.at(0);
+
+        DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+
+        NS_TEST_ASSERT_MSG_EQ(feederCtrl->IsVisible(),
+                              true,
+                              "Initial overhead gateway must be visible above 5 deg");
+        NS_TEST_ASSERT_MSG_GT(feederCtrl->ComputeFeederSnrDb(),
+                              50.0,
+                              "Initial overhead gateway feeder SNR must exceed +50 dB");
+
+        ConnectLinkTraces(gnb0, ue0, &audit);
+
+        const uint16_t dlPort = 9600;
+        const uint16_t ulPort = 9601;
+        PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+        auto ulSinkApps = ulSinkHelper.Install(res.remoteHost);
+        dlSinkApps.Start(Seconds(0.05));
+        dlSinkApps.Stop(Seconds(3.50));
+        ulSinkApps.Start(Seconds(0.05));
+        ulSinkApps.Stop(Seconds(3.50));
+        Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+        UdpClientHelper dlClient(res.ueIpIfaces.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(4000));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(200));
+        auto dlClientApps = dlClient.Install(res.remoteHost);
+        dlClientApps.Start(Seconds(0.15));
+        dlClientApps.Stop(Seconds(3.45));
+
+        UdpClientHelper ulClient(res.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(800));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(120));
+        auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.15));
+        ulClientApps.Stop(Seconds(3.45));
+
+        // Move gateway beyond 22 deg longitude offset (~2.6 deg elevation < 5 deg MinGatewayElev)
+        // at t = 300 ms while UE remains directly at nadir (90 deg service-link elevation).
+        Simulator::Schedule(audit.eventTime, [&]() {
+            preBlackoutDlRx = dlSink->GetTotalRx();
+            gwMob->SetGeographicPosition(Vector(0.0, 22.0, 0.0));
+            relay->RefreshSib19AndDelay();
+            blackoutVisible = feederCtrl->IsVisible();
+            blackoutFeederDb = feederCtrl->ComputeFeederSnrDb();
+            blackoutGwElevDeg = feederCtrl->GetCurrentElevationDeg();
+        });
+
+        Simulator::Stop(Seconds(3.50));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT(preBlackoutDlRx,
+                              0u,
+                              "Pre-blackout clear-sky transparent link must deliver DL UDP bytes");
+        NS_TEST_ASSERT_MSG_EQ(blackoutVisible,
+                              false,
+                              "Gateway moved to 22 deg offset must drop below MinGatewayElevationDeg");
+        NS_TEST_ASSERT_MSG_LT(blackoutGwElevDeg,
+                              5.0,
+                              "Blackout gateway elevation must be < 5.0 deg (got="
+                                  << blackoutGwElevDeg << " deg)");
+        NS_TEST_ASSERT_MSG_EQ_TOL(blackoutFeederDb,
+                                  -50.0,
+                                  1e-6,
+                                  "Below-mask gateway must produce -50.0 dB feeder blackout");
+        NS_TEST_ASSERT_MSG_GT(audit.preDlCtrlCount,
+                              10u,
+                              "Pre-blackout window must collect DL CTRL SINR samples");
+        NS_TEST_ASSERT_MSG_GT(audit.fadedDlCtrlCount,
+                              1200u,
+                              "Blackout window must collect >1200 DL CTRL SINR samples for N310=6");
+        NS_TEST_ASSERT_MSG_GT(audit.preSrsCount,
+                              2u,
+                              "Pre-blackout window must collect multiple gNB UL SRS SINR reports");
+        NS_TEST_ASSERT_MSG_GT(audit.fadedSrsCount,
+                              5u,
+                              "Blackout window must collect multiple gNB UL SRS SINR reports");
+        NS_TEST_ASSERT_MSG_GT(audit.fadedPdschTotal,
+                              5u,
+                              "Blackout window must observe PDSCH TB decodes");
+
+        NS_TEST_EXPECT_MSG_EQ(audit.preOutOfSyncCount,
+                              0u,
+                              "Clear-sky transparent link must suffer zero pre-blackout out-of-sync");
+        NS_TEST_EXPECT_MSG_GT(audit.PreDlCtrlDb(),
+                              10.0,
+                              "Pre-blackout DL CTRL SINR must be > +10 dB (got="
+                                  << audit.PreDlCtrlDb() << " dB)");
+        NS_TEST_EXPECT_MSG_GT(audit.PreSrsDb(),
+                              10.0,
+                              "Pre-blackout gNB UL SRS SINR must be > +10 dB (got="
+                                  << audit.PreSrsDb() << " dB)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(audit.FadedPdschBler(),
+                                  1.0,
+                                  0.05,
+                                  "Feeder blackout must yield ~100% PDSCH BLER");
+        NS_TEST_EXPECT_MSG_LT(audit.FadedDlCtrlDb(),
+                              -45.0,
+                              "Feeder blackout must crush DL CTRL SINR to ~ -50 dB (<< Qout=-5 dB; "
+                              "got="
+                                  << audit.FadedDlCtrlDb() << " dB)");
+        NS_TEST_EXPECT_MSG_LT(audit.FadedSrsDb(),
+                              -45.0,
+                              "Feeder blackout must crush gNB UL SRS SINR to ~ -50 dB (got="
+                                  << audit.FadedSrsDb() << " dB)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.outOfSyncCount,
+            6u,
+            "Feeder blackout must trigger at least default N310=6 out-of-sync indications");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.rlfCount,
+            1u,
+            "Feeder blackout must trigger RadioLinkFailure under default 3GPP T310");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(audit.t310ExpiryCount,
+                                    1u,
+                                    "Feeder blackout RLF cause must be T310_EXPIRY");
+        NS_TEST_EXPECT_MSG_NE(ue0->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must leave CONNECTED_NORMALLY upon transparent feeder blackout");
+    }
+
+    /**
+     * Sub-test 2: Deep Ka-band ITU-R P.618 rain fade on a visible gateway (elev > 10 deg >> 5 deg)
+     * that pushes transparent feeder SNR below Qout (-5 dB, into [-15 dB, -6 dB]) while the
+     * service link stays clear-sky overhead (> +15 dB). Verifies DL CTRL and UL SRS SINR track
+     * the rain-faded feeder SNR (not -50 dB blackout and not unpenalized +15 dB) and trigger
+     * RLF_T310_EXPIRY.
+     */
+    void VerifyDeepRainFadeTriggersRlfAndDegradesSrs()
+    {
+        TransparentLinkAudit audit;
+        audit.eventTime = MilliSeconds(300);
+        uint64_t preFadeDlRx = 0;
+        bool rainVisible = false;
+        double rainFeederDb = 100.0;
+        double clearFeederDb = 0.0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Config::SetDefault("ns3::NrUeRrc::N310", UintegerValue(2));
+        Config::SetDefault("ns3::NrUeRrc::N311", UintegerValue(1));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::RlcMaxRetxTriggersRlf", BooleanValue(false));
+        Config::SetDefault("ns3::NrUePhy::EnableRlfDetection", BooleanValue(true));
+        Config::SetDefault("ns3::NrMacSchedulerSrsDefault::StartingPeriodicity", UintegerValue(20));
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        // Place gateway at 12 deg lon offset (~16 deg elevation >> 5 deg MinGatewayElevationDeg).
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(0.0, 12.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gwMob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(20.0);
+        helper->SetUseIdealRrc(false);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<AerospaceFeederLinkController> feederCtrl = res.feederControllers.at(0);
+        Ptr<NrNtnTransparentRelay> relay = res.relays.at(0);
+
+        DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+
+        // Attach a 30 GHz Ka-band ITU-R P.618 impairment model to the feeder link and calibrate
+        // constant GatewayEirpDbw so clear sky (0 mm/hr) sits well above +10 dB while heavy
+        // thunderstorm rain (50 mm/hr) alone pushes feeder SNR to -9 dB (< Qout = -5 dB).
+        Ptr<AerospaceImpairmentPropagationLossModel> feederRain =
+            CreateObject<AerospaceImpairmentPropagationLossModel>();
+        feederRain->SetAttribute("Frequency", DoubleValue(30.0e9));
+        feederRain->SetAttribute("BuildingType",
+                                 EnumValue(AerospaceImpairmentPropagationLossModel::OUTDOOR));
+        feederRain->SetAttribute("RainRateMmHr", DoubleValue(50.0));
+        const double heavyRainLossDb = feederRain->ComputeTotalImpairmentDb(satMob, gwMob);
+        NS_TEST_ASSERT_MSG_GT(heavyRainLossDb,
+                              20.0,
+                              "30 GHz Ka-band 50 mm/hr rain at ~16 deg elev must exceed 20 dB "
+                              "(got="
+                                  << heavyRainLossDb << " dB)");
+
+        feederRain->SetAttribute("RainRateMmHr", DoubleValue(0.0));
+        feederCtrl->SetImpairmentModel(feederRain);
+        const double defaultClearSnrDb = feederCtrl->ComputeFeederSnrDb();
+        // Choose constant EIRP so heavy rain drives feeder SNR to -9.0 dB while clear sky stays
+        // at (-9.0 + heavyRainLossDb) > +11 dB.
+        const double targetClearSnrDb = -9.0 + heavyRainLossDb;
+        const double calibratedEirpDbw = 75.0 + (targetClearSnrDb - defaultClearSnrDb);
+        feederCtrl->SetAttribute("GatewayEirpDbw", DoubleValue(calibratedEirpDbw));
+        clearFeederDb = feederCtrl->ComputeFeederSnrDb();
+
+        NS_TEST_ASSERT_MSG_EQ(feederCtrl->IsVisible(),
+                              true,
+                              "12 deg offset gateway must remain visible above 5 deg");
+        NS_TEST_ASSERT_MSG_GT(clearFeederDb,
+                              11.0,
+                              "Clear-sky calibrated feeder SNR must exceed +11 dB (got="
+                                  << clearFeederDb << " dB)");
+
+        ConnectLinkTraces(gnb0, ue0, &audit);
+
+        const uint16_t dlPort = 9610;
+        const uint16_t ulPort = 9611;
+        PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+        auto ulSinkApps = ulSinkHelper.Install(res.remoteHost);
+        dlSinkApps.Start(Seconds(0.05));
+        dlSinkApps.Stop(Seconds(1.50));
+        ulSinkApps.Start(Seconds(0.05));
+        ulSinkApps.Stop(Seconds(1.50));
+        Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+        UdpClientHelper dlClient(res.ueIpIfaces.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(2000));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(200));
+        auto dlClientApps = dlClient.Install(res.remoteHost);
+        dlClientApps.Start(Seconds(0.15));
+        dlClientApps.Stop(Seconds(1.45));
+
+        UdpClientHelper ulClient(res.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(400));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(120));
+        auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.15));
+        ulClientApps.Stop(Seconds(1.45));
+
+        // Inject heavy 50 mm/hr Ka-band rain on the feeder link only (service link stays clear).
+        Simulator::Schedule(audit.eventTime, [&]() {
+            preFadeDlRx = dlSink->GetTotalRx();
+            feederRain->SetAttribute("RainRateMmHr", DoubleValue(50.0));
+            relay->RefreshSib19AndDelay();
+            rainVisible = feederCtrl->IsVisible();
+            rainFeederDb = feederCtrl->ComputeFeederSnrDb();
+        });
+
+        Simulator::Stop(Seconds(1.50));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT(preFadeDlRx,
+                              0u,
+                              "Pre-rain clear-sky link must deliver DL UDP bytes");
+        NS_TEST_ASSERT_MSG_EQ(rainVisible,
+                              true,
+                              "Deep rain fade test must keep gateway visible (not elev blackout)");
+        NS_TEST_ASSERT_MSG_LT(rainFeederDb,
+                              -6.0,
+                              "50 mm/hr Ka-band rain must push feeder SNR below -6 dB (got="
+                                  << rainFeederDb << " dB)");
+        NS_TEST_ASSERT_MSG_GT(rainFeederDb,
+                              -15.0,
+                              "Deep rain fade feeder SNR must remain above -15 dB (distinct from "
+                              "-50 dB visibility blackout; got="
+                                  << rainFeederDb << " dB)");
+        NS_TEST_ASSERT_MSG_GT(audit.preDlCtrlCount,
+                              10u,
+                              "Pre-fade window must collect DL CTRL SINR samples");
+        NS_TEST_ASSERT_MSG_GT(audit.fadedDlCtrlCount,
+                              400u,
+                              "Rain-fade window must collect >400 DL CTRL SINR samples for N310=2");
+        NS_TEST_ASSERT_MSG_GT(audit.preSrsCount,
+                              2u,
+                              "Pre-fade window must collect multiple gNB UL SRS SINR reports");
+        NS_TEST_ASSERT_MSG_GT(audit.fadedSrsCount,
+                              5u,
+                              "Rain-fade window must collect multiple gNB UL SRS SINR reports");
+
+        NS_TEST_EXPECT_MSG_GT(audit.PreDlCtrlDb(),
+                              8.0,
+                              "Pre-rain DL CTRL SINR must be > +8 dB (got=" << audit.PreDlCtrlDb()
+                                                                            << " dB)");
+        NS_TEST_EXPECT_MSG_LT(audit.FadedDlCtrlDb(),
+                              -5.0,
+                              "Deep rain fade must push DL CTRL SINR below Qout=-5 dB (got="
+                                  << audit.FadedDlCtrlDb() << " dB)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            audit.FadedDlCtrlDb(),
+            rainFeederDb,
+            1.5,
+            "Rain-faded DL CTRL SINR must track the cascaded rain-faded feeder SNR");
+        NS_TEST_EXPECT_MSG_GT(audit.PreSrsDb(),
+                              8.0,
+                              "Pre-rain gNB UL SRS SINR must be > +8 dB (got=" << audit.PreSrsDb()
+                                                                               << " dB)");
+        NS_TEST_EXPECT_MSG_LT(audit.FadedSrsDb(),
+                              -5.0,
+                              "Deep rain fade must push gNB UL SRS SINR below -5 dB (got="
+                                  << audit.FadedSrsDb() << " dB)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            audit.FadedSrsDb(),
+            rainFeederDb,
+            1.5,
+            "Rain-faded gNB UL SRS SINR must track the cascaded rain-faded feeder SNR");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.outOfSyncCount,
+            2u,
+            "Deep rain fade below Qout must trigger at least N310=2 out-of-sync indications");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(audit.rlfCount,
+                                    1u,
+                                    "Sustained deep rain fade must trigger RadioLinkFailure");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(audit.t310ExpiryCount,
+                                    1u,
+                                    "Sustained deep rain fade RLF cause must be T310_EXPIRY");
+        NS_TEST_EXPECT_MSG_NE(ue0->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must leave CONNECTED_NORMALLY after rain-fade T310 expiry");
+    }
+
+    /**
+     * Sub-test 3: Feeder-link switchover recovery before T310 expiry (3GPP TS 38.213 Sec. 5 /
+     * TS 38.331 Sec. 5.3.10). After feeder blackout triggers N310=2 out-of-sync indications
+     * (starting T310=600 ms), NrNtnTransparentRelay::SwitchGateway() switches to a healthy backup
+     * gateway 50 ms later. Verifies DL CTRL SINR recovers above Qin (-3.9 dB), UL SRS SINR
+     * recovers, N311=1 in-sync indication cancels T310, zero RLF fires, and DL UDP resumes.
+     */
+    void VerifyGatewaySwitchoverBeforeT310ExpiryRecoversInSync()
+    {
+        struct SwitchoverTriggerCtx
+        {
+            TransparentLinkAudit* audit{nullptr};
+            Ptr<NrNtnTransparentRelay> relay;
+            Ptr<GeocentricEcefMobilityModel> gwBackupMob;
+            Ptr<PacketSink> dlSink;
+            bool* scheduled{nullptr};
+            bool* executed{nullptr};
+            uint64_t* rxAtSwitchover{nullptr};
+        };
+
+        TransparentLinkAudit audit;
+        audit.eventTime = MilliSeconds(250);
+        bool switchoverScheduled = false;
+        bool switchoverExecuted = false;
+        uint64_t rxAtSwitchover = 0;
+        SwitchoverTriggerCtx ctx;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Config::SetDefault("ns3::NrUeRrc::N310", UintegerValue(2));
+        Config::SetDefault("ns3::NrUeRrc::N311", UintegerValue(1));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(MilliSeconds(600)));
+        Config::SetDefault("ns3::NrUeRrc::RlcMaxRetxTriggersRlf", BooleanValue(false));
+        Config::SetDefault("ns3::NrUePhy::EnableRlfDetection", BooleanValue(true));
+        Config::SetDefault("ns3::NrMacSchedulerSrsDefault::StartingPeriodicity", UintegerValue(20));
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gw1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw1Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gw1Mob);
+
+        Ptr<GeocentricEcefMobilityModel> gwDeadMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwDeadMob->SetGeographicPosition(Vector(0.0, 22.0, 0.0));
+
+        Ptr<GeocentricEcefMobilityModel> gwBackupMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwBackupMob->SetGeographicPosition(Vector(0.0, 6.0, 0.0));
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(20.0);
+        helper->SetUseIdealRrc(false);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<NrNtnTransparentRelay> relay = res.relays.at(0);
+
+        DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+
+        ConnectLinkTraces(gnb0, ue0, &audit);
+
+        const uint16_t dlPort = 9620;
+        const uint16_t ulPort = 9621;
+        PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSinkHelper.Install(ueNodes.Get(0));
+        auto ulSinkApps = ulSinkHelper.Install(res.remoteHost);
+        dlSinkApps.Start(Seconds(0.05));
+        dlSinkApps.Stop(Seconds(1.80));
+        ulSinkApps.Start(Seconds(0.05));
+        ulSinkApps.Stop(Seconds(1.80));
+        Ptr<PacketSink> dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+
+        UdpClientHelper dlClient(res.ueIpIfaces.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(2500));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(200));
+        auto dlClientApps = dlClient.Install(res.remoteHost);
+        dlClientApps.Start(Seconds(0.15));
+        dlClientApps.Stop(Seconds(1.75));
+
+        UdpClientHelper ulClient(res.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(500));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(120));
+        auto ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.15));
+        ulClientApps.Stop(Seconds(1.75));
+
+        // Induce feeder blackout at t = 250 ms.
+        Simulator::Schedule(audit.eventTime, [relay, gwDeadMob]() {
+            relay->SwitchGateway(gwDeadMob);
+        });
+
+        // Once N310=2 out-of-sync starts T310 (600 ms), switch to healthy backup GW 50 ms later.
+        ctx = SwitchoverTriggerCtx{&audit,
+                                   relay,
+                                   gwBackupMob,
+                                   dlSink,
+                                   &switchoverScheduled,
+                                   &switchoverExecuted,
+                                   &rxAtSwitchover};
+
+        ue0->GetRrc()->TraceConnectWithoutContext(
+            "PhySyncDetection",
+            MakeBoundCallback(
+                +[](SwitchoverTriggerCtx* c,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string type,
+                    uint8_t count) {
+                    if (type == "Notify out of sync" && count == 2 && !(*c->scheduled))
+                    {
+                        *c->scheduled = true;
+                        Simulator::Schedule(MilliSeconds(50), [c]() {
+                            c->audit->recoverTime = Simulator::Now();
+                            *c->rxAtSwitchover = c->dlSink->GetTotalRx();
+                            c->relay->SwitchGateway(c->gwBackupMob);
+                            *c->executed = true;
+                        });
+                    }
+                },
+                &ctx));
+
+        Simulator::Stop(Seconds(1.80));
+        Simulator::Run();
+
+        const uint64_t totalDlRx = dlSink->GetTotalRx();
+        const uint64_t postSwitchDlRx =
+            (totalDlRx >= rxAtSwitchover) ? (totalDlRx - rxAtSwitchover) : 0;
+
+        NS_TEST_EXPECT_MSG_LT(audit.FadedDlCtrlDb(),
+                              -45.0,
+                              "Blackout phase DL CTRL SINR must drop to ~ -50 dB (got="
+                                  << audit.FadedDlCtrlDb() << " dB)");
+        NS_TEST_EXPECT_MSG_LT(audit.FadedSrsDb(),
+                              -45.0,
+                              "Blackout phase gNB UL SRS SINR must drop to ~ -50 dB (got="
+                                  << audit.FadedSrsDb() << " dB)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.outOfSyncCount,
+            2u,
+            "Feeder blackout must reach N310=2 out-of-sync to start T310");
+        NS_TEST_ASSERT_MSG_EQ(switchoverExecuted,
+                              true,
+                              "Backup gateway switchover must fire after T310 starts");
+        NS_TEST_ASSERT_MSG_GT(audit.postRecDlCtrlCount,
+                              50u,
+                              "Post-switchover window must collect DL CTRL SINR samples");
+        NS_TEST_ASSERT_MSG_GT(audit.postRecSrsCount,
+                              1u,
+                              "Post-switchover window must collect gNB UL SRS SINR reports");
+        NS_TEST_EXPECT_MSG_GT(audit.PostRecDlCtrlDb(),
+                              10.0,
+                              "Post-switchover DL CTRL SINR must recover above +10 dB (> Qin; got="
+                                  << audit.PostRecDlCtrlDb() << " dB)");
+        NS_TEST_EXPECT_MSG_GT(audit.PostRecSrsDb(),
+                              10.0,
+                              "Post-switchover gNB UL SRS SINR must recover above +10 dB (got="
+                                  << audit.PostRecSrsDb() << " dB)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            audit.inSyncCount,
+            1u,
+            "Backup gateway recovery before T310 expiry must emit N311=1 in-sync indication");
+        NS_TEST_EXPECT_MSG_EQ(audit.rlfCount,
+                              0u,
+                              "Timely backup gateway switchover must cancel T310 with zero RLF");
+        NS_TEST_EXPECT_MSG_EQ(ue0->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE must remain CONNECTED_NORMALLY after in-sync T310 cancellation");
+        NS_TEST_EXPECT_MSG_GT(postSwitchDlRx,
+                              2000u,
+                              "DL UDP delivery must resume after backup gateway switchover");
+    }
+
+    /**
+     * Sub-test 4: Multi-satellite transparent isolation for DL CTRL RLM/RLF and UL SRS.
+     * Two horizon-separated LEO-600 transparent satellites serve UE 0 (Sat 0, GW 0) and
+     * UE 1 (Sat 1, GW 1). When only GW 1 drops below 5 deg elevation at t = 300 ms, Sat 1 / UE 1
+     * must experience -50 dB DL CTRL & UL SRS SINR and trigger RLF_T310_EXPIRY while Sat 0 / UE 0
+     * keeps > +10 dB DL CTRL & UL SRS SINR, zero out-of-sync, zero RLF, and live UDP delivery.
+     */
+    void VerifyMultiSatTransparentBlackoutRlfAndSrsIsolation()
+    {
+        TransparentLinkAudit sat0Audit;
+        TransparentLinkAudit sat1Audit;
+        sat0Audit.eventTime = MilliSeconds(300);
+        sat1Audit.eventTime = MilliSeconds(300);
+        uint64_t ue0RxAtEvent = 0;
+        SimDestroyGuard simGuard;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Config::SetDefault("ns3::NrUeRrc::N310", UintegerValue(2));
+        Config::SetDefault("ns3::NrUeRrc::N311", UintegerValue(1));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::RlcMaxRetxTriggersRlf", BooleanValue(false));
+        Config::SetDefault("ns3::NrUePhy::EnableRlfDetection", BooleanValue(true));
+        Config::SetDefault("ns3::NrMacSchedulerSrsDefault::StartingPeriodicity", UintegerValue(20));
+
+        NodeContainer satNodes;
+        satNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(sat0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat1Mob->SetGeographicPosition(Vector(0.0, 40.0, 600000.0));
+        satNodes.Get(1)->AggregateObject(sat1Mob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> ue0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> ue1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue1Mob->SetGeographicPosition(Vector(0.0, 40.0, 0.0));
+        ueNodes.Get(1)->AggregateObject(ue1Mob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> gw0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gw0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> gw1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw1Mob->SetGeographicPosition(Vector(0.0, 40.0, 0.0));
+        gwNodes.Get(1)->AggregateObject(gw1Mob);
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper->SetPayloadType(NrNtnPayloadType::TRANSPARENT);
+        helper->SetExtraLinkMarginDb(20.0);
+        helper->SetUseIdealRrc(false);
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+        Ptr<NrUeNetDevice> ue0 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+        Ptr<NrUeNetDevice> ue1 = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(1));
+
+        DynamicCast<NrMacSchedulerNs3>(gnb0->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+        DynamicCast<NrMacSchedulerNs3>(gnb1->GetScheduler(1))
+            ->SetAttribute("EnableSrsInUlSlots", BooleanValue(true));
+
+        ConnectLinkTraces(gnb0, ue0, &sat0Audit);
+        ConnectLinkTraces(gnb1, ue1, &sat1Audit);
+
+        const uint16_t dlPort0 = 9630;
+        const uint16_t dlPort1 = 9631;
+        const uint16_t ulPort0 = 9632;
+        const uint16_t ulPort1 = 9633;
+        PacketSinkHelper dlSinkHelper0("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), dlPort0));
+        PacketSinkHelper dlSinkHelper1("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), dlPort1));
+        PacketSinkHelper ulSinkHelper0("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), ulPort0));
+        PacketSinkHelper ulSinkHelper1("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), ulPort1));
+        auto dlSinkApps0 = dlSinkHelper0.Install(ueNodes.Get(0));
+        auto dlSinkApps1 = dlSinkHelper1.Install(ueNodes.Get(1));
+        auto ulSinkApps0 = ulSinkHelper0.Install(res.remoteHost);
+        auto ulSinkApps1 = ulSinkHelper1.Install(res.remoteHost);
+        dlSinkApps0.Start(Seconds(0.05));
+        dlSinkApps0.Stop(Seconds(1.50));
+        dlSinkApps1.Start(Seconds(0.05));
+        dlSinkApps1.Stop(Seconds(1.50));
+        ulSinkApps0.Start(Seconds(0.05));
+        ulSinkApps0.Stop(Seconds(1.50));
+        ulSinkApps1.Start(Seconds(0.05));
+        ulSinkApps1.Stop(Seconds(1.50));
+        Ptr<PacketSink> dlSink0 = DynamicCast<PacketSink>(dlSinkApps0.Get(0));
+
+        UdpClientHelper dlClient0(res.ueIpIfaces.GetAddress(0), dlPort0);
+        dlClient0.SetAttribute("MaxPackets", UintegerValue(2000));
+        dlClient0.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+        dlClient0.SetAttribute("PacketSize", UintegerValue(200));
+        auto dlClientApps0 = dlClient0.Install(res.remoteHost);
+        dlClientApps0.Start(Seconds(0.15));
+        dlClientApps0.Stop(Seconds(1.45));
+
+        UdpClientHelper dlClient1(res.ueIpIfaces.GetAddress(1), dlPort1);
+        dlClient1.SetAttribute("MaxPackets", UintegerValue(2000));
+        dlClient1.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+        dlClient1.SetAttribute("PacketSize", UintegerValue(200));
+        auto dlClientApps1 = dlClient1.Install(res.remoteHost);
+        dlClientApps1.Start(Seconds(0.15));
+        dlClientApps1.Stop(Seconds(1.45));
+
+        UdpClientHelper ulClient0(res.remoteHostAddr, ulPort0);
+        ulClient0.SetAttribute("MaxPackets", UintegerValue(400));
+        ulClient0.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+        ulClient0.SetAttribute("PacketSize", UintegerValue(120));
+        auto ulClientApps0 = ulClient0.Install(ueNodes.Get(0));
+        ulClientApps0.Start(Seconds(0.15));
+        ulClientApps0.Stop(Seconds(1.45));
+
+        UdpClientHelper ulClient1(res.remoteHostAddr, ulPort1);
+        ulClient1.SetAttribute("MaxPackets", UintegerValue(400));
+        ulClient1.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+        ulClient1.SetAttribute("PacketSize", UintegerValue(120));
+        auto ulClientApps1 = ulClient1.Install(ueNodes.Get(1));
+        ulClientApps1.Start(Seconds(0.15));
+        ulClientApps1.Stop(Seconds(1.45));
+
+        // Plunge ONLY Sat 1's gateway below 5 deg elevation (62 deg lon = 22 deg from Sat 1).
+        Simulator::Schedule(MilliSeconds(300), [&, gw1Mob, relay1 = res.relays.at(1)]() {
+            ue0RxAtEvent = dlSink0->GetTotalRx();
+            gw1Mob->SetGeographicPosition(Vector(0.0, 62.0, 0.0));
+            relay1->RefreshSib19AndDelay();
+        });
+
+        Simulator::Stop(Seconds(1.50));
+        Simulator::Run();
+
+        const uint64_t ue0PostEventRx =
+            (dlSink0->GetTotalRx() >= ue0RxAtEvent) ? (dlSink0->GetTotalRx() - ue0RxAtEvent) : 0;
+
+        // Healthy Sat 0 / UE 0 must stay completely unaffected.
+        NS_TEST_EXPECT_MSG_GT(sat0Audit.FadedDlCtrlDb(),
+                              10.0,
+                              "Healthy Sat 0 UE 0 DL CTRL SINR must stay > +10 dB (got="
+                                  << sat0Audit.FadedDlCtrlDb() << " dB)");
+        NS_TEST_EXPECT_MSG_GT(sat0Audit.FadedSrsDb(),
+                              10.0,
+                              "Healthy Sat 0 UL SRS SINR must stay > +10 dB (got="
+                                  << sat0Audit.FadedSrsDb() << " dB)");
+        NS_TEST_EXPECT_MSG_EQ(sat0Audit.outOfSyncCount,
+                              0u,
+                              "Healthy Sat 0 UE 0 must suffer zero out-of-sync indications");
+        NS_TEST_EXPECT_MSG_EQ(sat0Audit.rlfCount,
+                              0u,
+                              "Healthy Sat 0 UE 0 must suffer zero RadioLinkFailure events");
+        NS_TEST_EXPECT_MSG_EQ(ue0->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "Healthy Sat 0 UE 0 must remain CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_GT(ue0PostEventRx,
+                              5000u,
+                              "Healthy Sat 0 UE 0 must continue delivering DL UDP bytes");
+
+        // Blacked-out Sat 1 / UE 1 must detect blackout on DL CTRL & UL SRS and fire T310 RLF.
+        NS_TEST_EXPECT_MSG_GT(sat1Audit.PreDlCtrlDb(),
+                              10.0,
+                              "Pre-blackout Sat 1 UE 1 DL CTRL SINR must be > +10 dB");
+        NS_TEST_EXPECT_MSG_LT(sat1Audit.FadedDlCtrlDb(),
+                              -45.0,
+                              "Blacked-out Sat 1 UE 1 DL CTRL SINR must plunge to ~ -50 dB (got="
+                                  << sat1Audit.FadedDlCtrlDb() << " dB)");
+        NS_TEST_EXPECT_MSG_LT(sat1Audit.FadedSrsDb(),
+                              -45.0,
+                              "Blacked-out Sat 1 UL SRS SINR must plunge to ~ -50 dB (got="
+                                  << sat1Audit.FadedSrsDb() << " dB)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            sat1Audit.outOfSyncCount,
+            2u,
+            "Blacked-out Sat 1 UE 1 must trigger at least N310=2 out-of-sync indications");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(sat1Audit.rlfCount,
+                                    1u,
+                                    "Blacked-out Sat 1 UE 1 must trigger RadioLinkFailure");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(sat1Audit.t310ExpiryCount,
+                                    1u,
+                                    "Blacked-out Sat 1 UE 1 RLF cause must be T310_EXPIRY");
+        NS_TEST_EXPECT_MSG_NE(ue1->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "Blacked-out Sat 1 UE 1 must leave CONNECTED_NORMALLY");
+    }
+
+    void DoRun() override
+    {
+        VerifyGatewayBlackoutTriggersRlfAndDegradesSrs();
+        VerifyDeepRainFadeTriggersRlfAndDegradesSrs();
+        VerifyGatewaySwitchoverBeforeT310ExpiryRecoversInSync();
+        VerifyMultiSatTransparentBlackoutRlfAndSrsIsolation();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -6412,6 +7511,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnHelperChannelChainIsolationTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnMultiSatTransparentFeederSnrTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperS1uKoffsetSrb1HoConfigTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnTransparentFeederRlmRlfAndSrsTestCase(), Duration::QUICK);
     }
 };
 

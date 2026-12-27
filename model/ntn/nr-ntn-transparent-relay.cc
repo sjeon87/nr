@@ -139,6 +139,17 @@ NrNtnTransparentRelay::SwitchGateway(Ptr<const MobilityModel> newGwMob)
     {
         m_feederController->SwitchGateway(m_gwMob);
     }
+    if (m_gnbDev)
+    {
+        for (uint32_t i = 0; i < m_gnbDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrGnbPhy> phy = m_gnbDev->GetPhy(i);
+            if (phy && phy->GetSpectrumPhy())
+            {
+                phy->GetSpectrumPhy()->NotifyFeederSwitchover();
+            }
+        }
+    }
     RefreshSib19AndDelay();
 }
 

@@ -667,6 +667,25 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     double GetFeederSnrLinear(Ptr<const MobilityModel> txMob,
                               Ptr<const MobilityModel> rxMob) const;
 
+    /**
+     * @brief Notify this spectrum PHY of a transparent feeder-link switchover.
+     *
+     * Advances the feeder switchover epoch and timestamp so pre-switchover bursts still in flight
+     * on the previous gateway's two-hop propagation delay are discarded on arrival instead of
+     * overtaking and colliding with post-switchover bursts (3GPP TR 38.821 Sec. 5.1, Sec. 6.2.1).
+     */
+    void NotifyFeederSwitchover();
+
+    /**
+     * @return Monotonic feeder-link switchover epoch counter.
+     */
+    uint64_t GetFeederSwitchoverEpoch() const;
+
+    /**
+     * @return Timestamp of the most recent feeder-link switchover (Time::Min() if none).
+     */
+    Time GetLastFeederSwitchoverTime() const;
+
   protected:
     /**
      * @brief DoDispose method inherited from Object
@@ -1192,6 +1211,9 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     Ptr<NrNtnDopplerModel> m_ntnDopplerModel{nullptr}; //!< Optional NTN Doppler / ICI model
     FeederSnrCallback m_feederSnrCallback; //!< Optional transparent feeder-link SNR provider
     double m_fixedFeederSnrLinear{0.0};    //!< Optional fixed feeder SNR (linear, 0 = disabled)
+    uint64_t m_feederSwitchoverEpoch{0};   //!< Monotonic feeder-link switchover epoch
+    Time m_lastFeederSwitchoverTime{
+        Time::Min()}; //!< Timestamp of last feeder-link switchover (Time::Min() if none)
 };
 
 } // namespace ns3
