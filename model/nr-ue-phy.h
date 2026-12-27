@@ -475,6 +475,17 @@ class NR_EXPORT NrUePhy : public NrPhy
     Time GetNtnRaWindowOffset() const override;
 
     /**
+     * @brief Immediately resynchronize the UE PHY slot event loop onto the active NTN timeline
+     *        after a target-cell handover or timing-reference jump
+     *        (3GPP TS 38.331 Sec. 5.3.5.5.2, TS 38.211 Sec. 4.3.1).
+     *
+     * Cancels any stale pending slot/VarTti events from the abandoned timeline, aligns
+     * m_currentSlot and m_lastSlotStart to the target NTN timeline, and schedules the next
+     * target-timeline slot boundary via ScheduleNtnStartSlot().
+     */
+    void ResyncNtnSlotTimeline();
+
+    /**
      * @brief Retrieve the most recently received 3GPP Rel-17 NTN SIB19 broadcast.
      */
     bool HasSib19() const;
@@ -1209,7 +1220,13 @@ class NR_EXPORT NrUePhy : public NrPhy
              //!< configured by MAC through phy SAP provider interface
 
     SfnSf m_currentSlot;
-    bool m_hasStartedSlot{false}; ///< True once m_currentSlot has been initialized
+    bool m_hasStartedSlot{false};    ///< True once m_currentSlot has been initialized
+    bool m_eventLoopStarted{false};  ///< True once StartEventLoop() has started the slot loop
+    uint64_t m_resetGeneration{0};   ///< Monotonic counter incremented on DoReset()
+    EventId m_startSlotEvent;        ///< Pending StartSlot() or ScheduleNtnStartSlot() event
+    EventId m_startVarTtiEvent;      ///< Pending StartVarTti() event in the current slot
+    EventId m_endVarTtiEvent;        ///< Pending EndVarTti() event in the current slot
+    EventId m_sendDataChannelsEvent; ///< Pending 1-ns deferred SendDataChannels() event
     Ptr<NrNtnTimingAdvance> m_ntnTa; //!< Optional 3GPP Rel-17 NTN TA/sync manager
     NrRrcSap::SystemInformationBlockType19 m_lastSib19{}; //!< Latest received SIB19
     bool m_hasSib19{false};                               //!< True after first SIB19 received
@@ -1258,8 +1275,24 @@ class NR_EXPORT NrUePhy : public NrPhy
      */
     Time BoundVarTtiDurationToNtnSlot(Time nominalDuration) const;
     /**
-     * @brief Schedule StartSlot() for @p targetSlot on the active NTN timeline, refining
-     *        multi-slot waits so moving-satellite delay drift stays bounded.
+     * @brief Compute the earliest target-timeline slot starting at or after @p now on the active
+     *        NTN timeline (clamped at slot 0 when @p now precedes the timeline offset).
+     *
+     * @param now Evaluation simulation time.
+     * @return Earliest target-timeline SfnSf starting at or after @p now.
+     */
+    SfnSf ComputeNextNtnSlot(Time now) const;
+    /**
+     * @brief Guarded DL HARQ feedback dispatch dropping feedback queued before a PHY reset.
+     *
+     * @param msg Scheduled DL HARQ feedback message.
+     * @param resetGeneration Reset generation captured when feedback was queued.
+     */
+    void SendScheduledDlHarqFeedback(Ptr<NrDlHarqFeedbackMessage> msg, uint64_t resetGeneration);
+    /**
+     * @brief Schedule StartSlot() for @p targetSlot on the active NTN timeline, resynchronizing
+     *        bidirectionally on multi-slot timeline jumps and refining multi-slot waits so
+     *        moving-satellite delay drift stays bounded.
      *
      * @param targetSlot Target SfnSf to start.
      */

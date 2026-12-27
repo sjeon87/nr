@@ -5121,6 +5121,7 @@ NrUeRrc::RetargetNtnTimingAdvanceToCell(const NrRrcSap::MobilityControlInfo& mci
                     ta->ClearTaCommonInfo();
                 }
             }
+            phy->ResyncNtnSlotTimeline();
         }
     }
 }

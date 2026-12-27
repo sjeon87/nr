@@ -33,6 +33,30 @@
 namespace ns3
 {
 
+namespace
+{
+
+/**
+ * Construct an SfnSf from a normalized non-negative slot index and numerology.
+ *
+ * @param slotIndex Normalized slot index (>= 0).
+ * @param numerology NR subcarrier spacing numerology.
+ * @return Constructed SfnSf.
+ */
+SfnSf
+SfnSfFromIndex(uint64_t slotIndex, uint8_t numerology)
+{
+    const uint64_t slotsPerSubframe = 1ULL << numerology;
+    const uint64_t slotsPerFrame = SfnSf::GetSubframesPerFrame() * slotsPerSubframe;
+    const uint32_t frameNum = static_cast<uint32_t>(slotIndex / slotsPerFrame);
+    const uint64_t rem = slotIndex % slotsPerFrame;
+    const uint8_t sfNum = static_cast<uint8_t>(rem / slotsPerSubframe);
+    const uint8_t slotNum = static_cast<uint8_t>(rem % slotsPerSubframe);
+    return SfnSf(frameNum, sfNum, slotNum, numerology);
+}
+
+} // namespace
+
 const Time NR_DEFAULT_PMI_INTERVAL_WB{MilliSeconds(10)}; // Wideband PMI update interval
 const Time NR_DEFAULT_PMI_INTERVAL_SB{MilliSeconds(2)};  // Subband PMI update interval
 
@@ -59,6 +83,11 @@ void
 NrUePhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    m_startSlotEvent.Cancel();
+    m_startVarTtiEvent.Cancel();
+    m_endVarTtiEvent.Cancel();
+    m_lbtEvent.Cancel();
+    m_sendDataChannelsEvent.Cancel();
     delete m_ueCphySapProvider;
     if (m_powerControl)
     {
@@ -1072,6 +1101,7 @@ void
 NrUePhy::StartSlot(const SfnSf& s)
 {
     NS_LOG_FUNCTION(this);
+    m_startSlotEvent = EventId();
     m_inFlightVarTti.reset();
 
     if (GetNumerology() != s.GetNumerology())
@@ -1094,66 +1124,47 @@ NrUePhy::StartSlot(const SfnSf& s)
         // slot 0 at timelineOffset when now <= timelineOffset.
         const Time now = Simulator::Now();
         const Time slotPeriod = GetSlotPeriod();
-        const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
-        Time timelineOffset(0);
         if (m_ntnTa)
         {
             m_ntnTa->RecordOneWayDelaySample();
-            const Time tp = m_ntnTa->GetTrueOneWayDelay();
-            timelineOffset = isUlOnlyFdd ? (tp - m_ntnTa->GetTotalTa(now)) : tp;
-        }
-
-        SfnSf restartSlot(0, 0, 0, GetNumerology());
-        uint64_t nextSlotIndex = 0;
-        const Time elapsed = now - timelineOffset;
-        if (elapsed > Time(0))
-        {
-            const int64_t slotSteps = slotPeriod.GetTimeStep();
-            NS_ASSERT(slotSteps > 0);
-            const int64_t elapsedSteps = elapsed.GetTimeStep();
-            nextSlotIndex = static_cast<uint64_t>((elapsedSteps - 1) / slotSteps) + 1;
-        }
-        Time targetStart;
-        if (m_ntnTa && !isUlOnlyFdd)
-        {
-            auto dlSlotStart = [&](uint64_t idx) {
-                const Time tTx = slotPeriod * idx;
-                return tTx + m_ntnTa->GetRetardedOneWayDelay(tTx);
-            };
-            targetStart = dlSlotStart(nextSlotIndex);
-            while (targetStart < now)
-            {
-                ++nextSlotIndex;
-                targetStart = dlSlotStart(nextSlotIndex);
-            }
-            while (nextSlotIndex > 0 && dlSlotStart(nextSlotIndex - 1) >= now)
-            {
-                --nextSlotIndex;
-                targetStart = dlSlotStart(nextSlotIndex);
-            }
-        }
-        else
-        {
-            targetStart = (slotPeriod * nextSlotIndex) + timelineOffset;
-        }
-        if (nextSlotIndex > 0)
-        {
-            restartSlot.Add(static_cast<uint32_t>(nextSlotIndex));
-        }
-        if (m_ntnTa)
-        {
+            const SfnSf restartSlot = ComputeNextNtnSlot(now);
             ScheduleNtnStartSlot(restartSlot);
         }
         else
         {
+            uint64_t nextSlotIndex = 0;
+            if (now > Time(0))
+            {
+                const int64_t slotSteps = slotPeriod.GetTimeStep();
+                NS_ASSERT(slotSteps > 0);
+                const int64_t elapsedSteps = now.GetTimeStep();
+                nextSlotIndex = static_cast<uint64_t>((elapsedSteps - 1) / slotSteps) + 1;
+            }
+            const SfnSf restartSlot =
+                SfnSfFromIndex(nextSlotIndex, static_cast<uint8_t>(GetNumerology()));
+            const Time targetStart = slotPeriod * nextSlotIndex;
             const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);
-            Simulator::Schedule(delay, &NrUePhy::StartSlot, this, restartSlot);
+            m_startSlotEvent = Simulator::Schedule(delay, &NrUePhy::StartSlot, this, restartSlot);
         }
         return;
     }
     if (m_ntnTa)
     {
         m_ntnTa->RecordOneWayDelaySample();
+        const Time now = Simulator::Now();
+        const Time slotPeriod = GetSlotPeriod();
+        if (!slotPeriod.IsZero())
+        {
+            const Time targetStart = GetNtnTargetSlotStart(s, now);
+            if (targetStart + slotPeriod <= now || targetStart >= now + slotPeriod)
+            {
+                // The NTN timeline offset jumped by >= 1 slot after this StartSlot was
+                // scheduled (e.g., same-numerology satellite HO or transparent gateway
+                // switchover). Resynchronize bidirectionally before emitting SlotIndication.
+                ScheduleNtnStartSlot(s);
+                return;
+            }
+        }
     }
     m_currentSlot = s;
     m_lastSlotStart = Simulator::Now();
@@ -1264,7 +1275,8 @@ NrUePhy::FinishSlotProcessing(const SfnSf& s, bool nrAllocationExists)
         }
     }
 
-    Simulator::Schedule(nextVarTtiStart, &NrUePhy::StartVarTti, this, allocation.m_dci);
+    m_startVarTtiEvent =
+        Simulator::Schedule(nextVarTtiStart, &NrUePhy::StartVarTti, this, allocation.m_dci);
 }
 
 Time
@@ -1631,13 +1643,13 @@ NrUePhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
                       << +(dci->m_symStart + dci->m_numSym - 1) << "\t start " << Simulator::Now()
                       << " end " << (Simulator::Now() + varTtiDuration));
 
-    Simulator::Schedule(NanoSeconds(1.0),
-                        &NrUePhy::SendDataChannels,
-                        this,
-                        pktBurst,
-                        ctrlMsg,
-                        dci,
-                        varTtiDuration - NanoSeconds(2.0));
+    m_sendDataChannelsEvent = Simulator::Schedule(NanoSeconds(1.0),
+                                                  &NrUePhy::SendDataChannels,
+                                                  this,
+                                                  pktBurst,
+                                                  ctrlMsg,
+                                                  dci,
+                                                  varTtiDuration - NanoSeconds(2.0));
     return varTtiDuration;
 }
 
@@ -1645,6 +1657,7 @@ void
 NrUePhy::StartVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
+    m_startVarTtiEvent = EventId();
     Time varTtiDuration;
 
     m_currTbs = dci->m_tbSize;
@@ -1672,13 +1685,14 @@ NrUePhy::StartVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
         varTtiDuration = UlData(dci);
     }
 
-    Simulator::Schedule(varTtiDuration, &NrUePhy::EndVarTti, this, dci);
+    m_endVarTtiEvent = Simulator::Schedule(varTtiDuration, &NrUePhy::EndVarTti, this, dci);
 }
 
 void
 NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
+    m_endVarTtiEvent = EventId();
     NS_LOG_DEBUG("DCI started at symbol "
                  << static_cast<uint32_t>(dci->m_symStart) << " which lasted for "
                  << static_cast<uint32_t>(dci->m_numSym) << " symbols finished");
@@ -1702,7 +1716,7 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
             // Numerology changed mid-slot: avoid mixing GetSlotPeriod() of the new numerology
             // with nextSlot.Normalize() of the abandoned numerology, and immediately trigger
             // StartSlot() to restart on the new numerology timeline.
-            Simulator::Schedule(Time(0), &NrUePhy::StartSlot, this, nextSlot);
+            m_startSlotEvent = Simulator::Schedule(Time(0), &NrUePhy::StartSlot, this, nextSlot);
         }
         else if (m_ntnTa)
         {
@@ -1724,7 +1738,7 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
                             << delay << " in the past to now, due to a BWP/numerology switch");
                 delay = Time(0);
             }
-            Simulator::Schedule(delay, &NrUePhy::StartSlot, this, nextSlot);
+            m_startSlotEvent = Simulator::Schedule(delay, &NrUePhy::StartSlot, this, nextSlot);
         }
     }
     else
@@ -1752,7 +1766,8 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
         }
         delay = BoundVarTtiDurationToNtnSlot(delay);
 
-        Simulator::Schedule(delay, &NrUePhy::StartVarTti, this, allocation.m_dci);
+        m_startVarTtiEvent =
+            Simulator::Schedule(delay, &NrUePhy::StartVarTti, this, allocation.m_dci);
     }
 
     m_receptionEnabled = false;
@@ -1775,6 +1790,7 @@ NrUePhy::SendDataChannels(const Ptr<PacketBurst>& pb,
                           const std::shared_ptr<DciInfoElementTdma>& dci,
                           const Time& duration)
 {
+    m_sendDataChannelsEvent = EventId();
     if (pb->GetNPackets() > 0)
     {
         NrRadioBearerTag tag;
@@ -1877,14 +1893,32 @@ NrUePhy::EnqueueDlHarqFeedback(const DlHarqInfo& m)
         }
         event = m_lastSlotStart + (GetSlotPeriod() * remainingK1);
     }
+    const uint64_t resetGen = m_resetGeneration;
     if (event <= Simulator::Now())
     {
-        Simulator::ScheduleNow(&NrUePhy::SendDlHarqFeedback, this, msg);
+        Simulator::ScheduleNow(&NrUePhy::SendScheduledDlHarqFeedback, this, msg, resetGen);
     }
     else
     {
-        Simulator::Schedule(event - Simulator::Now(), &NrUePhy::SendDlHarqFeedback, this, msg);
+        Simulator::Schedule(event - Simulator::Now(),
+                            &NrUePhy::SendScheduledDlHarqFeedback,
+                            this,
+                            msg,
+                            resetGen);
     }
+}
+
+void
+NrUePhy::SendScheduledDlHarqFeedback(Ptr<NrDlHarqFeedbackMessage> msg, uint64_t resetGeneration)
+{
+    NS_LOG_FUNCTION(this << resetGeneration);
+    if (resetGeneration != m_resetGeneration)
+    {
+        NS_LOG_INFO("HARQ feedback of RNTI " << msg->GetDlHarqFeedback().m_rnti
+                                             << " dropped: PHY was reset after DL reception");
+        return;
+    }
+    SendDlHarqFeedback(msg);
 }
 
 void
@@ -1956,6 +1990,7 @@ void
 NrUePhy::DoReset()
 {
     NS_LOG_FUNCTION(this);
+    ++m_resetGeneration;
     m_raPreambleId = 255; // value out of range
     m_isConnected = false;
     m_monitorsRadioLink = false;
@@ -1968,13 +2003,20 @@ NrUePhy::DoReset()
     m_sib19PeriodEst = Seconds(0);
     m_inFlightVarTti.reset();
     m_hasDeferredUlCtrlMsgs = false;
+    m_sendDataChannelsEvent.Cancel();
     if (m_hdFddRfState)
     {
         m_hdFddRfState->recentUlTx.clear();
         m_hdFddRfState->recentDlRx.clear();
     }
     ResetCsiMeasurements();
+    if (m_rnti != 0)
+    {
+        ClearRntiSlotAllocInfo(m_rnti);
+    }
     PurgeStaleSlotAllocInfo();
+    m_packetBurstMap.clear();
+    m_ctrlMsgs.clear();
     // The PHY leaves its cell: it has no RNTI until the RRC gives it one
     // again, so the DCIs that cell still sends to the UE are ignored, and the
     // control messages queued for the slots ahead (e.g. HARQ feedback) are
@@ -2340,6 +2382,7 @@ NrUePhy::StartEventLoop(uint16_t frame, uint8_t subframe, uint16_t slot)
                 << "\t Channel bandwidth: " << GetChannelBandwidth() << " Hz" << std::endl
                 << "\t Channel central freq: " << GetCentralFrequency() << " Hz" << std::endl
                 << "\t Num. RB: " << GetRbNum());
+    m_eventLoopStarted = true;
     SfnSf startSlot(frame, subframe, slot, GetNumerology());
     if (m_ntnTa)
     {
@@ -2911,6 +2954,13 @@ NrUePhy::ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19
                 peerTa->SetEphemeris(eph);
                 peerTa->SetTaCommonInfo(taInfo);
             }
+            if (peerTa && peerPhy->m_startSlotEvent.IsPending() &&
+                !peerPhy->m_startVarTtiEvent.IsPending() && !peerPhy->m_endVarTtiEvent.IsPending() &&
+                !peerPhy->GetSlotPeriod().IsZero() &&
+                Simulator::GetDelayLeft(peerPhy->m_startSlotEvent) > peerPhy->GetSlotPeriod())
+            {
+                peerPhy->ResyncNtnSlotTimeline();
+            }
         }
     }
 }
@@ -3069,42 +3119,192 @@ NrUePhy::BoundVarTtiDurationToNtnSlot(Time nominalDuration) const
     return std::min(nominalDuration, remaining);
 }
 
+SfnSf
+NrUePhy::ComputeNextNtnSlot(Time now) const
+{
+    const Time slotPeriod = GetSlotPeriod();
+    const uint8_t mu = static_cast<uint8_t>(GetNumerology());
+    const bool isUlOnlyFdd = HasUlSlot() && !HasDlSlot();
+    const Time tp = m_ntnTa->GetTrueOneWayDelay();
+    const Time timelineOffset = isUlOnlyFdd ? (tp - m_ntnTa->GetTotalTa(now)) : tp;
+
+    uint64_t nextSlotIndex = 0;
+    const Time elapsed = now - timelineOffset;
+    if (elapsed > Time(0))
+    {
+        const int64_t slotSteps = slotPeriod.GetTimeStep();
+        NS_ASSERT(slotSteps > 0);
+        const int64_t elapsedSteps = elapsed.GetTimeStep();
+        nextSlotIndex = static_cast<uint64_t>((elapsedSteps - 1) / slotSteps) + 1;
+    }
+
+    SfnSf nextSlot = SfnSfFromIndex(nextSlotIndex, mu);
+    Time targetStart = GetNtnTargetSlotStart(nextSlot, now);
+    while (targetStart < now)
+    {
+        ++nextSlotIndex;
+        nextSlot = SfnSfFromIndex(nextSlotIndex, mu);
+        targetStart = GetNtnTargetSlotStart(nextSlot, now);
+    }
+    while (nextSlotIndex > 0)
+    {
+        const SfnSf prevSlot = SfnSfFromIndex(nextSlotIndex - 1, mu);
+        if (GetNtnTargetSlotStart(prevSlot, now) < now)
+        {
+            break;
+        }
+        --nextSlotIndex;
+        nextSlot = prevSlot;
+    }
+    return nextSlot;
+}
+
+void
+NrUePhy::ResyncNtnSlotTimeline()
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_ntnTa || !m_eventLoopStarted || GetSlotPeriod().IsZero())
+    {
+        return;
+    }
+
+    m_startSlotEvent.Cancel();
+    m_startVarTtiEvent.Cancel();
+    m_endVarTtiEvent.Cancel();
+    m_lbtEvent.Cancel();
+    m_sendDataChannelsEvent.Cancel();
+    if (m_cam)
+    {
+        m_cam->Cancel();
+    }
+    ChannelAccessDenied();
+    m_inFlightVarTti.reset();
+    m_currSlotAllocInfo.m_varTtiAllocInfo.clear();
+    m_receptionEnabled = false;
+    m_tryToPerformLbt = false;
+    PurgeStaleSlotAllocInfo();
+
+    const Time now = Simulator::Now();
+    m_ntnTa->RecordOneWayDelaySample();
+    const SfnSf nextSlot = ComputeNextNtnSlot(now);
+    const Time nextStart = GetNtnTargetSlotStart(nextSlot, now);
+    const uint64_t nextIdx = nextSlot.Normalize();
+
+    if (nextStart == now)
+    {
+        m_currentSlot = nextSlot;
+        m_lastSlotStart = now;
+        m_hasStartedSlot = true;
+    }
+    else if (nextIdx > 0)
+    {
+        const SfnSf activeSlot = SfnSfFromIndex(nextIdx - 1, nextSlot.GetNumerology());
+        m_currentSlot = activeSlot;
+        m_lastSlotStart = GetNtnTargetSlotStart(activeSlot, now);
+        m_hasStartedSlot = true;
+    }
+    else
+    {
+        m_currentSlot = nextSlot;
+        m_lastSlotStart = Time(0);
+        m_hasStartedSlot = false;
+    }
+
+    ScheduleNtnStartSlot(nextSlot);
+}
+
 void
 NrUePhy::ScheduleNtnStartSlot(SfnSf targetSlot)
 {
     NS_LOG_FUNCTION(this << targetSlot);
+    m_startSlotEvent.Cancel();
     if (!m_ntnTa || targetSlot.GetNumerology() != GetNumerology() || GetSlotPeriod().IsZero())
     {
-        Simulator::Schedule(Time(0), &NrUePhy::StartSlot, this, targetSlot);
+        m_startSlotEvent = Simulator::Schedule(Time(0), &NrUePhy::StartSlot, this, targetSlot);
         return;
     }
 
     const Time now = Simulator::Now();
     const Time slotPeriod = GetSlotPeriod();
+    const uint8_t mu = targetSlot.GetNumerology();
     m_ntnTa->RecordOneWayDelaySample();
+
+    uint64_t slotIdx = targetSlot.Normalize();
     Time targetStart = GetNtnTargetSlotStart(targetSlot, now);
-    // Only advance targetSlot when lagging by a full slot or more (e.g., handover to a
-    // much closer satellite). Sub-slot Doppler contraction must clamp to delay = 0
-    // without skipping a slot index.
-    while (targetStart + slotPeriod <= now)
+
+    // 1. Forward resynchronization: advance targetSlot when lagging by at least one full slot
+    //    (e.g., far->near DL or near->far UL handover/switchover). Sub-slot Doppler contraction
+    //    (< 1 slot) clamps to delay = 0 without skipping a slot index.
+    if (targetStart + slotPeriod <= now)
     {
-        targetSlot.Add(1);
-        targetStart = GetNtnTargetSlotStart(targetSlot, now);
+        const int64_t lagSteps = (now - targetStart).GetTimeStep();
+        const int64_t slotSteps = slotPeriod.GetTimeStep();
+        const uint64_t coarseAdvance = static_cast<uint64_t>(lagSteps / slotSteps);
+        if (coarseAdvance > 1)
+        {
+            const uint64_t safeStep = coarseAdvance - (coarseAdvance / 1000) - 1;
+            slotIdx += safeStep;
+            targetSlot = SfnSfFromIndex(slotIdx, mu);
+            targetStart = GetNtnTargetSlotStart(targetSlot, now);
+        }
+        while (targetStart + slotPeriod <= now)
+        {
+            ++slotIdx;
+            targetSlot = SfnSfFromIndex(slotIdx, mu);
+            targetStart = GetNtnTargetSlotStart(targetSlot, now);
+        }
     }
+    // 2. Backward resynchronization: rewind targetSlot when timelineOffset jumped upward by at
+    //    least one full slot (e.g., far->near UL, near->far DL/TDD, or gateway switchover /
+    //    SIB19 TA common step). Clamps cleanly at SfnSf(0, 0, 0, mu) when now < timelineOffset,
+    //    and preserves strictly monotonic +1 progression for sub-slot (< 1 slot) steps.
+    else if (slotIdx > 0 && targetStart >= now + slotPeriod)
+    {
+        const int64_t aheadSteps = (targetStart - now).GetTimeStep();
+        const int64_t slotSteps = slotPeriod.GetTimeStep();
+        const uint64_t coarseRewind = static_cast<uint64_t>(aheadSteps / slotSteps);
+        if (coarseRewind > 1)
+        {
+            const uint64_t rewindStep = coarseRewind - 1;
+            slotIdx = (slotIdx > rewindStep) ? (slotIdx - rewindStep) : 0;
+            targetSlot = SfnSfFromIndex(slotIdx, mu);
+            targetStart = GetNtnTargetSlotStart(targetSlot, now);
+        }
+        while (slotIdx > 0)
+        {
+            const SfnSf prevSlot = SfnSfFromIndex(slotIdx - 1, mu);
+            const Time prevStart = GetNtnTargetSlotStart(prevSlot, now);
+            if (prevStart < now)
+            {
+                break;
+            }
+            --slotIdx;
+            targetSlot = prevSlot;
+            targetStart = prevStart;
+        }
+        while (targetStart < now)
+        {
+            ++slotIdx;
+            targetSlot = SfnSfFromIndex(slotIdx, mu);
+            targetStart = GetNtnTargetSlotStart(targetSlot, now);
+        }
+    }
+
     const Time delay = (targetStart > now) ? (targetStart - now) : Time(0);
     if (delay > slotPeriod)
     {
         // Re-evaluate closer to the boundary so multi-slot waits (such as initial DL T_p
-        // acquisition or post-handover MEO/GEO alignment) track moving-satellite delay drift.
+        // acquisition or early t_HO < Tp_B wait at slot 0) track moving-satellite delay drift.
         const Time margin = std::max(slotPeriod / 2, delay / 100);
         const Time step = (delay > margin) ? (delay - margin) : (delay / 2);
         if (step.IsStrictlyPositive())
         {
-            Simulator::Schedule(step, &NrUePhy::ScheduleNtnStartSlot, this, targetSlot);
+            m_startSlotEvent =
+                Simulator::Schedule(step, &NrUePhy::ScheduleNtnStartSlot, this, targetSlot);
             return;
         }
     }
-    Simulator::Schedule(delay, &NrUePhy::StartSlot, this, targetSlot);
+    m_startSlotEvent = Simulator::Schedule(delay, &NrUePhy::StartSlot, this, targetSlot);
 }
 
 void
