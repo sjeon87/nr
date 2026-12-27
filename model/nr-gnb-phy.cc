@@ -2454,26 +2454,13 @@ NrGnbPhy::PhyDataPacketReceived(const Ptr<Packet>& p)
 }
 
 void
-NrGnbPhy::GenerateDataCqiReport(const SpectrumValue& sinr)
+NrGnbPhy::EmitDataCqiReport(const SpectrumValue& sinr, const SfnSf& sfn, uint8_t symStart)
 {
-    NS_LOG_FUNCTION(this << sinr);
+    NS_LOG_FUNCTION(this << sinr << sfn << +symStart);
 
-    SfnSf cqiSfn = m_currentSlot;
-    uint8_t cqiSymStart = m_currSymStart;
-    if (m_spectrumPhy && m_spectrumPhy->IsEvaluatingEndRxData())
-    {
-        if (!m_spectrumPhy->GetActiveUlRxTiming(cqiSfn, cqiSymStart))
-        {
-            NS_LOG_INFO("Suppressing UL CQI report for unmatched UL DATA reception without "
-                        "a bound ExpectedTb");
-            return;
-        }
-    }
-
-    Values::const_iterator it;
     NrMacSchedSapProvider::SchedUlCqiInfoReqParameters ulcqi;
     ulcqi.m_ulCqi.m_type = UlCqiInfo::PUSCH;
-    for (it = sinr.ConstValuesBegin(); it != sinr.ConstValuesEnd(); it++)
+    for (auto it = sinr.ConstValuesBegin(); it != sinr.ConstValuesEnd(); ++it)
     {
         //   double sinrdb = 10 * std::log10 ((*it));
         //       NS_LOG_INFO ("ULCQI RB " << i << " value " << sinrdb);
@@ -2487,11 +2474,52 @@ NrGnbPhy::GenerateDataCqiReport(const SpectrumValue& sinr)
     // here we use the start symbol index of the var tti in place of the var tti index because
     // the absolute UL var tti index is not known to the scheduler when m_allocationMap gets
     // populated
-    ulcqi.m_sfnSf = cqiSfn;
-    ulcqi.m_symStart = cqiSymStart;
+    ulcqi.m_sfnSf = sfn;
+    ulcqi.m_symStart = symStart;
     SpectrumValue newSinr = sinr;
     m_ulSinrTrace(0, newSinr, newSinr);
     m_phySapUser->UlCqiReport(ulcqi);
+}
+
+void
+NrGnbPhy::GenerateDataCqiReport(const SpectrumValue& sinr)
+{
+    NS_LOG_FUNCTION(this << sinr);
+
+    if (m_spectrumPhy && m_spectrumPhy->IsEvaluatingEndRxData())
+    {
+        const auto timingGroups = m_spectrumPhy->GetActiveUlRxTimingGroups();
+        if (timingGroups.empty())
+        {
+            NS_LOG_INFO("Suppressing UL CQI report for unmatched UL DATA reception without "
+                        "a bound ExpectedTb");
+            return;
+        }
+
+        const auto numRbs = sinr.GetValuesN();
+        for (const auto& group : timingGroups)
+        {
+            SpectrumValue maskedSinr(sinr.GetSpectrumModel());
+            if (!group.rbBitmap.empty())
+            {
+                for (int rb : group.rbBitmap)
+                {
+                    if (rb >= 0 && static_cast<std::size_t>(rb) < numRbs)
+                    {
+                        maskedSinr[rb] = sinr[rb];
+                    }
+                }
+            }
+            else
+            {
+                maskedSinr = sinr;
+            }
+            EmitDataCqiReport(maskedSinr, group.sfn, group.symStart);
+        }
+        return;
+    }
+
+    EmitDataCqiReport(sinr, m_currentSlot, m_currSymStart);
 }
 
 void
@@ -2500,20 +2528,28 @@ NrGnbPhy::GenerateMimoDataCqiReport(const std::vector<MimoSinrChunk>& mimoChunks
     NS_LOG_FUNCTION(this);
 
     const bool evaluatingEndRxData = m_spectrumPhy && m_spectrumPhy->IsEvaluatingEndRxData();
+    std::vector<NrSpectrumPhy::ActiveUlRxTimingGroup> timingGroups;
+    std::unordered_set<uint16_t> boundRntis;
     if (evaluatingEndRxData)
     {
-        SfnSf activeSfn;
-        uint8_t activeSymStart = 0;
-        if (!m_spectrumPhy->GetActiveUlRxTiming(activeSfn, activeSymStart))
+        timingGroups = m_spectrumPhy->GetActiveUlRxTimingGroups();
+        if (timingGroups.empty())
         {
             NS_LOG_INFO("Suppressing MIMO UL CQI report for unmatched UL DATA reception without "
                         "a bound ExpectedTb");
             return;
         }
+        for (const auto& group : timingGroups)
+        {
+            for (const auto& [rnti, rbBitmap] : group.rntiRbBitmaps)
+            {
+                boundRntis.insert(rnti);
+            }
+        }
     }
 
-    SpectrumValue sinr(m_spectrumPhy->GetRxSpectrumModel());
-    const auto numRbs = sinr.GetValuesN();
+    const auto spectrumModel = m_spectrumPhy->GetRxSpectrumModel();
+    const auto numRbs = spectrumModel->GetNumBands();
 
     // Per UE: SINR of each RB integrated over time, and the total duration
     std::map<uint16_t, std::pair<std::vector<double>, double>> perUe;
@@ -2523,7 +2559,7 @@ NrGnbPhy::GenerateMimoDataCqiReport(const std::vector<MimoSinrChunk>& mimoChunks
         {
             continue;
         }
-        if (evaluatingEndRxData && !m_spectrumPhy->HasActiveUlExpectedTb(chunk.rnti))
+        if (evaluatingEndRxData && !boundRntis.contains(chunk.rnti))
         {
             continue;
         }
@@ -2531,37 +2567,101 @@ NrGnbPhy::GenerateMimoDataCqiReport(const std::vector<MimoSinrChunk>& mimoChunks
         NS_ASSERT(mat.GetNumRbs() == numRbs);
         const auto rank = mat.GetRank();
         const auto dur = chunk.dur.GetSeconds();
+        if (rank == 0 || dur <= 0.0)
+        {
+            continue;
+        }
         auto& [sinrTime, totalDur] = perUe[chunk.rnti];
         sinrTime.resize(numRbs, 0.0);
         for (std::size_t rb = 0; rb < numRbs; ++rb)
         {
-            // All layers share one MCS: use their geometric mean
+            // All layers share one MCS: use their geometric mean. Keep zero-SINR/unallocated
+            // RBs strictly at 0.0 rather than clamping up to a positive floor.
+            bool allLayersPositive = true;
             double logSum = 0.0;
             for (uint8_t layer = 0; layer < rank; ++layer)
             {
-                logSum += std::log(std::max(mat(layer, rb), std::numeric_limits<double>::min()));
+                const double layerSinr = mat(layer, rb);
+                if (layerSinr <= 0.0)
+                {
+                    allLayersPositive = false;
+                    break;
+                }
+                logSum += std::log(layerSinr);
             }
-            sinrTime[rb] += std::exp(logSum / rank) * dur;
+            if (allLayersPositive)
+            {
+                sinrTime[rb] += std::exp(logSum / rank) * dur;
+            }
         }
         totalDur += dur;
     }
 
-    // A UE has no SINR on the RBs it was not allocated, and UL RBs are not shared, so the
-    // per-RB maximum gives each UE's SINR on its own allocation
-    for (const auto& [rnti, ue] : perUe)
+    if (!evaluatingEndRxData)
     {
-        const auto& [sinrTime, totalDur] = ue;
-        if (totalDur <= 0.0)
+        SpectrumValue sinr(spectrumModel);
+        // A UE has no SINR on the RBs it was not allocated, and UL RBs are not shared, so the
+        // per-RB maximum gives each UE's SINR on its own allocation
+        for (const auto& [rnti, ue] : perUe)
         {
-            continue;
+            const auto& [sinrTime, totalDur] = ue;
+            if (totalDur <= 0.0)
+            {
+                continue;
+            }
+            for (std::size_t rb = 0; rb < numRbs; ++rb)
+            {
+                sinr[rb] = std::max(sinr[rb], sinrTime[rb] / totalDur);
+            }
         }
-        for (std::size_t rb = 0; rb < numRbs; ++rb)
-        {
-            sinr[rb] = std::max(sinr[rb], sinrTime[rb] / totalDur);
-        }
+        EmitDataCqiReport(sinr, m_currentSlot, m_currSymStart);
+        return;
     }
 
-    GenerateDataCqiReport(sinr);
+    for (const auto& group : timingGroups)
+    {
+        SpectrumValue groupSinr(spectrumModel);
+        bool hasValidUeChunk = false;
+        for (const auto& [rnti, ueRbBitmap] : group.rntiRbBitmaps)
+        {
+            auto ueIt = perUe.find(rnti);
+            if (ueIt == perUe.end())
+            {
+                continue;
+            }
+            const auto& [sinrTime, totalDur] = ueIt->second;
+            if (totalDur <= 0.0)
+            {
+                continue;
+            }
+            hasValidUeChunk = true;
+            if (!ueRbBitmap.empty())
+            {
+                for (int rb : ueRbBitmap)
+                {
+                    if (rb >= 0 && static_cast<std::size_t>(rb) < numRbs)
+                    {
+                        groupSinr[rb] = std::max(groupSinr[rb], sinrTime[rb] / totalDur);
+                    }
+                }
+            }
+            else
+            {
+                for (std::size_t rb = 0; rb < numRbs; ++rb)
+                {
+                    groupSinr[rb] = std::max(groupSinr[rb], sinrTime[rb] / totalDur);
+                }
+            }
+        }
+        if (!hasValidUeChunk)
+        {
+            NS_LOG_INFO("Suppressing MIMO UL CQI report for timing group ("
+                        << group.sfn << ", symStart=" << +group.symStart
+                        << ") with no positive-duration bound chunks");
+            continue;
+        }
+        EmitDataCqiReport(groupSinr, group.sfn, group.symStart);
+    }
 }
 
 void

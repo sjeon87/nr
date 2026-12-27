@@ -1244,13 +1244,60 @@ NrMacSchedulerNs3::DoSchedUlCqiInfoReq(
                 NS_ASSERT(allocation.m_numSym > 0);
                 NS_ASSERT(allocation.m_tbs > 0);
 
+                // Verify that at least one RB assigned to this allocation has a strictly positive
+                // SINR before updating UL CQI. Otherwise an absent co-scheduled OFDMA UE (e.g.,
+                // split into a separate RX window by opposite-sign residual TA, or filtered out as
+                // unreceived) would feed an all-zero SpectrumValue to NrAmc::CreateCqiFeedbackSiso
+                // and abort in NrEesmErrorModel::SinrExp. Retain the allocation so a later
+                // split-window reception can still consume it.
+                const uint32_t numRbPerRbg = m_macSchedSapUser->GetNumRbPerRbg();
+                const auto spectrumModel = m_macSchedSapUser->GetSpectrumModel();
+                const std::size_t sinrLimit =
+                    spectrumModel
+                        ? std::min<std::size_t>(params.m_ulCqi.m_sinr.size(),
+                                                spectrumModel->GetNumBands())
+                        : params.m_ulCqi.m_sinr.size();
+                bool hasPositiveSinr = false;
+                for (std::size_t rbg = 0; rbg < allocation.m_rbgMask.size() && !hasPositiveSinr;
+                     ++rbg)
+                {
+                    if (!allocation.m_rbgMask[rbg])
+                    {
+                        continue;
+                    }
+                    const std::size_t firstRb = rbg * numRbPerRbg;
+                    if (firstRb >= sinrLimit)
+                    {
+                        break;
+                    }
+                    const std::size_t endRb =
+                        std::min<std::size_t>(firstRb + numRbPerRbg, sinrLimit);
+                    for (std::size_t rb = firstRb; rb < endRb; ++rb)
+                    {
+                        if (params.m_ulCqi.m_sinr[rb] > 0.0)
+                        {
+                            hasPositiveSinr = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasPositiveSinr)
+                {
+                    NS_LOG_INFO("Skipping UL CQI update for RNTI "
+                                << allocation.m_rnti << " at " << ulSfnSf
+                                << " symStart=" << +symStart
+                                << " because all assigned RBs have non-positive SINR");
+                    ++it;
+                    continue;
+                }
+
                 m_cqiManagement.UlSBCQIReported(expirationTime,
                                                 allocation.m_tbs,
                                                 params,
                                                 UeInfoOf(*itUe),
                                                 allocation.m_rbgMask,
-                                                m_macSchedSapUser->GetNumRbPerRbg(),
-                                                m_macSchedSapUser->GetSpectrumModel());
+                                                numRbPerRbg,
+                                                spectrumModel);
                 if (m_enableOlla && UeInfoOf(*itUe)->m_ulOllaOffsetDb != 0.0 && m_ulAmc)
                 {
                     UeInfoOf(*itUe)->m_ulMcs = ApplyOllaToMcs(UeInfoOf(*itUe)->m_ulMcs,

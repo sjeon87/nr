@@ -21,8 +21,10 @@
 #include "ns3/traced-callback.h"
 
 #include <functional>
+#include <map>
 #include <set>
 #include <tuple>
+#include <vector>
 
 namespace ns3
 {
@@ -499,14 +501,36 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     bool IsEvaluatingEndRxData() const;
 
     /**
-     * @brief Retrieve the (SfnSf, symStart) allocation timing bound to the active UL RX_DATA
-     *        reception window.
+     * Timing group of bound UL ExpectedTbs sharing the same (SfnSf, symStart) in the active
+     * RX_DATA reception window.
+     */
+    struct ActiveUlRxTimingGroup
+    {
+        SfnSf sfn;           ///< Slot index of the bound UL ExpectedTbs
+        uint8_t symStart{0}; ///< Starting OFDM symbol index of the bound UL ExpectedTbs
+        std::map<uint16_t, std::vector<int>>
+            rntiRbBitmaps;         ///< Per-RNTI allocated RB indices for bound UEs in this group
+        std::vector<int> rbBitmap; ///< Sorted unique union of allocated RB indices in this group
+    };
+
+    /**
+     * @brief Retrieve all unique (SfnSf, symStart) timing groups bound in m_activeRxTransportBlocks
+     *        for the active UL RX_DATA reception window in deterministic chronological order.
      *
+     * @return Ordered list of active UL timing groups with per-RNTI and union RB bitmaps.
+     */
+    std::vector<ActiveUlRxTimingGroup> GetActiveUlRxTimingGroups() const;
+
+    /**
+     * @brief Retrieve the (SfnSf, symStart) allocation timing bound for @p rnti in the active UL
+     *        RX_DATA reception window.
+     *
+     * @param rnti UE RNTI to query.
      * @param[out] sfn Output slot index of the bound UL ExpectedTb.
      * @param[out] symStart Output starting OFDM symbol index of the bound UL ExpectedTb.
-     * @return True if at least one bound UL ExpectedTb exists in the active RX_DATA window.
+     * @return True if @p rnti has a bound UL ExpectedTb in m_activeRxTransportBlocks.
      */
-    bool GetActiveUlRxTiming(SfnSf& sfn, uint8_t& symStart) const;
+    bool GetActiveUlExpectedTbTiming(uint16_t rnti, SfnSf& sfn, uint8_t& symStart) const;
 
     /**
      * @brief Check whether a bound UL ExpectedTb exists for @p rnti in the active RX_DATA window.
@@ -818,6 +842,14 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
      * @return True if @p rxPsd overlaps any active RX_DATA signal on at least one RB.
      */
     bool HasActiveRxDataPsdOverlap(const Ptr<const SpectrumValue>& rxPsd) const;
+
+    /**
+     * @brief Check whether @p rnti already has an accepted signal currently in RX_DATA.
+     *
+     * @param rnti UE RNTI to query.
+     * @return True if an active RX_DATA data-frame signal for @p rnti is already present.
+     */
+    bool HasActiveRxDataRnti(uint16_t rnti) const;
 
     /**
      * @brief Validate and move a pending UL ExpectedTb for @p rnti into m_activeRxTransportBlocks.

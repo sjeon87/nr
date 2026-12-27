@@ -1455,26 +1455,73 @@ NrSpectrumPhy::IsEvaluatingEndRxData() const
     return m_isEvaluatingEndRxData;
 }
 
-bool
-NrSpectrumPhy::GetActiveUlRxTiming(SfnSf& sfn, uint8_t& symStart) const
+std::vector<NrSpectrumPhy::ActiveUlRxTimingGroup>
+NrSpectrumPhy::GetActiveUlRxTimingGroups() const
 {
-    bool found = false;
-    uint16_t selectedRnti = 0;
+    struct TimingKey
+    {
+        SfnSf sfn;
+        uint8_t symStart{0};
+
+        bool operator<(const TimingKey& rhs) const
+        {
+            if (sfn.GetFrame() != rhs.sfn.GetFrame())
+            {
+                return sfn.GetFrame() < rhs.sfn.GetFrame();
+            }
+            if (sfn.GetSubframe() != rhs.sfn.GetSubframe())
+            {
+                return sfn.GetSubframe() < rhs.sfn.GetSubframe();
+            }
+            if (sfn.GetSlot() != rhs.sfn.GetSlot())
+            {
+                return sfn.GetSlot() < rhs.sfn.GetSlot();
+            }
+            return symStart < rhs.symStart;
+        }
+    };
+
+    std::map<TimingKey, std::map<uint16_t, std::vector<int>>> grouped;
     for (const auto& [rnti, tbInfo] : m_activeRxTransportBlocks)
     {
         if (tbInfo.m_expected.m_isDownlink)
         {
             continue;
         }
-        if (!found || rnti < selectedRnti)
-        {
-            found = true;
-            selectedRnti = rnti;
-            sfn = tbInfo.m_expected.m_sfn;
-            symStart = tbInfo.m_expected.m_symStart;
-        }
+        const TimingKey key{tbInfo.m_expected.m_sfn, tbInfo.m_expected.m_symStart};
+        grouped[key][rnti] = tbInfo.m_expected.m_rbBitmap;
     }
-    return found;
+
+    std::vector<ActiveUlRxTimingGroup> result;
+    result.reserve(grouped.size());
+    for (auto& [key, rntiMap] : grouped)
+    {
+        ActiveUlRxTimingGroup group;
+        group.sfn = key.sfn;
+        group.symStart = key.symStart;
+        std::set<int> rbUnion;
+        for (const auto& [rnti, rbBitmap] : rntiMap)
+        {
+            rbUnion.insert(rbBitmap.begin(), rbBitmap.end());
+        }
+        group.rntiRbBitmaps = std::move(rntiMap);
+        group.rbBitmap.assign(rbUnion.begin(), rbUnion.end());
+        result.push_back(std::move(group));
+    }
+    return result;
+}
+
+bool
+NrSpectrumPhy::GetActiveUlExpectedTbTiming(uint16_t rnti, SfnSf& sfn, uint8_t& symStart) const
+{
+    auto it = m_activeRxTransportBlocks.find(rnti);
+    if (it == m_activeRxTransportBlocks.end() || it->second.m_expected.m_isDownlink)
+    {
+        return false;
+    }
+    sfn = it->second.m_expected.m_sfn;
+    symStart = it->second.m_expected.m_symStart;
+    return true;
 }
 
 bool
@@ -1553,6 +1600,20 @@ NrSpectrumPhy::HasActiveRxDataPsdOverlap(const Ptr<const SpectrumValue>& rxPsd) 
         if (activeSig.params && activeSig.params->psd &&
             activeSig.params->psd->GetSpectrumModel() == rxPsd->GetSpectrumModel() &&
             Sum((*activeSig.params->psd) * (*rxPsd)) != 0.0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+NrSpectrumPhy::HasActiveRxDataRnti(uint16_t rnti) const
+{
+    for (const auto& activeSig : m_activeRxDataSignals)
+    {
+        auto activeData = DynamicCast<const NrSpectrumSignalParametersDataFrame>(activeSig.params);
+        if (activeData && activeData->rnti == rnti)
         {
             return true;
         }
@@ -1719,22 +1780,10 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
         bool distinctUlAllocation = false;
         if (isServingUlData && m_state == RX_DATA)
         {
-            if (HasActiveRxDataPsdOverlap(nrDataRxParams->psd))
+            if (HasActiveRxDataPsdOverlap(nrDataRxParams->psd) ||
+                HasActiveRxDataRnti(nrDataRxParams->rnti))
             {
                 distinctUlAllocation = true;
-            }
-            if (!distinctUlAllocation)
-            {
-                for (const auto& activeSig : m_activeRxDataSignals)
-                {
-                    auto activeData =
-                        DynamicCast<const NrSpectrumSignalParametersDataFrame>(activeSig.params);
-                    if (activeData && activeData->rnti == nrDataRxParams->rnti)
-                    {
-                        distinctUlAllocation = true;
-                        break;
-                    }
-                }
             }
             if (!distinctUlAllocation)
             {
@@ -1749,11 +1798,28 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
                         IsExpectedTbDurationCompatible(pendIt->second.m_expected, duration);
                     if (ageOk && durOk)
                     {
-                        SfnSf activeSfn;
-                        uint8_t activeSymStart = 0;
-                        if (GetActiveUlRxTiming(activeSfn, activeSymStart) &&
-                            (pendIt->second.m_expected.m_sfn != activeSfn ||
-                             pendIt->second.m_expected.m_symStart != activeSymStart))
+                        const auto& pendSfn = pendIt->second.m_expected.m_sfn;
+                        const uint8_t pendSymStart = pendIt->second.m_expected.m_symStart;
+                        bool hasActiveUlTb = false;
+                        bool matchesActiveTiming = false;
+                        for (const auto& [activeRnti, activeTb] : m_activeRxTransportBlocks)
+                        {
+                            if (activeTb.m_expected.m_isDownlink)
+                            {
+                                continue;
+                            }
+                            hasActiveUlTb = true;
+                            const auto& activeSfn = activeTb.m_expected.m_sfn;
+                            if (activeSfn.GetFrame() == pendSfn.GetFrame() &&
+                                activeSfn.GetSubframe() == pendSfn.GetSubframe() &&
+                                activeSfn.GetSlot() == pendSfn.GetSlot() &&
+                                activeTb.m_expected.m_symStart == pendSymStart)
+                            {
+                                matchesActiveTiming = true;
+                                break;
+                            }
+                        }
+                        if (hasActiveUlTb && !matchesActiveTiming)
                         {
                             distinctUlAllocation = true;
                         }
@@ -2006,12 +2072,14 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
                             << " duration:" << params->duration.As(Time::US) << ")");
                 return;
             }
-            if (m_isGnb && HasActiveRxDataPsdOverlap(params->psd))
+            if (m_isGnb &&
+                (HasActiveRxDataPsdOverlap(params->psd) || HasActiveRxDataRnti(params->rnti)))
             {
-                NS_LOG_WARN("NrSpectrumPhy::StartRxData: rejecting PSD-overlapping UL DATA from "
+                NS_LOG_WARN("NrSpectrumPhy::StartRxData: rejecting overlapping UL DATA from "
                             "cellId:"
                             << params->cellId << " rnti:" << params->rnti
-                            << " (kept as interference only)");
+                            << " (PSD overlap or duplicate active RNTI; kept as interference "
+                               "only)");
                 return;
             }
         }

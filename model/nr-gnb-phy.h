@@ -798,6 +798,15 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     bool IsDlCapableSlot(LteNrTddSlotType slotType) const;
 
     /**
+     * @brief Emit a PUSCH UL CQI report stamped with the given slot and starting symbol.
+     *
+     * @param sinr Per-RB SINR values to report.
+     * @param sfn Slot index of the PUSCH allocation.
+     * @param symStart Starting OFDM symbol index of the PUSCH allocation.
+     */
+    void EmitDataCqiReport(const SpectrumValue& sinr, const SfnSf& sfn, uint8_t symStart);
+
+    /**
      * @brief Return the primary DL PHY belonging to this gNB device (or this PHY if standalone).
      *
      * @return Primary gNB PHY pointer.
