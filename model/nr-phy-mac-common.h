@@ -736,7 +736,9 @@ struct NR_EXPORT DlHarqInfo : public HarqInfo
         NACK
     } m_harqStatus{NACK}; //!< HARQ status
 
-    uint8_t m_numRetx; //!< Num of Retx
+    uint8_t m_numRetx;    //!< Num of Retx
+    SfnSf m_sfn{};        ///< DL slot index of the received transport block (ExpectedTb::m_sfn)
+    bool m_hasSfn{false}; ///< True when m_sfn was populated from ExpectedTb::m_sfn
 
     bool IsReceivedOk() const override
     {

@@ -1314,6 +1314,17 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
                 << " numSym=" << static_cast<uint32_t>(expectedTb.m_numSym));
 }
 
+bool
+NrSpectrumPhy::HasExpectedDlTb(uint16_t rnti) const
+{
+    if (m_state != RX_DATA)
+    {
+        return false;
+    }
+    auto it = m_transportBlocks.find(rnti);
+    return it != m_transportBlocks.end() && it->second.m_expected.m_isDownlink;
+}
+
 void
 NrSpectrumPhy::AddExpectedSrsRnti(uint16_t rnti)
 {
@@ -2363,6 +2374,8 @@ NrSpectrumPhy::SendDlHarqFeedback(uint16_t rnti, TransportBlockInfo& tbInfo)
     harqDlInfo.m_harqProcessId = tbInfo.m_expected.m_harqProcessId;
     harqDlInfo.m_numRetx = tbInfo.m_expected.m_rv;
     harqDlInfo.m_bwpIndex = GetBwpId();
+    harqDlInfo.m_sfn = tbInfo.m_expected.m_sfn;
+    harqDlInfo.m_hasSfn = true;
     if (tbInfo.m_isCorrupted)
     {
         harqDlInfo.m_harqStatus = DlHarqInfo::NACK;
