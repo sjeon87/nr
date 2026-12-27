@@ -4149,7 +4149,7 @@ struct BlindHarqSpectrumRig
                               rv,
                               isDownlink,
                               0,
-                              1,
+                              14,
                               SfnSf(slotIdx / 10, static_cast<uint8_t>(slotIdx % 10), 0, 0),
                               harqFeedbackDisabled);
 
