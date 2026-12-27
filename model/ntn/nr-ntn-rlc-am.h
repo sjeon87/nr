@@ -149,7 +149,17 @@ class NR_EXPORT NrNtnRlcAm : public NrRlc
     bool SnLessThan(uint32_t a, uint32_t b, uint32_t base) const;
     uint32_t SnDist(uint32_t a, uint32_t base) const;
     void SendBufferStatusReport();
-    void SendStatusPdu(uint32_t maxBytes, NrMacSapUser::TxOpportunityParameters& txOpParams);
+
+    /**
+     * Build and transmit a 3GPP TS 38.322 STATUS PDU fitting within @p maxBytes.
+     *
+     * @param maxBytes Maximum serialized RLC STATUS PDU size in bytes.
+     * @param txOpParams Transmission opportunity parameters from MAC.
+     * @return Serialized RLC STATUS PDU size in bytes, or 0 if not transmitted.
+     */
+    uint32_t SendStatusPdu(uint32_t maxBytes,
+                           const NrMacSapUser::TxOpportunityParameters& txOpParams);
+
     void ProcessStatusPdu(const NrNtnRlcAmHeader& hdr);
     void DeliverContiguousRxSdus();
     void ExpirePollRetransmitTimer();
