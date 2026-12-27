@@ -12,6 +12,7 @@
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-epc-ue-nas.h"
+#include "ns3/nr-epc-x2-header.h"
 #include "ns3/nr-epc-x2-sap.h"
 #include "ns3/nr-epc-x2.h"
 #include "ns3/nr-gnb-cmac-sap.h"
@@ -23,6 +24,7 @@
 #include "ns3/nr-mac-sap.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-ntn-cho-algorithm.h"
+#include "ns3/nr-ntn-rlc-am.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-pdcp-header.h"
 #include "ns3/nr-pdcp-tag.h"
@@ -32,6 +34,7 @@
 #include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
 #include "ns3/nr-rlc-tag.h"
+#include "ns3/nr-rlc-um.h"
 #include "ns3/nr-rrc-header.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/nr-rrc-sap.h"
@@ -8305,6 +8308,2891 @@ class NrNtnGnbRrcConnRequestReconnectionTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Helpers and Spies for 3GPP TS 38.323 / TS 38.331 / TS 38.423 / TS 38.300
+// AM DRB PDCP SN Continuity Across X2 Handover & CHO Tests
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Assign a 32-bit sequence number into a field that may be uint16_t (pre-fix) or
+ *        uint32_t (post-fix) without triggering narrowing compiler warnings.
+ *
+ * @tparam T Destination integer field type.
+ * @param dst Destination field reference.
+ * @param val 32-bit PDCP sequence number value.
+ */
+template <typename T>
+void
+AssignPdcpSnField(T& dst, uint32_t val)
+{
+    dst = static_cast<T>(val);
+}
+
+/**
+ * @ingroup tests
+ * @brief Return the first NrDataRadioBearerInfo from an NrUeRrc or NrUeManager DataRadioBearerMap.
+ *
+ * @param owner Ptr to NrUeRrc or NrUeManager exposing DataRadioBearerMap.
+ * @return First DRB info pointer, or nullptr if none exists.
+ */
+Ptr<NrDataRadioBearerInfo>
+GetSingleDrbInfo(Ptr<Object> owner)
+{
+    if (!owner)
+    {
+        return nullptr;
+    }
+    ObjectMapValue drbMap;
+    owner->GetAttribute("DataRadioBearerMap", drbMap);
+    if (drbMap.GetN() == 0)
+    {
+        return nullptr;
+    }
+    return DynamicCast<NrDataRadioBearerInfo>(drbMap.Begin()->second);
+}
+
+/**
+ * @ingroup tests
+ * @brief Configure the propagation delay on the PointToPointChannel connecting two gNB X2 nodes.
+ *
+ * @param gnbA First satellite gNB node.
+ * @param gnbB Second satellite gNB node.
+ * @param delay Desired one-way X2 ISL propagation delay.
+ * @return True if the connecting X2 channel was found and updated.
+ */
+bool
+SetX2ChannelDelay(Ptr<Node> gnbA, Ptr<Node> gnbB, Time delay)
+{
+    if (!gnbA || !gnbB)
+    {
+        return false;
+    }
+    for (uint32_t i = 0; i < gnbA->GetNDevices(); ++i)
+    {
+        Ptr<PointToPointNetDevice> devA = DynamicCast<PointToPointNetDevice>(gnbA->GetDevice(i));
+        if (!devA)
+        {
+            continue;
+        }
+        Ptr<Channel> ch = devA->GetChannel();
+        if (!ch || ch->GetNDevices() != 2)
+        {
+            continue;
+        }
+        Ptr<Node> n0 = ch->GetDevice(0)->GetNode();
+        Ptr<Node> n1 = ch->GetDevice(1)->GetNode();
+        if ((n0 == gnbA && n1 == gnbB) || (n0 == gnbB && n1 == gnbA))
+        {
+            ch->SetAttribute("Delay", TimeValue(delay));
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @ingroup tests
+ * @brief Build a tagged payload packet with 4-byte big-endian sequence number and 1-byte tag.
+ *
+ * @param seq Monotonic sequence number.
+ * @param tag One-byte phase/cycle marker tag.
+ * @param totalBytes Total packet payload size in bytes (>= 5).
+ * @return Newly created tagged packet.
+ */
+Ptr<Packet>
+CreateTaggedPayloadPacket(uint32_t seq, uint8_t tag, uint32_t totalBytes = 200)
+{
+    std::vector<uint8_t> buf(std::max<uint32_t>(totalBytes, 5u), 0u);
+    buf[0] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+    buf[1] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+    buf[2] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+    buf[3] = static_cast<uint8_t>(seq & 0xFFu);
+    buf[4] = tag;
+    return Create<Packet>(buf.data(), static_cast<uint32_t>(buf.size()));
+}
+
+/**
+ * @ingroup tests
+ * @brief Decode a tagged payload packet created by CreateTaggedPayloadPacket().
+ *
+ * @param p Packet containing at least 5 bytes of tagged payload.
+ * @param seq Output sequence number.
+ * @param tag Output one-byte phase/cycle tag.
+ * @return True if packet had at least 5 bytes and was decoded.
+ */
+bool
+ParseTaggedPayloadPacket(Ptr<const Packet> p, uint32_t& seq, uint8_t& tag)
+{
+    if (!p || p->GetSize() < 5)
+    {
+        return false;
+    }
+    uint8_t buf[5] = {0};
+    p->CopyData(buf, 5);
+    seq = (static_cast<uint32_t>(buf[0]) << 24) | (static_cast<uint32_t>(buf[1]) << 16) |
+          (static_cast<uint32_t>(buf[2]) << 8) | static_cast<uint32_t>(buf[3]);
+    tag = buf[4];
+    return true;
+}
+
+/**
+ * @ingroup tests
+ * @brief Record of a single received tagged packet.
+ */
+struct TaggedPacketRecord
+{
+    Time rxTime;      ///< Simulator timestamp when packet was received
+    uint32_t seq{0};  ///< Decoded 32-bit sequence number
+    uint8_t tag{0};   ///< Decoded 1-byte phase/cycle tag
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight UDP receiver recording tagged packets with arrival timestamps.
+ */
+class TaggedUdpReceiver
+{
+  public:
+    /**
+     * @brief Bind a UDP socket on @p node listening on @p port.
+     *
+     * @param node Node on which to create and bind the UDP socket.
+     * @param port UDP port number.
+     */
+    void Install(Ptr<Node> node, uint16_t port)
+    {
+        Close();
+        m_socket = Socket::CreateSocket(node, UdpSocketFactory::GetTypeId());
+        const int rc = m_socket->Bind(InetSocketAddress(Ipv4Address::GetAny(), port));
+        NS_ASSERT_MSG(rc == 0, "TaggedUdpReceiver bind failed on port " << port);
+        m_socket->SetRecvCallback(MakeCallback(&TaggedUdpReceiver::HandleRead, this));
+    }
+
+    /**
+     * @brief Detach receive callback and close socket cleanly before Simulator::Destroy().
+     */
+    void Close()
+    {
+        if (m_socket)
+        {
+            m_socket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+            m_socket->Close();
+            m_socket = nullptr;
+        }
+    }
+
+    /**
+     * @brief Return all received packet records.
+     *
+     * @return Const reference to received packet records.
+     */
+    const std::vector<TaggedPacketRecord>& GetRecords() const
+    {
+        return m_records;
+    }
+
+    /**
+     * @brief Count received packets matching @p tag.
+     *
+     * @param tag Phase tag to count.
+     * @return Number of received packets carrying @p tag.
+     */
+    uint32_t CountByTag(uint8_t tag) const
+    {
+        uint32_t count = 0;
+        for (const auto& rec : m_records)
+        {
+            if (rec.tag == tag)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Count distinct sequence numbers received for @p tag.
+     *
+     * @param tag Phase tag to filter.
+     * @return Number of unique sequence numbers received carrying @p tag.
+     */
+    uint32_t CountUniqueSeqByTag(uint8_t tag) const
+    {
+        std::set<uint32_t> uniq;
+        for (const auto& rec : m_records)
+        {
+            if (rec.tag == tag)
+            {
+                uniq.insert(rec.seq);
+            }
+        }
+        return static_cast<uint32_t>(uniq.size());
+    }
+
+  private:
+    void HandleRead(Ptr<Socket> socket)
+    {
+        while (Ptr<Packet> p = socket->Recv())
+        {
+            uint32_t seq = 0;
+            uint8_t tag = 0;
+            if (ParseTaggedPayloadPacket(p, seq, tag))
+            {
+                m_records.push_back(TaggedPacketRecord{Simulator::Now(), seq, tag});
+            }
+        }
+    }
+
+    Ptr<Socket> m_socket;                    ///< Bound UDP receiver socket
+    std::vector<TaggedPacketRecord> m_records; ///< Received tagged packet records
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight UDP sender for injecting tagged packets at exact scheduled times.
+ */
+class TaggedUdpSender
+{
+  public:
+    /**
+     * @brief Create and connect a UDP socket on @p node targeting @p dstAddr:@p dstPort.
+     *
+     * @param node Source node.
+     * @param dstAddr Destination IPv4 address.
+     * @param dstPort Destination UDP port.
+     */
+    void Install(Ptr<Node> node, Ipv4Address dstAddr, uint16_t dstPort)
+    {
+        Close();
+        m_socket = Socket::CreateSocket(node, UdpSocketFactory::GetTypeId());
+        const int rc = m_socket->Connect(InetSocketAddress(dstAddr, dstPort));
+        NS_ASSERT_MSG(rc == 0, "TaggedUdpSender connect failed");
+    }
+
+    /**
+     * @brief Send one tagged UDP datagram immediately.
+     *
+     * @param seq Monotonic sequence number.
+     * @param tag One-byte phase marker tag.
+     * @param payloadBytes Payload size in bytes.
+     */
+    void Send(uint32_t seq, uint8_t tag, uint32_t payloadBytes = 200)
+    {
+        if (m_socket)
+        {
+            m_socket->Send(CreateTaggedPayloadPacket(seq, tag, payloadBytes));
+        }
+    }
+
+    /**
+     * @brief Close the UDP sender socket cleanly before Simulator::Destroy().
+     */
+    void Close()
+    {
+        if (m_socket)
+        {
+            m_socket->Close();
+            m_socket = nullptr;
+        }
+    }
+
+  private:
+    Ptr<Socket> m_socket; ///< Connected UDP sender socket
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding NrEpcX2SapUser spy that records received X2 SN STATUS TRANSFER messages
+ *        while forwarding all X2 primitives transparently to the real NrGnbRrc.
+ */
+class SpyForwardingX2SapUser : public NrEpcX2SapUser
+{
+  public:
+    /**
+     * @brief Interpose this spy between @p x2 and @p gnbRrc.
+     *
+     * @param x2 Target gNB NrEpcX2 entity.
+     * @param gnbRrc Target gNB NrGnbRrc entity.
+     */
+    void Attach(Ptr<NrEpcX2> x2, Ptr<NrGnbRrc> gnbRrc)
+    {
+        Detach();
+        if (x2 && gnbRrc)
+        {
+            m_x2 = x2;
+            m_inner = gnbRrc->GetEpcX2SapUser();
+            m_x2->SetEpcX2SapUser(this);
+        }
+    }
+
+    /**
+     * @brief Restore the original NrEpcX2SapUser before Simulator::Destroy().
+     */
+    void Detach()
+    {
+        if (m_x2 && m_inner)
+        {
+            m_x2->SetEpcX2SapUser(m_inner);
+        }
+        m_x2 = nullptr;
+        m_inner = nullptr;
+    }
+
+    void RecvHandoverRequest(HandoverRequestParams params) override
+    {
+        m_inner->RecvHandoverRequest(params);
+    }
+
+    void RecvHandoverRequestAck(HandoverRequestAckParams params) override
+    {
+        m_inner->RecvHandoverRequestAck(params);
+    }
+
+    void RecvHandoverPreparationFailure(HandoverPreparationFailureParams params) override
+    {
+        m_inner->RecvHandoverPreparationFailure(params);
+    }
+
+    void RecvSnStatusTransfer(SnStatusTransferParams params) override
+    {
+        snStatusTimes.push_back(Simulator::Now());
+        snStatusMsgs.push_back(params);
+        m_inner->RecvSnStatusTransfer(params);
+    }
+
+    void RecvUeContextRelease(UeContextReleaseParams params) override
+    {
+        m_inner->RecvUeContextRelease(params);
+    }
+
+    void RecvLoadInformation(LoadInformationParams params) override
+    {
+        m_inner->RecvLoadInformation(params);
+    }
+
+    void RecvResourceStatusUpdate(ResourceStatusUpdateParams params) override
+    {
+        m_inner->RecvResourceStatusUpdate(params);
+    }
+
+    void RecvUeData(UeDataParams params) override
+    {
+        m_inner->RecvUeData(params);
+    }
+
+    void RecvHandoverCancel(HandoverCancelParams params) override
+    {
+        m_inner->RecvHandoverCancel(params);
+    }
+
+    std::vector<SnStatusTransferParams> snStatusMsgs; ///< Captured SN STATUS TRANSFER messages
+    std::vector<Time> snStatusTimes;                  ///< Timestamps of captured messages
+
+  private:
+    Ptr<NrEpcX2> m_x2;                 ///< Observed NrEpcX2 entity
+    NrEpcX2SapUser* m_inner{nullptr};  ///< Original gNB RRC X2 SAP user
+};
+
+/**
+ * @ingroup tests
+ * @brief Observed PDCP PDU submission record captured between NrPdcp and NrRlc.
+ */
+struct ObservedPdcpPduRecord
+{
+    Time txTime;         ///< Submission timestamp
+    uint32_t sn{0};      ///< Decoded PDCP sequence number
+    bool flagAtTx{false}; ///< Snapshot of optional caller boolean flag at submission time
+    bool hasTaggedSdu{false}; ///< True when SDU payload was decoded as tagged payload
+    uint32_t sduSeq{0};  ///< Decoded tagged SDU sequence number (when hasTaggedSdu is true)
+    uint8_t sduTag{0};   ///< Decoded tagged SDU marker byte (when hasTaggedSdu is true)
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding NrRlcSapProvider spy interposed on NrPdcp to observe every PDCP PDU
+ *        submitted to lower RLC (SN, timestamp, and optional raw-SDU payload marker).
+ */
+class SpyForwardingRlcSapProvider : public NrRlcSapProvider
+{
+  public:
+    /**
+     * @brief Attach this spy to @p pdcp, forwarding to @p innerRlcSap (or custom sink callback).
+     *
+     * @param pdcp NrPdcp entity whose RLC SAP provider is replaced.
+     * @param innerRlcSap Underlying NrRlcSapProvider to forward to (may be nullptr if using cb).
+     * @param parseRawTaggedSdu If true, parse first 5 bytes of PDCP SDU as tagged payload.
+     * @param flagPtr Optional boolean pointer sampled at every TransmitPdcpPdu call.
+     */
+    void Attach(Ptr<NrPdcp> pdcp,
+                NrRlcSapProvider* innerRlcSap,
+                bool parseRawTaggedSdu = false,
+                const bool* flagPtr = nullptr)
+    {
+        Detach();
+        if (!pdcp)
+        {
+            return;
+        }
+        m_pdcp = pdcp;
+        m_inner = innerRlcSap;
+        m_snBits = pdcp->GetSnFieldLength();
+        m_parseRawTaggedSdu = parseRawTaggedSdu;
+        m_flagPtr = flagPtr;
+        m_pdcp->SetNrRlcSapProvider(this);
+    }
+
+    /**
+     * @brief Restore the original NrRlcSapProvider on the observed NrPdcp.
+     */
+    void Detach()
+    {
+        if (m_pdcp)
+        {
+            m_pdcp->SetNrRlcSapProvider(m_inner);
+        }
+        m_pdcp = nullptr;
+        m_inner = nullptr;
+        m_flagPtr = nullptr;
+    }
+
+    void TransmitPdcpPdu(TransmitPdcpPduParameters params) override
+    {
+        ObservedPdcpPduRecord rec{};
+        rec.txTime = Simulator::Now();
+        rec.flagAtTx = (m_flagPtr != nullptr) ? *m_flagPtr : false;
+        if (params.pdcpPdu)
+        {
+            Ptr<Packet> copy = params.pdcpPdu->Copy();
+            NrPdcpHeader hdr;
+            hdr.SetSnFieldLength(m_snBits);
+            copy->RemoveHeader(hdr);
+            rec.sn = hdr.GetSequenceNumber();
+            if (m_parseRawTaggedSdu)
+            {
+                rec.hasTaggedSdu = ParseTaggedPayloadPacket(copy, rec.sduSeq, rec.sduTag);
+            }
+        }
+        records.push_back(rec);
+        if (onTransmitPdu)
+        {
+            onTransmitPdu(params.pdcpPdu);
+        }
+        if (m_inner)
+        {
+            m_inner->TransmitPdcpPdu(params);
+        }
+    }
+
+    std::vector<ObservedPdcpPduRecord> records;     ///< Captured PDCP PDU records
+    std::function<void(Ptr<Packet>)> onTransmitPdu; ///< Optional sink/forward hook per PDCP PDU
+
+  private:
+    Ptr<NrPdcp> m_pdcp;                  ///< Observed NrPdcp instance
+    NrRlcSapProvider* m_inner{nullptr};  ///< Underlying RLC SAP provider
+    uint8_t m_snBits{12};                ///< Configured PDCP SN bit width
+    bool m_parseRawTaggedSdu{false};     ///< Whether SDU payload carries raw tagged header
+    const bool* m_flagPtr{nullptr};      ///< Optional caller flag sampled on each TX
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII cleanup guard for PDCP handover and CHO SN continuity tests.
+ *
+ * Detaches all spies, closes all UDP sockets, disposes any standalone objects, and invokes
+ * Simulator::Destroy() before stack-allocated mocks unwind on assertion failure.
+ */
+struct PdcpHoCleanupGuard
+{
+    std::vector<SpyGnbRrcSapUser*> gnbRrcSpies;        ///< gNB RRC spies to detach
+    std::vector<SpyForwardingX2SapUser*> x2Spies;      ///< X2 SAP spies to detach
+    std::vector<SpyForwardingRlcSapProvider*> rlcSpies; ///< RLC SAP spies to detach
+    std::vector<TaggedUdpReceiver*> udpReceivers;      ///< UDP receivers to close
+    std::vector<TaggedUdpSender*> udpSenders;          ///< UDP senders to close
+    std::function<void()> extraCleanup;                ///< Optional extra disposal hook
+
+    /**
+     * @brief Detach all spies, close sockets, run extra cleanup, and destroy Simulator.
+     */
+    ~PdcpHoCleanupGuard()
+    {
+        for (auto* spy : rlcSpies)
+        {
+            if (spy)
+            {
+                spy->Detach();
+            }
+        }
+        for (auto* spy : x2Spies)
+        {
+            if (spy)
+            {
+                spy->Detach();
+            }
+        }
+        for (auto* spy : gnbRrcSpies)
+        {
+            if (spy)
+            {
+                spy->Detach();
+            }
+        }
+        for (auto* rx : udpReceivers)
+        {
+            if (rx)
+            {
+                rx->Close();
+            }
+        }
+        for (auto* tx : udpSenders)
+        {
+            if (tx)
+            {
+                tx->Close();
+            }
+        }
+        if (extraCleanup)
+        {
+            extraCleanup();
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Install a remote host connected to PGW for bidirectional DL/UL tagged UDP verification.
+ *
+ * @param s Active NtnChoScenario with EPC helper and UE node.
+ * @param remoteHostOut Output remote host node.
+ * @param remoteHostAddrOut Output remote host IPv4 address.
+ * @param ueAddrOut Output UE IPv4 address.
+ */
+void
+AttachRemoteHostToNtnScenario(const NtnChoScenario& s,
+                              Ptr<Node>& remoteHostOut,
+                              Ipv4Address& remoteHostAddrOut,
+                              Ipv4Address& ueAddrOut)
+{
+    NodeContainer remoteHostContainer;
+    remoteHostContainer.Create(1);
+    remoteHostOut = remoteHostContainer.Get(0);
+    InternetStackHelper internet;
+    internet.Install(remoteHostContainer);
+
+    PointToPointHelper p2ph;
+    p2ph.SetDeviceAttribute("DataRate", DataRateValue(DataRate("100Gb/s")));
+    p2ph.SetDeviceAttribute("Mtu", UintegerValue(2500));
+    p2ph.SetChannelAttribute("Delay", TimeValue(MilliSeconds(1)));
+    NetDeviceContainer internetDevs = p2ph.Install(s.epcHelper->GetPgwNode(), remoteHostOut);
+
+    Ipv4AddressHelper ipv4h;
+    ipv4h.SetBase("1.0.0.0", "255.0.0.0");
+    Ipv4InterfaceContainer internetIfaces = ipv4h.Assign(internetDevs);
+    remoteHostAddrOut = internetIfaces.GetAddress(1);
+    ueAddrOut = s.ueNodes.Get(0)->GetObject<Ipv4>()->GetAddress(1, 0).GetLocal();
+
+    Ipv4StaticRoutingHelper routingHelper;
+    routingHelper.GetStaticRouting(remoteHostOut->GetObject<Ipv4>())
+        ->AddNetworkRouteTo(Ipv4Address("7.0.0.0"), Ipv4Mask("255.0.0.0"), 1);
+    routingHelper.GetStaticRouting(s.ueNodes.Get(0)->GetObject<Ipv4>())
+        ->SetDefaultRoute(s.epcHelper->GetUeDefaultGatewayAddress(), 1);
+}
+
+/**
+ * @ingroup tests
+ * @brief Minimal mock UE CPHY SAP provider for deterministic NrUeRrc PDCP wraparound tests.
+ */
+class MockPdcpWrapCphySapProvider : public NrUeCphySapProvider
+{
+  public:
+    void Reset() override
+    {
+    }
+    void StartCellSearch(uint32_t) override
+    {
+    }
+    void SynchronizeWithGnb(uint16_t cellId) override
+    {
+        m_cellId = cellId;
+    }
+    void SynchronizeWithGnb(uint16_t cellId, uint32_t arfcn) override
+    {
+        m_cellId = cellId;
+        m_arfcn = arfcn;
+    }
+    uint16_t GetCellId() override
+    {
+        return m_cellId;
+    }
+    uint32_t GetArfcn() override
+    {
+        return m_arfcn;
+    }
+    void SetNumerology(uint16_t) override
+    {
+    }
+    void SetDlBandwidth(uint16_t) override
+    {
+    }
+    void ConfigureUplink(uint32_t, uint16_t) override
+    {
+    }
+    void ConfigureReferenceSignalPower(int8_t) override
+    {
+    }
+    void SetRnti(uint16_t) override
+    {
+    }
+    void SetTransmissionMode(uint8_t) override
+    {
+    }
+    void SetSrsConfigurationIndex(uint16_t) override
+    {
+    }
+    void SetPa(double) override
+    {
+    }
+    void SetRsrpFilterCoefficient(uint8_t) override
+    {
+    }
+    void ResetPhyAfterRlf() override
+    {
+    }
+    void ResetRlfParams() override
+    {
+    }
+    void StartInSyncDetection() override
+    {
+    }
+    void StartRadioLinkMonitoring() override
+    {
+    }
+    void StopRadioLinkMonitoring() override
+    {
+    }
+    Time GetLastDciTime() override
+    {
+        return Seconds(0);
+    }
+    void SetImsi(uint64_t) override
+    {
+    }
+    void SetSymbolsPerSlot(uint32_t) override
+    {
+    }
+    void SetPattern(std::string) override
+    {
+    }
+    void SetDlCtrlSyms(uint8_t) override
+    {
+    }
+    void SetUlCtrlSyms(uint8_t) override
+    {
+    }
+    void SetNumRbPerRbg(uint32_t) override
+    {
+    }
+
+  private:
+    uint16_t m_cellId{0};   ///< Synchronized cell ID
+    uint32_t m_arfcn{100};  ///< Configured carrier ARFCN
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal mock UE CMAC SAP provider for deterministic NrUeRrc PDCP wraparound tests.
+ */
+class MockPdcpWrapCmacSapProvider : public NrUeCmacSapProvider
+{
+  public:
+    void ConfigureRach(RachConfig) override
+    {
+    }
+    void StartContentionBasedRandomAccessProcedure() override
+    {
+    }
+    void StartNonContentionBasedRandomAccessProcedure(uint16_t, uint8_t, uint8_t) override
+    {
+    }
+    void AddLc(uint8_t, LogicalChannelConfig, NrMacSapUser*) override
+    {
+    }
+    void RemoveLc(uint8_t) override
+    {
+    }
+    void Reset() override
+    {
+    }
+    void SetRnti(uint16_t) override
+    {
+    }
+    void NotifyConnectionSuccessful() override
+    {
+    }
+    void SetImsi(uint64_t) override
+    {
+    }
+    void RegisterToGnb(uint16_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal mock UE CCM RRC SAP provider returning single-CC LC configuration.
+ */
+class MockPdcpWrapCcmRrcSapProvider : public NrUeCcmRrcSapProvider
+{
+  public:
+    std::vector<LcsConfig> AddLc(uint8_t,
+                                 NrUeCmacSapProvider::LogicalChannelConfig lcConfig,
+                                 NrMacSapUser* msu) override
+    {
+        LcsConfig cfg{};
+        cfg.componentCarrierId = 0;
+        cfg.lcConfig = lcConfig;
+        cfg.msu = msu;
+        return {cfg};
+    }
+    std::vector<uint16_t> RemoveLc(uint8_t) override
+    {
+        return {0};
+    }
+    void Reset() override
+    {
+    }
+    void NotifyConnectionReconfigurationMsg() override
+    {
+    }
+    NrMacSapUser* ConfigureSignalBearer(uint8_t,
+                                        NrUeCmacSapProvider::LogicalChannelConfig,
+                                        NrMacSapUser* msu) override
+    {
+        return msu;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op MAC SAP provider for deterministic NrUeRrc PDCP wraparound tests.
+ */
+class MockPdcpWrapMacSapProvider : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters) override
+    {
+    }
+    void BufferStatusReport(BufferStatusReportParameters) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op UE RRC SAP user for deterministic NrUeRrc PDCP wraparound tests.
+ */
+class MockPdcpWrapUeRrcSapUser : public NrUeRrcSapUser
+{
+  public:
+    void Setup(SetupParameters) override
+    {
+    }
+    void SendRrcConnectionRequest(RrcConnectionRequest) override
+    {
+    }
+    void SendRrcConnectionSetupCompleted(RrcConnectionSetupCompleted) override
+    {
+    }
+    void SendRrcConnectionReconfigurationCompleted(RrcConnectionReconfigurationCompleted) override
+    {
+    }
+    void SendRrcConnectionReestablishmentRequest(RrcConnectionReestablishmentRequest) override
+    {
+    }
+    void SendRrcConnectionReestablishmentComplete(RrcConnectionReestablishmentComplete) override
+    {
+    }
+    void SendMeasurementReport(MeasurementReport) override
+    {
+    }
+    void SendIdealUeContextRemoveRequest(uint16_t) override
+    {
+    }
+    void SendIdealBwpSwitchIndication(uint16_t, uint8_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op AS SAP user for deterministic NrUeRrc PDCP wraparound tests.
+ */
+class MockPdcpWrapAsSapUser : public NrAsSapUser
+{
+  public:
+    void NotifyConnectionSuccessful() override
+    {
+    }
+    void NotifyConnectionFailed() override
+    {
+    }
+    void NotifyConnectionReleased() override
+    {
+    }
+    void DeactivateQosFlow(uint8_t) override
+    {
+    }
+    void RecvData(Ptr<Packet>, uint8_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief PDCP SAP user recording delivered tagged SDUs from a peer Target gNB NrPdcp.
+ */
+class RecordingPdcpSapUser : public NrPdcpSapUser
+{
+  public:
+    void ReceivePdcpSdu(ReceivePdcpSduParameters params) override
+    {
+        uint32_t seq = 0;
+        uint8_t tag = 0;
+        if (ParseTaggedPayloadPacket(params.pdcpSdu, seq, tag))
+        {
+            delivered.push_back(TaggedPacketRecord{Simulator::Now(), seq, tag});
+        }
+    }
+
+    std::vector<TaggedPacketRecord> delivered; ///< Delivered SDU records
+};
+
+// -----------------------------------------------------------------------------
+// Case 13: UE HO/CHO AM DRB PDCP SN Continuity, 18-bit X2 SN, UL Suspend & Wrap
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.323 Sec. 5.1.2 / 5.2.2.1, TS 38.331 Sec. 5.3.5.5.2,
+ *        TS 38.423 Sec. 9.2.2.4, and TS 38.300 Sec. 9.2.3.4 AM DRB PDCP SN continuity
+ *        across X2 handover and autonomous CHO:
+ *        1. X2 NrEpcX2SnStatusTransferHeader 18-bit SN widening (uint32_t) and full-stack X2 HO
+ *           for 12-bit NrRlcAm and 18-bit NrNtnRlcAm (natural small SN and high SN >= mod/2)
+ *           with EnableReordering=true, plus UM DRB SN=0 reset check;
+ *        2. Full-stack multi-satellite autonomous CondEventT1 CHO SN continuity (12-bit & 18-bit,
+ *           natural & high SN, non-zero 25 ms X2 ISL delay, EnableReordering=true);
+ *        3. UL SDU suspension/buffering during CONNECTED_HANDOVER RA window (non-RACH-less HO
+ *           with pre-HO unconfirmed AM SDUs, ascending SN order, lossless retx, zero duplicates);
+ *        4. Cross-HFN wraparound eviction guard on NrPdcp::m_amUnconfirmedTxSdus (SnDist > mod/2,
+ *           natural 4,095-packet wraparound + sparse-deque 12-bit & 18-bit jumps).
+ */
+class NrNtnHoChoPdcpSnContinuityTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnHoChoPdcpSnContinuityTestCase()
+        : TestCase("3GPP TS 38.323 and TS 38.331 UE HO and CHO AM DRB PDCP SN continuity, "
+                   "18-bit NrNtnRlcAm X2 status transfer, UL RA suspend, and HFN wraparound")
+    {
+    }
+
+  private:
+    /**
+     * @brief Verify NrEpcX2SnStatusTransferHeader serializes/deserializes full 18-bit PDCP SNs.
+     */
+    void VerifyX2SnStatusTransferHeader18Bit()
+    {
+        const uint32_t expectedDlSn = 150000u;
+        const uint32_t expectedUlSn = 262143u;
+        const uint32_t expectedDlHfn = 7u;
+        const uint32_t expectedUlHfn = 11u;
+
+        NrEpcX2Sap::ErabsSubjectToStatusTransferItem txItem{};
+        NS_TEST_EXPECT_MSG_EQ(sizeof(txItem.dlPdcpSn),
+                              sizeof(uint32_t),
+                              "ErabsSubjectToStatusTransferItem::dlPdcpSn must be widened to "
+                              "uint32_t for 18-bit NR PDCP SNs (TS 38.423 Sec. 9.2.2.4)");
+        NS_TEST_EXPECT_MSG_EQ(sizeof(txItem.ulPdcpSn),
+                              sizeof(uint32_t),
+                              "ErabsSubjectToStatusTransferItem::ulPdcpSn must be widened to "
+                              "uint32_t for 18-bit NR PDCP SNs (TS 38.423 Sec. 9.2.2.4)");
+
+        txItem.erabId = 1;
+        txItem.receiveStatusOfUlPdcpSdus.set(0);
+        txItem.receiveStatusOfUlPdcpSdus.set(63);
+        txItem.receiveStatusOfUlPdcpSdus.set(4095);
+        AssignPdcpSnField(txItem.dlPdcpSn, expectedDlSn);
+        AssignPdcpSnField(txItem.ulPdcpSn, expectedUlSn);
+        txItem.dlHfn = expectedDlHfn;
+        txItem.ulHfn = expectedUlHfn;
+
+        NrEpcX2SnStatusTransferHeader txHdr;
+        txHdr.SetOldGnbUeX2apId(10);
+        txHdr.SetNewGnbUeX2apId(20);
+        txHdr.SetErabsSubjectToStatusTransferList({txItem});
+
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(txHdr);
+
+        NrEpcX2SnStatusTransferHeader rxHdr;
+        const uint32_t consumed = pkt->RemoveHeader(rxHdr);
+        NS_TEST_ASSERT_MSG_EQ(consumed,
+                              txHdr.GetSerializedSize(),
+                              "Deserialized NrEpcX2SnStatusTransferHeader size must match "
+                              "serialized size");
+        NS_TEST_EXPECT_MSG_EQ(pkt->GetSize(),
+                              0u,
+                              "Packet must have zero trailing bytes after deserializing "
+                              "NrEpcX2SnStatusTransferHeader");
+        const auto rxList = rxHdr.GetErabsSubjectToStatusTransferList();
+        NS_TEST_ASSERT_MSG_EQ(rxList.size(),
+                              1u,
+                              "SN STATUS TRANSFER header must deserialize 1 E-RAB item");
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxList[0].dlPdcpSn),
+                              expectedDlSn,
+                              "18-bit dlPdcpSn=150000 must transfer intact without mod-65536 "
+                              "truncation");
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxList[0].ulPdcpSn),
+                              expectedUlSn,
+                              "18-bit ulPdcpSn=262143 must transfer intact without mod-65536 "
+                              "truncation");
+        NS_TEST_EXPECT_MSG_EQ(rxList[0].dlHfn, expectedDlHfn, "dlHfn must round-trip intact");
+        NS_TEST_EXPECT_MSG_EQ(rxList[0].ulHfn, expectedUlHfn, "ulHfn must round-trip intact");
+        NS_TEST_EXPECT_MSG_EQ(rxList[0].receiveStatusOfUlPdcpSdus.test(0),
+                              true,
+                              "UL receive status bit 0 must round-trip intact");
+        NS_TEST_EXPECT_MSG_EQ(rxList[0].receiveStatusOfUlPdcpSdus.test(4095),
+                              true,
+                              "UL receive status bit 4095 must round-trip intact");
+    }
+
+    /**
+     * @brief Run a full-stack 2-satellite X2 handover verifying AM DRB PDCP SN continuity and
+     *        reordering-window synchronization across natural small SNs or high SNs >= mod/2.
+     *
+     * @param useNtnRlcAm True for RLC_NTN_AM_ALWAYS + NrUeRrc::UseNtnRlcAm=true, false for
+     *        RLC_AM_ALWAYS.
+     * @param snBits PDCP (and NrNtnRlcAm) SN field length in bits (12 or 18).
+     * @param highDlSn If > 0, advance DL SN to this value (>= mod/2) before handover.
+     * @param highUlSn If > 0, advance UL SN to this value (>= mod/2) before handover.
+     */
+    void VerifyFullStackX2Handover(bool useNtnRlcAm,
+                                   uint8_t snBits,
+                                   uint32_t highDlSn,
+                                   uint32_t highUlSn)
+    {
+        const bool isHighSn = (highDlSn > 0 || highUlSn > 0);
+        const std::string tag = std::string("[X2-HO ") + (useNtnRlcAm ? "NrNtnRlcAm " : "NrRlcAm ") +
+                                std::to_string(snBits) + "b " +
+                                (isHighSn ? "HighSN] " : "SmallSN] ");
+
+        constexpr uint8_t kTagWarmup = 0x10;
+        constexpr uint8_t kTagPreHo = 0x20;
+        constexpr uint8_t kTagPostHo = 0x30;
+        const uint32_t nPreHo = isHighSn ? 5u : 15u;
+        const uint32_t nPostHo = 15u;
+
+        bool drbTypeMatches = false;
+        bool drbReorderingEnabled = false;
+        uint8_t drbSnBits = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t ueFinalCell = 0;
+        uint16_t cell1 = 0;
+        NrPdcp* uePdcpPtrBeforeHo = nullptr;
+        NrPdcp* uePdcpPtrAfterHo = nullptr;
+        NrPdcp::Status srcStatusBeforeHo{0, 0};
+        NrPdcp::Status ueStatusBeforeHo{0, 0};
+        NrPdcp::Status ueStatusRightAfterHo{0, 0};
+        NrPdcp::Status tgtStatusRightAfterHo{0, 0};
+        NrPdcp::Status ueStatusFinal{0, 0};
+        NrPdcp::Status tgtStatusFinal{0, 0};
+        uint32_t x2SnStatusCount = 0;
+        uint32_t x2SnItemCount = 0;
+        uint32_t x2TransferredDlSn = 0;
+        uint32_t x2TransferredUlSn = 0;
+        uint32_t preHoDlRx = 0;
+        uint32_t preHoUlRx = 0;
+        uint32_t postHoDlRx = 0;
+        uint32_t postHoUlRx = 0;
+        uint32_t postHoDlUnique = 0;
+        uint32_t postHoUlUnique = 0;
+
+        {
+            SpyForwardingX2SapUser tgtX2Spy;
+            TaggedUdpReceiver ueDlRx;
+            TaggedUdpReceiver remoteUlRx;
+            TaggedUdpSender remoteDlTx;
+            TaggedUdpSender ueUlTx;
+            PdcpHoCleanupGuard cleanup;
+            cleanup.x2Spies.push_back(&tgtX2Spy);
+            cleanup.udpReceivers.push_back(&ueDlRx);
+            cleanup.udpReceivers.push_back(&remoteUlRx);
+            cleanup.udpSenders.push_back(&remoteDlTx);
+            cleanup.udpSenders.push_back(&ueUlTx);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            const auto rlcMapping =
+                useNtnRlcAm ? NrGnbRrc::RLC_NTN_AM_ALWAYS : NrGnbRrc::RLC_AM_ALWAYS;
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(rlcMapping));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(rlcMapping));
+            ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(useNtnRlcAm));
+
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(snBits));
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(5.0)));
+            if (useNtnRlcAm)
+            {
+                Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(snBits));
+            }
+
+            tgtX2Spy.Attach(s.satNodes.Get(1)->GetObject<NrEpcX2>(), sat1Rrc);
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            constexpr uint16_t dlPort = 9201;
+            constexpr uint16_t ulPort = 9202;
+            ueDlRx.Install(s.ueNodes.Get(0), dlPort);
+            remoteUlRx.Install(remoteHost, ulPort);
+            remoteDlTx.Install(remoteHost, ueAddr, dlPort);
+            ueUlTx.Install(s.ueNodes.Get(0), remoteHostAddr, ulPort);
+
+            // Warm-up or pre-HO traffic.
+            if (isHighSn)
+            {
+                for (uint32_t i = 0; i < 3; ++i)
+                {
+                    Simulator::Schedule(MilliSeconds(180 + i * 10),
+                                        [&, i]() { remoteDlTx.Send(i, kTagWarmup); });
+                    Simulator::Schedule(MilliSeconds(180 + i * 10),
+                                        [&, i]() { ueUlTx.Send(i, kTagWarmup); });
+                }
+                // Advance both Source gNB and UE AM DRB PDCP entities to synchronized high SNs.
+                Simulator::Schedule(MilliSeconds(260), [&, sat0Rrc, ueRrc]() {
+                    const uint16_t srcRnti = ueRrc->GetRnti();
+                    Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                    Ptr<NrDataRadioBearerInfo> gnbDrb =
+                        sat0Rrc->HasUeManager(srcRnti)
+                            ? GetSingleDrbInfo(sat0Rrc->GetUeManager(srcRnti))
+                            : nullptr;
+                    if (ueDrb && ueDrb->m_pdcp && gnbDrb && gnbDrb->m_pdcp)
+                    {
+                        gnbDrb->m_pdcp->SetStatus(NrPdcp::Status{highDlSn, highUlSn});
+                        ueDrb->m_pdcp->SetStatus(NrPdcp::Status{highUlSn, highDlSn});
+                    }
+                });
+                for (uint32_t i = 0; i < nPreHo; ++i)
+                {
+                    Simulator::Schedule(MilliSeconds(280 + i * 10),
+                                        [&, i]() { remoteDlTx.Send(i, kTagPreHo); });
+                    Simulator::Schedule(MilliSeconds(280 + i * 10),
+                                        [&, i]() { ueUlTx.Send(i, kTagPreHo); });
+                }
+            }
+            else
+            {
+                for (uint32_t i = 0; i < nPreHo; ++i)
+                {
+                    Simulator::Schedule(MilliSeconds(180 + i * 10),
+                                        [&, i]() { remoteDlTx.Send(i, kTagPreHo); });
+                    Simulator::Schedule(MilliSeconds(180 + i * 10),
+                                        [&, i]() { ueUlTx.Send(i, kTagPreHo); });
+                }
+            }
+
+            // Snapshot DRB state right before reactive X2 handover at t = 410 ms.
+            Simulator::Schedule(MilliSeconds(405), [&, sat0Rrc, ueRrc]() {
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                Ptr<NrDataRadioBearerInfo> gnbDrb =
+                    sat0Rrc->HasUeManager(srcRnti)
+                        ? GetSingleDrbInfo(sat0Rrc->GetUeManager(srcRnti))
+                        : nullptr;
+                if (ueDrb && ueDrb->m_rlc && ueDrb->m_pdcp && gnbDrb && gnbDrb->m_rlc &&
+                    gnbDrb->m_pdcp)
+                {
+                    drbTypeMatches = useNtnRlcAm
+                                         ? (ueDrb->m_rlc->GetObject<NrNtnRlcAm>() != nullptr &&
+                                            gnbDrb->m_rlc->GetObject<NrNtnRlcAm>() != nullptr)
+                                         : (ueDrb->m_rlc->GetObject<NrRlcAm>() != nullptr &&
+                                            gnbDrb->m_rlc->GetObject<NrRlcAm>() != nullptr);
+                    BooleanValue reord;
+                    ueDrb->m_pdcp->GetAttribute("EnableReordering", reord);
+                    drbReorderingEnabled = reord.Get();
+                    drbSnBits = ueDrb->m_pdcp->GetSnFieldLength();
+                    uePdcpPtrBeforeHo = PeekPointer(ueDrb->m_pdcp);
+                    ueStatusBeforeHo = ueDrb->m_pdcp->GetStatus();
+                    srcStatusBeforeHo = gnbDrb->m_pdcp->GetStatus();
+                }
+            });
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* count, uint64_t, uint16_t, uint16_t) { ++(*count); },
+                    &hoEndOkCount));
+
+            s.nrHelper->HandoverRequest(MilliSeconds(410),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(0),
+                                        s.gnbDevs.Get(1));
+
+            // Snapshot UE and Target gNB PDCP state after HO completes, before post-HO traffic.
+            Simulator::Schedule(MilliSeconds(510), [&, sat1Rrc, ueRrc]() {
+                Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                if (ueDrb && ueDrb->m_pdcp)
+                {
+                    uePdcpPtrAfterHo = PeekPointer(ueDrb->m_pdcp);
+                    ueStatusRightAfterHo = ueDrb->m_pdcp->GetStatus();
+                }
+                const uint16_t tgtRnti = ueRrc->GetRnti();
+                if (sat1Rrc->HasUeManager(tgtRnti))
+                {
+                    Ptr<NrDataRadioBearerInfo> tgtDrb =
+                        GetSingleDrbInfo(sat1Rrc->GetUeManager(tgtRnti));
+                    if (tgtDrb && tgtDrb->m_pdcp)
+                    {
+                        tgtStatusRightAfterHo = tgtDrb->m_pdcp->GetStatus();
+                    }
+                }
+            });
+
+            // Send post-HO DL and UL bursts well before the 5.0 s ReorderingTimer can expire.
+            for (uint32_t i = 0; i < nPostHo; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(530 + i * 10),
+                                    [&, i]() { remoteDlTx.Send(i, kTagPostHo); });
+                Simulator::Schedule(MilliSeconds(530 + i * 10),
+                                    [&, i]() { ueUlTx.Send(i, kTagPostHo); });
+            }
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            ueFinalCell = ueRrc->GetCellId();
+            if (Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc); ueDrb && ueDrb->m_pdcp)
+            {
+                ueStatusFinal = ueDrb->m_pdcp->GetStatus();
+            }
+            const uint16_t tgtRnti = ueRrc->GetRnti();
+            if (sat1Rrc->HasUeManager(tgtRnti))
+            {
+                if (Ptr<NrDataRadioBearerInfo> tgtDrb =
+                        GetSingleDrbInfo(sat1Rrc->GetUeManager(tgtRnti));
+                    tgtDrb && tgtDrb->m_pdcp)
+                {
+                    tgtStatusFinal = tgtDrb->m_pdcp->GetStatus();
+                }
+            }
+            x2SnStatusCount = static_cast<uint32_t>(tgtX2Spy.snStatusMsgs.size());
+            if (!tgtX2Spy.snStatusMsgs.empty())
+            {
+                const auto& list = tgtX2Spy.snStatusMsgs.back().erabsSubjectToStatusTransferList;
+                x2SnItemCount = static_cast<uint32_t>(list.size());
+                if (!list.empty())
+                {
+                    x2TransferredDlSn = static_cast<uint32_t>(list[0].dlPdcpSn);
+                    x2TransferredUlSn = static_cast<uint32_t>(list[0].ulPdcpSn);
+                }
+            }
+            preHoDlRx = ueDlRx.CountByTag(kTagPreHo);
+            preHoUlRx = remoteUlRx.CountByTag(kTagPreHo);
+            postHoDlRx = ueDlRx.CountByTag(kTagPostHo);
+            postHoUlRx = remoteUlRx.CountByTag(kTagPostHo);
+            postHoDlUnique = ueDlRx.CountUniqueSeqByTag(kTagPostHo);
+            postHoUlUnique = remoteUlRx.CountUniqueSeqByTag(kTagPostHo);
+        }
+
+        const uint32_t expectedDlSnAtHo = highDlSn + nPreHo;
+        const uint32_t expectedUlSnAtHo = highUlSn + nPreHo;
+
+        NS_TEST_ASSERT_MSG_EQ(drbTypeMatches,
+                              true,
+                              tag + "DRB must use expected AM RLC type on both UE and gNB");
+        NS_TEST_ASSERT_MSG_EQ(drbReorderingEnabled,
+                              true,
+                              tag + "DRB NrPdcp must have EnableReordering=true");
+        NS_TEST_ASSERT_MSG_EQ(static_cast<uint32_t>(drbSnBits),
+                              static_cast<uint32_t>(snBits),
+                              tag + "DRB NrPdcp SnFieldLength must match configured bit width");
+        NS_TEST_ASSERT_MSG_EQ(hoEndOkCount, 1u, tag + "X2 handover must complete cleanly");
+        NS_TEST_ASSERT_MSG_EQ(ueFinalCell, cell1, tag + "UE must attach to Target Sat 1");
+
+        // Pre-HO delivery at configured SN (exposes SetStatus reordering desync for high SN).
+        NS_TEST_EXPECT_MSG_EQ(preHoDlRx,
+                              nPreHo,
+                              tag + "All pre-HO DL packets must be delivered before handover");
+        NS_TEST_EXPECT_MSG_EQ(preHoUlRx,
+                              nPreHo,
+                              tag + "All pre-HO UL packets must be delivered before handover");
+        NS_TEST_EXPECT_MSG_EQ(srcStatusBeforeHo.txSn,
+                              expectedDlSnAtHo,
+                              tag + "Source gNB pre-HO DL txSn must equal expected pre-HO count");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusBeforeHo.txSn,
+                              expectedUlSnAtHo,
+                              tag + "UE pre-HO UL txSn must equal expected pre-HO count");
+
+        // X2 SN STATUS TRANSFER must include NrRlcAm AND NrNtnRlcAm with full 18-bit SNs.
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(x2SnStatusCount,
+                                    1u,
+                                    tag + "Target gNB must receive X2 SN STATUS TRANSFER");
+        NS_TEST_EXPECT_MSG_EQ(x2SnItemCount,
+                              1u,
+                              tag + "X2 SN STATUS TRANSFER must include AM DRB (both NrRlcAm and "
+                                    "NrNtnRlcAm)");
+        NS_TEST_EXPECT_MSG_EQ(x2TransferredDlSn,
+                              expectedDlSnAtHo,
+                              tag + "Transferred X2 dlPdcpSn must match source gNB txSn without "
+                                    "truncation");
+        NS_TEST_EXPECT_MSG_EQ(x2TransferredUlSn,
+                              expectedUlSnAtHo,
+                              tag + "Transferred X2 ulPdcpSn must match source gNB rxSn without "
+                                    "truncation");
+
+        // UE AM DRB NrPdcp must be preserved across handover (never wiped to SN=0).
+        NS_TEST_EXPECT_MSG_EQ(uePdcpPtrAfterHo,
+                              uePdcpPtrBeforeHo,
+                              tag + "UE must preserve existing AM DRB NrPdcp entity across "
+                                    "handover (TS 38.323 Sec. 5.1.2)");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusRightAfterHo.txSn,
+                              expectedUlSnAtHo,
+                              tag + "UE UL txSn must be preserved across handover");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusRightAfterHo.rxSn,
+                              expectedDlSnAtHo,
+                              tag + "UE DL rxSn must be preserved across handover");
+        NS_TEST_EXPECT_MSG_EQ(tgtStatusRightAfterHo.txSn,
+                              expectedDlSnAtHo,
+                              tag + "Target gNB DL txSn must match transferred X2 dlPdcpSn");
+        NS_TEST_EXPECT_MSG_EQ(tgtStatusRightAfterHo.rxSn,
+                              expectedUlSnAtHo,
+                              tag + "Target gNB UL rxSn must match transferred X2 ulPdcpSn");
+
+        // Post-HO DL & UL delivery MUST succeed immediately (well before 5.0 s ReorderingTimer).
+        NS_TEST_EXPECT_MSG_EQ(postHoDlRx,
+                              nPostHo,
+                              tag + "All post-HO DL packets must arrive without duplicate-drop "
+                                    "blackhole or ReorderingTimer stall");
+        NS_TEST_EXPECT_MSG_EQ(postHoDlUnique,
+                              nPostHo,
+                              tag + "All post-HO DL packets must be unique");
+        NS_TEST_EXPECT_MSG_EQ(postHoUlRx,
+                              nPostHo,
+                              tag + "All post-HO UL packets must arrive at Target gNB without "
+                                    "duplicate-drop blackhole or ReorderingTimer stall");
+        NS_TEST_EXPECT_MSG_EQ(postHoUlUnique,
+                              nPostHo,
+                              tag + "All post-HO UL packets must be unique");
+        NS_TEST_EXPECT_MSG_EQ(tgtStatusFinal.txSn,
+                              expectedDlSnAtHo + nPostHo,
+                              tag + "Final Target gNB DL txSn must advance continuously");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusFinal.rxSn,
+                              expectedDlSnAtHo + nPostHo,
+                              tag + "Final UE DL rxSn must advance continuously");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusFinal.txSn,
+                              expectedUlSnAtHo + nPostHo,
+                              tag + "Final UE UL txSn must advance continuously");
+        NS_TEST_EXPECT_MSG_EQ(tgtStatusFinal.rxSn,
+                              expectedUlSnAtHo + nPostHo,
+                              tag + "Final Target gNB UL rxSn must advance continuously");
+    }
+
+    /**
+     * @brief Verify UM DRBs (RLC_UM_ALWAYS) still reset PDCP SNs to 0 on handover per
+     *        3GPP TS 38.323 Sec. 5.1.2 (gNB sends no SN STATUS TRANSFER for UM DRBs).
+     */
+    void VerifyUmDrbHandoverReset()
+    {
+        constexpr uint8_t kTagPre = 0x21;
+        constexpr uint8_t kTagPost = 0x31;
+        constexpr uint32_t kPkts = 10u;
+
+        bool isUmDrb = false;
+        uint32_t hoEndOkCount = 0;
+        NrPdcp::Status ueStatusRightAfterHo{999, 999};
+        uint32_t postDlRx = 0;
+        uint32_t postUlRx = 0;
+
+        {
+            TaggedUdpReceiver ueDlRx;
+            TaggedUdpReceiver remoteUlRx;
+            TaggedUdpSender remoteDlTx;
+            TaggedUdpSender ueUlTx;
+            PdcpHoCleanupGuard cleanup;
+            cleanup.udpReceivers.push_back(&ueDlRx);
+            cleanup.udpReceivers.push_back(&remoteUlRx);
+            cleanup.udpSenders.push_back(&remoteDlTx);
+            cleanup.udpSenders.push_back(&ueUlTx);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_UM_ALWAYS));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_UM_ALWAYS));
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(12));
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(5.0)));
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            constexpr uint16_t dlPort = 9211;
+            constexpr uint16_t ulPort = 9212;
+            ueDlRx.Install(s.ueNodes.Get(0), dlPort);
+            remoteUlRx.Install(remoteHost, ulPort);
+            remoteDlTx.Install(remoteHost, ueAddr, dlPort);
+            ueUlTx.Install(s.ueNodes.Get(0), remoteHostAddr, ulPort);
+
+            for (uint32_t i = 0; i < kPkts; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(180 + i * 10),
+                                    [&, i]() { remoteDlTx.Send(i, kTagPre); });
+                Simulator::Schedule(MilliSeconds(180 + i * 10),
+                                    [&, i]() { ueUlTx.Send(i, kTagPre); });
+            }
+
+            Simulator::Schedule(MilliSeconds(340), [&, ueRrc]() {
+                Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                isUmDrb = (ueDrb && ueDrb->m_rlc && ueDrb->m_rlc->GetObject<NrRlcUm>() != nullptr);
+            });
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* count, uint64_t, uint16_t, uint16_t) { ++(*count); },
+                    &hoEndOkCount));
+
+            s.nrHelper->HandoverRequest(MilliSeconds(350),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(0),
+                                        s.gnbDevs.Get(1));
+
+            Simulator::Schedule(MilliSeconds(460), [&, ueRrc]() {
+                if (Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                    ueDrb && ueDrb->m_pdcp)
+                {
+                    ueStatusRightAfterHo = ueDrb->m_pdcp->GetStatus();
+                }
+            });
+
+            for (uint32_t i = 0; i < kPkts; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(480 + i * 10),
+                                    [&, i]() { remoteDlTx.Send(i, kTagPost); });
+                Simulator::Schedule(MilliSeconds(480 + i * 10),
+                                    [&, i]() { ueUlTx.Send(i, kTagPost); });
+            }
+
+            Simulator::Stop(MilliSeconds(850));
+            Simulator::Run();
+
+            postDlRx = ueDlRx.CountByTag(kTagPost);
+            postUlRx = remoteUlRx.CountByTag(kTagPost);
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(isUmDrb, true, "[X2-HO UM] DRB must use NrRlcUm");
+        NS_TEST_ASSERT_MSG_EQ(hoEndOkCount, 1u, "[X2-HO UM] Handover must succeed");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusRightAfterHo.txSn,
+                              0u,
+                              "[X2-HO UM] UM DRB PDCP txSn must reset to 0 on HO (TS 38.323 "
+                              "Sec. 5.1.2)");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusRightAfterHo.rxSn,
+                              0u,
+                              "[X2-HO UM] UM DRB PDCP rxSn must reset to 0 on HO (TS 38.323 "
+                              "Sec. 5.1.2)");
+        NS_TEST_EXPECT_MSG_EQ(postDlRx,
+                              kPkts,
+                              "[X2-HO UM] Post-HO DL packets must flow cleanly on UM DRB");
+        NS_TEST_EXPECT_MSG_EQ(postUlRx,
+                              kPkts,
+                              "[X2-HO UM] Post-HO UL packets must flow cleanly on UM DRB");
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2: Full-Stack Autonomous CHO AM DRB PDCP SN Continuity (12-bit & 18-bit)
+    // -------------------------------------------------------------------------
+    /**
+     * @brief Run full-stack multi-satellite autonomous CondEventT1 CHO SN continuity test.
+     *
+     * @param useNtnRlcAm True for RLC_NTN_AM_ALWAYS + NrUeRrc::UseNtnRlcAm=true, false for
+     *        RLC_AM_ALWAYS.
+     * @param snBits PDCP (and NrNtnRlcAm) SN field length in bits (12 or 18).
+     * @param highDlSn If > 0, advance DL SN to this value (>= mod/2) after CHO prep.
+     * @param highUlSn If > 0, advance UL SN to this value (>= mod/2) after CHO prep.
+     */
+    void VerifyFullStackChoSnContinuity(bool useNtnRlcAm,
+                                        uint8_t snBits,
+                                        uint32_t highDlSn,
+                                        uint32_t highUlSn)
+    {
+        const bool isHighSn = (highDlSn > 0 || highUlSn > 0);
+        const std::string tag = std::string("[CHO ") + (useNtnRlcAm ? "NrNtnRlcAm " : "NrRlcAm ") +
+                                std::to_string(snBits) + "b " +
+                                (isHighSn ? "HighSN] " : "SmallSN] ");
+
+        constexpr uint8_t kTagWarmup = 0x11;
+        constexpr uint8_t kTagPreCho = 0x22;
+        constexpr uint8_t kTagImmUl = 0x33;
+        constexpr uint8_t kTagPostCho = 0x44;
+        const uint32_t nPreCho = isHighSn ? 5u : 15u;
+        const uint32_t nImmUl = 3u;
+        const uint32_t nPostCho = 15u;
+
+        bool x2DelaySet = false;
+        uint32_t targetUeCountAtPrep = 0;
+        uint32_t hoStartCount = 0;
+        uint32_t ueHoEndOkCount = 0;
+        uint32_t tgtHoEndOkCount = 0;
+        uint32_t reactiveHoCmdCount = 0;
+        uint16_t ueFinalCell = 0;
+        uint16_t cell1 = 0;
+        NrPdcp* uePdcpBeforeCho = nullptr;
+        NrPdcp* uePdcpAfterCho = nullptr;
+        NrPdcp::Status srcStatusBeforeCho{0, 0};
+        NrPdcp::Status ueStatusFinal{0, 0};
+        NrPdcp::Status tgtStatusFinal{0, 0};
+        uint32_t x2SnStatusCount = 0;
+        uint32_t x2SnItemCount = 0;
+        uint32_t x2TransferredDlSn = 0;
+        uint32_t x2TransferredUlSn = 0;
+        std::vector<ObservedPdcpPduRecord> tgtDlPdcpRecords;
+        uint32_t preChoDlRx = 0;
+        uint32_t preChoUlRx = 0;
+        uint32_t immUlRx = 0;
+        uint32_t immUlUnique = 0;
+        uint32_t postChoDlRx = 0;
+        uint32_t postChoDlUnique = 0;
+        uint32_t postChoUlRx = 0;
+        uint32_t postChoUlUnique = 0;
+
+        {
+            SpyGnbRrcSapUser srcRrcSpy;
+            SpyForwardingX2SapUser tgtX2Spy;
+            SpyForwardingRlcSapProvider tgtDlRlcSpy;
+            TaggedUdpReceiver ueDlRx;
+            TaggedUdpReceiver remoteUlRx;
+            TaggedUdpSender remoteDlTx;
+            TaggedUdpSender ueUlTx;
+            PdcpHoCleanupGuard cleanup;
+            cleanup.gnbRrcSpies.push_back(&srcRrcSpy);
+            cleanup.x2Spies.push_back(&tgtX2Spy);
+            cleanup.rlcSpies.push_back(&tgtDlRlcSpy);
+            cleanup.udpReceivers.push_back(&ueDlRx);
+            cleanup.udpReceivers.push_back(&remoteUlRx);
+            cleanup.udpSenders.push_back(&remoteDlTx);
+            cleanup.udpSenders.push_back(&ueUlTx);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+            const uint16_t cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            // Configure 25 ms one-way X2 ISL delay (50 ms RTT) so immediate post-CHO UL packets
+            // reach Target Sat 1 before X2 SN STATUS TRANSFER returns from Source Sat 0.
+            x2DelaySet = SetX2ChannelDelay(s.satNodes.Get(0), s.satNodes.Get(1), MilliSeconds(25));
+
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            const auto rlcMapping =
+                useNtnRlcAm ? NrGnbRrc::RLC_NTN_AM_ALWAYS : NrGnbRrc::RLC_AM_ALWAYS;
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(rlcMapping));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(rlcMapping));
+            ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(useNtnRlcAm));
+
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(snBits));
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(5.0)));
+            if (useNtnRlcAm)
+            {
+                Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(snBits));
+            }
+
+            srcRrcSpy.Attach(sat0Rrc);
+            tgtX2Spy.Attach(s.satNodes.Get(1)->GetObject<NrEpcX2>(), sat1Rrc);
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            constexpr uint16_t dlPort = 9301;
+            constexpr uint16_t ulPort = 9302;
+            ueDlRx.Install(s.ueNodes.Get(0), dlPort);
+            remoteUlRx.Install(remoteHost, ulPort);
+            remoteDlTx.Install(remoteHost, ueAddr, dlPort);
+            ueUlTx.Install(s.ueNodes.Get(0), remoteHostAddr, ulPort);
+
+            // Configure CondEventT1: t1Threshold = 600 ms, T1Duration = 150 ms -> [600, 750] ms.
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(800);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neighCtx;
+            neighCtx.cellId = cell1;
+            neighCtx.satMob = s.satMobs[1];
+            neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neighCtx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+            // Trigger CHO preparation at t = 180 ms (completes by ~240 ms with 25 ms ISL delay).
+            Simulator::Schedule(MilliSeconds(180), [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            // At t = 280 ms: verify Target Sat 1 holds prepared HANDOVER_JOINING context at SN=0,
+            // attach Target DL RLC SAP spy, and sever source Uu RRC Reconfigs.
+            Simulator::Schedule(MilliSeconds(280), [&, sat1Rrc]() {
+                targetUeCountAtPrep = static_cast<uint32_t>(sat1Rrc->GetUeMap().size());
+                if (!sat1Rrc->GetUeMap().empty())
+                {
+                    Ptr<NrUeManager> tgtMgr = sat1Rrc->GetUeMap().begin()->second;
+                    Ptr<NrDataRadioBearerInfo> tgtDrb = GetSingleDrbInfo(tgtMgr);
+                    if (tgtDrb && tgtDrb->m_pdcp && tgtDrb->m_rlc)
+                    {
+                        tgtDlRlcSpy.Attach(tgtDrb->m_pdcp, tgtDrb->m_rlc->GetNrRlcSapProvider());
+                    }
+                }
+                srcRrcSpy.dropAllReconfigs = true;
+            });
+
+            // Exchange pre-CHO DL & UL traffic AFTER CHO preparation completes (Target stays at 0).
+            if (isHighSn)
+            {
+                for (uint32_t i = 0; i < 3; ++i)
+                {
+                    Simulator::Schedule(MilliSeconds(290 + i * 10),
+                                        [&, i]() { remoteDlTx.Send(i, kTagWarmup); });
+                    Simulator::Schedule(MilliSeconds(290 + i * 10),
+                                        [&, i]() { ueUlTx.Send(i, kTagWarmup); });
+                }
+                Simulator::Schedule(MilliSeconds(360), [&, sat0Rrc, ueRrc]() {
+                    const uint16_t srcRnti = ueRrc->GetRnti();
+                    Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                    Ptr<NrDataRadioBearerInfo> gnbDrb =
+                        sat0Rrc->HasUeManager(srcRnti)
+                            ? GetSingleDrbInfo(sat0Rrc->GetUeManager(srcRnti))
+                            : nullptr;
+                    if (ueDrb && ueDrb->m_pdcp && gnbDrb && gnbDrb->m_pdcp)
+                    {
+                        gnbDrb->m_pdcp->SetStatus(NrPdcp::Status{highDlSn, highUlSn});
+                        ueDrb->m_pdcp->SetStatus(NrPdcp::Status{highUlSn, highDlSn});
+                    }
+                });
+                for (uint32_t i = 0; i < nPreCho; ++i)
+                {
+                    Simulator::Schedule(MilliSeconds(380 + i * 10),
+                                        [&, i]() { remoteDlTx.Send(i, kTagPreCho); });
+                    Simulator::Schedule(MilliSeconds(380 + i * 10),
+                                        [&, i]() { ueUlTx.Send(i, kTagPreCho); });
+                }
+            }
+            else
+            {
+                for (uint32_t i = 0; i < nPreCho; ++i)
+                {
+                    Simulator::Schedule(MilliSeconds(300 + i * 10),
+                                        [&, i]() { remoteDlTx.Send(i, kTagPreCho); });
+                    Simulator::Schedule(MilliSeconds(300 + i * 10),
+                                        [&, i]() { ueUlTx.Send(i, kTagPreCho); });
+                }
+            }
+
+            // Snapshot Source gNB and UE DRB PDCP state right before t1Threshold = 600 ms.
+            Simulator::Schedule(MilliSeconds(590), [&, sat0Rrc, ueRrc]() {
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                if (Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                    ueDrb && ueDrb->m_pdcp)
+                {
+                    uePdcpBeforeCho = PeekPointer(ueDrb->m_pdcp);
+                }
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    if (Ptr<NrDataRadioBearerInfo> gnbDrb =
+                            GetSingleDrbInfo(sat0Rrc->GetUeManager(srcRnti));
+                        gnbDrb && gnbDrb->m_pdcp)
+                    {
+                        srcStatusBeforeCho = gnbDrb->m_pdcp->GetStatus();
+                    }
+                }
+            });
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+
+            struct UeHoEndCtx
+            {
+                uint32_t* count;
+                TaggedUdpSender* ulTx;
+                uint32_t nImm;
+                uint8_t tagImm;
+            };
+            UeHoEndCtx ueHoEndCtx{&ueHoEndOkCount, &ueUlTx, nImmUl, kTagImmUl};
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](UeHoEndCtx* ctx, uint64_t, uint16_t, uint16_t) {
+                        ++(*(ctx->count));
+                        // Send immediate post-CHO UL packets right after RACH completes, while
+                        // X2 SN STATUS TRANSFER is still traversing the 25 ms ISL.
+                        for (uint32_t i = 0; i < ctx->nImm; ++i)
+                        {
+                            Simulator::Schedule(MilliSeconds(1 + i * 2),
+                                                [ulTx = ctx->ulTx, i, tagImm = ctx->tagImm]() {
+                                                    ulTx->Send(i, tagImm);
+                                                });
+                        }
+                    },
+                    &ueHoEndCtx));
+
+            struct TgtHoEndCtx
+            {
+                uint32_t* count;
+                TaggedUdpSender* dlTx;
+                TaggedUdpSender* ulTx;
+                uint32_t nPost;
+                uint8_t tagPost;
+            };
+            TgtHoEndCtx tgtHoEndCtx{&tgtHoEndOkCount, &remoteDlTx, &ueUlTx, nPostCho, kTagPostCho};
+            sat1Rrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](TgtHoEndCtx* ctx, uint64_t, uint16_t, uint16_t) {
+                        ++(*(ctx->count));
+                        // Start post-CHO DL & UL bursts immediately upon Target gNB HO completion.
+                        for (uint32_t i = 0; i < ctx->nPost; ++i)
+                        {
+                            Simulator::Schedule(MilliSeconds(i * 10),
+                                                [dlTx = ctx->dlTx,
+                                                 ulTx = ctx->ulTx,
+                                                 i,
+                                                 tagPost = ctx->tagPost]() {
+                                                    dlTx->Send(i, tagPost);
+                                                    ulTx->Send(i, tagPost);
+                                                });
+                        }
+                    },
+                    &tgtHoEndCtx));
+
+            Simulator::Stop(MilliSeconds(1250));
+            Simulator::Run();
+
+            reactiveHoCmdCount = srcRrcSpy.reactiveHoCmdCount;
+            ueFinalCell = ueRrc->GetCellId();
+            if (Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc); ueDrb && ueDrb->m_pdcp)
+            {
+                uePdcpAfterCho = PeekPointer(ueDrb->m_pdcp);
+                ueStatusFinal = ueDrb->m_pdcp->GetStatus();
+            }
+            const uint16_t tgtRnti = ueRrc->GetRnti();
+            if (sat1Rrc->HasUeManager(tgtRnti))
+            {
+                if (Ptr<NrDataRadioBearerInfo> tgtDrb =
+                        GetSingleDrbInfo(sat1Rrc->GetUeManager(tgtRnti));
+                    tgtDrb && tgtDrb->m_pdcp)
+                {
+                    tgtStatusFinal = tgtDrb->m_pdcp->GetStatus();
+                }
+            }
+            x2SnStatusCount = static_cast<uint32_t>(tgtX2Spy.snStatusMsgs.size());
+            if (!tgtX2Spy.snStatusMsgs.empty())
+            {
+                const auto& list = tgtX2Spy.snStatusMsgs.back().erabsSubjectToStatusTransferList;
+                x2SnItemCount = static_cast<uint32_t>(list.size());
+                if (!list.empty())
+                {
+                    x2TransferredDlSn = static_cast<uint32_t>(list[0].dlPdcpSn);
+                    x2TransferredUlSn = static_cast<uint32_t>(list[0].ulPdcpSn);
+                }
+            }
+            tgtDlPdcpRecords = tgtDlRlcSpy.records;
+            preChoDlRx = ueDlRx.CountByTag(kTagPreCho);
+            preChoUlRx = remoteUlRx.CountByTag(kTagPreCho);
+            immUlRx = remoteUlRx.CountByTag(kTagImmUl);
+            immUlUnique = remoteUlRx.CountUniqueSeqByTag(kTagImmUl);
+            postChoDlRx = ueDlRx.CountByTag(kTagPostCho);
+            postChoDlUnique = ueDlRx.CountUniqueSeqByTag(kTagPostCho);
+            postChoUlRx = remoteUlRx.CountByTag(kTagPostCho);
+            postChoUlUnique = remoteUlRx.CountUniqueSeqByTag(kTagPostCho);
+        }
+
+        const uint32_t expectedDlSnAtCho = highDlSn + nPreCho;
+        const uint32_t expectedUlSnAtCho = highUlSn + nPreCho;
+
+        NS_TEST_ASSERT_MSG_EQ(x2DelaySet, true, tag + "X2 ISL channel delay must be configured");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(targetUeCountAtPrep,
+                                    1u,
+                                    tag + "Target Sat 1 must be pre-prepared before pre-CHO traffic");
+        NS_TEST_ASSERT_MSG_EQ(hoStartCount, 1u, tag + "UE must autonomously execute CHO");
+        NS_TEST_ASSERT_MSG_EQ(ueHoEndOkCount, 1u, tag + "UE CHO must complete");
+        NS_TEST_ASSERT_MSG_EQ(tgtHoEndOkCount, 1u, tag + "Target gNB CHO must complete");
+        NS_TEST_ASSERT_MSG_EQ(reactiveHoCmdCount,
+                              0u,
+                              tag + "Source gNB must not send reactive HO command for CHO");
+        NS_TEST_ASSERT_MSG_EQ(ueFinalCell, cell1, tag + "UE must move to Target Sat 1");
+
+        NS_TEST_EXPECT_MSG_EQ(preChoDlRx,
+                              nPreCho,
+                              tag + "All pre-CHO DL packets must arrive before CHO execution");
+        NS_TEST_EXPECT_MSG_EQ(preChoUlRx,
+                              nPreCho,
+                              tag + "All pre-CHO UL packets must arrive before CHO execution");
+        NS_TEST_EXPECT_MSG_EQ(srcStatusBeforeCho.txSn,
+                              expectedDlSnAtCho,
+                              tag + "Source gNB pre-CHO DL txSn must reflect pre-CHO traffic");
+        NS_TEST_EXPECT_MSG_EQ(srcStatusBeforeCho.rxSn,
+                              expectedUlSnAtCho,
+                              tag + "Source gNB pre-CHO UL rxSn must reflect pre-CHO traffic");
+
+        // X2 SN STATUS TRANSFER must synchronize Target gNB AM DRB PDCP SNs on CHO completion.
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(x2SnStatusCount,
+                                    1u,
+                                    tag + "CHO execution must trigger X2 SN STATUS TRANSFER to "
+                                          "Target gNB (TS 38.300 Sec. 9.2.3.4)");
+        NS_TEST_EXPECT_MSG_EQ(x2SnItemCount,
+                              1u,
+                              tag + "CHO X2 SN STATUS TRANSFER must include AM DRB");
+        NS_TEST_EXPECT_MSG_EQ(x2TransferredDlSn,
+                              expectedDlSnAtCho,
+                              tag + "CHO X2 dlPdcpSn must match source gNB pre-CHO txSn");
+        NS_TEST_EXPECT_MSG_EQ(x2TransferredUlSn,
+                              expectedUlSnAtCho,
+                              tag + "CHO X2 ulPdcpSn must match source gNB pre-CHO rxSn");
+
+        // Target gNB must NEVER transmit DL PDUs starting from SN=0 before SN sync completes.
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(tgtDlPdcpRecords.size(),
+                                    nPostCho,
+                                    tag + "Target gNB must transmit all post-CHO DL PDCP PDUs");
+        if (!tgtDlPdcpRecords.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(tgtDlPdcpRecords.front().sn,
+                                  expectedDlSnAtCho,
+                                  tag + "First Target gNB post-CHO DL PDCP PDU must start at "
+                                        "transferred pre-CHO SN, never SN=0");
+        }
+        uint32_t staleZeroStartDlCount = 0;
+        for (const auto& rec : tgtDlPdcpRecords)
+        {
+            if (rec.sn < expectedDlSnAtCho)
+            {
+                ++staleZeroStartDlCount;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(staleZeroStartDlCount,
+                              0u,
+                              tag + "Target gNB must transmit zero DL PDCP PDUs from SN=0 before "
+                                    "SN STATUS TRANSFER synchronization");
+
+        // UE AM DRB NrPdcp must be preserved across CHO.
+        NS_TEST_EXPECT_MSG_EQ(uePdcpAfterCho,
+                              uePdcpBeforeCho,
+                              tag + "UE must preserve AM DRB NrPdcp across autonomous CHO");
+
+        // Post-CHO DL and immediate/post-CHO UL must all be delivered well before ReorderingTimer.
+        NS_TEST_EXPECT_MSG_EQ(postChoDlRx,
+                              nPostCho,
+                              tag + "All post-CHO DL packets must arrive without duplicate drop "
+                                    "or ReorderingTimer stall");
+        NS_TEST_EXPECT_MSG_EQ(postChoDlUnique,
+                              nPostCho,
+                              tag + "All post-CHO DL packets must be unique");
+        NS_TEST_EXPECT_MSG_EQ(immUlRx,
+                              nImmUl,
+                              tag + "Immediate post-CHO UL packets sent during ISL sync window "
+                                    "must not be discarded by Target gNB");
+        NS_TEST_EXPECT_MSG_EQ(immUlUnique,
+                              nImmUl,
+                              tag + "Immediate post-CHO UL packets must be unique");
+        NS_TEST_EXPECT_MSG_EQ(postChoUlRx,
+                              nPostCho,
+                              tag + "All post-CHO UL packets must arrive at RemoteHost without "
+                                    "duplicate drop or ReorderingTimer stall");
+        NS_TEST_EXPECT_MSG_EQ(postChoUlUnique,
+                              nPostCho,
+                              tag + "All post-CHO UL packets must be unique");
+
+        const uint32_t totalPostUl = nImmUl + nPostCho;
+        NS_TEST_EXPECT_MSG_EQ(tgtStatusFinal.txSn,
+                              expectedDlSnAtCho + nPostCho,
+                              tag + "Final Target gNB DL txSn must continue monotonically");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusFinal.rxSn,
+                              expectedDlSnAtCho + nPostCho,
+                              tag + "Final UE DL rxSn must continue monotonically");
+        NS_TEST_EXPECT_MSG_EQ(ueStatusFinal.txSn,
+                              expectedUlSnAtCho + totalPostUl,
+                              tag + "Final UE UL txSn must continue monotonically");
+        NS_TEST_EXPECT_MSG_EQ(tgtStatusFinal.rxSn,
+                              expectedUlSnAtCho + totalPostUl,
+                              tag + "Final Target gNB UL rxSn must continue monotonically");
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3: Suspend/Buffer UL SDU Submission During CONNECTED_HANDOVER RA Window
+    // -------------------------------------------------------------------------
+    /**
+     * @brief Run full-stack non-RACH-less X2 handover UL suspension verification.
+     *
+     * @param useNtnRlcAm True for RLC_NTN_AM_ALWAYS + NrUeRrc::UseNtnRlcAm=true (18-bit),
+     *        false for RLC_AM_ALWAYS (12-bit).
+     * @param snBits PDCP SN field length in bits (12 or 18).
+     */
+    void VerifyUlSuspendDuringHandoverRa(bool useNtnRlcAm, uint8_t snBits)
+    {
+        const std::string tag = std::string("[UL-Suspend ") +
+                                (useNtnRlcAm ? "NrNtnRlcAm 18b] " : "NrRlcAm 12b] ");
+        const uint32_t snMod = (snBits >= 18) ? 262144u : 4096u;
+
+        constexpr uint8_t kTagConfirmed = 0x51;
+        constexpr uint8_t kTagUnconfirmed = 0x52;
+        constexpr uint8_t kTagInHo = 0x53;
+        constexpr uint8_t kTagPostHo = 0x54;
+        constexpr uint32_t kNumConfirmed = 10u;
+        constexpr uint32_t kNumUnconfirmed = 5u;
+        constexpr uint32_t kNumInHo = 5u;
+        constexpr uint32_t kNumPostHo = 5u;
+        constexpr uint32_t kTotalUl = kNumConfirmed + kNumUnconfirmed + kNumInHo + kNumPostHo;
+
+        bool hoStarted = false;
+        bool hoRaCompleted = false;
+        bool beforeRaCompleteFlag = false;
+        Time hoStartTime = Seconds(0);
+        Time hoRaEndTime = Seconds(0);
+        uint32_t inHoSentCount = 0;
+        uint32_t remoteRxAtHoStart = 0;
+        uint32_t ueTxSnAtHoStart = 0;
+        uint32_t srcRxSnAtHoStart = 0;
+        uint32_t uePdcpTxTraceBeforeRa = 0;
+        std::vector<ObservedPdcpPduRecord> targetRlcSubmissions;
+        std::vector<TaggedPacketRecord> remoteUlRecords;
+
+        {
+            SpyForwardingRlcSapProvider targetRlcSpy;
+            TaggedUdpReceiver remoteUlRx;
+            TaggedUdpSender ueUlTx;
+            PdcpHoCleanupGuard cleanup;
+            cleanup.rlcSpies.push_back(&targetRlcSpy);
+            cleanup.udpReceivers.push_back(&remoteUlRx);
+            cleanup.udpSenders.push_back(&ueUlTx);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            const auto rlcMapping =
+                useNtnRlcAm ? NrGnbRrc::RLC_NTN_AM_ALWAYS : NrGnbRrc::RLC_AM_ALWAYS;
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(rlcMapping));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(rlcMapping));
+            ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(useNtnRlcAm));
+            ueRrc->SetAttribute("EnableRachLessHandover", BooleanValue(false));
+
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(snBits));
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(5.0)));
+            if (useNtnRlcAm)
+            {
+                Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(snBits));
+            }
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            constexpr uint16_t ulPort = 9402;
+            remoteUlRx.Install(remoteHost, ulPort);
+            ueUlTx.Install(s.ueNodes.Get(0), remoteHostAddr, ulPort);
+
+            // Phase 1: Send 10 confirmed pre-HO UL packets (seq 0..9) at t = 180..225 ms.
+            for (uint32_t i = 0; i < kNumConfirmed; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(180 + i * 5),
+                                    [&, i]() { ueUlTx.Send(i, kTagConfirmed); });
+            }
+
+            // Phase 2: After a 120 ms idle gap, send 5 pre-HO unconfirmed UL packets (seq 10..14)
+            // 0.2..1.0 ms before HO triggers at t = 350 ms so they get PDCP SNs 10..14 and stay
+            // trapped unconfirmed inside the old source RLC when handover starts.
+            for (uint32_t i = 0; i < kNumUnconfirmed; ++i)
+            {
+                Simulator::Schedule(MicroSeconds(349000 + i * 200), [&, i]() {
+                    ueUlTx.Send(kNumConfirmed + i, kTagUnconfirmed);
+                });
+            }
+
+            // Snapshot exact pre-HO unconfirmed state right before HO at t = 349.95 ms.
+            Simulator::Schedule(MicroSeconds(349950), [&, sat0Rrc, ueRrc]() {
+                remoteRxAtHoStart = static_cast<uint32_t>(remoteUlRx.GetRecords().size());
+                if (Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                    ueDrb && ueDrb->m_pdcp)
+                {
+                    ueTxSnAtHoStart = ueDrb->m_pdcp->GetStatus().txSn;
+                }
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    if (Ptr<NrDataRadioBearerInfo> gnbDrb =
+                            GetSingleDrbInfo(sat0Rrc->GetUeManager(srcRnti));
+                        gnbDrb && gnbDrb->m_pdcp)
+                    {
+                        srcRxSnAtHoStart = gnbDrb->m_pdcp->GetStatus().rxSn;
+                    }
+                }
+            });
+
+            // Observe CONNECTED_HANDOVER entry: attach spy to new target RLC via ScheduleNow
+            // (after ApplyMobilityControlInfoReconfiguration finishes) and inject 5 continuous
+            // UL packets strictly inside the CONNECTED_HANDOVER RA window.
+            struct HoStateCtx
+            {
+                bool* hoStarted;
+                bool* hoRaCompleted;
+                bool* beforeRaFlag;
+                Time* hoStartTime;
+                uint32_t* inHoSentCount;
+                uint32_t* txTraceBeforeRa;
+                Ptr<NrUeRrc> ueRrc;
+                SpyForwardingRlcSapProvider* targetRlcSpy;
+                TaggedUdpSender* ueUlTx;
+            };
+            HoStateCtx hoStateCtx{&hoStarted,
+                                  &hoRaCompleted,
+                                  &beforeRaCompleteFlag,
+                                  &hoStartTime,
+                                  &inHoSentCount,
+                                  &uePdcpTxTraceBeforeRa,
+                                  ueRrc,
+                                  &targetRlcSpy,
+                                  &ueUlTx};
+
+            ueRrc->TraceConnectWithoutContext(
+                "StateTransition",
+                MakeBoundCallback(
+                    +[](HoStateCtx* ctx,
+                        uint64_t,
+                        uint16_t,
+                        uint16_t,
+                        NrUeRrc::State,
+                        NrUeRrc::State newState) {
+                        if (newState == NrUeRrc::CONNECTED_HANDOVER && !*(ctx->hoStarted))
+                        {
+                            *(ctx->hoStarted) = true;
+                            *(ctx->beforeRaFlag) = true;
+                            *(ctx->hoStartTime) = Simulator::Now();
+
+                            Simulator::ScheduleNow([ctx]() {
+                                Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ctx->ueRrc);
+                                if (ueDrb && ueDrb->m_pdcp && ueDrb->m_rlc)
+                                {
+                                    ctx->targetRlcSpy->Attach(
+                                        ueDrb->m_pdcp,
+                                        ueDrb->m_rlc->GetNrRlcSapProvider(),
+                                        false,
+                                        ctx->beforeRaFlag);
+                                    ueDrb->m_pdcp->TraceConnectWithoutContext(
+                                        "TxPDU",
+                                        MakeBoundCallback(
+                                            +[](std::pair<const bool*, uint32_t*> p,
+                                                uint16_t,
+                                                uint8_t,
+                                                uint32_t) {
+                                                if (*(p.first))
+                                                {
+                                                    ++(*(p.second));
+                                                }
+                                            },
+                                            std::make_pair(
+                                                static_cast<const bool*>(ctx->beforeRaFlag),
+                                                ctx->txTraceBeforeRa)));
+                                }
+                            });
+
+                            // Inject 5 continuous UL packets inside the RA window (+0.4..+2.0 ms).
+                            for (uint32_t i = 0; i < kNumInHo; ++i)
+                            {
+                                Simulator::Schedule(MicroSeconds(400 + i * 400), [ctx, i]() {
+                                    if (*(ctx->hoStarted) && !*(ctx->hoRaCompleted))
+                                    {
+                                        ++(*(ctx->inHoSentCount));
+                                        ctx->ueUlTx->Send(kNumConfirmed + kNumUnconfirmed + i,
+                                                          kTagInHo);
+                                    }
+                                });
+                            }
+                        }
+                    },
+                    &hoStateCtx));
+
+            // Observe RA completion (fires at the top of DoNotifyRandomAccessSuccessful(), before
+            // ReestablishAmDrb() runs), then schedule 5 post-HO UL packets.
+            struct HoRaCtx
+            {
+                bool* hoStarted;
+                bool* hoRaCompleted;
+                bool* beforeRaFlag;
+                Time* hoRaEndTime;
+                TaggedUdpSender* ueUlTx;
+            };
+            HoRaCtx hoRaCtx{&hoStarted, &hoRaCompleted, &beforeRaCompleteFlag, &hoRaEndTime, &ueUlTx};
+            ueRrc->TraceConnectWithoutContext(
+                "RandomAccessSuccessful",
+                MakeBoundCallback(
+                    +[](HoRaCtx* ctx, uint64_t, uint16_t, uint16_t) {
+                        if (*(ctx->hoStarted) && !*(ctx->hoRaCompleted))
+                        {
+                            *(ctx->hoRaCompleted) = true;
+                            *(ctx->beforeRaFlag) = false;
+                            *(ctx->hoRaEndTime) = Simulator::Now();
+                            for (uint32_t i = 0; i < kNumPostHo; ++i)
+                            {
+                                Simulator::Schedule(MilliSeconds(30 + i * 5), [ctx, i]() {
+                                    ctx->ueUlTx->Send(kNumConfirmed + kNumUnconfirmed + kNumInHo +
+                                                          i,
+                                                      kTagPostHo);
+                                });
+                            }
+                        }
+                    },
+                    &hoRaCtx));
+
+            s.nrHelper->HandoverRequest(MilliSeconds(350),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(0),
+                                        s.gnbDevs.Get(1));
+
+            Simulator::Stop(MilliSeconds(950));
+            Simulator::Run();
+
+            targetRlcSubmissions = targetRlcSpy.records;
+            remoteUlRecords = remoteUlRx.GetRecords();
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(hoStarted, true, tag + "UE must enter CONNECTED_HANDOVER");
+        NS_TEST_ASSERT_MSG_EQ(hoRaCompleted, true, tag + "Non-RACH-less handover RA must complete");
+        NS_TEST_ASSERT_MSG_GT(hoRaEndTime,
+                              hoStartTime,
+                              tag + "Non-RACH-less handover must have a strictly positive RA "
+                                    "window");
+        NS_TEST_ASSERT_MSG_EQ(remoteRxAtHoStart,
+                              kNumConfirmed,
+                              tag + "Only the 10 pre-HO confirmed UL packets may reach RemoteHost "
+                                    "before handover starts");
+        NS_TEST_ASSERT_MSG_EQ(ueTxSnAtHoStart,
+                              kNumConfirmed + kNumUnconfirmed,
+                              tag + "UE PDCP must have assigned SNs 10..14 to the 5 pre-HO "
+                                    "unconfirmed UL SDUs before handover");
+        NS_TEST_ASSERT_MSG_EQ(srcRxSnAtHoStart,
+                              kNumConfirmed,
+                              tag + "Source gNB ulPdcpSn must be 10 (confirming 10..14 are "
+                                    "unconfirmed)");
+        NS_TEST_ASSERT_MSG_EQ(inHoSentCount,
+                              kNumInHo,
+                              tag + "All 5 in-handover UL packets must be injected strictly inside "
+                                    "the CONNECTED_HANDOVER RA window");
+
+        // 1. Zero premature PDCP PDU submissions to target RLC during CONNECTED_HANDOVER.
+        uint32_t submittedBeforeRa = 0;
+        for (const auto& rec : targetRlcSubmissions)
+        {
+            if (rec.flagAtTx)
+            {
+                ++submittedBeforeRa;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(submittedBeforeRa,
+                              0u,
+                              tag + "NrUeRrc::DoSendData() must suspend/buffer UL SDUs during "
+                                    "CONNECTED_HANDOVER and never push them into target RLC before "
+                                    "RA completion");
+        NS_TEST_EXPECT_MSG_EQ(uePdcpTxTraceBeforeRa,
+                              0u,
+                              tag + "UE DRB NrPdcp TxPDU must not fire during CONNECTED_HANDOVER "
+                                    "before RA completion");
+
+        // 2. Target RLC must receive PDCP PDUs in strictly ascending SN order with zero duplicates,
+        //    with all pre-HO unconfirmed SNs (10..14) preceding all in-handover SNs (15..19).
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            targetRlcSubmissions.size(),
+            kNumUnconfirmed + kNumInHo + kNumPostHo,
+            tag + "Target RLC must receive pre-HO unconfirmed + in-HO + post-HO PDCP PDUs");
+
+        std::map<uint32_t, uint32_t> snSubmissionCount;
+        std::map<uint32_t, std::size_t> snFirstIndex;
+        uint32_t outOfOrderSteps = 0;
+        for (std::size_t i = 0; i < targetRlcSubmissions.size(); ++i)
+        {
+            const uint32_t sn = targetRlcSubmissions[i].sn;
+            ++snSubmissionCount[sn];
+            if (snFirstIndex.find(sn) == snFirstIndex.end())
+            {
+                snFirstIndex[sn] = i;
+            }
+            if (i > 0)
+            {
+                const uint32_t prevSn = targetRlcSubmissions[i - 1].sn;
+                const uint32_t step = (sn + snMod - prevSn) % snMod;
+                if (step == 0 || step >= snMod / 2u)
+                {
+                    ++outOfOrderSteps;
+                }
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(outOfOrderSteps,
+                              0u,
+                              tag + "All PDCP PDUs submitted to target RLC after RA must be in "
+                                    "strictly ascending SN order");
+
+        uint32_t duplicateTargetSubmissions = 0;
+        for (const auto& [sn, cnt] : snSubmissionCount)
+        {
+            if (cnt > 1u)
+            {
+                ++duplicateTargetSubmissions;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(duplicateTargetSubmissions,
+                              0u,
+                              tag + "Zero PDCP SNs (especially in-handover buffered SDUs) may be "
+                                    "submitted twice to target RLC");
+
+        // Verify all 5 pre-HO unconfirmed SNs (10..14) and all 5 in-HO SNs (15..19) were
+        // submitted exactly once, with every unconfirmed SN ahead of every in-HO SN.
+        std::size_t maxUnconfIdx = 0;
+        bool allUnconfPresent = true;
+        for (uint32_t sn = kNumConfirmed; sn < kNumConfirmed + kNumUnconfirmed; ++sn)
+        {
+            if (snSubmissionCount[sn] != 1u)
+            {
+                allUnconfPresent = false;
+            }
+            else
+            {
+                maxUnconfIdx = std::max(maxUnconfIdx, snFirstIndex[sn]);
+            }
+        }
+        std::size_t minInHoIdx = std::numeric_limits<std::size_t>::max();
+        bool allInHoSubmittedOnce = true;
+        for (uint32_t sn = kNumConfirmed + kNumUnconfirmed;
+             sn < kNumConfirmed + kNumUnconfirmed + kNumInHo;
+             ++sn)
+        {
+            if (snSubmissionCount[sn] != 1u)
+            {
+                allInHoSubmittedOnce = false;
+            }
+            else
+            {
+                minInHoIdx = std::min(minInHoIdx, snFirstIndex[sn]);
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(allUnconfPresent,
+                              true,
+                              tag + "All 5 pre-HO unconfirmed AM SDUs (SN 10..14) must be "
+                                    "retransmitted to target RLC after RA");
+        NS_TEST_EXPECT_MSG_EQ(allInHoSubmittedOnce,
+                              true,
+                              tag + "All 5 in-handover UL SDUs (SN 15..19) must be submitted "
+                                    "exactly once to target RLC");
+        if (allUnconfPresent && allInHoSubmittedOnce)
+        {
+            NS_TEST_EXPECT_MSG_LT(maxUnconfIdx,
+                                  minInHoIdx,
+                                  tag + "Pre-HO unconfirmed SDUs (10..14) must be submitted to "
+                                        "target RLC ahead of in-handover buffered SDUs (15..19)");
+        }
+
+        // 3. End-to-end lossless and duplicate-free delivery of all 25 UL packets at RemoteHost.
+        std::map<uint32_t, uint32_t> remoteSeqCounts;
+        for (const auto& rec : remoteUlRecords)
+        {
+            ++remoteSeqCounts[rec.seq];
+        }
+        NS_TEST_EXPECT_MSG_EQ(remoteUlRecords.size(),
+                              kTotalUl,
+                              tag + "RemoteHost must receive all 25 UL packets (10 confirmed + "
+                                    "5 unconfirmed retx + 5 in-HO + 5 post-HO) with zero loss and "
+                                    "zero duplicates");
+        uint32_t missingOrDupSeqs = 0;
+        for (uint32_t seq = 0; seq < kTotalUl; ++seq)
+        {
+            if (remoteSeqCounts[seq] != 1u)
+            {
+                ++missingOrDupSeqs;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(missingOrDupSeqs,
+                              0u,
+                              tag + "Every UL packet seq 0..24 must arrive at RemoteHost exactly "
+                                    "once");
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 4: Guard NrPdcp::m_amUnconfirmedTxSdus Against Cross-HFN Wraparound
+    // -------------------------------------------------------------------------
+
+    /**
+     * @brief Helper to build an AM DRB setup/handover RadioResourceConfigDedicated for DRB 3.
+     *
+     * @param includeSrb1 Whether to include SRB1 in srbToAddModList.
+     * @return Populated RadioResourceConfigDedicated.
+     */
+    static NrRrcSap::RadioResourceConfigDedicated BuildAmDrbConfig(bool includeSrb1)
+    {
+        NrRrcSap::RadioResourceConfigDedicated rrcd{};
+        rrcd.havePhysicalConfigDedicated = false;
+        if (includeSrb1)
+        {
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            rrcd.srbToAddModList.push_back(srb1);
+        }
+        NrRrcSap::DrbToAddMod drb{};
+        drb.qosFlowIdentity = 1;
+        drb.drbIdentity = 3;
+        drb.logicalChannelIdentity = 3;
+        drb.rlcConfig.choice = NrRrcSap::RlcConfig::AM;
+        drb.logicalChannelConfig.priority = 5;
+        drb.logicalChannelConfig.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+        drb.logicalChannelConfig.prioritizedBitRateKbps = 0;
+        drb.logicalChannelConfig.bucketSizeDurationMs = 1000;
+        drb.logicalChannelConfig.logicalChannelGroup = 1;
+        rrcd.drbToAddModList.push_back(drb);
+        return rrcd;
+    }
+
+    /**
+     * @brief Schedule mock-attached NrUeRrc transition to CONNECTED_NORMALLY with AM DRB 3.
+     *
+     * MemberNrUeRrcSapProvider dispatches via Simulator::ScheduleNow(), so each RRC step is
+     * scheduled on its own millisecond boundary (t = 1..4 ms, connected with DRB 3 by t = 5 ms).
+     *
+     * @param rrc NrUeRrc instance already wired to mocks.
+     */
+    static void ScheduleMockUeRrcAttachWithAmDrb(Ptr<NrUeRrc> rrc)
+    {
+        Simulator::Schedule(MilliSeconds(1), [rrc]() {
+            rrc->GetAsSapProvider()->ForceCampedOnGnb(1, 100);
+            rrc->GetAsSapProvider()->Connect();
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = 25;
+            mib.numerology = 0;
+            rrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(1, 100, mib);
+
+            NrRrcSap::SystemInformation si{};
+            si.haveSib2 = true;
+            si.sib2.freqInfo.ulCarrierFreq = 100;
+            si.sib2.freqInfo.ulBandwidth = 25;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+                52;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+                10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 2;
+            si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 0;
+            rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(si);
+        });
+
+        Simulator::Schedule(MilliSeconds(2), [rrc]() {
+            rrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(11);
+            rrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+        });
+
+        Simulator::Schedule(MilliSeconds(3), [rrc]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 1;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+
+        Simulator::Schedule(MilliSeconds(4), [rrc]() {
+            NrRrcSap::RrcConnectionReconfiguration addDrb{};
+            addDrb.rrcTransactionIdentifier = 2;
+            addDrb.haveRadioResourceConfigDedicated = true;
+            addDrb.radioResourceConfigDedicated = BuildAmDrbConfig(false);
+            rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(addDrb);
+        });
+    }
+
+    /**
+     * @brief Build an X2 handover RrcConnectionReconfiguration command for the mock UE RRC.
+     *
+     * @return Populated handover reconfiguration message targeting cell 2 / RNTI 22.
+     */
+    static NrRrcSap::RrcConnectionReconfiguration BuildMockHandoverCmd()
+    {
+        NrRrcSap::RrcConnectionReconfiguration hoCmd{};
+        hoCmd.rrcTransactionIdentifier = 3;
+        hoCmd.haveMobilityControlInfo = true;
+        hoCmd.mobilityControlInfo.targetPhysCellId = 1;
+        hoCmd.mobilityControlInfo.newUeIdentity = 22;
+        hoCmd.mobilityControlInfo.haveCarrierFreq = true;
+        hoCmd.mobilityControlInfo.carrierFreq.dlCarrierFreq = 100;
+        hoCmd.mobilityControlInfo.carrierFreq.ulCarrierFreq = 100;
+        hoCmd.mobilityControlInfo.haveCarrierBandwidth = true;
+        hoCmd.mobilityControlInfo.carrierBandwidth.dlBandwidth = 25;
+        hoCmd.mobilityControlInfo.carrierBandwidth.ulBandwidth = 25;
+        hoCmd.mobilityControlInfo.haveServingCellConfigCommon = true;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.ulNumerology = 0;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.tddPattern =
+            "DL|DL|DL|DL|DL|S|UL|UL|UL|UL|";
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+        hoCmd.mobilityControlInfo.haveRachConfigDedicated = true;
+        hoCmd.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 60;
+        hoCmd.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+            .numberOfRaPreambles = 52;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .preambleTransMax = 10;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .raResponseWindowSize = 10;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+            .connEstFailCount = 2;
+        hoCmd.haveRadioResourceConfigDedicated = true;
+        hoCmd.radioResourceConfigDedicated = BuildAmDrbConfig(true);
+        return hoCmd;
+    }
+
+    /**
+     * @brief Dispose all radio bearers owned by a standalone NrUeRrc before Simulator::Destroy().
+     *
+     * @param rrc Standalone NrUeRrc to tear down.
+     */
+    static void DisposeStandaloneUeRrc(Ptr<NrUeRrc>& rrc)
+    {
+        if (!rrc)
+        {
+            return;
+        }
+        ObjectMapValue drbMapVal;
+        rrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+        for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+        {
+            if (auto info = DynamicCast<NrDataRadioBearerInfo>(it->second))
+            {
+                if (info->m_rlc)
+                {
+                    info->m_rlc->Dispose();
+                }
+                if (info->m_pdcp)
+                {
+                    info->m_pdcp->Dispose();
+                }
+            }
+        }
+        PointerValue srb1Val;
+        rrc->GetAttribute("Srb1", srb1Val);
+        if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+        {
+            if (srb1->m_rlc)
+            {
+                srb1->m_rlc->Dispose();
+            }
+            if (srb1->m_pdcp)
+            {
+                srb1->m_pdcp->Dispose();
+            }
+        }
+        PointerValue srb0Val;
+        rrc->GetAttribute("Srb0", srb0Val);
+        if (auto srb0 = srb0Val.Get<NrSignalingRadioBearerInfo>())
+        {
+            if (srb0->m_rlc)
+            {
+                srb0->m_rlc->Dispose();
+            }
+        }
+        rrc->Dispose();
+        rrc = nullptr;
+    }
+
+    /**
+     * @brief Sub-test D1: Natural 12-bit full-cycle transmission (4,095 SDUs, no SetStatus on UE).
+     *
+     * Verifies stale HFN-0 SNs 0..2046 (including 0..4 and exact boundary 2046) are evicted and
+     * never retransmitted into a handover reordering window [4092..2043], while unconfirmed
+     * 4092..4094 and post-HO HFN-1 SNs 4095, 0..3 arrive intact.
+     */
+    void VerifyNatural12BitFullCycleWraparound()
+    {
+        constexpr uint32_t kMod = 4096u;
+        constexpr uint8_t kTagHfn0Early = 0xA0;
+        constexpr uint8_t kTagHfn0Stale = 0xA1;
+        constexpr uint8_t kTagHfn0Window = 0x55;
+        constexpr uint8_t kTagHfn0Unconf = 0xBB;
+        constexpr uint8_t kTagHfn1Fresh = 0xCC;
+
+        uint32_t postHoTxSn = 99999u;
+        std::vector<ObservedPdcpPduRecord> reestAndPostPdus;
+        std::vector<TaggedPacketRecord> peerDelivered;
+
+        {
+            Config::Reset();
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(12));
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(5.0)));
+
+            MockPdcpWrapCphySapProvider mockCphy;
+            MockPdcpWrapCmacSapProvider mockCmac;
+            MockPdcpWrapCcmRrcSapProvider mockCcm;
+            MockPdcpWrapMacSapProvider mockMac;
+            MockPdcpWrapUeRrcSapUser mockRrcUser;
+            MockPdcpWrapAsSapUser mockAsUser;
+            RecordingPdcpSapUser peerPdcpUser;
+            SpyForwardingRlcSapProvider preHoSinkRlc;
+            SpyForwardingRlcSapProvider postHoCaptureRlc;
+            Ptr<NrUeRrc> ueRrc;
+            Ptr<NrPdcp> targetPdcp;
+
+            PdcpHoCleanupGuard cleanup;
+            cleanup.rlcSpies.push_back(&preHoSinkRlc);
+            cleanup.rlcSpies.push_back(&postHoCaptureRlc);
+            cleanup.extraCleanup = [&]() {
+                if (targetPdcp)
+                {
+                    targetPdcp->SetNrPdcpSapUser(nullptr);
+                    targetPdcp->Dispose();
+                    targetPdcp = nullptr;
+                }
+                DisposeStandaloneUeRrc(ueRrc);
+            };
+
+            ueRrc = CreateObject<NrUeRrc>();
+            ueRrc->SetUseRlcSm(false);
+            ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(false));
+            ueRrc->SetAttribute("EnableRachLessHandover", BooleanValue(false));
+            ueRrc->InitializeSap();
+            ueRrc->SetNrCcmRrcSapProvider(&mockCcm);
+            ueRrc->SetNrMacSapProvider(&mockMac);
+            ueRrc->SetNrUeCphySapProvider(&mockCphy, 0);
+            ueRrc->SetNrUeCmacSapProvider(&mockCmac, 0);
+            ueRrc->SetNrUeRrcSapUser(&mockRrcUser);
+            ueRrc->SetAsSapUser(&mockAsUser);
+            ueRrc->SetImsi(1);
+            ueRrc->InitializeSrb0();
+
+            targetPdcp = CreateObject<NrPdcp>();
+            targetPdcp->SetRnti(22);
+            targetPdcp->SetLcId(3);
+            targetPdcp->SetNrPdcpSapUser(&peerPdcpUser);
+            targetPdcp->SetStatus(NrPdcp::Status{0u, 4092u});
+
+            ScheduleMockUeRrcAttachWithAmDrb(ueRrc);
+
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                NS_ASSERT(ueDrb && ueDrb->m_pdcp);
+                // Sink source RLC submissions so all 4,095 SDUs stay unconfirmed unless evicted.
+                preHoSinkRlc.Attach(ueDrb->m_pdcp, nullptr, false, nullptr);
+
+                for (uint32_t seq = 0; seq < 4095u; ++seq)
+                {
+                    uint8_t tag = kTagHfn0Window;
+                    if (seq < 5u)
+                    {
+                        tag = kTagHfn0Early;
+                    }
+                    else if (seq <= 2046u)
+                    {
+                        tag = kTagHfn0Stale;
+                    }
+                    else if (seq >= 4092u)
+                    {
+                        tag = kTagHfn0Unconf;
+                    }
+                    ueRrc->GetAsSapProvider()->SendData(CreateTaggedPayloadPacket(seq, tag, 20), 1);
+                }
+
+                // Detach source sink before handover wires the new target RLC.
+                preHoSinkRlc.Detach();
+
+                // Execute handover command (enters CONNECTED_HANDOVER, creates target RLC).
+                ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(
+                    BuildMockHandoverCmd());
+            });
+
+            Simulator::Schedule(MilliSeconds(8), [&]() {
+                // Interpose capture-and-forward spy on the post-HO DRB PDCP before RA completes.
+                Ptr<NrDataRadioBearerInfo> hoDrb = GetSingleDrbInfo(ueRrc);
+                NS_ASSERT(hoDrb && hoDrb->m_pdcp);
+                postHoCaptureRlc.onTransmitPdu = [tgt = targetPdcp](Ptr<Packet> pdu) {
+                    if (pdu)
+                    {
+                        tgt->GetNrRlcSapUser()->ReceivePdcpPdu(pdu->Copy());
+                    }
+                };
+                postHoCaptureRlc.Attach(hoDrb->m_pdcp, nullptr, true, nullptr);
+            });
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                // Complete RA: triggers ReestablishAmDrb().
+                ueRrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+
+                // Transmit 5 fresh HFN-1 SDUs: SNs 4095, 0, 1, 2, 3.
+                for (uint32_t i = 0; i < 5u; ++i)
+                {
+                    ueRrc->GetAsSapProvider()->SendData(
+                        CreateTaggedPayloadPacket(4095u + i, kTagHfn1Fresh, 20),
+                        1);
+                }
+                if (Ptr<NrDataRadioBearerInfo> drb = GetSingleDrbInfo(ueRrc); drb && drb->m_pdcp)
+                {
+                    postHoTxSn = drb->m_pdcp->GetStatus().txSn;
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            reestAndPostPdus = postHoCaptureRlc.records;
+            peerDelivered = peerPdcpUser.delivered;
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(postHoTxSn,
+                              (4095u + 5u) % kMod,
+                              "[Wrap-12b-Natural] UE AM DRB txSn must wrap cleanly from 4095 to 4");
+
+        uint32_t staleHfn0RetxCount = 0;
+        for (const auto& rec : reestAndPostPdus)
+        {
+            if (rec.hasTaggedSdu &&
+                (rec.sduTag == kTagHfn0Early || rec.sduTag == kTagHfn0Stale))
+            {
+                ++staleHfn0RetxCount;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(staleHfn0RetxCount,
+                              0u,
+                              "[Wrap-12b-Natural] Stale HFN-0 SNs 0..2046 (SnDist > mod/2) must "
+                              "be evicted and NEVER retransmitted into handover window");
+
+        // Peer Target gNB (m_rxDeliv=4092) must deliver exactly 3 unconfirmed HFN-0 (4092..4094)
+        // followed by 5 fresh HFN-1 (4095..4099) SDUs, with ZERO stale HFN-0 corruption.
+        NS_TEST_EXPECT_MSG_EQ(peerDelivered.size(),
+                              8u,
+                              "[Wrap-12b-Natural] Peer Target gNB must deliver 3 unconfirmed + "
+                              "5 HFN-1 SDUs immediately before ReorderingTimer");
+        if (peerDelivered.size() == 8u)
+        {
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(peerDelivered[i].seq,
+                                      4092u + i,
+                                      "[Wrap-12b-Natural] Unconfirmed HFN-0 seq mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(peerDelivered[i].tag),
+                                      static_cast<uint32_t>(kTagHfn0Unconf),
+                                      "[Wrap-12b-Natural] Unconfirmed HFN-0 tag mismatch");
+            }
+            for (uint32_t i = 0; i < 5u; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(peerDelivered[3u + i].seq,
+                                      4095u + i,
+                                      "[Wrap-12b-Natural] Fresh HFN-1 seq mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(peerDelivered[3u + i].tag),
+                                      static_cast<uint32_t>(kTagHfn1Fresh),
+                                      "[Wrap-12b-Natural] Fresh HFN-1 SNs 0..3 must carry HFN-1 "
+                                      "payloads, never overwritten by stale HFN-0 SNs 0..3");
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-tests D2/D3/D4: Sparse-deque cross-HFN wraparound (deque size << mod/2).
+     *
+     * Verifies eviction uses modular SN distance (SnDist(m_txSequenceNumber, entry.sn) > mod/2U)
+     * in BOTH DoTransmitPdcpSdu() (txBeforeHo=true) and ReestablishAmDrb() (txBeforeHo=false),
+     * across both 12-bit (mod/2=2048) and 18-bit (mod/2=131072) SN lengths.
+     *
+     * @param useNtnRlcAm True for NrNtnRlcAm (18-bit), false for NrRlcAm (12-bit).
+     * @param snBits PDCP SN field length in bits (12 or 18).
+     * @param txBeforeHo If true, transmit 3 unconfirmed SDUs at mod-4..mod-2 before HO; if false,
+     *        jump txSn directly to mod-1 and execute HO with zero intervening TX.
+     */
+    void VerifySparseDequeWraparound(bool useNtnRlcAm, uint8_t snBits, bool txBeforeHo)
+    {
+        const uint32_t kMod = (snBits >= 18) ? 262144u : 4096u;
+        const std::string tag = std::string("[Wrap-Sparse ") + std::to_string(snBits) + "b " +
+                                (txBeforeHo ? "TxBeforeHo] " : "DirectReest] ");
+        constexpr uint8_t kTagHfn0Early = 0xA0;
+        constexpr uint8_t kTagHfn0Unconf = 0xBB;
+        constexpr uint8_t kTagHfn1Fresh = 0xCC;
+
+        const uint32_t preHoJumpSn = txBeforeHo ? (kMod - 4u) : (kMod - 1u);
+        const uint32_t peerRxDeliv = preHoJumpSn;
+        const uint32_t expectedUnconf = txBeforeHo ? 3u : 0u;
+        const uint32_t expectedFresh = 5u;
+
+        uint32_t postHoTxSn = 999999u;
+        std::vector<ObservedPdcpPduRecord> reestAndPostPdus;
+        std::vector<TaggedPacketRecord> peerDelivered;
+
+        {
+            Config::Reset();
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(snBits));
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(Seconds(5.0)));
+            if (useNtnRlcAm)
+            {
+                Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(snBits));
+            }
+
+            MockPdcpWrapCphySapProvider mockCphy;
+            MockPdcpWrapCmacSapProvider mockCmac;
+            MockPdcpWrapCcmRrcSapProvider mockCcm;
+            MockPdcpWrapMacSapProvider mockMac;
+            MockPdcpWrapUeRrcSapUser mockRrcUser;
+            MockPdcpWrapAsSapUser mockAsUser;
+            RecordingPdcpSapUser peerPdcpUser;
+            SpyForwardingRlcSapProvider preHoSinkRlc;
+            SpyForwardingRlcSapProvider postHoCaptureRlc;
+            Ptr<NrUeRrc> ueRrc;
+            Ptr<NrPdcp> targetPdcp;
+
+            PdcpHoCleanupGuard cleanup;
+            cleanup.rlcSpies.push_back(&preHoSinkRlc);
+            cleanup.rlcSpies.push_back(&postHoCaptureRlc);
+            cleanup.extraCleanup = [&]() {
+                if (targetPdcp)
+                {
+                    targetPdcp->SetNrPdcpSapUser(nullptr);
+                    targetPdcp->Dispose();
+                    targetPdcp = nullptr;
+                }
+                DisposeStandaloneUeRrc(ueRrc);
+            };
+
+            ueRrc = CreateObject<NrUeRrc>();
+            ueRrc->SetUseRlcSm(false);
+            ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(useNtnRlcAm));
+            ueRrc->SetAttribute("EnableRachLessHandover", BooleanValue(false));
+            ueRrc->InitializeSap();
+            ueRrc->SetNrCcmRrcSapProvider(&mockCcm);
+            ueRrc->SetNrMacSapProvider(&mockMac);
+            ueRrc->SetNrUeCphySapProvider(&mockCphy, 0);
+            ueRrc->SetNrUeCmacSapProvider(&mockCmac, 0);
+            ueRrc->SetNrUeRrcSapUser(&mockRrcUser);
+            ueRrc->SetAsSapUser(&mockAsUser);
+            ueRrc->SetImsi(1);
+            ueRrc->InitializeSrb0();
+
+            targetPdcp = CreateObject<NrPdcp>();
+            targetPdcp->SetRnti(22);
+            targetPdcp->SetLcId(3);
+            targetPdcp->SetNrPdcpSapUser(&peerPdcpUser);
+            targetPdcp->SetStatus(NrPdcp::Status{0u, peerRxDeliv});
+
+            ScheduleMockUeRrcAttachWithAmDrb(ueRrc);
+
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                Ptr<NrDataRadioBearerInfo> ueDrb = GetSingleDrbInfo(ueRrc);
+                NS_ASSERT(ueDrb && ueDrb->m_pdcp);
+                preHoSinkRlc.Attach(ueDrb->m_pdcp, nullptr, false, nullptr);
+
+                // Seed 3 stale HFN-0 unconfirmed SDUs at SN 0, 1, 2 (deque size = 3 << mod/2).
+                for (uint32_t seq = 0; seq < 3u; ++seq)
+                {
+                    ueRrc->GetAsSapProvider()->SendData(
+                        CreateTaggedPayloadPacket(seq, kTagHfn0Early, 20),
+                        1);
+                }
+
+                // Jump m_txSequenceNumber near HFN wraparound while deque size remains <= 6.
+                ueDrb->m_pdcp->SetStatus(NrPdcp::Status{preHoJumpSn, 0u});
+
+                if (txBeforeHo)
+                {
+                    for (uint32_t i = 0; i < expectedUnconf; ++i)
+                    {
+                        ueRrc->GetAsSapProvider()->SendData(
+                            CreateTaggedPayloadPacket(preHoJumpSn + i, kTagHfn0Unconf, 20),
+                            1);
+                    }
+                }
+
+                preHoSinkRlc.Detach();
+                ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(
+                    BuildMockHandoverCmd());
+            });
+
+            Simulator::Schedule(MilliSeconds(8), [&]() {
+                Ptr<NrDataRadioBearerInfo> hoDrb = GetSingleDrbInfo(ueRrc);
+                NS_ASSERT(hoDrb && hoDrb->m_pdcp);
+                postHoCaptureRlc.onTransmitPdu = [tgt = targetPdcp](Ptr<Packet> pdu) {
+                    if (pdu)
+                    {
+                        tgt->GetNrRlcSapUser()->ReceivePdcpPdu(pdu->Copy());
+                    }
+                };
+                postHoCaptureRlc.Attach(hoDrb->m_pdcp, nullptr, true, nullptr);
+            });
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                ueRrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+                for (uint32_t i = 0; i < expectedFresh; ++i)
+                {
+                    ueRrc->GetAsSapProvider()->SendData(
+                        CreateTaggedPayloadPacket((kMod - 1u) + i, kTagHfn1Fresh, 20),
+                        1);
+                }
+                if (Ptr<NrDataRadioBearerInfo> drb = GetSingleDrbInfo(ueRrc); drb && drb->m_pdcp)
+                {
+                    postHoTxSn = drb->m_pdcp->GetStatus().txSn;
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            reestAndPostPdus = postHoCaptureRlc.records;
+            peerDelivered = peerPdcpUser.delivered;
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(postHoTxSn,
+                              ((kMod - 1u) + expectedFresh) % kMod,
+                              tag + "UE AM DRB txSn must wrap cleanly into HFN-1");
+
+        uint32_t staleEarlyRetxCount = 0;
+        std::vector<uint32_t> freshHfn1TxSns;
+        for (const auto& rec : reestAndPostPdus)
+        {
+            if (rec.hasTaggedSdu && rec.sduTag == kTagHfn0Early)
+            {
+                ++staleEarlyRetxCount;
+            }
+            if (rec.hasTaggedSdu && rec.sduTag == kTagHfn1Fresh)
+            {
+                freshHfn1TxSns.push_back(rec.sn);
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(staleEarlyRetxCount,
+                              0u,
+                              tag + "Stale HFN-0 SNs 0..2 must be evicted by SN distance (> mod/2) "
+                                    "even when deque size is far below mod/2");
+        NS_TEST_EXPECT_MSG_EQ(freshHfn1TxSns.size(),
+                              expectedFresh,
+                              tag + "All 5 fresh HFN-1 SDUs must be transmitted after HO");
+        if (freshHfn1TxSns.size() == expectedFresh)
+        {
+            for (uint32_t i = 0; i < expectedFresh; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(freshHfn1TxSns[i],
+                                      ((kMod - 1u) + i) % kMod,
+                                      tag + "Fresh HFN-1 TX PDCP SN must wrap across mod-1 -> 0");
+            }
+        }
+
+        const uint32_t expectedDelivered = expectedUnconf + expectedFresh;
+        NS_TEST_EXPECT_MSG_EQ(peerDelivered.size(),
+                              expectedDelivered,
+                              tag + "Peer Target gNB must deliver all expected unconfirmed and "
+                                    "fresh HFN-1 SDUs immediately");
+        if (peerDelivered.size() == expectedDelivered)
+        {
+            for (uint32_t i = 0; i < expectedUnconf; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(peerDelivered[i].seq,
+                                      preHoJumpSn + i,
+                                      tag + "Unconfirmed HFN-0 seq mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(peerDelivered[i].tag),
+                                      static_cast<uint32_t>(kTagHfn0Unconf),
+                                      tag + "Unconfirmed HFN-0 tag mismatch");
+            }
+            for (uint32_t i = 0; i < expectedFresh; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(peerDelivered[expectedUnconf + i].seq,
+                                      (kMod - 1u) + i,
+                                      tag + "Fresh HFN-1 seq mismatch");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(peerDelivered[expectedUnconf + i].tag),
+                                      static_cast<uint32_t>(kTagHfn1Fresh),
+                                      tag + "Fresh HFN-1 SNs 0..3 must never be corrupted by stale "
+                                            "HFN-0 SNs");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        // Part 1: X2 SN STATUS TRANSFER 18-bit widening + full-stack X2 HO (12-bit & 18-bit).
+        VerifyX2SnStatusTransferHeader18Bit();
+        VerifyFullStackX2Handover(false, 12, 0u, 0u);
+        VerifyFullStackX2Handover(false, 12, 2500u, 2400u);
+        VerifyFullStackX2Handover(true, 18, 0u, 0u);
+        VerifyFullStackX2Handover(true, 18, 150000u, 145000u);
+        VerifyUmDrbHandoverReset();
+
+        // Part 2: Full-stack multi-satellite autonomous CHO SN continuity (12-bit & 18-bit).
+        VerifyFullStackChoSnContinuity(false, 12, 0u, 0u);
+        VerifyFullStackChoSnContinuity(false, 12, 2500u, 2400u);
+        VerifyFullStackChoSnContinuity(true, 18, 0u, 0u);
+        VerifyFullStackChoSnContinuity(true, 18, 150000u, 145000u);
+
+        // Part 3: Suspend/buffer UL SDU submission during CONNECTED_HANDOVER RA window.
+        VerifyUlSuspendDuringHandoverRa(false, 12);
+        VerifyUlSuspendDuringHandoverRa(true, 18);
+
+        // Part 4: Cross-HFN wraparound eviction guard on NrPdcp::m_amUnconfirmedTxSdus.
+        VerifyNatural12BitFullCycleWraparound();
+        VerifySparseDequeWraparound(false, 12, true);
+        VerifySparseDequeWraparound(false, 12, false);
+        VerifySparseDequeWraparound(true, 18, true);
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -8330,6 +11218,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnHoChoTaRetargetingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRealRrcConnectionReleaseGuardTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbRrcConnRequestReconnectionTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHoChoPdcpSnContinuityTestCase(), Duration::QUICK);
     }
 };
 
