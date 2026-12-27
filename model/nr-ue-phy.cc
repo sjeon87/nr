@@ -1247,7 +1247,8 @@ NrUePhy::FinishSlotProcessing(const SfnSf& s, bool nrAllocationExists)
     m_currSlotAllocInfo.m_varTtiAllocInfo.pop_front();
     m_inFlightVarTti = allocation.m_dci;
 
-    auto nextVarTtiStart = GetSymbolPeriod() * allocation.m_dci->m_symStart;
+    Time nextVarTtiStart =
+        BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * allocation.m_dci->m_symStart);
 
     auto ctrlMsgs = PopCurrentSlotCtrlMsgs();
     if (m_netDevice)
@@ -1294,12 +1295,16 @@ NrUePhy::UlSrs(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
 
-    Time varTtiDuration = BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * dci->m_numSym);
+    const Time nominalDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time varTtiDuration = BoundVarTtiDurationToNtnSlot(nominalDuration);
+    const Time truncation =
+        (nominalDuration > varTtiDuration) ? (nominalDuration - varTtiDuration) : Time(0);
 
-    if (varTtiDuration <= NanoSeconds(1))
+    if (varTtiDuration <= NanoSeconds(1) || truncation > GetNormalCpDuration())
     {
-        NS_LOG_DEBUG("UE" << m_rnti << " skipping UL SRS in slot " << m_currentSlot
-                          << " because the NTN slot boundary has already been reached");
+        NS_LOG_WARN("UE" << m_rnti << " skipping UL SRS in slot " << m_currentSlot
+                         << " because NTN slot-boundary truncation (" << truncation.As(Time::US)
+                         << ") exceeds normal OFDM CP");
         if (m_inFlightVarTti == dci)
         {
             m_inFlightVarTti.reset();
@@ -1356,7 +1361,10 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
 
-    Time varTtiDuration = BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * dci->m_numSym);
+    const Time nominalDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time varTtiDuration = BoundVarTtiDurationToNtnSlot(nominalDuration);
+    const Time truncation =
+        (nominalDuration > varTtiDuration) ? (nominalDuration - varTtiDuration) : Time(0);
 
     if (m_ctrlMsgs.empty())
     {
@@ -1365,9 +1373,22 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
                           << "\t start " << Simulator::Now() << " end "
                           << (Simulator::Now() + varTtiDuration - NanoSeconds(1.0))
                           << " but no data to transmit");
+        m_lbtEvent.Cancel();
         m_cam->Cancel();
         // The grant covers this slot only; left GRANTED, the next slot
         // requests no access and an SRS there leaves its UL CTRL unsent
+        ChannelAccessDenied();
+        return varTtiDuration;
+    }
+    else if (varTtiDuration <= NanoSeconds(1) || truncation > GetNormalCpDuration())
+    {
+        DeferAutonomousUlCtrlMsgs("NTN slot-boundary truncation");
+        if (m_inFlightVarTti == dci)
+        {
+            m_inFlightVarTti.reset();
+        }
+        m_lbtEvent.Cancel();
+        m_cam->Cancel();
         ChannelAccessDenied();
         return varTtiDuration;
     }
@@ -1377,14 +1398,6 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
         m_cam->Cancel();
         return varTtiDuration;
     }
-    else if (varTtiDuration <= NanoSeconds(1))
-    {
-        NS_LOG_DEBUG("UE" << m_rnti << " deferring UL CTRL in slot " << m_currentSlot
-                          << " because the NTN slot boundary has already been reached");
-        m_cam->Cancel();
-        ChannelAccessDenied();
-        return varTtiDuration;
-    }
 
     if (m_halfDuplexFdd)
     {
@@ -1392,40 +1405,20 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
         const Time txEnd = txStart + varTtiDuration - NanoSeconds(1);
         if (HasHdFddDlRxConflict(txStart, txEnd))
         {
-            // Per 3GPP TS 38.213 Sec. 9.2.3 and Sec. 11.1, only autonomous UL CTRL messages
-            // may be deferred to a later conflict-free UL slot; fixed-timing UCI (e.g., DL_HARQ
-            // at n + K1) cannot be deferred to an unscheduled slot and is dropped with a warning.
-            std::list<Ptr<NrControlMessage>> deferredMsgs;
-            for (const auto& msg : m_ctrlMsgs)
+            DeferAutonomousUlCtrlMsgs("HD-FDD DL RX or switching guard conflict");
+            if (m_inFlightVarTti == dci)
             {
-                if (!msg)
-                {
-                    continue;
-                }
-                const auto msgType = msg->GetMessageType();
-                if (msgType == NrControlMessage::SR || msgType == NrControlMessage::DL_CQI ||
-                    msgType == NrControlMessage::NTN_TA_REPORT ||
-                    msgType == NrControlMessage::RACH_PREAMBLE)
-                {
-                    deferredMsgs.push_back(msg);
-                }
-                else
-                {
-                    NS_LOG_WARN("HD-FDD UE" << m_rnti
-                                            << " dropping fixed-timing UL CTRL msg type " << msgType
-                                            << " in slot " << m_currentSlot
-                                            << " due to DL RX or switching guard conflict");
-                }
+                m_inFlightVarTti.reset();
             }
-            m_ctrlMsgs = std::move(deferredMsgs);
-            DeduplicatePendingUlCtrlMsgs();
-            NS_LOG_DEBUG("HD-FDD UE" << m_rnti << " deferring " << m_ctrlMsgs.size()
-                                     << " autonomous UL CTRL msg(s) from slot " << m_currentSlot
-                                     << " due to DL RX or switching guard conflict");
             m_cam->Cancel();
             ChannelAccessDenied();
             return varTtiDuration;
         }
+        RecordHdFddUlTx(txStart, txEnd);
+    }
+
+    if (m_halfDuplexFdd || m_hasDeferredUlCtrlMsgs)
+    {
         DeduplicatePendingUlCtrlMsgs();
         // Refresh any deferred NTN_TA_REPORT with instantaneous TA at transmission time.
         if (m_ntnTa)
@@ -1443,7 +1436,7 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
                 }
             }
         }
-        RecordHdFddUlTx(txStart, txEnd);
+        m_hasDeferredUlCtrlMsgs = false;
     }
 
     for (const auto& msg : m_ctrlMsgs)
@@ -1552,16 +1545,27 @@ Time
 NrUePhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
     NS_LOG_FUNCTION(this);
-    Time varTtiDuration = BoundVarTtiDurationToNtnSlot(GetSymbolPeriod() * dci->m_numSym);
+    const Time nominalDuration = GetSymbolPeriod() * dci->m_numSym;
+    const Time varTtiDuration = BoundVarTtiDurationToNtnSlot(nominalDuration);
+    const Time truncation =
+        (nominalDuration > varTtiDuration) ? (nominalDuration - varTtiDuration) : Time(0);
 
     if (GetRbNum() / GetNumRbPerRbg() != dci->m_rbgBitmask.size())
     {
         return varTtiDuration;
     }
-    if (varTtiDuration <= NanoSeconds(2))
+    if (varTtiDuration <= NanoSeconds(2) || truncation > GetNormalCpDuration())
     {
-        NS_LOG_DEBUG("UE" << m_rnti << " skipping UL DATA in slot " << m_currentSlot
-                          << " because the NTN slot boundary has already been reached");
+        NS_LOG_WARN("UE" << m_rnti << " skipping UL "
+                         << (dci->m_type == DciInfoElementTdma::MSG3 ? "MSG3" : "DATA")
+                         << " in slot " << m_currentSlot
+                         << " because NTN slot-boundary truncation (" << truncation.As(Time::US)
+                         << ") exceeds normal OFDM CP");
+        if (m_currentSlot.GetNumerology() == GetNumerology())
+        {
+            // Drain any queued MAC PDU so it does not leak in NrPhy::m_packetBurstMap.
+            GetPacketBurst(m_currentSlot, dci->m_symStart, dci->m_rnti);
+        }
         if (m_inFlightVarTti == dci)
         {
             m_inFlightVarTti.reset();
@@ -1746,6 +1750,7 @@ NrUePhy::EndVarTti(const std::shared_ptr<DciInfoElementTdma>& dci)
                         << delay << " in the past to now, due to a BWP/numerology switch");
             delay = Time(0);
         }
+        delay = BoundVarTtiDurationToNtnSlot(delay);
 
         Simulator::Schedule(delay, &NrUePhy::StartVarTti, this, allocation.m_dci);
     }
@@ -1962,6 +1967,7 @@ NrUePhy::DoReset()
     m_lastSib19RxTime = Time::Min();
     m_sib19PeriodEst = Seconds(0);
     m_inFlightVarTti.reset();
+    m_hasDeferredUlCtrlMsgs = false;
     if (m_hdFddRfState)
     {
         m_hdFddRfState->recentUlTx.clear();
@@ -3019,6 +3025,15 @@ NrUePhy::SendNtnTaReport()
 }
 
 Time
+NrUePhy::GetNormalCpDuration() const
+{
+    // 3GPP TS 38.211 Sec. 4.3.2: normal OFDM cyclic prefix duration
+    // N_CP,l^mu * Tc = 144 * 64 * 2^(-mu) / (480e3 * 4096) s = 4687.5 / 2^mu ns.
+    const uint16_t mu = std::min<uint16_t>(GetNumerology(), 6);
+    return Seconds(144.0 / (2048.0 * 15000.0 * static_cast<double>(1U << mu)));
+}
+
+Time
 NrUePhy::GetNtnTargetSlotStart(const SfnSf& sfn, Time now) const
 {
     const Time tTx = GetSlotPeriod() * sfn.Normalize();
@@ -3090,6 +3105,40 @@ NrUePhy::ScheduleNtnStartSlot(SfnSf targetSlot)
         }
     }
     Simulator::Schedule(delay, &NrUePhy::StartSlot, this, targetSlot);
+}
+
+void
+NrUePhy::DeferAutonomousUlCtrlMsgs(const std::string& reason)
+{
+    // Per 3GPP TS 38.213 Sec. 9.2.3 and Sec. 11.1, only autonomous UL CTRL messages
+    // may be deferred to a later UL slot; fixed-timing UCI (e.g., DL_HARQ at n + K1)
+    // cannot be deferred to an unscheduled slot and is dropped with a warning.
+    std::list<Ptr<NrControlMessage>> deferredMsgs;
+    for (const auto& msg : m_ctrlMsgs)
+    {
+        if (!msg)
+        {
+            continue;
+        }
+        const auto msgType = msg->GetMessageType();
+        if (msgType == NrControlMessage::SR || msgType == NrControlMessage::DL_CQI ||
+            msgType == NrControlMessage::NTN_TA_REPORT ||
+            msgType == NrControlMessage::RACH_PREAMBLE)
+        {
+            deferredMsgs.push_back(msg);
+        }
+        else
+        {
+            NS_LOG_WARN("UE" << m_rnti << " dropping fixed-timing UL CTRL msg type " << msgType
+                             << " in slot " << m_currentSlot << " due to " << reason);
+        }
+    }
+    m_ctrlMsgs = std::move(deferredMsgs);
+    DeduplicatePendingUlCtrlMsgs();
+    m_hasDeferredUlCtrlMsgs = !m_ctrlMsgs.empty();
+    NS_LOG_DEBUG("UE" << m_rnti << " deferring " << m_ctrlMsgs.size()
+                      << " autonomous UL CTRL msg(s) from slot " << m_currentSlot << " due to "
+                      << reason);
 }
 
 void

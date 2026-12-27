@@ -1224,11 +1224,20 @@ class NR_EXPORT NrUePhy : public NrPhy
     bool m_halfDuplexFdd{false};                          ///< Enable UE-side HD-FDD RF exclusion
     Time m_hdFddSwitchGuard{MicroSeconds(25)};            ///< UE HD-FDD Rx<->Tx switching guard
     std::shared_ptr<HdFddUeRfState> m_hdFddRfState;       ///< Shared RF state across UE BWPs
+    bool m_hasDeferredUlCtrlMsgs{
+        false}; ///< True when autonomous UL CTRL messages were deferred from a prior slot
     std::shared_ptr<DciInfoElementTdma>
         m_inFlightVarTti; ///< Popped VarTti DCI awaiting or executing StartVarTti..EndVarTti
     void ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19);
     void ApplyRarTaToAllBwps(uint16_t taCommand12Bit);
     void ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit);
+    /**
+     * @brief Compute the 3GPP TS 38.211 Sec. 4.3.2 normal OFDM cyclic prefix duration for the
+     *        active numerology.
+     *
+     * @return Normal cyclic prefix duration (4687.5 / 2^mu ns).
+     */
+    Time GetNormalCpDuration() const;
     /**
      * @brief Compute the ideal 3GPP NTN wall-clock start timestamp for @p sfn at time @p now.
      *
@@ -1255,6 +1264,13 @@ class NR_EXPORT NrUePhy : public NrPhy
      * @param targetSlot Target SfnSf to start.
      */
     void ScheduleNtnStartSlot(SfnSf targetSlot);
+    /**
+     * @brief Filter pending UL CTRL messages per 3GPP TS 38.213 Sec. 9.2.3, dropping fixed-timing
+     *        UCI (such as DL_HARQ) and retaining deduplicated autonomous messages for deferral.
+     *
+     * @param reason Human-readable reason logged for dropped or deferred control messages.
+     */
+    void DeferAutonomousUlCtrlMsgs(const std::string& reason);
     /**
      * @brief Trigger automatic 3GPP Rel-17 NTN TA reporting on periodic or drift criteria.
      */
