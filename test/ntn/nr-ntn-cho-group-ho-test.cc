@@ -51,6 +51,7 @@
 #include "ns3/propagation-loss-model.h"
 #include "ns3/test.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -14141,6 +14142,206 @@ class NrRrcBearerDisposalLifecycleTestCase : public TestCase
 
 /**
  * @ingroup tests
+ * @brief Verify 3GPP TS 38.300 Sec. 9.2.3.2 / TS 36.423 Sec. 8.2.1 source gNB handling of an
+ *        X2 HANDOVER PREPARATION FAILURE received in HANDOVER_LEAVING for a reactive handover:
+ *        - The UE has already been commanded to leave the source cell, and the target gNB has
+ *          aborted the handover (HandoverJoiningTimeout) and deleted its own UE context, so the
+ *          source gNB must release the departed source UE context (NrUeManager, C-RNTI, SRS
+ *          configuration index, MAC/PHY/CCM UE entries, S1-U bearers and X2-U forwarding
+ *          TEIDs) instead of only cancelling HandoverLeavingTimeout and keeping it forever;
+ *        - The release must fire NotifyConnectionRelease for the source C-RNTI exactly once;
+ *        - A stale HANDOVER PREPARATION FAILURE naming a cell other than the handover target
+ *          must still be ignored and must not abort the ongoing HANDOVER_LEAVING procedure;
+ *        - Must hold for both Ideal RRC and Real RRC (UseIdealRrc=false).
+ */
+class NrNtnHoLeavingPrepFailureReleaseTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnHoLeavingPrepFailureReleaseTestCase()
+        : TestCase("3GPP TS 38.300 9.2.3.2 and TS 36.423 8.2.1 source gNB releases UE context "
+                   "on HO preparation failure in HANDOVER_LEAVING (Ideal and Real RRC)")
+    {
+    }
+
+  private:
+    /**
+     * @brief Run a reactive handover whose target gNB aborts with HandoverJoiningTimeout while
+     *        the source gNB is in HANDOVER_LEAVING, and verify source UE context release.
+     *
+     * @param useIdealRrc True for Ideal RRC, false for Real RRC.
+     */
+    void VerifyReleaseOnPrepFailureInLeaving(bool useIdealRrc)
+    {
+        const std::string tag = useIdealRrc ? "[Ideal RRC HANDOVER_LEAVING prep failure] "
+                                            : "[Real RRC HANDOVER_LEAVING prep failure] ";
+
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t srcRnti = 0;
+        NrUeManager::State stateBeforePrepFail = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t sat1UeCountBeforePrepFail = 0;
+        NrUeManager::State stateAfterStalePrepFail = NrUeManager::INITIAL_RANDOM_ACCESS;
+        bool hasSrcAfterStalePrepFail = false;
+        uint32_t hoFailureJoiningCount = 0;
+        uint32_t sat1UeCountAtEnd = 999;
+        bool sat0HasSrcAtEnd = true;
+        NrUeManager::State sat0FinalState = NrUeManager::INITIAL_RANDOM_ACCESS;
+        std::vector<uint16_t> sat0ReleasedRntis;
+
+        {
+            SpyUeRrcSapUser ueSpy;
+            ConnReconnSimGuard cleanup;
+            cleanup.ueRrcSpy = &ueSpy;
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                false,
+                Seconds(2.0),
+                52,
+                50,
+                40,
+                useIdealRrc);
+
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+            Ptr<NrGnbNetDevice> sat0Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> sat1Dev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1));
+            Ptr<NrGnbRrc> sat0Rrc = sat0Dev->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = sat1Dev->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            // Keep the source HandoverLeavingTimeout far beyond simulation end so that only the
+            // X2 HANDOVER PREPARATION FAILURE from the target can release the source context.
+            sat0Rrc->SetAttribute("HandoverLeavingTimeoutDuration", TimeValue(Seconds(10.0)));
+            sat1Rrc->SetAttribute("HandoverJoiningTimeoutDuration", TimeValue(MilliSeconds(150)));
+            ueRrc->SetAttribute("T300", TimeValue(Seconds(2.0)));
+            ueSpy.Attach(ueRrc);
+
+            sat1Rrc->TraceConnectWithoutContext(
+                "HandoverFailureJoining",
+                MakeBoundCallback(+[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                                  &hoFailureJoiningCount));
+            sat0Rrc->TraceConnectWithoutContext(
+                "NotifyConnectionRelease",
+                MakeBoundCallback(
+                    +[](std::vector<uint16_t>* v, uint64_t, uint16_t, uint16_t rnti) {
+                        v->push_back(rnti);
+                    },
+                    &sat0ReleasedRntis));
+
+            // t = 220 ms: UE silently leaves the source cell; source keeps CONNECTED_NORMALLY.
+            Simulator::Schedule(MilliSeconds(220), [&]() {
+                srcRnti = ueRrc->GetRnti();
+                ueSpy.dropIdealContextRemove = true;
+                ueRrc->ForceRadioLinkFailure();
+            });
+
+            // t = 225 ms: reactive HO to Sat 1. Sat 0 enters HANDOVER_LEAVING; Sat 1 enters
+            // HANDOVER_JOINING and its HandoverJoiningTimeout will expire as the UE never
+            // arrives, sending X2 HANDOVER PREPARATION FAILURE back to Sat 0.
+            Simulator::Schedule(MilliSeconds(225), [&, sat0Rrc]() {
+                if (srcRnti != 0)
+                {
+                    sat0Rrc->SendHandoverRequest(srcRnti, cell1);
+                }
+            });
+
+            // t = 300 ms: snapshot pre-failure state, then inject a stale failure naming a cell
+            // that is not the handover target; it must be ignored.
+            Simulator::Schedule(MilliSeconds(300), [&, sat0Rrc, sat1Rrc]() {
+                sat1UeCountBeforePrepFail = static_cast<uint32_t>(sat1Rrc->GetUeMap().size());
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    stateBeforePrepFail = sat0Rrc->GetUeManager(srcRnti)->GetState();
+                }
+                if (stateBeforePrepFail == NrUeManager::HANDOVER_LEAVING)
+                {
+                    NrEpcX2SapUser::HandoverPreparationFailureParams stale{};
+                    stale.oldGnbUeX2apId = srcRnti;
+                    stale.sourceCellId = cell0;
+                    stale.targetCellId = static_cast<uint16_t>(cell0 + cell1 + 100);
+                    stale.cause = 0;
+                    stale.criticalityDiagnostics = 0;
+                    sat0Rrc->GetEpcX2SapUser()->RecvHandoverPreparationFailure(stale);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(305), [&, sat0Rrc]() {
+                hasSrcAfterStalePrepFail = srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti);
+                if (hasSrcAfterStalePrepFail)
+                {
+                    stateAfterStalePrepFail = sat0Rrc->GetUeManager(srcRnti)->GetState();
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(700));
+            Simulator::Run();
+
+            sat1UeCountAtEnd = static_cast<uint32_t>(sat1Rrc->GetUeMap().size());
+            sat0HasSrcAtEnd = (srcRnti != 0) && sat0Rrc->HasUeManager(srcRnti);
+            if (sat0HasSrcAtEnd)
+            {
+                sat0FinalState = sat0Rrc->GetUeManager(srcRnti)->GetState();
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_NE(srcRnti, 0u, tag + "UE must attach to Sat 0 initially");
+        NS_TEST_ASSERT_MSG_EQ(stateBeforePrepFail,
+                              NrUeManager::HANDOVER_LEAVING,
+                              tag + "Sat 0 UE manager must be in HANDOVER_LEAVING before the "
+                                    "target aborts the handover");
+        NS_TEST_ASSERT_MSG_EQ(sat1UeCountBeforePrepFail,
+                              1u,
+                              tag + "Sat 1 must hold the HANDOVER_JOINING context before abort");
+
+        NS_TEST_EXPECT_MSG_EQ(hasSrcAfterStalePrepFail,
+                              true,
+                              tag + "Stale HO preparation failure from a non-target cell must "
+                                    "not release the source UE context");
+        NS_TEST_EXPECT_MSG_EQ(stateAfterStalePrepFail,
+                              NrUeManager::HANDOVER_LEAVING,
+                              tag + "Stale HO preparation failure from a non-target cell must "
+                                    "not abort HANDOVER_LEAVING");
+
+        NS_TEST_ASSERT_MSG_EQ(hoFailureJoiningCount,
+                              1u,
+                              tag + "Sat 1 HandoverJoiningTimeout must fire and send X2 "
+                                    "HANDOVER PREPARATION FAILURE to Sat 0");
+        NS_TEST_ASSERT_MSG_EQ(sat1UeCountAtEnd,
+                              0u,
+                              tag + "Sat 1 must delete its aborted HANDOVER_JOINING context");
+
+        NS_TEST_EXPECT_MSG_EQ(sat0HasSrcAtEnd,
+                              false,
+                              tag + "Sat 0 must release the departed source UE context on X2 "
+                                    "HANDOVER PREPARATION FAILURE in HANDOVER_LEAVING (leaked "
+                                    "in state "
+                                        << (sat0HasSrcAtEnd ? ToString(sat0FinalState)
+                                                            : std::string("none"))
+                                        << ")");
+        const auto releasedSrc = static_cast<uint32_t>(
+            std::count(sat0ReleasedRntis.begin(), sat0ReleasedRntis.end(), srcRnti));
+        NS_TEST_EXPECT_MSG_EQ(releasedSrc,
+                              1u,
+                              tag + "Sat 0 must fire NotifyConnectionRelease exactly once for "
+                                    "the source C-RNTI (RemoveUe of NrUeManager, MAC/PHY/CCM, "
+                                    "S1 and SRS resources)");
+    }
+
+    void DoRun() override
+    {
+        VerifyReleaseOnPrepFailureInLeaving(true);
+        VerifyReleaseOnPrepFailureInLeaving(false);
+    }
+};
+
+/**
+ * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
  */
 class NrNtnChoGroupHoTestSuite : public TestSuite
@@ -14166,6 +14367,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnGnbRrcConnRequestReconnectionTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoChoPdcpSnContinuityTestCase(), Duration::QUICK);
         AddTestCase(new NrRrcBearerDisposalLifecycleTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHoLeavingPrepFailureReleaseTestCase(), Duration::QUICK);
     }
 };
 
