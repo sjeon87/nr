@@ -20526,6 +20526,967 @@ class NrRlcUmIdleToActiveBsrTimerAndDeadlockTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Delivered PDCP SDU record captured by PdcpReordSpyUser.
+ */
+struct PdcpReordRxRecord
+{
+    Time time{Seconds(0)}; ///< Simulation timestamp of ReceivePdcpSdu()
+    uint32_t marker{0};    ///< Big-endian 32-bit marker encoded in the SDU payload
+    uint32_t size{0};      ///< Delivered PDCP SDU size in bytes
+    uint16_t rnti{0};      ///< Delivered RNTI
+    uint8_t lcid{0};       ///< Delivered LCID
+};
+
+/**
+ * @ingroup tests
+ * @brief NrPdcpSapUser spy recording timestamped SDU deliveries and payload SN markers.
+ */
+class PdcpReordSpyUser : public NrPdcpSapUser
+{
+  public:
+    /**
+     * Record a delivered PDCP SDU along with its simulation timestamp and payload marker.
+     *
+     * @param params PDCP SDU delivery parameters from NrPdcp.
+     */
+    void ReceivePdcpSdu(ReceivePdcpSduParameters params) override
+    {
+        PdcpReordRxRecord rec;
+        rec.time = Simulator::Now();
+        rec.size = params.pdcpSdu->GetSize();
+        rec.rnti = params.rnti;
+        rec.lcid = params.lcid;
+        if (rec.size >= 4u)
+        {
+            uint8_t hdr[4] = {0, 0, 0, 0};
+            params.pdcpSdu->CopyData(hdr, 4u);
+            rec.marker = (static_cast<uint32_t>(hdr[0]) << 24u) |
+                         (static_cast<uint32_t>(hdr[1]) << 16u) |
+                         (static_cast<uint32_t>(hdr[2]) << 8u) |
+                         static_cast<uint32_t>(hdr[3]);
+        }
+        records.push_back(rec);
+    }
+
+    std::vector<PdcpReordRxRecord> records; ///< Delivered SDUs in delivery order
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrRlcSapProvider capturing PDCP DATA PDUs emitted by a TX NrPdcp entity.
+ */
+class PdcpReordCaptureRlcProvider : public NrRlcSapProvider
+{
+  public:
+    /**
+     * Store the transmitted PDCP PDU for selective/out-of-order injection into RX NrPdcp.
+     *
+     * @param params PDCP PDU transmit parameters from NrPdcp.
+     */
+    void TransmitPdcpPdu(TransmitPdcpPduParameters params) override
+    {
+        txPdus.push_back(params.pdcpPdu);
+    }
+
+    std::vector<Ptr<Packet>> txPdus; ///< Captured PDCP DATA PDUs
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrPdcp RX reordering when EnableReordering=true and ReorderingTimer=Time(0)
+ *        (3GPP TS 38.331 Sec. 6.3.2 t-Reordering=ms0, TS 38.323 Sec. 5.2.2.1).
+ *
+ * Covers:
+ *  1. Immediate expiry (0 ms) on single, multi-SN, and modulus-wraparound gaps for both 12-bit
+ *     and 18-bit PDCP SN lengths, while keeping TS 38.323 Sec. 5.2.2.1 duplicate/stale
+ *     suppression active (DoReceivePdu() scheduling path).
+ *  2. Secondary-gap timer re-arming inside ExpireReorderingTimer() under ReorderingTimer=Time(0)
+ *     for same-timestamp multi-gap bursts, dynamic RRC reconfiguration to ms0 while a non-zero
+ *     timer is running, and post-handover SetAwaitingSnStatusTransfer() replay.
+ *  3. Sustained stream crossing the 12-bit half-modulus reordering window (2048) after SN loss
+ *     without deadlock or silent window-overflow drops.
+ *  4. Reestablish() preservation of ms0 behavior and non-zero ReorderingTimer regression guard.
+ */
+class NrPdcpZeroReorderingTimerTestCase : public TestCase
+{
+  public:
+    NrPdcpZeroReorderingTimerTestCase()
+        : TestCase("NrPdcp RX reordering with ReorderingTimer=Time(0) (3GPP ms0)")
+    {
+    }
+
+  private:
+    /**
+     * Build a PDCP SDU payload carrying a big-endian 32-bit sequence marker in its first 4 bytes.
+     *
+     * @param marker 32-bit identifier written into the payload prefix.
+     * @param size Payload length in bytes (must be >= 4).
+     * @return Newly allocated packet containing the marked payload.
+     */
+    static Ptr<Packet> MakeMarkedSdu(uint32_t marker, uint32_t size = 16u)
+    {
+        std::vector<uint8_t> buf(size, 0x5Au);
+        buf[0] = static_cast<uint8_t>((marker >> 24u) & 0xFFu);
+        buf[1] = static_cast<uint8_t>((marker >> 16u) & 0xFFu);
+        buf[2] = static_cast<uint8_t>((marker >> 8u) & 0xFFu);
+        buf[3] = static_cast<uint8_t>(marker & 0xFFu);
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * Generate an authentic PDCP DATA PDU with exact sequence number @p sn via @p txPdcp.
+     *
+     * @param txPdcp Transmitter NrPdcp entity configured with the desired SnFieldLength.
+     * @param cap Capturing RLC SAP provider attached to @p txPdcp.
+     * @param sn Exact PDCP sequence number to assign.
+     * @param rnti UE RNTI.
+     * @param lcid Logical channel ID.
+     * @return Copy of the encapsulated PDCP DATA PDU.
+     */
+    static Ptr<Packet> BuildPdcpDataPdu(Ptr<NrPdcp> txPdcp,
+                                        PdcpReordCaptureRlcProvider& cap,
+                                        uint32_t sn,
+                                        uint16_t rnti = 1u,
+                                        uint8_t lcid = 3u)
+    {
+        txPdcp->SetStatus(NrPdcp::Status{sn, 0u});
+        cap.txPdus.clear();
+        NrPdcpSapProvider::TransmitPdcpSduParameters params{};
+        params.pdcpSdu = MakeMarkedSdu(sn);
+        params.rnti = rnti;
+        params.lcid = lcid;
+        txPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(params);
+        return cap.txPdus.back()->Copy();
+    }
+
+    /**
+     * Subtest 1: Verify DoReceivePdu() schedules immediate t-Reordering=ms0 expiry on single-SN,
+     * multi-SN, and modulus-wraparound gaps while retaining duplicate/stale PDU rejection.
+     *
+     * @param snFieldLength PDCP SN length in bits (12 or 18).
+     */
+    void RunSingleAndRepeatedGapWithMs0(uint8_t snFieldLength)
+    {
+        Config::Reset();
+        const std::string tag =
+            "[PdcpMs0Gap-" + std::to_string(static_cast<uint32_t>(snFieldLength)) + "b] ";
+        const uint32_t mod = (snFieldLength >= 18u) ? 262144u : 4096u;
+
+        PdcpReordCaptureRlcProvider cap;
+        PdcpReordSpyUser rxUser;
+        Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+        Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+
+        std::size_t countAt6ms = 0u;
+        uint32_t rxSnAt6ms = 0u;
+        std::size_t countAt11ms = 0u;
+        uint32_t rxSnAt11ms = 0u;
+        std::size_t countAt16ms = 0u;
+        uint32_t rxSnAt16ms = 0u;
+        std::size_t countAt31ms = 0u;
+        uint32_t rxSnAt31ms = 0u;
+        std::size_t countAt51ms = 0u;
+        uint32_t rxSnAt51ms = 0u;
+
+        ScopedCleanupGuard cleanup([&]() {
+            if (txPdcp)
+            {
+                txPdcp->SetNrRlcSapProvider(nullptr);
+                txPdcp->SetNrPdcpSapUser(nullptr);
+                txPdcp->Dispose();
+                txPdcp = nullptr;
+            }
+            if (rxPdcp)
+            {
+                rxPdcp->SetNrRlcSapProvider(nullptr);
+                rxPdcp->SetNrPdcpSapUser(nullptr);
+                rxPdcp->Dispose();
+                rxPdcp = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        txPdcp->SetAttribute("SnFieldLength", UintegerValue(snFieldLength));
+        txPdcp->SetNrRlcSapProvider(&cap);
+        txPdcp->SetRnti(1u);
+        txPdcp->SetLcId(3u);
+
+        rxPdcp->SetAttribute("SnFieldLength", UintegerValue(snFieldLength));
+        rxPdcp->SetAttribute("EnableReordering", BooleanValue(true));
+        rxPdcp->SetAttribute("ReorderingTimer", TimeValue(Time(0)));
+        rxPdcp->SetNrPdcpSapUser(&rxUser);
+        rxPdcp->SetRnti(1u);
+        rxPdcp->SetLcId(3u);
+
+        TimeValue configuredTimer;
+        rxPdcp->GetAttribute("ReorderingTimer", configuredTimer);
+        NS_TEST_EXPECT_MSG_EQ(configuredTimer.Get(),
+                              Time(0),
+                              tag << "ReorderingTimer must accept Time(0) (3GPP ms0)");
+
+        // In-order SN 0 at t = 5 ms.
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 0u));
+        });
+        Simulator::Schedule(MilliSeconds(6), [&]() {
+            countAt6ms = rxUser.records.size();
+            rxSnAt6ms = rxPdcp->GetStatus().rxSn;
+        });
+
+        // Lose SN 1; deliver SN 2 at t = 10 ms. t-Reordering=ms0 must expire at t = 10 ms.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 2u));
+        });
+        Simulator::Schedule(MilliSeconds(11), [&]() {
+            countAt11ms = rxUser.records.size();
+            rxSnAt11ms = rxPdcp->GetStatus().rxSn;
+        });
+
+        // Late lost SN 1 and duplicate SN 2 must be dropped by TS 38.323 Sec. 5.2.2.1 window check.
+        Simulator::Schedule(MilliSeconds(15), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 1u));
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 2u));
+        });
+        Simulator::Schedule(MilliSeconds(16), [&]() {
+            countAt16ms = rxUser.records.size();
+            rxSnAt16ms = rxPdcp->GetStatus().rxSn;
+        });
+
+        // In-order SN 3 at t = 20 ms.
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 3u));
+        });
+
+        // Multi-SN gap: lose SN 4 and SN 5; deliver SN 6 at t = 30 ms.
+        Simulator::Schedule(MilliSeconds(30), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 6u));
+        });
+        Simulator::Schedule(MilliSeconds(31), [&]() {
+            countAt31ms = rxUser.records.size();
+            rxSnAt31ms = rxPdcp->GetStatus().rxSn;
+        });
+
+        // Late SN 4 and SN 5 at t = 35 ms must be dropped.
+        Simulator::Schedule(MilliSeconds(35), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 4u));
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 5u));
+        });
+
+        // Wraparound boundary: set RX_DELIV = mod - 2, deliver mod - 2, lose mod - 1, deliver 0.
+        Simulator::Schedule(MilliSeconds(40), [&]() {
+            rxPdcp->SetStatus(NrPdcp::Status{0u, mod - 2u});
+        });
+        Simulator::Schedule(MilliSeconds(45), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, mod - 2u));
+        });
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 0u));
+        });
+        Simulator::Schedule(MilliSeconds(51), [&]() {
+            countAt51ms = rxUser.records.size();
+            rxSnAt51ms = rxPdcp->GetStatus().rxSn;
+        });
+        Simulator::Schedule(MilliSeconds(55), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, mod - 1u));
+        });
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 1u));
+        });
+
+        Simulator::Stop(MilliSeconds(70));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(countAt6ms, 1u, tag << "In-order SN 0 must be delivered");
+        NS_TEST_EXPECT_MSG_EQ(rxSnAt6ms, 1u, tag << "RX_DELIV after SN 0");
+        NS_TEST_EXPECT_MSG_EQ(countAt11ms,
+                              2u,
+                              tag << "SN 2 after lost SN 1 must expire immediately under ms0 "
+                                     "instead of deadlocking m_rxDeliv");
+        NS_TEST_EXPECT_MSG_EQ(rxSnAt11ms, 3u, tag << "RX_DELIV must advance past lost SN 1 to 3");
+        NS_TEST_EXPECT_MSG_EQ(countAt16ms,
+                              2u,
+                              tag << "Late SN 1 and duplicate SN 2 must be dropped under ms0");
+        NS_TEST_EXPECT_MSG_EQ(rxSnAt16ms, 3u, tag << "RX_DELIV unchanged after stale/dup drop");
+        NS_TEST_EXPECT_MSG_EQ(countAt31ms,
+                              4u,
+                              tag << "SN 6 after multi-SN gap (4, 5 lost) must expire immediately");
+        NS_TEST_EXPECT_MSG_EQ(rxSnAt31ms, 7u, tag << "RX_DELIV must advance past SN 4-5 gap to 7");
+        NS_TEST_EXPECT_MSG_EQ(countAt51ms,
+                              6u,
+                              tag << "Wrapped SN 0 after lost (mod-1) must expire immediately");
+        NS_TEST_EXPECT_MSG_EQ(rxSnAt51ms,
+                              1u,
+                              tag << "RX_DELIV must wrap cleanly from (mod-1) to 1");
+        NS_TEST_EXPECT_MSG_EQ(rxPdcp->GetStatus().rxSn,
+                              2u,
+                              tag << "Final RX_DELIV after late (mod-1) drop and SN 1 delivery");
+
+        const std::vector<std::pair<uint32_t, Time>> expected = {
+            {0u, MilliSeconds(5)},
+            {2u, MilliSeconds(10)},
+            {3u, MilliSeconds(20)},
+            {6u, MilliSeconds(30)},
+            {mod - 2u, MilliSeconds(45)},
+            {0u, MilliSeconds(50)},
+            {1u, MilliSeconds(60)},
+        };
+        NS_TEST_EXPECT_MSG_EQ(rxUser.records.size(),
+                              expected.size(),
+                              tag << "Exact delivered SDU count (no deadlock, no stale leaks)");
+        const std::size_t nCheck = std::min(rxUser.records.size(), expected.size());
+        for (std::size_t i = 0u; i < nCheck; ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].marker,
+                                  expected[i].first,
+                                  tag << "Delivered SDU marker mismatch at index " << i);
+            NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].time,
+                                  expected[i].second,
+                                  tag << "Delivered SDU timestamp must show 0 ms ms0 delay at "
+                                         "index "
+                                      << i);
+        }
+    }
+
+    /**
+     * Subtest 2: Verify secondary-gap timer re-arming inside ExpireReorderingTimer() when
+     * ReorderingTimer=Time(0), covering same-timestamp multi-gap bursts, dynamic reconfiguration
+     * to ms0 while a non-zero timer is pending, and post-HO SetAwaitingSnStatusTransfer() replay.
+     */
+    void RunSecondaryGapRearmInExpireReorderingTimer()
+    {
+        // --- Part 2A: Same-timestamp multi-gap burst under ReorderingTimer=Time(0) (18-bit) ---
+        {
+            Config::Reset();
+            const std::string tag = "[PdcpMs0BurstRearm] ";
+
+            PdcpReordCaptureRlcProvider cap;
+            PdcpReordSpyUser rxUser;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+            std::size_t countAt11ms = 0u;
+            uint32_t rxSnAt11ms = 0u;
+            std::size_t countAt21ms = 0u;
+
+            ScopedCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (rxPdcp)
+                {
+                    rxPdcp->SetNrRlcSapProvider(nullptr);
+                    rxPdcp->SetNrPdcpSapUser(nullptr);
+                    rxPdcp->Dispose();
+                    rxPdcp = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(18u));
+            txPdcp->SetNrRlcSapProvider(&cap);
+            txPdcp->SetRnti(1u);
+            txPdcp->SetLcId(3u);
+
+            rxPdcp->SetAttribute("SnFieldLength", UintegerValue(18u));
+            rxPdcp->SetAttribute("EnableReordering", BooleanValue(true));
+            rxPdcp->SetAttribute("ReorderingTimer", TimeValue(Time(0)));
+            rxPdcp->SetNrPdcpSapUser(&rxUser);
+            rxPdcp->SetRnti(1u);
+            rxPdcp->SetLcId(3u);
+
+            // Single-slot burst with three separate gaps (0, 2, 4 lost) plus contiguous SN 6:
+            // SN 1 arms RX_REORD=2; SN 3, 5, 6 advance RX_NEXT=7 while timer is pending so
+            // ExpireReorderingTimer() must re-arm for RX_REORD=7 with Time(0).
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 1u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 3u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 5u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 6u));
+            });
+            Simulator::Schedule(MilliSeconds(11), [&]() {
+                countAt11ms = rxUser.records.size();
+                rxSnAt11ms = rxPdcp->GetStatus().rxSn;
+            });
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 0u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 2u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 4u));
+            });
+            Simulator::Schedule(MilliSeconds(21), [&]() { countAt21ms = rxUser.records.size(); });
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 7u));
+            });
+
+            Simulator::Stop(MilliSeconds(35));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(countAt11ms,
+                                  4u,
+                                  tag << "ExpireReorderingTimer() must re-arm under ms0 to drain "
+                                         "all secondary gaps (SN 1, 3, 5, 6) at t = 10 ms");
+            NS_TEST_EXPECT_MSG_EQ(rxSnAt11ms, 7u, tag << "RX_DELIV must advance to 7 after burst");
+            NS_TEST_EXPECT_MSG_EQ(countAt21ms,
+                                  4u,
+                                  tag << "Late SN 0, 2, 4 arriving after ms0 drain must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(rxPdcp->GetStatus().rxSn,
+                                  8u,
+                                  tag << "Final RX_DELIV after SN 7 delivery");
+
+            const std::vector<std::pair<uint32_t, Time>> expected = {
+                {1u, MilliSeconds(10)},
+                {3u, MilliSeconds(10)},
+                {5u, MilliSeconds(10)},
+                {6u, MilliSeconds(10)},
+                {7u, MilliSeconds(25)},
+            };
+            NS_TEST_EXPECT_MSG_EQ(rxUser.records.size(),
+                                  expected.size(),
+                                  tag << "Total delivered SDUs in multi-gap burst");
+            const std::size_t nCheck = std::min(rxUser.records.size(), expected.size());
+            for (std::size_t i = 0u; i < nCheck; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].marker,
+                                      expected[i].first,
+                                      tag << "Delivered marker mismatch at index " << i);
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].time,
+                                      expected[i].second,
+                                      tag << "Delivered timestamp mismatch at index " << i);
+            }
+        }
+
+        // --- Part 2B: Dynamic RRC reconfig to Time(0) while a non-zero timer is pending ---
+        {
+            Config::Reset();
+            const std::string tag = "[PdcpMs0InflightRearm] ";
+
+            PdcpReordCaptureRlcProvider cap;
+            PdcpReordSpyUser rxUser;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+            std::size_t countAt59ms = 0u;
+            uint32_t rxSnAt59ms = 0u;
+            std::size_t countAt61ms = 0u;
+            uint32_t rxSnAt61ms = 0u;
+            std::size_t countAt71ms = 0u;
+
+            ScopedCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (rxPdcp)
+                {
+                    rxPdcp->SetNrRlcSapProvider(nullptr);
+                    rxPdcp->SetNrPdcpSapUser(nullptr);
+                    rxPdcp->Dispose();
+                    rxPdcp = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(12u));
+            txPdcp->SetNrRlcSapProvider(&cap);
+            txPdcp->SetRnti(1u);
+            txPdcp->SetLcId(3u);
+
+            rxPdcp->SetAttribute("SnFieldLength", UintegerValue(12u));
+            rxPdcp->SetAttribute("EnableReordering", BooleanValue(true));
+            rxPdcp->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(50)));
+            rxPdcp->SetNrPdcpSapUser(&rxUser);
+            rxPdcp->SetRnti(1u);
+            rxPdcp->SetLcId(3u);
+
+            // SN 1 at t = 10 ms arms 50 ms timer (RX_REORD=2, fires at t = 60 ms).
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 1u));
+            });
+            // SN 3 and SN 4 at t = 20 ms create a secondary gap at SN 2 (RX_NEXT=5).
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 3u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 4u));
+            });
+            // Reconfigure ReorderingTimer to ms0 at t = 30 ms while initial 50 ms timer runs.
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                rxPdcp->SetAttribute("ReorderingTimer", TimeValue(Time(0)));
+            });
+            Simulator::Schedule(MilliSeconds(59), [&]() {
+                countAt59ms = rxUser.records.size();
+                rxSnAt59ms = rxPdcp->GetStatus().rxSn;
+            });
+            // At t = 60 ms, ExpireReorderingTimer() delivers SN 1 (RX_DELIV=2 != RX_NEXT=5)
+            // and MUST re-arm with ReorderingTimer=Time(0) so SN 3 and SN 4 deliver at t = 60 ms.
+            Simulator::Schedule(MilliSeconds(61), [&]() {
+                countAt61ms = rxUser.records.size();
+                rxSnAt61ms = rxPdcp->GetStatus().rxSn;
+            });
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 0u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 2u));
+            });
+            Simulator::Schedule(MilliSeconds(71), [&]() { countAt71ms = rxUser.records.size(); });
+            Simulator::Schedule(MilliSeconds(80), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 5u));
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(countAt59ms,
+                                  0u,
+                                  tag << "In-flight 50 ms timer must not expire before t = 60 ms");
+            NS_TEST_EXPECT_MSG_EQ(rxSnAt59ms, 0u, tag << "RX_DELIV before initial timer expiry");
+            NS_TEST_EXPECT_MSG_EQ(countAt61ms,
+                                  3u,
+                                  tag << "ExpireReorderingTimer() must re-arm with ms0 and "
+                                         "deliver buffered SN 3 and SN 4 at t = 60 ms");
+            NS_TEST_EXPECT_MSG_EQ(rxSnAt61ms,
+                                  5u,
+                                  tag << "RX_DELIV must advance past secondary gap to 5");
+            NS_TEST_EXPECT_MSG_EQ(countAt71ms, 3u, tag << "Late SN 0 and SN 2 must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(rxPdcp->GetStatus().rxSn,
+                                  6u,
+                                  tag << "Final RX_DELIV after SN 5 delivery");
+
+            const std::vector<std::pair<uint32_t, Time>> expected = {
+                {1u, MilliSeconds(60)},
+                {3u, MilliSeconds(60)},
+                {4u, MilliSeconds(60)},
+                {5u, MilliSeconds(80)},
+            };
+            NS_TEST_EXPECT_MSG_EQ(rxUser.records.size(),
+                                  expected.size(),
+                                  tag << "Exact delivered count after in-flight ms0 reconfig");
+            const std::size_t nCheck = std::min(rxUser.records.size(), expected.size());
+            for (std::size_t i = 0u; i < nCheck; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].marker,
+                                      expected[i].first,
+                                      tag << "Delivered marker mismatch at index " << i);
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].time,
+                                      expected[i].second,
+                                      tag << "Delivered timestamp mismatch at index " << i);
+            }
+        }
+
+        // --- Part 2C: SetAwaitingSnStatusTransfer() replay with multi-gap and ms0 ---
+        {
+            Config::Reset();
+            const std::string tag = "[PdcpMs0PreSyncReplay] ";
+
+            PdcpReordCaptureRlcProvider cap;
+            PdcpReordSpyUser rxUser;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+            std::size_t countAt10ms = 0u;
+            std::size_t countAt16ms = 0u;
+            uint32_t rxSnAt16ms = 0u;
+
+            ScopedCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (rxPdcp)
+                {
+                    rxPdcp->SetNrRlcSapProvider(nullptr);
+                    rxPdcp->SetNrPdcpSapUser(nullptr);
+                    rxPdcp->Dispose();
+                    rxPdcp = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(18u));
+            txPdcp->SetNrRlcSapProvider(&cap);
+            txPdcp->SetRnti(1u);
+            txPdcp->SetLcId(3u);
+
+            rxPdcp->SetAttribute("SnFieldLength", UintegerValue(18u));
+            rxPdcp->SetAttribute("EnableReordering", BooleanValue(true));
+            rxPdcp->SetAttribute("ReorderingTimer", TimeValue(Time(0)));
+            rxPdcp->SetNrPdcpSapUser(&rxUser);
+            rxPdcp->SetRnti(1u);
+            rxPdcp->SetLcId(3u);
+            rxPdcp->SetAwaitingSnStatusTransfer(true);
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 101u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 103u));
+            });
+            Simulator::Schedule(MilliSeconds(10), [&]() { countAt10ms = rxUser.records.size(); });
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                rxPdcp->SetStatus(NrPdcp::Status{0u, 100u});
+            });
+            Simulator::Schedule(MilliSeconds(16), [&]() {
+                countAt16ms = rxUser.records.size();
+                rxSnAt16ms = rxPdcp->GetStatus().rxSn;
+            });
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 100u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 102u));
+            });
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 104u));
+            });
+
+            Simulator::Stop(MilliSeconds(35));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(countAt10ms,
+                                  0u,
+                                  tag << "Pre-sync PDUs must wait for SN STATUS TRANSFER");
+            NS_TEST_EXPECT_MSG_EQ(countAt16ms,
+                                  2u,
+                                  tag << "Pre-sync replay with SN 100 & 102 lost must deliver "
+                                         "both SN 101 and SN 103 at t = 15 ms");
+            NS_TEST_EXPECT_MSG_EQ(rxSnAt16ms, 104u, tag << "RX_DELIV after pre-sync replay");
+            NS_TEST_EXPECT_MSG_EQ(rxPdcp->GetStatus().rxSn,
+                                  105u,
+                                  tag << "Final RX_DELIV after late drops and SN 104");
+
+            const std::vector<std::pair<uint32_t, Time>> expected = {
+                {101u, MilliSeconds(15)},
+                {103u, MilliSeconds(15)},
+                {104u, MilliSeconds(25)},
+            };
+            NS_TEST_EXPECT_MSG_EQ(rxUser.records.size(),
+                                  expected.size(),
+                                  tag << "Total delivered SDUs in pre-sync replay scenario");
+            const std::size_t nCheck = std::min(rxUser.records.size(), expected.size());
+            for (std::size_t i = 0u; i < nCheck; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].marker,
+                                      expected[i].first,
+                                      tag << "Delivered marker mismatch at index " << i);
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].time,
+                                      expected[i].second,
+                                      tag << "Delivered timestamp mismatch at index " << i);
+            }
+        }
+    }
+
+    /**
+     * Subtest 3: Verify a stream exceeding the 12-bit half-modulus reordering window (2048) after
+     * initial and mid-stream SN losses delivers every non-lost SDU without deadlock or window
+     * overflow drops under ReorderingTimer=Time(0).
+     */
+    void RunHalfModulusStreamNoDeadlockWithMs0()
+    {
+        Config::Reset();
+        const std::string tag = "[PdcpMs0HalfModStream] ";
+        constexpr uint32_t lastSn = 2060u;
+
+        PdcpReordCaptureRlcProvider cap;
+        PdcpReordSpyUser rxUser;
+        Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+        Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            if (txPdcp)
+            {
+                txPdcp->SetNrRlcSapProvider(nullptr);
+                txPdcp->SetNrPdcpSapUser(nullptr);
+                txPdcp->Dispose();
+                txPdcp = nullptr;
+            }
+            if (rxPdcp)
+            {
+                rxPdcp->SetNrRlcSapProvider(nullptr);
+                rxPdcp->SetNrPdcpSapUser(nullptr);
+                rxPdcp->Dispose();
+                rxPdcp = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        txPdcp->SetAttribute("SnFieldLength", UintegerValue(12u));
+        txPdcp->SetNrRlcSapProvider(&cap);
+        txPdcp->SetRnti(1u);
+        txPdcp->SetLcId(3u);
+
+        rxPdcp->SetAttribute("SnFieldLength", UintegerValue(12u));
+        rxPdcp->SetAttribute("EnableReordering", BooleanValue(true));
+        rxPdcp->SetAttribute("ReorderingTimer", TimeValue(Time(0)));
+        rxPdcp->SetNrPdcpSapUser(&rxUser);
+        rxPdcp->SetRnti(1u);
+        rxPdcp->SetLcId(3u);
+
+        for (uint32_t sn = 0u; sn <= lastSn; ++sn)
+        {
+            if (sn == 0u || sn == 1000u)
+            {
+                continue;
+            }
+            Simulator::Schedule(MicroSeconds(100u * (sn + 1u)), [&, sn]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, sn));
+            });
+        }
+
+        Simulator::Stop(MilliSeconds(250));
+        Simulator::Run();
+
+        constexpr std::size_t expectedCount = 2059u;
+        NS_TEST_EXPECT_MSG_EQ(rxUser.records.size(),
+                              expectedCount,
+                              tag << "All 2059 non-lost SDUs across half-modulus window (2048) "
+                                     "must be delivered under ReorderingTimer=Time(0)");
+        NS_TEST_EXPECT_MSG_EQ(rxPdcp->GetStatus().rxSn,
+                              lastSn + 1u,
+                              tag << "RX_DELIV must advance cleanly to 2061 without stalling");
+
+        uint32_t mismatchCount = 0u;
+        std::size_t firstMismatchIdx = 0u;
+        uint32_t firstExpectedSn = 0u;
+        uint32_t firstActualSn = 0u;
+        const std::size_t nCheck = std::min(rxUser.records.size(), expectedCount);
+        for (std::size_t i = 0u; i < nCheck; ++i)
+        {
+            const uint32_t expectedSn = static_cast<uint32_t>((i < 999u) ? (i + 1u) : (i + 2u));
+            const Time expectedTime = MicroSeconds(100u * (expectedSn + 1u));
+            if (rxUser.records[i].marker != expectedSn || rxUser.records[i].time != expectedTime)
+            {
+                if (mismatchCount == 0u)
+                {
+                    firstMismatchIdx = i;
+                    firstExpectedSn = expectedSn;
+                    firstActualSn = rxUser.records[i].marker;
+                }
+                ++mismatchCount;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(mismatchCount,
+                              0u,
+                              tag << "Every delivered SDU must match ascending SN and 0 ms delay "
+                                     "(first mismatch at idx="
+                                  << firstMismatchIdx << ", expectedSn=" << firstExpectedSn
+                                  << ", actualSn=" << firstActualSn << ")");
+    }
+
+    /**
+     * Subtest 4: Verify Reestablish() preserves ReorderingTimer=Time(0) operation and non-zero
+     * ReorderingTimer keeps exact deferred expiry, cancellation, and secondary-gap re-arming.
+     */
+    void RunReestablishAndNonZeroReorderingTimerRegression()
+    {
+        // --- Part 4A: Reestablish() preserves ReorderingTimer=Time(0) ---
+        {
+            Config::Reset();
+            const std::string tag = "[PdcpMs0Reestablish] ";
+
+            PdcpReordCaptureRlcProvider cap;
+            PdcpReordSpyUser rxUser;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+            uint32_t rxSnAfterReestablish = 999u;
+
+            ScopedCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (rxPdcp)
+                {
+                    rxPdcp->SetNrRlcSapProvider(nullptr);
+                    rxPdcp->SetNrPdcpSapUser(nullptr);
+                    rxPdcp->Dispose();
+                    rxPdcp = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(12u));
+            txPdcp->SetNrRlcSapProvider(&cap);
+            txPdcp->SetRnti(1u);
+            txPdcp->SetLcId(3u);
+
+            rxPdcp->SetAttribute("SnFieldLength", UintegerValue(12u));
+            rxPdcp->SetAttribute("EnableReordering", BooleanValue(true));
+            rxPdcp->SetAttribute("ReorderingTimer", TimeValue(Time(0)));
+            rxPdcp->SetNrPdcpSapUser(&rxUser);
+            rxPdcp->SetRnti(1u);
+            rxPdcp->SetLcId(3u);
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 1u));
+            });
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                rxPdcp->Reestablish();
+                rxSnAfterReestablish = rxPdcp->GetStatus().rxSn;
+            });
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 1u));
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rxSnAfterReestablish,
+                                  0u,
+                                  tag << "Reestablish() must reset RX_DELIV to 0");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.records.size(),
+                                  2u,
+                                  tag << "Post-Reestablish SN 1 (SN 0 lost) must also expire "
+                                         "immediately under ms0");
+            NS_TEST_EXPECT_MSG_EQ(rxPdcp->GetStatus().rxSn,
+                                  2u,
+                                  tag << "Post-Reestablish RX_DELIV must advance to 2");
+            if (rxUser.records.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[0].time,
+                                      MilliSeconds(10),
+                                      tag << "First SN 1 timestamp");
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[1].time,
+                                      MilliSeconds(30),
+                                      tag << "Post-Reestablish SN 1 timestamp");
+            }
+        }
+
+        // --- Part 4B: Non-zero ReorderingTimer=50 ms regression guard ---
+        {
+            Config::Reset();
+            const std::string tag = "[PdcpNonZeroTimerGuard] ";
+
+            PdcpReordCaptureRlcProvider cap;
+            PdcpReordSpyUser rxUser;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+            std::size_t countAt30ms = 0u;
+            std::size_t countAt99ms = 0u;
+            std::size_t countAt101ms = 0u;
+            uint32_t rxSnAt101ms = 0u;
+            std::size_t countAt149ms = 0u;
+            std::size_t countAt151ms = 0u;
+            uint32_t rxSnAt151ms = 0u;
+
+            ScopedCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (rxPdcp)
+                {
+                    rxPdcp->SetNrRlcSapProvider(nullptr);
+                    rxPdcp->SetNrPdcpSapUser(nullptr);
+                    rxPdcp->Dispose();
+                    rxPdcp = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(18u));
+            txPdcp->SetNrRlcSapProvider(&cap);
+            txPdcp->SetRnti(1u);
+            txPdcp->SetLcId(3u);
+
+            rxPdcp->SetAttribute("SnFieldLength", UintegerValue(18u));
+            rxPdcp->SetAttribute("EnableReordering", BooleanValue(true));
+            rxPdcp->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(50)));
+            rxPdcp->SetNrPdcpSapUser(&rxUser);
+            rxPdcp->SetRnti(1u);
+            rxPdcp->SetLcId(3u);
+
+            // Gap resolved before 50 ms expiry -> in-order delivery and timer cancellation.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 1u));
+            });
+            Simulator::Schedule(MilliSeconds(30), [&]() { countAt30ms = rxUser.records.size(); });
+            Simulator::Schedule(MilliSeconds(35), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 0u));
+            });
+
+            // Two consecutive gaps: SN 3 at t = 50 ms (expires at 100 ms), SN 5 at t = 70 ms
+            // (re-armed at 100 ms, expires at 150 ms).
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 3u));
+            });
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 5u));
+            });
+            Simulator::Schedule(MilliSeconds(99), [&]() { countAt99ms = rxUser.records.size(); });
+            Simulator::Schedule(MilliSeconds(101), [&]() {
+                countAt101ms = rxUser.records.size();
+                rxSnAt101ms = rxPdcp->GetStatus().rxSn;
+            });
+            Simulator::Schedule(MilliSeconds(149), [&]() { countAt149ms = rxUser.records.size(); });
+            Simulator::Schedule(MilliSeconds(151), [&]() {
+                countAt151ms = rxUser.records.size();
+                rxSnAt151ms = rxPdcp->GetStatus().rxSn;
+            });
+            Simulator::Schedule(MilliSeconds(160), [&]() {
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 2u));
+                rxPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(BuildPdcpDataPdu(txPdcp, cap, 4u));
+            });
+
+            Simulator::Stop(MilliSeconds(170));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(countAt30ms,
+                                  0u,
+                                  tag << "Non-zero ReorderingTimer must buffer SN 1 before expiry");
+            NS_TEST_EXPECT_MSG_EQ(countAt99ms,
+                                  2u,
+                                  tag << "SN 3 must remain buffered before t = 100 ms");
+            NS_TEST_EXPECT_MSG_EQ(countAt101ms,
+                                  3u,
+                                  tag << "SN 3 must deliver at t = 100 ms expiry");
+            NS_TEST_EXPECT_MSG_EQ(rxSnAt101ms, 4u, tag << "RX_DELIV at t = 101 ms");
+            NS_TEST_EXPECT_MSG_EQ(countAt149ms,
+                                  3u,
+                                  tag << "SN 5 must wait for re-armed 50 ms timer (t = 150 ms)");
+            NS_TEST_EXPECT_MSG_EQ(countAt151ms,
+                                  4u,
+                                  tag << "SN 5 must deliver at re-armed t = 150 ms expiry");
+            NS_TEST_EXPECT_MSG_EQ(rxSnAt151ms, 6u, tag << "RX_DELIV at t = 151 ms");
+
+            const std::vector<std::pair<uint32_t, Time>> expected = {
+                {0u, MilliSeconds(35)},
+                {1u, MilliSeconds(35)},
+                {3u, MilliSeconds(100)},
+                {5u, MilliSeconds(150)},
+            };
+            NS_TEST_EXPECT_MSG_EQ(rxUser.records.size(),
+                                  expected.size(),
+                                  tag << "Exact delivered count (late SN 2, 4 dropped)");
+            const std::size_t nCheck = std::min(rxUser.records.size(), expected.size());
+            for (std::size_t i = 0u; i < nCheck; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].marker,
+                                      expected[i].first,
+                                      tag << "Delivered marker mismatch at index " << i);
+                NS_TEST_EXPECT_MSG_EQ(rxUser.records[i].time,
+                                      expected[i].second,
+                                      tag << "Delivered timestamp mismatch at index " << i);
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunSingleAndRepeatedGapWithMs0(12u);
+        RunSingleAndRepeatedGapWithMs0(18u);
+        RunSecondaryGapRearmInExpireReorderingTimer();
+        RunHalfModulusStreamNoDeadlockWithMs0();
+        RunReestablishAndNonZeroReorderingTimerRegression();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -20551,6 +21512,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnRlcAmUlRetxBsrAndMacDeadlockTestCase(), Duration::QUICK);
         AddTestCase(new NrRlcAmStatusNackAndPollRetxBsrTestCase(), Duration::QUICK);
         AddTestCase(new NrRlcUmIdleToActiveBsrTimerAndDeadlockTestCase(), Duration::QUICK);
+        AddTestCase(new NrPdcpZeroReorderingTimerTestCase(), Duration::QUICK);
     }
 };
 
