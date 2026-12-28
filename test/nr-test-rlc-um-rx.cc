@@ -215,6 +215,38 @@ SduMatches(Ptr<Packet> sdu, const std::string& letters)
     return true;
 }
 
+/**
+ * RAII guard that disposes an NrRlcUm entity and destroys the Simulator on scope
+ * exit so failed assertions never leave dangling SAP callbacks or pending timers.
+ */
+struct RlcUmRxGuard
+{
+    /**
+     * Construct the guard around an NrRlcUm instance.
+     *
+     * @param entity the RLC UM entity to dispose on exit
+     */
+    explicit RlcUmRxGuard(Ptr<NrRlcUm> entity)
+        : rlc(std::move(entity))
+    {
+    }
+
+    /**
+     * Dispose the RLC entity and clear all simulator events.
+     */
+    ~RlcUmRxGuard()
+    {
+        if (rlc)
+        {
+            rlc->Dispose();
+            rlc = nullptr;
+        }
+        Simulator::Destroy();
+    }
+
+    Ptr<NrRlcUm> rlc; ///< Guarded RLC UM entity
+};
+
 } // namespace
 
 class NrRlcUmTestCase : public NrRlcTestCaseBase
@@ -1680,6 +1712,45 @@ class NrRlcUmOutOfOrderDataIntegrityTestCase : public NrRlcTestCaseBase
     void VerifyDeliveredOnce(const NrRlcTestSduSink& sink,
                              const std::vector<NrRlcSduSpec>& expected,
                              const std::string& label);
+
+    /**
+     * Verify trailing-edge m_head at SN=514 is evicted when the window slides to [514, 2) and
+     * wrapped SN=513 does not stitch onto it (3GPP TS 38.322 Sec. 5.2.2.2).
+     */
+    void TestTrailingEdgeEvictionAndWrapNoStitch();
+
+    /**
+     * Verify trailing-edge eviction and no-stitch across the 10-bit SN=0 / SN=1023 wrap boundary.
+     */
+    void TestTrailingEdgeWrapBoundaryZero();
+
+    /**
+     * Verify a late PDU arriving directly at trailing edge SN=514 drops its orphaned m_head
+     * immediately and leaves no stale segment across t-Reordering expiry.
+     */
+    void TestLateTrailingEdgePduImmediateEviction();
+
+    /**
+     * Verify evicting a trailing-edge middle segment cascades to its dependent successor segment.
+     */
+    void TestTrailingEdgeMiddleSegmentCascade();
+
+    /**
+     * Verify a trailing-edge PDU with both an orphaned m_head and a live m_tail drops only
+     * m_head while preserving m_tail for the still-pending in-window successor.
+     */
+    void TestTrailingEdgeDualSegmentPreservesLiveTail();
+
+    /**
+     * Verify leading-edge m_tail segments waiting for ahead-of-window SN = VR(UH) are preserved.
+     */
+    void TestLeadingEdgeTailPreserved();
+
+    /**
+     * Verify DoReceivePdu advances VR(UH) and evicts out-of-new-window stale segments before
+     * DeliverOutOfOrder can stitch a wrapped out-of-window PDU onto an old trailing-edge head.
+     */
+    void TestOutOfWindowAdvancesBeforeDeliverOutOfOrder();
 };
 
 void
@@ -1816,6 +1887,539 @@ NrRlcUmOutOfOrderDataIntegrityTestCase::DoRun()
     }
 
     Simulator::Destroy();
+
+    TestTrailingEdgeEvictionAndWrapNoStitch();
+    TestTrailingEdgeWrapBoundaryZero();
+    TestLateTrailingEdgePduImmediateEviction();
+    TestTrailingEdgeMiddleSegmentCascade();
+    TestTrailingEdgeDualSegmentPreservesLiveTail();
+    TestLeadingEdgeTailPreserved();
+    TestOutOfWindowAdvancesBeforeDeliverOutOfOrder();
+}
+
+void
+NrRlcUmOutOfOrderDataIntegrityTestCase::TestTrailingEdgeEvictionAndWrapNoStitch()
+{
+    const uint8_t fi00 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi01 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+    const uint8_t fi10 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+
+    NrRlcTestSduSink sink;
+    RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+    Ptr<NrRlcUm> rlc = guard.rlc;
+    rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+    rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+    // Step 1: advance VR(UH) to 501 so SN=514 will be accepted as new out-of-window traffic.
+    DeliverUmPdu(rlc, MakeUmPdu(500, fi00, MakePayload("A")), MilliSeconds(1));
+    NS_TEST_ASSERT_MSG_EQ(sink.m_sdus.size(), 1, "SN=500 full SDU must be delivered immediately");
+
+    // Step 2: SN=514 arrives with NO_FIRST_BYTE while SN=513 is missing; window is [3, 515),
+    // so SN=513 is still inside [VR(UR), VR(UH)) and SN=514.m_head is legitimately held.
+    DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("S")), MilliSeconds(2));
+    NS_TEST_ASSERT_MSG_EQ(sink.m_sdus.size(), 1, "SN=514 alone cannot complete without SN=513");
+    NS_TEST_ASSERT_MSG_EQ(rlc->m_vrUh.GetValue(), 515, "VR(UH) must advance to 515");
+    NS_TEST_ASSERT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                          1,
+                          "precondition: SN=514.m_head is held while SN=513 is inside window");
+
+    // Step 3: SN=1 slides VR(UH) to 2, moving the reordering window to [514, 2).
+    // Predecessor SN=513 is now evicted behind (VR(UH) - WindowSize), so SN=514.m_head can
+    // never be completed by the old epoch and must be discarded immediately.
+    DeliverUmPdu(rlc, MakeUmPdu(1, fi00, MakePayload("B")), MilliSeconds(3));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 2, "SN=1 full SDU must be delivered immediately");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 2, "VR(UH) must advance to 2 (window [514, 2))");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                          0,
+                          "trailing-edge SN=514.m_head must be evicted once predecessor SN=513 "
+                          "falls behind VR(UH) - WindowSize");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "no stale trailing-edge segment may remain held");
+
+    // Step 4: later wrapped SN=513 arrives with NO_LAST_BYTE starting a brand new SDU.
+    // It must not concatenate with the 1023-PDU-old SN=514.m_head.
+    DeliverUmPdu(rlc, MakeUmPdu(513, fi01, MakePayload("A")), MilliSeconds(4));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                          2,
+                          "wrapped SN=513 must not stitch with stale SN=514.m_head to deliver a "
+                          "corrupted SDU");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 514, "VR(UH) must advance to 514");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(513),
+                          1,
+                          "new wrapped SN=513.m_tail must be held for the new SN=514");
+    if (rlc->m_outOfOrderSegments.count(513) == 1)
+    {
+        NS_TEST_EXPECT_MSG_EQ((rlc->m_outOfOrderSegments.at(513).m_tail != nullptr),
+                              true,
+                              "SN=513.m_tail must remain non-null");
+    }
+
+    // Step 5: the real new wrapped SN=514 completes the new SDU byte-exact.
+    DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("C")), MilliSeconds(5));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                          3,
+                          "new wrapped SDU spanning SN=513 and SN=514 must be delivered");
+    if (sink.m_sdus.size() > 2)
+    {
+        NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(2), "AC"),
+                              true,
+                              "delivered wrapped SDU must equal 'AC', not stale-stitched "
+                              "corruption");
+    }
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "all held segments must be consumed after wrapped SDU delivery");
+
+    Simulator::Run();
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 3, "no extra deliveries after timers drain");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "held segments must remain empty after timers drain");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_rxBuffer.empty(),
+                          true,
+                          "RX buffer must be empty after timers drain");
+}
+
+void
+NrRlcUmOutOfOrderDataIntegrityTestCase::TestTrailingEdgeWrapBoundaryZero()
+{
+    const uint8_t fi00 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi01 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+    const uint8_t fi10 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+
+    NrRlcTestSduSink sink;
+    RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+    Ptr<NrRlcUm> rlc = guard.rlc;
+    rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+    rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+    // Advance near the 10-bit wrap so SN=0 arrives with NO_FIRST_BYTE while SN=1023 is missing.
+    DeliverUmPdu(rlc, MakeUmPdu(511, fi00, MakePayload("A")), MilliSeconds(1));
+    DeliverUmPdu(rlc, MakeUmPdu(1022, fi00, MakePayload("B")), MilliSeconds(2));
+    DeliverUmPdu(rlc, MakeUmPdu(0, fi10, MakePayload("S")), MilliSeconds(3));
+    NS_TEST_ASSERT_MSG_EQ(rlc->m_outOfOrderSegments.count(0),
+                          1,
+                          "precondition: SN=0.m_head is held while SN=1023 is inside [513, 1)");
+
+    // SN=511 slides VR(UH) to 512 (window [0, 512)), evicting wrapped predecessor SN=1023.
+    DeliverUmPdu(rlc, MakeUmPdu(511, fi00, MakePayload("C")), MilliSeconds(4));
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 512, "VR(UH) must advance to 512");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(0),
+                          0,
+                          "trailing-edge SN=0.m_head must be evicted once wrapped predecessor "
+                          "SN=1023 leaves [0, 512)");
+
+    // Wrapped SN=1023 arrives with NO_LAST_BYTE: must not stitch with stale SN=0.m_head.
+    DeliverUmPdu(rlc, MakeUmPdu(1023, fi01, MakePayload("A")), MilliSeconds(5));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                          3,
+                          "wrapped SN=1023 must not stitch with stale SN=0.m_head");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 0, "VR(UH) must wrap to 0");
+
+    // New wrapped SN=0 completes the real SDU byte-exact.
+    DeliverUmPdu(rlc, MakeUmPdu(0, fi10, MakePayload("C")), MilliSeconds(6));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                          4,
+                          "new wrapped SDU spanning SN=1023 and SN=0 must be delivered");
+    if (sink.m_sdus.size() > 3)
+    {
+        NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(3), "AC"),
+                              true,
+                              "delivered wrapped SDU across 1023->0 must be exact 'AC'");
+    }
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "no held segments may remain after delivery");
+
+    Simulator::Run();
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 4, "no extra deliveries after timers drain");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "held segments must remain empty after timers drain");
+}
+
+void
+NrRlcUmOutOfOrderDataIntegrityTestCase::TestLateTrailingEdgePduImmediateEviction()
+{
+    const uint8_t fi00 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi01 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+    const uint8_t fi10 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+
+    NrRlcTestSduSink sink;
+    RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+    Ptr<NrRlcUm> rlc = guard.rlc;
+    rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+    rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+    // Establish window [514, 2) with VR(UR)=514 before SN=514 arrives:
+    // SN=500 -> [1013, 501), SN=515 -> [4, 516), SN=1 -> [514, 2) with VR(UR)=514.
+    DeliverUmPdu(rlc, MakeUmPdu(500, fi00, MakePayload("A")), MilliSeconds(1));
+    DeliverUmPdu(rlc, MakeUmPdu(515, fi00, MakePayload("B")), MilliSeconds(2));
+    DeliverUmPdu(rlc, MakeUmPdu(1, fi00, MakePayload("C")), MilliSeconds(3));
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 2, "precondition: VR(UH) == 2");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUr.GetValue(), 514, "precondition: VR(UR) == 514");
+
+    // Late SN=514 arrives directly at the trailing edge with NO_FIRST_BYTE; predecessor SN=513
+    // is already behind the reordering window, so SN=514.m_head must be dropped immediately.
+    DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("S")), MilliSeconds(4));
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                          0,
+                          "late trailing-edge SN=514.m_head must be discarded immediately");
+
+    // Expire t-Reordering (VR(UR) advances to 2 while window stays [514, 2)): nothing may remain.
+    Simulator::Run();
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "no stale trailing-edge segment may survive t-Reordering expiry");
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 3, "only complete SDUs A, B and C may be delivered");
+
+    // Later wrapped SN=513 followed by new SN=514 must deliver only the real new SDU.
+    DeliverUmPdu(rlc, MakeUmPdu(513, fi01, MakePayload("A")), MilliSeconds(200));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                          3,
+                          "wrapped SN=513 after t-Reordering expiry must not stitch stale data");
+    DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("C")), MilliSeconds(201));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 4, "new wrapped SDU must be delivered");
+    if (sink.m_sdus.size() > 3)
+    {
+        NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(3), "AC"),
+                              true,
+                              "new wrapped SDU must match 'AC'");
+    }
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "held segments must be empty after delivery");
+
+    Simulator::Run();
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 4, "no extra deliveries after timers drain");
+}
+
+void
+NrRlcUmOutOfOrderDataIntegrityTestCase::TestTrailingEdgeMiddleSegmentCascade()
+{
+    const uint8_t fi00 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi01 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+    const uint8_t fi10 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi11 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+
+    NrRlcTestSduSink sink;
+    RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+    Ptr<NrRlcUm> rlc = guard.rlc;
+    rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+    rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+    // SN=513 is missing; SN=514 is a single middle segment (m_head == m_tail) and SN=515 is
+    // the final segment of the same SDU.
+    DeliverUmPdu(rlc, MakeUmPdu(500, fi00, MakePayload("A")), MilliSeconds(1));
+    DeliverUmPdu(rlc, MakeUmPdu(514, fi11, MakePayload("S")), MilliSeconds(2));
+    DeliverUmPdu(rlc, MakeUmPdu(515, fi10, MakePayload("B")), MilliSeconds(3));
+    NS_TEST_ASSERT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                          1,
+                          "precondition: middle segment SN=514 is held");
+    NS_TEST_ASSERT_MSG_EQ(rlc->m_outOfOrderSegments.count(515),
+                          1,
+                          "precondition: end segment SN=515 is held");
+
+    // SN=1 slides window to [514, 2): evicting SN=513 must drop middle segment SN=514 and
+    // cascade to drop dependent end segment SN=515.
+    DeliverUmPdu(rlc, MakeUmPdu(1, fi00, MakePayload("C")), MilliSeconds(4));
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                          0,
+                          "trailing-edge middle segment SN=514 must be evicted");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(515),
+                          0,
+                          "dependent end segment SN=515 must be evicted by cascade");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "no segments of the broken SDU may remain");
+
+    // Wrapped SN=513 must not stitch a 3-segment corrupted SDU with stale SN=514..515.
+    DeliverUmPdu(rlc, MakeUmPdu(513, fi01, MakePayload("A")), MilliSeconds(5));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                          2,
+                          "wrapped SN=513 must not deliver a corrupted 3-segment SDU");
+
+    DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("B")), MilliSeconds(6));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 3, "new wrapped SDU must be delivered");
+    if (sink.m_sdus.size() > 2)
+    {
+        NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(2), "AB"),
+                              true,
+                              "new wrapped SDU must match 'AB'");
+    }
+
+    Simulator::Run();
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "held segments must be empty after timers drain");
+}
+
+void
+NrRlcUmOutOfOrderDataIntegrityTestCase::TestTrailingEdgeDualSegmentPreservesLiveTail()
+{
+    const uint8_t fi00 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi10 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi11 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+
+    NrRlcTestSduSink sink;
+    RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+    Ptr<NrRlcUm> rlc = guard.rlc;
+    rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+    rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+    DeliverUmPdu(rlc, MakeUmPdu(500, fi00, MakePayload("A")), MilliSeconds(1));
+
+    // SN=514 carries three fields: orphaned head 'S' (from missing SN=513), complete middle
+    // SDU 'B', and live tail 'A' (continuing into pending SN=515).
+    const std::vector<uint16_t> liSizes = {static_cast<uint16_t>(SegmentSize('S')),
+                                           static_cast<uint16_t>(SegmentSize('B'))};
+    DeliverUmPdu(rlc, MakeUmPdu(514, fi11, MakePayload("SBA"), liSizes), MilliSeconds(2));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 2, "complete middle SDU 'B' must deliver at once");
+    if (sink.m_sdus.size() > 1)
+    {
+        NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(1), "B"),
+                              true,
+                              "complete middle SDU must match 'B'");
+    }
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                          1,
+                          "precondition: SN=514 holds both head and tail");
+
+    // SN=1 slides window to [514, 2) and advances VR(UR) to 515. Predecessor SN=513 is
+    // evicted, but successor SN=515 is still inside [VR(UR), VR(UH)) = [515, 2) and may arrive.
+    DeliverUmPdu(rlc, MakeUmPdu(1, fi00, MakePayload("C")), MilliSeconds(3));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 3, "SN=1 full SDU must be delivered");
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                          1,
+                          "SN=514 must remain in m_outOfOrderSegments for its live m_tail");
+    if (rlc->m_outOfOrderSegments.count(514) == 1)
+    {
+        NS_TEST_EXPECT_MSG_EQ((rlc->m_outOfOrderSegments.at(514).m_head == nullptr),
+                              true,
+                              "orphaned m_head at trailing edge SN=514 must be discarded");
+        NS_TEST_EXPECT_MSG_EQ((rlc->m_outOfOrderSegments.at(514).m_tail != nullptr),
+                              true,
+                              "live m_tail at trailing edge SN=514 must be preserved for pending "
+                              "SN=515");
+    }
+
+    // Late SN=515 completes the live SDU started in SN=514.m_tail.
+    DeliverUmPdu(rlc, MakeUmPdu(515, fi10, MakePayload("C")), MilliSeconds(4));
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 4, "live SDU spanning SN=514..515 must be delivered");
+    if (sink.m_sdus.size() > 3)
+    {
+        NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(3), "AC"),
+                              true,
+                              "delivered SDU from preserved trailing-edge tail must match 'AC'");
+    }
+    NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                          true,
+                          "all segments must be consumed after SN=515 arrives");
+
+    Simulator::Run();
+    NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 4, "no extra deliveries after timers drain");
+}
+
+void
+NrRlcUmOutOfOrderDataIntegrityTestCase::TestLeadingEdgeTailPreserved()
+{
+    const uint8_t fi00 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi01 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+    const uint8_t fi10 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+
+    // Sub-case 1: leading edge SN=513 waiting for ahead-of-window SN=514 == VR(UH).
+    {
+        NrRlcTestSduSink sink;
+        RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+        Ptr<NrRlcUm> rlc = guard.rlc;
+        rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+        rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+        DeliverUmPdu(rlc, MakeUmPdu(500, fi00, MakePayload("B")), MilliSeconds(1));
+        DeliverUmPdu(rlc, MakeUmPdu(513, fi01, MakePayload("A")), MilliSeconds(2));
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 514, "VR(UH) must be 514");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(513),
+                              1,
+                              "leading-edge SN=513.m_tail must not be discarded while SN=514 is "
+                              "ahead of VR(UH)");
+        if (rlc->m_outOfOrderSegments.count(513) == 1)
+        {
+            NS_TEST_EXPECT_MSG_EQ((rlc->m_outOfOrderSegments.at(513).m_tail != nullptr),
+                                  true,
+                                  "leading-edge SN=513.m_tail must stay non-null");
+        }
+
+        DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("C")), MilliSeconds(3));
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                              2,
+                              "SDU spanning leading edge SN=513..514 must be delivered");
+        if (sink.m_sdus.size() > 1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(1), "AC"),
+                                  true,
+                                  "leading-edge SDU must match 'AC'");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                              true,
+                              "no segments may remain after completion");
+        Simulator::Run();
+    }
+
+    // Sub-case 2: 10-bit wrap leading edge SN=1023 waiting for ahead-of-window SN=0 == VR(UH).
+    {
+        NrRlcTestSduSink sink;
+        RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+        Ptr<NrRlcUm> rlc = guard.rlc;
+        rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+        rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+        DeliverUmPdu(rlc, MakeUmPdu(511, fi00, MakePayload("B")), MilliSeconds(1));
+        DeliverUmPdu(rlc, MakeUmPdu(1022, fi00, MakePayload("B")), MilliSeconds(2));
+        DeliverUmPdu(rlc, MakeUmPdu(1023, fi01, MakePayload("A")), MilliSeconds(3));
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 0, "VR(UH) must wrap to 0");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(1023),
+                              1,
+                              "wrapped leading-edge SN=1023.m_tail must be preserved while SN=0 "
+                              "is ahead of VR(UH)");
+
+        DeliverUmPdu(rlc, MakeUmPdu(0, fi10, MakePayload("C")), MilliSeconds(4));
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                              3,
+                              "wrapped leading-edge SDU SN=1023..0 must be delivered");
+        if (sink.m_sdus.size() > 2)
+        {
+            NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(2), "AC"),
+                                  true,
+                                  "wrapped leading-edge SDU must match 'AC'");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                              true,
+                              "no segments may remain after wrapped completion");
+        Simulator::Run();
+    }
+}
+
+void
+NrRlcUmOutOfOrderDataIntegrityTestCase::TestOutOfWindowAdvancesBeforeDeliverOutOfOrder()
+{
+    const uint8_t fi01 = NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+    const uint8_t fi10 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE;
+    const uint8_t fi11 = NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE;
+
+    // Sub-case 1: isolate DoReceivePdu() ordering from DiscardIncompleteSegments(). Even if a
+    // stale trailing-edge segment SN=514.m_head is present when window is [514, 2), arriving
+    // out-of-window SN=513 (NO_LAST_BYTE) must advance VR(UH) to 514 and evict/ignore stale
+    // SN=514 before DeliverOutOfOrder() attempts segmentation stitching.
+    {
+        NrRlcTestSduSink sink;
+        RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+        Ptr<NrRlcUm> rlc = guard.rlc;
+        rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+        rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+        rlc->m_vrUr = 515;
+        rlc->m_vrUx = 2;
+        rlc->m_vrUh = 2;
+        rlc->m_expectedSeqNumber = 515;
+        rlc->m_maxRxSenderTimestamp = MilliSeconds(10);
+        rlc->m_rxBuffer[1] = nullptr;
+        rlc->m_outOfOrderSegments[514].m_head = MakePayload("S");
+
+        DeliverUmPdu(rlc, MakeUmPdu(513, fi01, MakePayload("A")), MilliSeconds(20));
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                              0,
+                              "DoReceivePdu must advance the reordering window before "
+                              "DeliverOutOfOrder so wrapped SN=513 cannot stitch onto stale "
+                              "SN=514.m_head");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 514, "VR(UH) must advance to 514");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                              0,
+                              "stale SN=514 outside the new window [2, 514) must be evicted");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(513),
+                              1,
+                              "new SN=513.m_tail must be retained for new wrapped SN=514");
+        if (rlc->m_outOfOrderSegments.count(513) == 1)
+        {
+            NS_TEST_EXPECT_MSG_EQ((rlc->m_outOfOrderSegments.at(513).m_tail != nullptr),
+                                  true,
+                                  "new SN=513.m_tail must remain non-null");
+        }
+
+        DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("C")), MilliSeconds(21));
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                              1,
+                              "new wrapped SDU SN=513 + SN=514 must be delivered intact");
+        if (!sink.m_sdus.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(0), "AC"),
+                                  true,
+                                  "new wrapped SDU must equal 'AC'");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                              true,
+                              "no segments may remain after completion");
+
+        Simulator::Run();
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 1, "no extra deliveries after timers drain");
+    }
+
+    // Sub-case 2: multi-segment wrapped SN=513 (FI=11 carrying [head='B', full='C', tail='A'])
+    // must deliver only the complete middle SDU 'C' and never stitch its tail 'A' onto stale
+    // SN=514.m_head 'S'.
+    {
+        NrRlcTestSduSink sink;
+        RlcUmRxGuard guard(CreateObject<NrRlcUm>());
+        Ptr<NrRlcUm> rlc = guard.rlc;
+        rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+        rlc->SetNrRlcSapUser(sink.GetSapUser());
+
+        rlc->m_vrUr = 2;
+        rlc->m_vrUx = 2;
+        rlc->m_vrUh = 2;
+        rlc->m_expectedSeqNumber = 2;
+        rlc->m_maxRxSenderTimestamp = MilliSeconds(10);
+        rlc->m_outOfOrderSegments[514].m_head = MakePayload("S");
+
+        const std::vector<uint16_t> liSizes = {static_cast<uint16_t>(SegmentSize('B')),
+                                               static_cast<uint16_t>(SegmentSize('C'))};
+        DeliverUmPdu(rlc, MakeUmPdu(513, fi11, MakePayload("BCA"), liSizes), MilliSeconds(20));
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                              1,
+                              "only complete middle SDU 'C' may be delivered, not a corrupted "
+                              "stitch with stale SN=514");
+        if (!sink.m_sdus.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(0), "C"),
+                                  true,
+                                  "delivered SDU must be exact middle SDU 'C'");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_vrUh.GetValue(), 514, "VR(UH) must advance to 514");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(514),
+                              0,
+                              "stale SN=514 outside new window [2, 514) must be evicted");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.count(513),
+                              1,
+                              "SN=513 segments must remain held for new SN=514");
+
+        DeliverUmPdu(rlc, MakeUmPdu(514, fi10, MakePayload("B")), MilliSeconds(21));
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(),
+                              2,
+                              "new wrapped SDU SN=513.tail + SN=514.head must be delivered");
+        if (sink.m_sdus.size() > 1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(SduMatches(sink.m_sdus.at(1), "AB"),
+                                  true,
+                                  "new wrapped SDU must equal 'AB'");
+        }
+
+        // Expire t-Reordering to discard orphaned SN=513.m_head ('B', missing SN=512).
+        Simulator::Run();
+        NS_TEST_EXPECT_MSG_EQ(sink.m_sdus.size(), 2, "no extra deliveries after timers drain");
+        NS_TEST_EXPECT_MSG_EQ(rlc->m_outOfOrderSegments.empty(),
+                              true,
+                              "orphaned SN=513.m_head must be discarded after t-Reordering expiry");
+    }
 }
 
 class NrRlcUmTestSuite : public TestSuite

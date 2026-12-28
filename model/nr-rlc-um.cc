@@ -578,17 +578,6 @@ NrRlcUm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
     // 5.1.2.2.3 Actions when an UMD PDU is placed in the reception buffer
     // When an UMD PDU with SN = x is placed in the reception buffer, the receiving UM RLC entity
     // shall:
-    // - if rlc-OutOfOrderDelivery is configured:
-    //   - if all byte segments of the UMD PDU are received:
-    //   - reassemble the RLC SDU using the byte segments of the UMD PDU,
-    //     remove RLC headers when doing so and deliver the reassembled RLC
-    //     SDU to upper layer if not delivered before;
-
-    if (m_outOfOrderDelivery)
-    {
-        DeliverOutOfOrder(seqNumber);
-    }
-
     // - if x falls outside of the reordering window:
     //    - update VR(UH) to x + 1;
     //    - reassemble RLC SDUs from any UMD PDUs with SN that falls outside of the reordering
@@ -597,6 +586,9 @@ NrRlcUm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
     //      ascending order of the RLC SN if not delivered before;
     //    - if VR(UR) falls outside of the reordering window:
     //        - set VR(UR) to (VR(UH) - UM_Window_Size);
+    //
+    // Advance the window and evict out-of-window segments before out-of-order delivery so a
+    // wrapped PDU cannot stitch onto a stale segment that falls outside the new window.
 
     if (!IsInsideReorderingWindow(seqNumber))
     {
@@ -613,6 +605,24 @@ NrRlcUm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             NS_LOG_LOGIC("VR(UR) is outside the reordering window");
             NS_LOG_LOGIC("New VR(UR) = " << m_vrUr);
         }
+
+        m_vrUr.SetModulusBase(m_vrUh - m_windowSize);
+
+        if (m_outOfOrderDelivery)
+        {
+            DiscardIncompleteSegments();
+        }
+    }
+
+    // - if rlc-OutOfOrderDelivery is configured:
+    //   - if all byte segments of the UMD PDU are received:
+    //   - reassemble the RLC SDU using the byte segments of the UMD PDU,
+    //     remove RLC headers when doing so and deliver the reassembled RLC
+    //     SDU to upper layer if not delivered before;
+
+    if (m_outOfOrderDelivery)
+    {
+        DeliverOutOfOrder(seqNumber);
     }
 
     // - if the reception buffer contains an UMD PDU with SN = VR(UR):
@@ -914,6 +924,10 @@ NrRlcUm::DeliverSegmentedSdu(uint16_t boundary)
     nr::SequenceNumber10 sn = nr::SequenceNumber10(boundary) - 1;
     for (uint16_t n = 0;; n++)
     {
+        if (!IsInsideReorderingWindow(sn))
+        {
+            return;
+        }
         auto it = m_outOfOrderSegments.find(sn.GetValue());
         if (it == m_outOfOrderSegments.end() || !it->second.m_tail || n >= m_windowSize)
         {
@@ -929,6 +943,10 @@ NrRlcUm::DeliverSegmentedSdu(uint16_t boundary)
     sn = nr::SequenceNumber10(boundary);
     for (uint16_t n = 0;; n++)
     {
+        if (!IsInsideReorderingWindow(sn))
+        {
+            return;
+        }
         auto it = m_outOfOrderSegments.find(sn.GetValue());
         if (it == m_outOfOrderSegments.end() || !it->second.m_head || n >= m_windowSize)
         {
@@ -973,27 +991,54 @@ NrRlcUm::DiscardIncompleteSegments()
 {
     NS_LOG_FUNCTION(this);
 
-    // Whether a PDU that was not received can no longer arrive: it is behind VR(UR) inside the
-    // reordering window. Outside of the window, an SN is ahead of VR(UH) and may still arrive.
-    auto givenUp = [this](uint16_t value) {
+    // Every received PDU is behind VR(UH): first evict held SNs that fell outside
+    // [VR(UH) - UM_Window_Size, VR(UH)) so a stale entry at VR(UH) cannot shadow an
+    // ahead-of-window successor.
+    for (auto it = m_outOfOrderSegments.begin(); it != m_outOfOrderSegments.end();)
+    {
+        if (!IsInsideReorderingWindow(nr::SequenceNumber10(it->first)))
+        {
+            NS_LOG_LOGIC("Discarding stale out-of-window SDU segments held for SN = " << it->first);
+            it = m_outOfOrderSegments.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    const nr::SequenceNumber10 windowStart = m_vrUh - m_windowSize;
+    nr::SequenceNumber10 vrUr(m_vrUr.GetValue());
+    vrUr.SetModulusBase(windowStart);
+
+    // Whether a neighbouring PDU that was not received can no longer arrive:
+    // - Inside the reordering window, an SN behind VR(UR) has been given up.
+    // - Outside the window, a predecessor (needHead == false) of an in-window SN is
+    //   VR(UH) - UM_Window_Size - 1, evicted behind the trailing edge; a successor
+    //   (needHead == true) is VR(UH), ahead of the leading edge and still able to arrive.
+    auto givenUp = [this, windowStart, vrUr](uint16_t value, bool needHead) {
         nr::SequenceNumber10 neighbour(value);
         if (!IsInsideReorderingWindow(neighbour))
         {
-            return false;
+            return !needHead;
         }
-        neighbour.SetModulusBase(m_vrUh - m_windowSize);
-        m_vrUr.SetModulusBase(m_vrUh - m_windowSize);
-        return neighbour < m_vrUr;
+        neighbour.SetModulusBase(windowStart);
+        return neighbour < vrUr;
     };
     // Whether the neighbouring SN can still provide the matching segment: it is held, or it was
-    // neither received (its segments would be held) nor given up.
-    auto canProvide = [this, &givenUp](uint16_t value, bool head) {
+    // neither already processed by DeliverOutOfOrder (tombstoned in m_rxBuffer) nor given up.
+    auto canProvide = [this, &givenUp](uint16_t value, bool needHead) {
         auto it = m_outOfOrderSegments.find(value);
         if (it != m_outOfOrderSegments.end())
         {
-            return (head ? it->second.m_head : it->second.m_tail) != nullptr;
+            return (needHead ? it->second.m_head : it->second.m_tail) != nullptr;
         }
-        return m_rxBuffer.count(value) == 0 && !givenUp(value);
+        auto rxIt = m_rxBuffer.find(value);
+        if (rxIt != m_rxBuffer.end() && !rxIt->second)
+        {
+            return false;
+        }
+        return !givenUp(value, needHead);
     };
 
     // Discarding a middle segment breaks the SDU on both sides, so repeat until stable.
@@ -1006,10 +1051,8 @@ NrRlcUm::DiscardIncompleteSegments()
             const nr::SequenceNumber10 sn(it->first);
             OutOfOrderSegments& segments = it->second;
             const bool middle = segments.m_head && segments.m_head == segments.m_tail;
-            // Every received PDU is behind VR(UH): a held SN outside the window is stale.
-            const bool stale = !IsInsideReorderingWindow(sn);
-            bool dropHead = segments.m_head && (stale || !canProvide((sn - 1).GetValue(), false));
-            bool dropTail = segments.m_tail && (stale || !canProvide((sn + 1).GetValue(), true));
+            bool dropHead = segments.m_head && !canProvide((sn - 1).GetValue(), false);
+            bool dropTail = segments.m_tail && !canProvide((sn + 1).GetValue(), true);
             if (middle && (dropHead || dropTail))
             {
                 dropHead = true;
