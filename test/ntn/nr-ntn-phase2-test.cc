@@ -96,6 +96,39 @@ struct NtnLinkSetup
     Ptr<NrNtnTimingAdvance> ueTa;
 };
 
+/**
+ * @ingroup tests
+ * @brief Standalone 2-hop transparent NTN propagation delay model adding a fixed one-way feeder
+ *        delay to speed-of-light service-link delay without depending on contrib/aerospace.
+ */
+class FixedFeederTwoHopDelayModel : public PropagationDelayModel
+{
+  public:
+    /**
+     * Construct a 2-hop transparent delay model with @p feederOneWayDelaySec.
+     *
+     * @param feederOneWayDelaySec One-way feeder link propagation delay in seconds.
+     */
+    explicit FixedFeederTwoHopDelayModel(double feederOneWayDelaySec)
+        : m_feederDelay(Seconds(feederOneWayDelaySec))
+    {
+    }
+
+    Time GetDelay(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const override
+    {
+        const double distM = a->GetDistanceFrom(b);
+        return Seconds(distM / nr_ntn::SPEED_OF_LIGHT_MPS) + m_feederDelay;
+    }
+
+  private:
+    int64_t DoAssignStreams(int64_t stream) override
+    {
+        return 0;
+    }
+
+    Time m_feederDelay; ///< One-way feeder-link delay
+};
+
 NtnLinkSetup
 BuildFddNtnLink(double satAltM,
                 bool isGeo,
@@ -104,7 +137,8 @@ BuildFddNtnLink(double satAltM,
                 bool hdFdd,
                 Ptr<NrNtnDopplerModel> dopplerModel = nullptr,
                 double fixedFeederSnrLinear = 0.0,
-                uint8_t numHarqProcesses = 16)
+                uint8_t numHarqProcesses = 16,
+                double feederOneWayDelaySec = 0.0)
 {
     NtnLinkSetup s;
     Config::Reset();
@@ -117,7 +151,8 @@ BuildFddNtnLink(double satAltM,
     const uint8_t mu = 0; // 1 ms slot, 15 kHz SCS
     const Time slotPeriod = MilliSeconds(1);
 
-    const double approxRttSec = 2.0 * satAltM / nr_ntn::SPEED_OF_LIGHT_MPS;
+    const double approxRttSec =
+        (2.0 * satAltM / nr_ntn::SPEED_OF_LIGHT_MPS) + (2.0 * feederOneWayDelaySec);
     const uint32_t kOffset =
         NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(Seconds(approxRttSec * 1.15), slotPeriod, 4);
     const uint32_t harqTimeout = kOffset + 40;
@@ -187,8 +222,11 @@ BuildFddNtnLink(double satAltM,
     OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(dlConf);
     OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(ulConf);
 
-    Ptr<ConstantSpeedPropagationDelayModel> delayModel =
-        CreateObject<ConstantSpeedPropagationDelayModel>();
+    Ptr<PropagationDelayModel> delayModel =
+        (feederOneWayDelaySec > 0.0)
+            ? Ptr<PropagationDelayModel>(
+                  CreateObject<FixedFeederTwoHopDelayModel>(feederOneWayDelaySec))
+            : Ptr<PropagationDelayModel>(CreateObject<ConstantSpeedPropagationDelayModel>());
     Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
     chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
     chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
@@ -368,7 +406,9 @@ class NrNtnSib19AndClosedLoopTaTestCase : public TestCase
             }
         };
 
-        auto s = BuildFddNtnLink(600000.0, false, false, false, false);
+        // Model 2.5 ms one-way feeder delay matching sib19.taCommonSec = 0.005 (5 ms RTT)
+        // so transparent NTN physical RTT aligns with TS 38.321 Sec. 5.1.4 ra-ResponseWindow.
+        auto s = BuildFddNtnLink(600000.0, false, false, false, false, nullptr, 0.0, 16, 0.0025);
         Sib19TestCleanupGuard cleanup;
         Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
         Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
