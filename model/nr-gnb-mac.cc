@@ -149,6 +149,7 @@ class NrMacGnbMemberPhySapUser : public NrGnbPhySapUser
 
     void UlHarqFeedback(UlHarqInfo params) override;
 
+    using NrGnbPhySapUser::BeamChangeReport;
     void BeamChangeReport(BeamId beamId, uint8_t rnti) override;
 
     uint32_t GetNumRbPerRbg() const override;
@@ -157,6 +158,9 @@ class NrMacGnbMemberPhySapUser : public NrGnbPhySapUser
     std::shared_ptr<DciInfoElementTdma> GetUlCtrlDci() const override;
 
     uint8_t GetDlCtrlSymbols() const override;
+
+  protected:
+    void DoBeamChangeReport(BeamId beamId, uint16_t rnti) override;
 
   private:
     NrGnbMac* m_mac;
@@ -217,6 +221,12 @@ NrMacGnbMemberPhySapUser::UlHarqFeedback(UlHarqInfo params)
 
 void
 NrMacGnbMemberPhySapUser::BeamChangeReport(BeamId beamId, uint8_t rnti)
+{
+    m_mac->BeamChangeReport(beamId, static_cast<uint16_t>(rnti));
+}
+
+void
+NrMacGnbMemberPhySapUser::DoBeamChangeReport(BeamId beamId, uint16_t rnti)
 {
     m_mac->BeamChangeReport(beamId, rnti);
 }
@@ -849,10 +859,11 @@ NrGnbMac::DoSlotDlIndication(const SfnSf& sfnSf, LteNrTddSlotType type)
         }
     }
 
+    if (m_phySapProvider && m_macCschedSapProvider)
     {
         for (const auto& ue : m_rlcAttached)
         {
-            NrMacCschedSapProvider::CschedUeConfigReqParameters params;
+            NrMacCschedSapProvider::CschedUeConfigReqParameters params{};
             params.m_rnti = ue.first;
             params.m_beamId = m_phySapProvider->GetBeamId(ue.first);
             params.m_transmissionMode = 0; // set to default value (SISO) for avoiding random
@@ -1654,9 +1665,15 @@ NrGnbMac::DoConfigureMac(uint16_t ulBandwidth, uint16_t dlBandwidth)
 }
 
 void
-NrGnbMac::BeamChangeReport(BeamId beamId, uint8_t rnti)
+NrGnbMac::BeamChangeReport(BeamId beamId, uint16_t rnti)
 {
-    NrMacCschedSapProvider::CschedUeConfigReqParameters params;
+    NS_LOG_FUNCTION(this << " beamId=" << beamId << " rnti=" << rnti);
+    if (rnti == 0 || !m_macCschedSapProvider || m_rlcAttached.find(rnti) == m_rlcAttached.end())
+    {
+        return;
+    }
+
+    NrMacCschedSapProvider::CschedUeConfigReqParameters params{};
     params.m_rnti = rnti;
     params.m_beamId = beamId;
     params.m_transmissionMode =
@@ -1732,7 +1749,7 @@ NrGnbMac::DoAddUe(uint16_t rnti)
             std::pair<uint16_t, std::unordered_map<uint8_t, NrMacSapUser*>>(rnti, empty));
     NS_ASSERT_MSG(ret.second, "element already present, RNTI already existed");
 
-    NrMacCschedSapProvider::CschedUeConfigReqParameters params;
+    NrMacCschedSapProvider::CschedUeConfigReqParameters params{};
     params.m_rnti = rnti;
     params.m_beamId = m_phySapProvider->GetBeamId(rnti);
     params.m_transmissionMode =
@@ -1852,7 +1869,7 @@ NrGnbMac::UeUpdateConfigurationReq(NrGnbCmacSapProvider::UeConfig params)
 {
     NS_LOG_FUNCTION(this);
     // propagates to scheduler
-    NrMacCschedSapProvider::CschedUeConfigReqParameters req;
+    NrMacCschedSapProvider::CschedUeConfigReqParameters req{};
     req.m_rnti = params.m_rnti;
     req.m_transmissionMode = params.m_transmissionMode;
     req.m_beamId = m_phySapProvider->GetBeamId(params.m_rnti);
