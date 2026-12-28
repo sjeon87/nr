@@ -120,8 +120,18 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
 
     // NrRlcSapUser (DU RLC -> CU PDCP)
     void ReceivePdcpPdu(Ptr<Packet> p) override;
+    void NotifyTxPduDelivered(Ptr<const Packet> pdcpPdu) override;
 
   private:
+    /**
+     * @brief Pending CU -> DU DL delivery event with its in-flight PDCP PDU parameters.
+     */
+    struct PendingDuDelivery
+    {
+        EventId event;                    ///< Scheduled DeliverToDuRlc simulator event
+        TransmitPdcpPduParameters params; ///< In-flight PDCP PDU parameters
+    };
+
     /**
      * @brief Schedule delayed DL F1-U delivery to a satellite DU RLC and track its event ID.
      *
@@ -159,6 +169,22 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     void DeliverToCuPdcp(Ptr<Packet> p, uint64_t deliveryId);
 
     /**
+     * @brief Schedule delayed DU -> CU AM TX delivery confirmation to the ground CU PDCP.
+     *
+     * @param delay One-way F1-U feedback propagation delay.
+     * @param pdcpPdu Copy of the acknowledged PDCP PDU.
+     */
+    void ScheduleDeliverTxPduDeliveredToCuPdcp(Time delay, Ptr<const Packet> pdcpPdu);
+
+    /**
+     * @brief Forward a scheduled AM TX delivery confirmation to the ground CU PDCP.
+     *
+     * @param pdcpPdu Copy of the acknowledged PDCP PDU.
+     * @param deliveryId Tracking identifier for this scheduled confirmation event.
+     */
+    void DeliverTxPduDeliveredToCuPdcp(Ptr<const Packet> pdcpPdu, uint64_t deliveryId);
+
+    /**
      * @brief Schedule a delayed CU DDDS credit release and pacing queue flush.
      *
      * @param delay One-way F1-U feedback propagation delay.
@@ -175,9 +201,12 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     void OnDddsFlushEvent(uint64_t flushId, uint32_t drainedBytes);
 
     /**
-     * @brief Cancel all pending DL DeliverToDuRlc events targeting the previous DU RLC.
+     * @brief Cancel all pending DL DeliverToDuRlc events targeting the previous DU RLC and
+     *        return their salvaged in-flight transmission parameters in scheduling order.
+     *
+     * @return Salvaged in-flight DL TransmitPdcpPduParameters in chronological order.
      */
-    void CancelPendingDuDeliveries();
+    std::vector<TransmitPdcpPduParameters> CancelPendingDuDeliveries();
 
     /**
      * @brief Cancel pending DDDS periodic timer and in-flight DDDS flush events.
@@ -188,6 +217,11 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
      * @brief Cancel all pending UL DeliverToCuPdcp events.
      */
     void CancelPendingCuDeliveries();
+
+    /**
+     * @brief Cancel all pending DU -> CU AM TX delivery confirmation events.
+     */
+    void CancelPendingTxAckDeliveries();
 
     void FlushCuPacingQueue();
     void SendDddsFeedback();
@@ -211,12 +245,17 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     uint32_t m_cuQueuedBytes{0};
     std::deque<TransmitPdcpPduParameters> m_cuPacingQueue;
     EventId m_dddsEvent;
-    uint64_t m_nextDeliveryId{0};                      ///< Monotonic ID for DL DU delivery events
-    std::map<uint64_t, EventId> m_pendingDuDeliveries; ///< Pending DL DeliverToDuRlc events
-    uint64_t m_nextFlushId{0};                         ///< Monotonic ID for DDDS flush events
-    std::map<uint64_t, EventId> m_pendingFlushEvents;  ///< Pending DDDS FlushCuPacingQueue events
-    uint64_t m_nextCuDeliveryId{0};                    ///< Monotonic ID for UL CU delivery events
+    bool m_disposed{false};                           ///< True once DoDispose() has executed
+    uint64_t m_nextDeliveryId{0};                     ///< Monotonic ID for DL DU delivery events
+    std::map<uint64_t, PendingDuDelivery>
+        m_pendingDuDeliveries;                        ///< Pending DL DeliverToDuRlc events & PDUs
+    uint64_t m_nextFlushId{0};                        ///< Monotonic ID for DDDS flush events
+    std::map<uint64_t, EventId> m_pendingFlushEvents; ///< Pending DDDS FlushCuPacingQueue events
+    uint64_t m_nextCuDeliveryId{0};                   ///< Monotonic ID for UL CU delivery events
     std::map<uint64_t, EventId> m_pendingCuDeliveries; ///< Pending UL DeliverToCuPdcp events
+    uint64_t m_nextTxAckDeliveryId{0};                ///< Monotonic ID for AM TX ACK events
+    std::map<uint64_t, EventId>
+        m_pendingTxAckDeliveries; ///< Pending DU -> CU NotifyTxPduDelivered events
 
     Stats m_stats{};
 };

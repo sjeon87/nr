@@ -18,7 +18,9 @@
 #include "ns3/traced-value.h"
 
 #include <deque>
+#include <list>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace ns3
@@ -281,6 +283,20 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
     void ExpireReorderingTimer();
     void PruneExpiredTxSdus();
     /**
+     * @brief Handle expiry of #m_txDiscardTimer by pruning expired front entries from
+     *        #m_txSduBuffer and re-arming the timer for the next oldest buffered TX SDU.
+     */
+    void OnTxDiscardTimerExpiry();
+    /**
+     * @brief Arm #m_txDiscardTimer for the front entry of #m_txSduBuffer if not already pending.
+     */
+    void ScheduleNextTxDiscardTimer();
+    /**
+     * @brief Evict expired or out-of-window entries (distance behind #m_txSequenceNumber equal to
+     *        0 or exceeding half the SN modulus) from the front of #m_txSduBuffer.
+     */
+    void EvictStaleTxSdus();
+    /**
      * @brief Evict confirmed, discardTimer-expired, or cross-HFN stale entries from the
      *        front of #m_amUnconfirmedTxSdus whose SN distance behind #m_txSequenceNumber
      *        exceeds half the SN modulus.
@@ -304,11 +320,16 @@ class NR_EXPORT NrPdcp : public Object // SimpleRefCount<NrPdcp>
 
     struct BufferedTxSdu
     {
-        Ptr<Packet> sdu;
-        Time arrivalTime;
+        uint32_t sn{0};  ///< Assigned PDCP sequence number
+        Ptr<Packet> sdu; ///< Copy of raw PDCP SDU payload
+        Time arrivalTime; ///< SDU arrival timestamp
     };
-    std::map<uint32_t, BufferedTxSdu> m_txSduBuffer; //!< Retained TX SDUs for lossless HO / discard
-    uint32_t m_discardedSduCount{0};                 //!< Counter of PDCP SDUs dropped by DiscardTimer
+    std::list<BufferedTxSdu>
+        m_txSduBuffer; //!< Retained unacked TX SDUs in FIFO transmission order
+    std::unordered_map<uint32_t, std::list<BufferedTxSdu>::iterator>
+        m_txSduIndex;         //!< O(1) SN lookup into #m_txSduBuffer
+    EventId m_txDiscardTimer; //!< Next DiscardTimer expiry event for front of #m_txSduBuffer
+    uint32_t m_discardedSduCount{0}; //!< Counter of PDCP SDUs dropped by DiscardTimer
 
     /**
      * @brief Unconfirmed AM DRB TX SDU retained for 3GPP TS 38.323 Sec. 5.1.2 retransmission.

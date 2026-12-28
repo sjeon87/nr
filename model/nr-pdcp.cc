@@ -128,8 +128,10 @@ NrPdcp::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     m_reorderingTimer.Cancel();
+    m_txDiscardTimer.Cancel();
     m_rxReorderingBuffer.clear();
     m_txSduBuffer.clear();
+    m_txSduIndex.clear();
     m_amUnconfirmedTxSdus.clear();
     m_preSyncRxPdus.clear();
     m_awaitingSnStatusTransfer = false;
@@ -158,9 +160,20 @@ NrPdcp::GetBufferedTxSdus() const
     std::vector<Ptr<Packet>> res;
     res.reserve(m_txSduBuffer.size());
     const Time now = Simulator::Now();
-    for (const auto& [sn, entry] : m_txSduBuffer)
+    const uint32_t mod = GetSnModulus();
+    const uint32_t halfMod = mod / 2U;
+    for (const auto& entry : m_txSduBuffer)
     {
+        if (!entry.sdu)
+        {
+            continue;
+        }
         if (!m_discardTimer.IsZero() && (now - entry.arrivalTime >= m_discardTimer))
+        {
+            continue;
+        }
+        const uint32_t dist = SnDist(m_txSequenceNumber, entry.sn % mod);
+        if (dist == 0U || dist > halfMod)
         {
             continue;
         }
@@ -182,18 +195,18 @@ NrPdcp::GetBufferedTxPdus() const
     res.reserve(m_txSduBuffer.size());
     const Time now = Simulator::Now();
     const uint32_t mod = GetSnModulus();
+    const uint32_t halfMod = mod / 2U;
 
     struct OrderedEntry
     {
         uint32_t ageFromTxNext;
-        uint32_t sn;
         const BufferedTxSdu* entry;
     };
 
     std::vector<OrderedEntry> ordered;
     ordered.reserve(m_txSduBuffer.size());
 
-    for (const auto& [sn, entry] : m_txSduBuffer)
+    for (const auto& entry : m_txSduBuffer)
     {
         if (!entry.sdu)
         {
@@ -203,10 +216,14 @@ NrPdcp::GetBufferedTxPdus() const
         {
             continue;
         }
-        // Distance behind m_txSequenceNumber in [1, mod]: larger value means older transmission.
-        const uint32_t distBehind = (m_txSequenceNumber + mod - (sn % mod)) % mod;
-        const uint32_t age = (distBehind == 0) ? mod : distBehind;
-        ordered.push_back(OrderedEntry{age, sn, &entry});
+        // Restrict to half-modulus window (1 <= dist <= mod/2) so retransmitted SNs cannot alias
+        // into the peer RX reordering window [RX_DELIV, RX_DELIV + mod/2) (TS 38.323 Sec. 5.2.2.1).
+        const uint32_t distBehind = SnDist(m_txSequenceNumber, entry.sn % mod);
+        if (distBehind == 0U || distBehind > halfMod)
+        {
+            continue;
+        }
+        ordered.push_back(OrderedEntry{distBehind, &entry});
     }
 
     std::sort(ordered.begin(), ordered.end(), [](const OrderedEntry& a, const OrderedEntry& b) {
@@ -219,13 +236,13 @@ NrPdcp::GetBufferedTxPdus() const
         NrPdcpHeader pdcpHeader;
         pdcpHeader.SetSnFieldLength(m_snFieldLength);
         pdcpHeader.SetDcBit(NrPdcpHeader::DATA_PDU);
-        pdcpHeader.SetSequenceNumber(item.sn);
+        pdcpHeader.SetSequenceNumber(item.entry->sn);
         pdu->AddHeader(pdcpHeader);
 
         NrPdcpTag pdcpTag(item.entry->arrivalTime);
         pdu->AddByteTag(pdcpTag, 1, pdcpHeader.GetSerializedSize());
 
-        res.push_back(BufferedTxPdu{item.sn, pdu});
+        res.push_back(BufferedTxPdu{item.entry->sn, pdu});
     }
     return res;
 }
@@ -233,7 +250,9 @@ NrPdcp::GetBufferedTxPdus() const
 void
 NrPdcp::ClearBufferedTxSdus()
 {
+    m_txDiscardTimer.Cancel();
     m_txSduBuffer.clear();
+    m_txSduIndex.clear();
 }
 
 void
@@ -244,8 +263,10 @@ NrPdcp::Reestablish()
     // 3GPP TS 38.323 Sec. 5.1.2: stop and reset t-Reordering, discard stored SDUs/PDUs,
     // and reset TX_NEXT, RX_NEXT, and RX_DELIV to initial values.
     m_reorderingTimer.Cancel();
+    m_txDiscardTimer.Cancel();
     m_rxReorderingBuffer.clear();
     m_txSduBuffer.clear();
+    m_txSduIndex.clear();
     m_amUnconfirmedTxSdus.clear();
     m_preSyncRxPdus.clear();
     m_awaitingSnStatusTransfer = false;
@@ -385,17 +406,80 @@ NrPdcp::PruneExpiredTxSdus()
         return;
     }
     const Time now = Simulator::Now();
-    for (auto it = m_txSduBuffer.begin(); it != m_txSduBuffer.end();)
+    while (!m_txSduBuffer.empty())
     {
-        if (now - it->second.arrivalTime >= m_discardTimer)
+        if (now - m_txSduBuffer.front().arrivalTime >= m_discardTimer)
         {
-            m_discardedSduCount++;
-            it = m_txSduBuffer.erase(it);
+            ++m_discardedSduCount;
+            m_txSduIndex.erase(m_txSduBuffer.front().sn);
+            m_txSduBuffer.pop_front();
         }
         else
         {
-            ++it;
+            break;
         }
+    }
+    if (m_txSduBuffer.empty())
+    {
+        m_txDiscardTimer.Cancel();
+    }
+}
+
+void
+NrPdcp::OnTxDiscardTimerExpiry()
+{
+    PruneExpiredTxSdus();
+    ScheduleNextTxDiscardTimer();
+}
+
+void
+NrPdcp::ScheduleNextTxDiscardTimer()
+{
+    if (m_discardTimer.IsZero() || m_txSduBuffer.empty())
+    {
+        m_txDiscardTimer.Cancel();
+        return;
+    }
+    if (m_txDiscardTimer.IsPending())
+    {
+        return;
+    }
+    const Time now = Simulator::Now();
+    const Time expiry = m_txSduBuffer.front().arrivalTime + m_discardTimer;
+    const Time delay = (expiry > now) ? (expiry - now) : Time(0);
+    m_txDiscardTimer = Simulator::Schedule(delay, &NrPdcp::OnTxDiscardTimerExpiry, this);
+}
+
+void
+NrPdcp::EvictStaleTxSdus()
+{
+    const uint32_t mod = GetSnModulus();
+    const uint32_t halfMod = mod / 2U;
+    const Time now = Simulator::Now();
+
+    while (!m_txSduBuffer.empty())
+    {
+        const auto& front = m_txSduBuffer.front();
+        const bool expired =
+            !m_discardTimer.IsZero() && (now - front.arrivalTime >= m_discardTimer);
+        const uint32_t dist = SnDist(m_txSequenceNumber, front.sn % mod);
+        const bool outOfWindow =
+            (dist == 0U) || (dist > halfMod) || (m_txSduBuffer.size() > halfMod);
+        if (!expired && !outOfWindow)
+        {
+            break;
+        }
+        if (expired)
+        {
+            ++m_discardedSduCount;
+        }
+        m_txSduIndex.erase(front.sn);
+        m_txSduBuffer.pop_front();
+    }
+
+    if (m_txSduBuffer.empty())
+    {
+        m_txDiscardTimer.Cancel();
     }
 }
 
@@ -506,6 +590,7 @@ NrPdcp::SetStatus(Status s)
 {
     NS_LOG_FUNCTION(this << s.txSn << s.rxSn);
     const uint32_t mod = GetSnModulus();
+    const uint32_t halfMod = mod / 2U;
     m_txSequenceNumber = s.txSn % mod;
     m_rxSequenceNumber = s.rxSn % mod;
     m_rxDeliv = m_rxSequenceNumber;
@@ -513,6 +598,29 @@ NrPdcp::SetStatus(Status s)
     m_rxReord = m_rxSequenceNumber;
     m_reorderingTimer.Cancel();
     m_rxReorderingBuffer.clear();
+
+    for (auto it = m_txSduBuffer.begin(); it != m_txSduBuffer.end();)
+    {
+        const uint32_t dist = SnDist(m_txSequenceNumber, it->sn % mod);
+        if (dist == 0U || dist > halfMod)
+        {
+            m_txSduIndex.erase(it->sn);
+            it = m_txSduBuffer.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    if (m_txSduBuffer.empty())
+    {
+        m_txDiscardTimer.Cancel();
+    }
+    if (m_isAmDrb)
+    {
+        EvictStaleAmUnconfirmedTxSdus();
+    }
+
     m_awaitingSnStatusTransfer = false;
     ReplayPreSyncRxPdus();
 }
@@ -546,8 +654,16 @@ NrPdcp::DoTransmitPdcpSdu(NrPdcpSapProvider::TransmitPdcpSduParameters params)
 
     if (!m_discardTimer.IsZero())
     {
-        m_txSduBuffer[assignedSn] = BufferedTxSdu{p->Copy(), now};
-        Simulator::Schedule(m_discardTimer, &NrPdcp::PruneExpiredTxSdus, this);
+        auto existingIt = m_txSduIndex.find(assignedSn);
+        if (existingIt != m_txSduIndex.end())
+        {
+            m_txSduBuffer.erase(existingIt->second);
+            m_txSduIndex.erase(existingIt);
+        }
+        m_txSduBuffer.push_back(BufferedTxSdu{assignedSn, p->Copy(), now});
+        m_txSduIndex[assignedSn] = std::prev(m_txSduBuffer.end());
+        EvictStaleTxSdus();
+        ScheduleNextTxDiscardTimer();
     }
 
     if (m_isAmDrb)
@@ -568,24 +684,38 @@ NrPdcp::DoTransmitPdcpSdu(NrPdcpSapProvider::TransmitPdcpSduParameters params)
     txParams.pdcpPdu = p;
 
     NS_LOG_INFO("Transmitting PDCP PDU with header: " << pdcpHeader);
-    m_rlcSapProvider->TransmitPdcpPdu(txParams);
+    if (m_rlcSapProvider)
+    {
+        m_rlcSapProvider->TransmitPdcpPdu(txParams);
+    }
 }
 
 void
 NrPdcp::DoNotifyTxPduDelivered(Ptr<const Packet> pdcpPdu)
 {
     NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
-    if (!m_isAmDrb || !pdcpPdu || m_amUnconfirmedTxSdus.empty())
+    if (!pdcpPdu || (m_txSduBuffer.empty() && (!m_isAmDrb || m_amUnconfirmedTxSdus.empty())))
+    {
+        return;
+    }
+    if (pdcpPdu->GetSize() < 2U)
+    {
+        return;
+    }
+    uint8_t firstByte = 0;
+    pdcpPdu->CopyData(&firstByte, 1);
+    if ((firstByte & 0x80U) == 0)
+    {
+        return;
+    }
+    const uint32_t minHdrBytes = ((m_snFieldLength >= 18) || ((firstByte & 0x40U) != 0)) ? 3U : 2U;
+    if (pdcpPdu->GetSize() < minHdrBytes)
     {
         return;
     }
 
     NrPdcpHeader hdr;
     hdr.SetSnFieldLength(m_snFieldLength);
-    if (pdcpPdu->GetSize() < hdr.GetSerializedSize())
-    {
-        return;
-    }
     pdcpPdu->PeekHeader(hdr);
     if (hdr.GetDcBit() != NrPdcpHeader::DATA_PDU)
     {
@@ -593,17 +723,32 @@ NrPdcp::DoNotifyTxPduDelivered(Ptr<const Packet> pdcpPdu)
     }
 
     const uint32_t ackedSn = hdr.GetSequenceNumber();
-    for (auto& entry : m_amUnconfirmedTxSdus)
+
+    auto txIt = m_txSduIndex.find(ackedSn);
+    if (txIt != m_txSduIndex.end())
     {
-        if (entry.sn == ackedSn)
+        m_txSduBuffer.erase(txIt->second);
+        m_txSduIndex.erase(txIt);
+        if (m_txSduBuffer.empty())
         {
-            entry.confirmed = true;
-            break;
+            m_txDiscardTimer.Cancel();
         }
     }
-    while (!m_amUnconfirmedTxSdus.empty() && m_amUnconfirmedTxSdus.front().confirmed)
+
+    if (m_isAmDrb && !m_amUnconfirmedTxSdus.empty())
     {
-        m_amUnconfirmedTxSdus.pop_front();
+        for (auto& entry : m_amUnconfirmedTxSdus)
+        {
+            if (entry.sn == ackedSn)
+            {
+                entry.confirmed = true;
+                break;
+            }
+        }
+        while (!m_amUnconfirmedTxSdus.empty() && m_amUnconfirmedTxSdus.front().confirmed)
+        {
+            m_amUnconfirmedTxSdus.pop_front();
+        }
     }
 }
 
