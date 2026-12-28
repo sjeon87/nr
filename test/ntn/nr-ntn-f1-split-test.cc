@@ -16,13 +16,16 @@
 #include "ns3/nr-ntn-terminal-presets.h"
 #include "ns3/nr-pdcp-header.h"
 #include "ns3/nr-pdcp.h"
+#include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
 #include "ns3/nr-rlc-sap.h"
 #include "ns3/nr-rlc-tag.h"
 #include "ns3/nr-rlc.h"
+#include "ns3/nr-rrc-header.h"
 #include "ns3/nr-rrc-protocol-ideal.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
+#include "ns3/nr-rrc-protocol-real-ue.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/test.h"
@@ -2597,6 +2600,885 @@ class NrNtnF1CProxyIdealRrcUlAndReleaseTestCase : public TestCase
         NS_TEST_EXPECT_MSG_EQ(obs.gnbHasUeAfterRelease,
                               false,
                               "[Ideal] gNB must remove UE context after release");
+    }
+};
+
+/**
+ * @brief Step-decreasing F1-C delay provider returning @p initialDelay up to @p switchTime and
+ *        @p reducedDelay strictly after @p switchTime (approaching LEO satellite).
+ *
+ * @param switchTime Simulation timestamp after which the delay drops.
+ * @param initialDelay One-way F1-C delay at or before @p switchTime.
+ * @param reducedDelay One-way F1-C delay strictly after @p switchTime.
+ * @return Active F1-C one-way delay at the current simulation time.
+ */
+Time
+StepShrinkingF1DelayProvider(Time switchTime, Time initialDelay, Time reducedDelay)
+{
+    return (Simulator::Now() <= switchTime) ? initialDelay : reducedDelay;
+}
+
+/**
+ * @brief Inject a real UL SRB1 MeasurementReport PDCP PDU into a UE manager's DU SRB1 PDCP
+ *        entity so it traverses NrGnbRrcProtocolReal::DoReceivePdcpSdu -> NrNtnF1CProxy.
+ *
+ * @param gnbRrc Serving gNB-CU RRC holding the active NrUeManager.
+ * @param rnti Active UE C-RNTI.
+ * @param measId Measurement ID to embed in the report.
+ * @return True if the SRB1 PDCP PDU was injected; false if the UE or SRB1 is unavailable.
+ */
+bool
+InjectRealSrb1UlMeasurementReport(Ptr<NrGnbRrc> gnbRrc, uint16_t rnti, uint8_t measId)
+{
+    if (!gnbRrc || !gnbRrc->HasUeManager(rnti))
+    {
+        return false;
+    }
+    Ptr<NrUeManager> ueMgr = gnbRrc->GetUeManager(rnti);
+    if (!ueMgr)
+    {
+        return false;
+    }
+    PointerValue srb1Val;
+    ueMgr->GetAttribute("Srb1", srb1Val);
+    Ptr<NrSignalingRadioBearerInfo> srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>();
+    if (!srb1 || !srb1->m_pdcp)
+    {
+        return false;
+    }
+
+    NrRrcSap::MeasurementReport mr{};
+    mr.measResults.measId = measId;
+    mr.measResults.measResultPCell.rsrpResult = 45;
+    mr.measResults.measResultPCell.rsrqResult = 20;
+    mr.measResults.haveMeasResultNeighCells = false;
+    mr.measResults.haveMeasResultServFreqList = false;
+
+    NrMeasurementReportHeader mrHdr;
+    mrHdr.SetMessage(mr);
+
+    Ptr<Packet> pdu = Create<Packet>();
+    pdu->AddHeader(mrHdr);
+
+    NrPdcpHeader pdcpHdr;
+    pdcpHdr.SetSnFieldLength(srb1->m_pdcp->GetSnFieldLength());
+    pdcpHdr.SetDcBit(NrPdcpHeader::DATA_PDU);
+    pdcpHdr.SetSequenceNumber(srb1->m_pdcp->GetStatus().rxSn);
+    pdu->AddHeader(pdcpHdr);
+
+    srb1->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(pdu);
+    return true;
+}
+
+/**
+ * @ingroup tests
+ * @brief Observer tracking UL SRB1 MeasurementReport, Ideal UL context-remove, and Ideal UL
+ *        BWP-switch delivery order and timing under Real RRC (UseIdealRrc=false).
+ */
+struct RealRrcIdealUlObserver
+{
+    static constexpr uint8_t kTestMeasId = 7; ///< Dedicated measurement ID for SRB1 probes
+
+    Ptr<NrNtnF1CProxy> f1cProxy;             ///< Active F1-C proxy (null in non-split fallback)
+    Ptr<NrGnbRrc> gnbRrc;                    ///< gNB-CU RRC entity
+    Ptr<nr::NrGnbRrcProtocolReal> gnbProto;  ///< gNB-DU Real RRC protocol entity
+    Ptr<NrUeRrc> ueRrc;                      ///< UE RRC entity
+    Ptr<nr::UeRrcProtocolReal> ueProto;      ///< UE Real RRC protocol entity
+
+    bool gnbEstablished{false};              ///< True once gNB ConnectionEstablished fires
+    uint16_t attachedRnti{0};                ///< Assigned UE C-RNTI
+    uint64_t orderSeq{0};                    ///< Monotonic CU event sequence counter
+
+    bool srb1Injected{false};                ///< True once real SRB1 MR PDU was injected
+    Time srb1InjectTime{Seconds(0)};         ///< Timestamp when SRB1 MR entered DU
+    Time idealUlSendTime{Seconds(0)};        ///< Timestamp when UE sent Ideal UL RRC message
+    uint64_t ulCountBefore{0};               ///< F1-C UL count before test messages
+    uint64_t ulCountAfterSrb1{0};            ///< F1-C UL count right after SRB1 MR injection
+    uint64_t ulCountMidFlight{0};            ///< F1-C UL count sampled mid-flight
+    uint64_t ulCountBeforeDispose{0};        ///< F1-C UL count sampled right before Dispose()
+
+    uint32_t measReportCount{0};             ///< Count of test SRB1 MRs delivered to CU
+    Time measReportTime{Seconds(0)};         ///< CU delivery timestamp of test SRB1 MR
+    uint64_t measReportOrder{0};             ///< CU order sequence of test SRB1 MR
+    bool hasUeDuringMeasReport{false};       ///< Whether CU held UeManager when MR arrived
+    uint8_t primaryBwpAtMeasReport{255};     ///< CU primary BWP observed when MR arrived
+
+    uint32_t gnbReleaseCount{0};             ///< Count of CU NotifyConnectionRelease traces
+    Time gnbReleaseTime{Seconds(0)};         ///< CU timestamp of NotifyConnectionRelease
+    uint64_t gnbReleaseOrder{0};             ///< CU order sequence of NotifyConnectionRelease
+
+    bool midFlightSampled{false};            ///< True once mid-flight probe ran
+    bool gnbHasUeMidFlight{false};           ///< CU HasUeManager(rnti) mid-flight
+    uint32_t releaseCountMidFlight{0};       ///< CU release count mid-flight
+    uint8_t initialPrimaryBwp{0};            ///< UE primary BWP before switch indication
+    uint8_t targetPrimaryBwp{1};             ///< Target primary BWP sent by UE
+    uint8_t primaryBwpMidFlight{255};        ///< CU primary BWP sampled mid-flight
+    uint8_t primaryBwpFinal{255};            ///< CU primary BWP sampled after F1-C delay
+
+    bool finalSampled{false};                ///< True once post-delivery probe ran
+    bool gnbHasUeFinal{true};                ///< CU HasUeManager(rnti) at final probe
+    bool disposeTriggered{false};            ///< True once Dispose() ran in D1
+    uint8_t primaryBwpAfterFallback{255};    ///< CU primary BWP after fallback switch in D2
+
+    /**
+     * Record test SRB1 MeasurementReport arrival on gNB-CU.
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti UE C-RNTI.
+     * @param msg Received measurement report.
+     */
+    void OnGnbRecvMeasurementReport(uint64_t /*imsi*/,
+                                    uint16_t /*cellId*/,
+                                    uint16_t rnti,
+                                    NrRrcSap::MeasurementReport msg)
+    {
+        if (!srb1Injected || rnti != attachedRnti || msg.measResults.measId != kTestMeasId)
+        {
+            return;
+        }
+        ++orderSeq;
+        ++measReportCount;
+        measReportTime = Simulator::Now();
+        measReportOrder = orderSeq;
+        hasUeDuringMeasReport = (gnbRrc != nullptr && gnbRrc->HasUeManager(rnti));
+        if (hasUeDuringMeasReport)
+        {
+            primaryBwpAtMeasReport = gnbRrc->GetUeManager(rnti)->GetPrimaryBwp();
+        }
+    }
+
+    /**
+     * Record UE context release on gNB-CU.
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Released UE C-RNTI.
+     */
+    void OnGnbNotifyConnectionRelease(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t rnti)
+    {
+        if (!gnbEstablished || rnti != attachedRnti)
+        {
+            return;
+        }
+        ++orderSeq;
+        ++gnbReleaseCount;
+        gnbReleaseTime = Simulator::Now();
+        gnbReleaseOrder = orderSeq;
+    }
+
+    /**
+     * Schedule sub-case A (constant 25 ms F1-C delay: SRB1 MR followed by RLF context remove).
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned UE C-RNTI.
+     */
+    void OnEstRunSubcaseA(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t rnti)
+    {
+        if (gnbEstablished)
+        {
+            return;
+        }
+        gnbEstablished = true;
+        attachedRnti = rnti;
+        Simulator::Schedule(MilliSeconds(100), &RealRrcIdealUlObserver::StartSubcaseA, this);
+    }
+
+    /**
+     * Execute sub-case A after initial attach and reconfiguration settle.
+     */
+    void StartSubcaseA()
+    {
+        if (!f1cProxy || !gnbRrc || !ueRrc || !gnbRrc->HasUeManager(attachedRnti))
+        {
+            return;
+        }
+        f1cProxy->SetDelayProvider(MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(25)));
+        ulCountBefore = f1cProxy->GetUlF1cMessageCount();
+        srb1InjectTime = Simulator::Now();
+        srb1Injected = InjectRealSrb1UlMeasurementReport(gnbRrc, attachedRnti, kTestMeasId);
+        ulCountAfterSrb1 = f1cProxy->GetUlF1cMessageCount();
+
+        Simulator::Schedule(MilliSeconds(5), [this]() {
+            idealUlSendTime = Simulator::Now();
+            ueRrc->ForceRadioLinkFailure();
+        });
+        Simulator::Schedule(MilliSeconds(15), [this]() {
+            midFlightSampled = true;
+            ulCountMidFlight = f1cProxy->GetUlF1cMessageCount();
+            gnbHasUeMidFlight = gnbRrc->HasUeManager(attachedRnti);
+            releaseCountMidFlight = gnbReleaseCount;
+        });
+        Simulator::Schedule(MilliSeconds(45), [this]() {
+            finalSampled = true;
+            gnbHasUeFinal = gnbRrc->HasUeManager(attachedRnti);
+        });
+    }
+
+    /**
+     * Schedule sub-case B (shrinking 30 ms -> 10 ms F1-C delay: SRB1 MR followed by RLF remove).
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned UE C-RNTI.
+     */
+    void OnEstRunSubcaseB(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t rnti)
+    {
+        if (gnbEstablished)
+        {
+            return;
+        }
+        gnbEstablished = true;
+        attachedRnti = rnti;
+        Simulator::Schedule(MilliSeconds(100), &RealRrcIdealUlObserver::StartSubcaseB, this);
+    }
+
+    /**
+     * Execute sub-case B under shrinking dynamic F1-C feeder delay.
+     */
+    void StartSubcaseB()
+    {
+        if (!f1cProxy || !gnbRrc || !ueRrc || !gnbRrc->HasUeManager(attachedRnti))
+        {
+            return;
+        }
+        srb1InjectTime = Simulator::Now();
+        f1cProxy->SetDelayProvider(MakeBoundCallback(&StepShrinkingF1DelayProvider,
+                                                     srb1InjectTime + MilliSeconds(1),
+                                                     MilliSeconds(30),
+                                                     MilliSeconds(10)));
+        ulCountBefore = f1cProxy->GetUlF1cMessageCount();
+        srb1Injected = InjectRealSrb1UlMeasurementReport(gnbRrc, attachedRnti, kTestMeasId);
+        ulCountAfterSrb1 = f1cProxy->GetUlF1cMessageCount();
+
+        Simulator::Schedule(MilliSeconds(2), [this]() {
+            idealUlSendTime = Simulator::Now();
+            ueRrc->ForceRadioLinkFailure();
+        });
+        Simulator::Schedule(MilliSeconds(20), [this]() {
+            midFlightSampled = true;
+            ulCountMidFlight = f1cProxy->GetUlF1cMessageCount();
+            gnbHasUeMidFlight = gnbRrc->HasUeManager(attachedRnti);
+            releaseCountMidFlight = gnbReleaseCount;
+        });
+        Simulator::Schedule(MilliSeconds(45), [this]() {
+            finalSampled = true;
+            gnbHasUeFinal = gnbRrc->HasUeManager(attachedRnti);
+        });
+    }
+
+    /**
+     * Schedule sub-case C (shrinking 30 ms -> 10 ms F1-C delay: SRB1 MR followed by BWP switch).
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned UE C-RNTI.
+     */
+    void OnEstRunSubcaseC(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t rnti)
+    {
+        if (gnbEstablished)
+        {
+            return;
+        }
+        gnbEstablished = true;
+        attachedRnti = rnti;
+        Simulator::Schedule(MilliSeconds(100), &RealRrcIdealUlObserver::StartSubcaseC, this);
+    }
+
+    /**
+     * Execute sub-case C verifying DoSendIdealBwpSwitchIndication routing and FIFO ordering.
+     */
+    void StartSubcaseC()
+    {
+        if (!f1cProxy || !gnbRrc || !ueProto || !gnbRrc->HasUeManager(attachedRnti))
+        {
+            return;
+        }
+        initialPrimaryBwp = gnbRrc->GetUeManager(attachedRnti)->GetPrimaryBwp();
+        targetPrimaryBwp = (initialPrimaryBwp == 0) ? 1 : 0;
+
+        srb1InjectTime = Simulator::Now();
+        f1cProxy->SetDelayProvider(MakeBoundCallback(&StepShrinkingF1DelayProvider,
+                                                     srb1InjectTime + MilliSeconds(1),
+                                                     MilliSeconds(30),
+                                                     MilliSeconds(10)));
+        ulCountBefore = f1cProxy->GetUlF1cMessageCount();
+        srb1Injected = InjectRealSrb1UlMeasurementReport(gnbRrc, attachedRnti, kTestMeasId);
+        ulCountAfterSrb1 = f1cProxy->GetUlF1cMessageCount();
+
+        Simulator::Schedule(MilliSeconds(2), [this]() {
+            idealUlSendTime = Simulator::Now();
+            ueProto->GetNrUeRrcSapUser()->SendIdealBwpSwitchIndication(attachedRnti,
+                                                                       targetPrimaryBwp);
+        });
+        Simulator::Schedule(MilliSeconds(20), [this]() {
+            midFlightSampled = true;
+            ulCountMidFlight = f1cProxy->GetUlF1cMessageCount();
+            if (gnbRrc->HasUeManager(attachedRnti))
+            {
+                primaryBwpMidFlight = gnbRrc->GetUeManager(attachedRnti)->GetPrimaryBwp();
+            }
+        });
+        Simulator::Schedule(MilliSeconds(40), [this]() {
+            finalSampled = true;
+            if (gnbRrc->HasUeManager(attachedRnti))
+            {
+                primaryBwpFinal = gnbRrc->GetUeManager(attachedRnti)->GetPrimaryBwp();
+            }
+        });
+    }
+
+    /**
+     * Schedule sub-case D1 (NrNtnF1CProxy::DoDispose cancels in-flight Ideal UL messages).
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned UE C-RNTI.
+     */
+    void OnEstRunSubcaseD1(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t rnti)
+    {
+        if (gnbEstablished)
+        {
+            return;
+        }
+        gnbEstablished = true;
+        attachedRnti = rnti;
+        Simulator::Schedule(MilliSeconds(100), &RealRrcIdealUlObserver::StartSubcaseD1, this);
+    }
+
+    /**
+     * Execute sub-case D1 disposing NrNtnF1CProxy while both Ideal UL indications are in flight.
+     */
+    void StartSubcaseD1()
+    {
+        if (!f1cProxy || !gnbRrc || !ueRrc || !ueProto || !gnbRrc->HasUeManager(attachedRnti))
+        {
+            return;
+        }
+        initialPrimaryBwp = gnbRrc->GetUeManager(attachedRnti)->GetPrimaryBwp();
+        targetPrimaryBwp = (initialPrimaryBwp == 0) ? 1 : 0;
+
+        f1cProxy->SetDelayProvider(MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(40)));
+        ulCountBefore = f1cProxy->GetUlF1cMessageCount();
+        ueProto->GetNrUeRrcSapUser()->SendIdealBwpSwitchIndication(attachedRnti, targetPrimaryBwp);
+        ueRrc->ForceRadioLinkFailure();
+
+        Simulator::Schedule(MilliSeconds(10), [this]() {
+            ulCountBeforeDispose = f1cProxy->GetUlF1cMessageCount();
+            disposeTriggered = true;
+            f1cProxy->Dispose();
+        });
+        Simulator::Schedule(MilliSeconds(60), [this]() {
+            finalSampled = true;
+            gnbHasUeFinal = gnbRrc->HasUeManager(attachedRnti);
+            if (gnbHasUeFinal)
+            {
+                primaryBwpFinal = gnbRrc->GetUeManager(attachedRnti)->GetPrimaryBwp();
+            }
+        });
+    }
+
+    /**
+     * Schedule sub-case D2 (non-split fallback when NrGnbRrcProtocolReal provider is null).
+     *
+     * @param imsi UE IMSI.
+     * @param cellId Serving cell ID.
+     * @param rnti Assigned UE C-RNTI.
+     */
+    void OnEstRunSubcaseD2(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t rnti)
+    {
+        if (gnbEstablished)
+        {
+            return;
+        }
+        gnbEstablished = true;
+        attachedRnti = rnti;
+        Simulator::Schedule(MilliSeconds(100), &RealRrcIdealUlObserver::StartSubcaseD2, this);
+    }
+
+    /**
+     * Execute sub-case D2 verifying fallback to NrGnbRrc SAP provider when protocol provider is
+     * null.
+     */
+    void StartSubcaseD2()
+    {
+        if (!gnbRrc || !gnbProto || !ueRrc || !ueProto || !gnbRrc->HasUeManager(attachedRnti))
+        {
+            return;
+        }
+        initialPrimaryBwp = gnbRrc->GetUeManager(attachedRnti)->GetPrimaryBwp();
+        targetPrimaryBwp = (initialPrimaryBwp == 0) ? 1 : 0;
+
+        gnbProto->SetNrGnbRrcSapProvider(nullptr);
+        ueProto->GetNrUeRrcSapUser()->SendIdealBwpSwitchIndication(attachedRnti, targetPrimaryBwp);
+
+        Simulator::Schedule(MilliSeconds(2), [this]() {
+            if (gnbRrc->HasUeManager(attachedRnti))
+            {
+                primaryBwpAfterFallback = gnbRrc->GetUeManager(attachedRnti)->GetPrimaryBwp();
+            }
+            ueRrc->ForceRadioLinkFailure();
+        });
+        Simulator::Schedule(MilliSeconds(5), [this]() {
+            gnbProto->SetNrGnbRrcSapProvider(gnbRrc->GetNrGnbRrcSapProvider());
+            finalSampled = true;
+            gnbHasUeFinal = gnbRrc->HasUeManager(attachedRnti);
+        });
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII cleanup guard disposing F1-C proxy and destroying Simulator state before
+ *        RealRrcIdealUlObserver unwinds.
+ */
+struct RealRrcIdealUlCleanupGuard
+{
+    RealRrcIdealUlObserver& obs; ///< Observer holding live ns-3 smart pointers
+
+    /**
+     * Detach dynamic delay callback, dispose proxy, clear smart pointers, and destroy simulator.
+     */
+    ~RealRrcIdealUlCleanupGuard()
+    {
+        if (obs.f1cProxy)
+        {
+            obs.f1cProxy->SetDelayProvider(NrNtnF1CProxy::DelayProviderCallback());
+            obs.f1cProxy->Dispose();
+            obs.f1cProxy = nullptr;
+        }
+        obs.gnbProto = nullptr;
+        obs.gnbRrc = nullptr;
+        obs.ueProto = nullptr;
+        obs.ueRrc = nullptr;
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.473 Sec. 8.3.3 & Sec. 8.4.1 F1-C routing for UeRrcProtocolReal Ideal
+ *        UL RRC messages (DoSendIdealUeContextRemoveRequest and DoSendIdealBwpSwitchIndication)
+ *        in REGENERATIVE_DU Real RRC mode (UseIdealRrc=false).
+ */
+class NrNtnF1CProxyRealRrcIdealUlRoutingTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnF1CProxyRealRrcIdealUlRoutingTestCase()
+        : TestCase("REGENERATIVE_DU Real RRC routes UeRrcProtocolReal Ideal UL messages "
+                   "(ContextRemove and BwpSwitch) through NrNtnF1CProxy in UL FIFO order")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // --- Sub-case A: Constant 25 ms F1-C delay; SRB1 MR + RLF IdealUeContextRemoveRequest ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RealRrcIdealUlObserver obs;
+            RealRrcIdealUlCleanupGuard simGuard{obs};
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+            ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+            ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+            ntnHelper->SetUseIdealRrc(false);
+
+            NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+            NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                                  1U,
+                                  "[A] REGENERATIVE_DU must install NrNtnF1SplitManager");
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+            obs.f1cProxy = res.f1SplitManagers[0]->GetF1CProxy();
+            obs.gnbRrc = gnbDev->GetRrc();
+            obs.gnbProto = obs.gnbRrc->GetObject<nr::NrGnbRrcProtocolReal>();
+            obs.ueRrc = ueDev->GetRrc();
+            obs.ueProto = obs.ueRrc->GetObject<nr::UeRrcProtocolReal>();
+
+            NS_TEST_ASSERT_MSG_NE(obs.f1cProxy, nullptr, "[A] F1-C proxy must be installed");
+            NS_TEST_ASSERT_MSG_NE(obs.gnbProto,
+                                  nullptr,
+                                  "[A] Real RRC gNB must aggregate NrGnbRrcProtocolReal");
+            NS_TEST_ASSERT_MSG_NE(obs.ueProto,
+                                  nullptr,
+                                  "[A] Real RRC UE must aggregate UeRrcProtocolReal");
+
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeCallback(&RealRrcIdealUlObserver::OnEstRunSubcaseA, &obs));
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "RecvMeasurementReport",
+                MakeCallback(&RealRrcIdealUlObserver::OnGnbRecvMeasurementReport, &obs));
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "NotifyConnectionRelease",
+                MakeCallback(&RealRrcIdealUlObserver::OnGnbNotifyConnectionRelease, &obs));
+
+            Simulator::Stop(Seconds(0.8));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(obs.gnbEstablished,
+                                  true,
+                                  "[A] Real RRC UE must establish connection in REGENERATIVE_DU");
+            NS_TEST_ASSERT_MSG_EQ(obs.srb1Injected,
+                                  true,
+                                  "[A] Real UL SRB1 MeasurementReport PDU must inject cleanly");
+            NS_TEST_ASSERT_MSG_EQ(obs.ulCountAfterSrb1,
+                                  obs.ulCountBefore + 1,
+                                  "[A] SRB1 MeasurementReport must enqueue onto NrNtnF1CProxy");
+            NS_TEST_ASSERT_MSG_EQ(obs.midFlightSampled, true, "[A] Mid-flight probe must execute");
+            NS_TEST_ASSERT_MSG_EQ(obs.finalSampled, true, "[A] Final probe must execute");
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                obs.ulCountMidFlight,
+                obs.ulCountAfterSrb1 + 1,
+                "[A] UeRrcProtocolReal::DoSendIdealUeContextRemoveRequest must traverse "
+                "NrNtnF1CProxy instead of bypassing directly to NrGnbRrc");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.gnbHasUeMidFlight,
+                true,
+                "[A] gNB-CU must retain UE context while IdealUeContextRemoveRequest is in "
+                "flight across the 25 ms F1-C feeder delay");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.releaseCountMidFlight,
+                0U,
+                "[A] CU UE context release must not execute before F1-C feeder delay elapses");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.measReportCount,
+                1U,
+                "[A] Earlier queued UL SRB1 MeasurementReport must reach gNB-CU instead of being "
+                "dropped by premature CU context teardown");
+            NS_TEST_EXPECT_MSG_EQ(obs.hasUeDuringMeasReport,
+                                  true,
+                                  "[A] CU UE context must still exist when earlier SRB1 MR arrives");
+            if (obs.measReportCount > 0)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.measReportTime,
+                                      obs.srb1InjectTime + MilliSeconds(25),
+                                      "[A] SRB1 MeasurementReport must arrive after 25 ms delay");
+            }
+            NS_TEST_EXPECT_MSG_EQ(obs.gnbReleaseCount,
+                                  1U,
+                                  "[A] Delayed IdealUeContextRemoveRequest must tear down CU once");
+            if (obs.gnbReleaseCount > 0)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    obs.gnbReleaseTime,
+                    obs.idealUlSendTime + MilliSeconds(25),
+                    "[A] IdealUeContextRemoveRequest must incur 25 ms F1-C feeder delay");
+            }
+            if (obs.measReportCount > 0 && obs.gnbReleaseCount > 0)
+            {
+                NS_TEST_EXPECT_MSG_LT(
+                    obs.measReportOrder,
+                    obs.gnbReleaseOrder,
+                    "[A] Earlier UL SRB1 MeasurementReport must execute on CU strictly before "
+                    "IdealUeContextRemoveRequest");
+            }
+            NS_TEST_EXPECT_MSG_EQ(obs.gnbHasUeFinal,
+                                  false,
+                                  "[A] gNB-CU must remove UE context after F1-C delivery");
+        }
+
+        // --- Sub-case B: Shrinking 30 ms -> 10 ms F1-C delay; per-RNTI UL FIFO ordering ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RealRrcIdealUlObserver obs;
+            RealRrcIdealUlCleanupGuard simGuard{obs};
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+            ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+            ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+            ntnHelper->SetUseIdealRrc(false);
+
+            NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+            NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                                  1U,
+                                  "[B] REGENERATIVE_DU must install NrNtnF1SplitManager");
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+            obs.f1cProxy = res.f1SplitManagers[0]->GetF1CProxy();
+            obs.gnbRrc = gnbDev->GetRrc();
+            obs.gnbProto = obs.gnbRrc->GetObject<nr::NrGnbRrcProtocolReal>();
+            obs.ueRrc = ueDev->GetRrc();
+            obs.ueProto = obs.ueRrc->GetObject<nr::UeRrcProtocolReal>();
+
+            NS_TEST_ASSERT_MSG_NE(obs.f1cProxy, nullptr, "[B] F1-C proxy must be installed");
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeCallback(&RealRrcIdealUlObserver::OnEstRunSubcaseB, &obs));
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "RecvMeasurementReport",
+                MakeCallback(&RealRrcIdealUlObserver::OnGnbRecvMeasurementReport, &obs));
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "NotifyConnectionRelease",
+                MakeCallback(&RealRrcIdealUlObserver::OnGnbNotifyConnectionRelease, &obs));
+
+            Simulator::Stop(Seconds(0.8));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(obs.gnbEstablished, true, "[B] UE must attach in Real RRC mode");
+            NS_TEST_ASSERT_MSG_EQ(obs.srb1Injected, true, "[B] SRB1 MR PDU must inject cleanly");
+            NS_TEST_ASSERT_MSG_EQ(obs.midFlightSampled, true, "[B] Mid-flight probe must execute");
+            NS_TEST_ASSERT_MSG_EQ(obs.finalSampled, true, "[B] Final probe must execute");
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                obs.ulCountMidFlight,
+                obs.ulCountAfterSrb1 + 1,
+                "[B] IdealUeContextRemoveRequest under shrinking delay must traverse NrNtnF1CProxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.gnbHasUeMidFlight,
+                true,
+                "[B] CU must retain UE context at t0+20 ms behind earlier 30 ms SRB1 MR");
+            NS_TEST_EXPECT_MSG_EQ(obs.measReportCount,
+                                  1U,
+                                  "[B] Earlier UL SRB1 MR must not be dropped under shrinking delay");
+            if (obs.measReportCount > 0)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.measReportTime,
+                                      obs.srb1InjectTime + MilliSeconds(30),
+                                      "[B] SRB1 MR must arrive at t0 + 30 ms");
+            }
+            NS_TEST_EXPECT_MSG_EQ(obs.gnbReleaseCount,
+                                  1U,
+                                  "[B] IdealUeContextRemoveRequest must release CU context once");
+            if (obs.gnbReleaseCount > 0)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    obs.gnbReleaseTime,
+                    obs.srb1InjectTime + MilliSeconds(30),
+                    "[B] F1-C UL FIFO must hold IdealUeContextRemoveRequest until >= t0 + 30 ms");
+            }
+            if (obs.measReportCount > 0 && obs.gnbReleaseCount > 0)
+            {
+                NS_TEST_EXPECT_MSG_LT(
+                    obs.measReportOrder,
+                    obs.gnbReleaseOrder,
+                    "[B] SRB1 MeasurementReport must execute strictly before "
+                    "IdealUeContextRemoveRequest even under shrinking F1-C delay");
+            }
+            NS_TEST_EXPECT_MSG_EQ(obs.gnbHasUeFinal,
+                                  false,
+                                  "[B] CU UE context must be removed after ordered F1-C delivery");
+        }
+
+        // --- Sub-case C: DoSendIdealBwpSwitchIndication routed & ordered behind SRB1 MR ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RealRrcIdealUlObserver obs;
+            RealRrcIdealUlCleanupGuard simGuard{obs};
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+            ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+            ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+            ntnHelper->SetUseIdealRrc(false);
+
+            NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+            NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                                  1U,
+                                  "[C] REGENERATIVE_DU must install NrNtnF1SplitManager");
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+            obs.f1cProxy = res.f1SplitManagers[0]->GetF1CProxy();
+            obs.gnbRrc = gnbDev->GetRrc();
+            obs.gnbProto = obs.gnbRrc->GetObject<nr::NrGnbRrcProtocolReal>();
+            obs.ueRrc = ueDev->GetRrc();
+            obs.ueProto = obs.ueRrc->GetObject<nr::UeRrcProtocolReal>();
+
+            NS_TEST_ASSERT_MSG_NE(obs.f1cProxy, nullptr, "[C] F1-C proxy must be installed");
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeCallback(&RealRrcIdealUlObserver::OnEstRunSubcaseC, &obs));
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "RecvMeasurementReport",
+                MakeCallback(&RealRrcIdealUlObserver::OnGnbRecvMeasurementReport, &obs));
+
+            Simulator::Stop(Seconds(0.8));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(obs.gnbEstablished, true, "[C] UE must attach in Real RRC mode");
+            NS_TEST_ASSERT_MSG_EQ(obs.srb1Injected, true, "[C] SRB1 MR PDU must inject cleanly");
+            NS_TEST_ASSERT_MSG_EQ(obs.midFlightSampled, true, "[C] Mid-flight probe must execute");
+            NS_TEST_ASSERT_MSG_EQ(obs.finalSampled, true, "[C] Final probe must execute");
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                obs.ulCountMidFlight,
+                obs.ulCountAfterSrb1 + 1,
+                "[C] UeRrcProtocolReal::DoSendIdealBwpSwitchIndication must traverse "
+                "NrNtnF1CProxy instead of bypassing directly to NrGnbRrc");
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(obs.primaryBwpMidFlight),
+                static_cast<uint32_t>(obs.initialPrimaryBwp),
+                "[C] CU primary BWP must not mutate before F1-C feeder delay elapses");
+            NS_TEST_EXPECT_MSG_EQ(obs.measReportCount,
+                                  1U,
+                                  "[C] Earlier UL SRB1 MeasurementReport must reach gNB-CU");
+            if (obs.measReportCount > 0)
+            {
+                NS_TEST_EXPECT_MSG_EQ(obs.measReportTime,
+                                      obs.srb1InjectTime + MilliSeconds(30),
+                                      "[C] SRB1 MR must arrive at t0 + 30 ms");
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(obs.primaryBwpAtMeasReport),
+                    static_cast<uint32_t>(obs.initialPrimaryBwp),
+                    "[C] BWP switch indication must not overtake earlier UL SRB1 MR on gNB-CU");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(obs.primaryBwpFinal),
+                static_cast<uint32_t>(obs.targetPrimaryBwp),
+                "[C] CU primary BWP must update to target BWP once proxied indication arrives");
+        }
+
+        // --- Sub-case D1: NrNtnF1CProxy::DoDispose cancels in-flight Real RRC Ideal UL msgs ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RealRrcIdealUlObserver obs;
+            RealRrcIdealUlCleanupGuard simGuard{obs};
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+            ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+            ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_DU);
+            ntnHelper->SetUseIdealRrc(false);
+
+            NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+            NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                                  1U,
+                                  "[D1] REGENERATIVE_DU must install NrNtnF1SplitManager");
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+            obs.f1cProxy = res.f1SplitManagers[0]->GetF1CProxy();
+            obs.gnbRrc = gnbDev->GetRrc();
+            obs.gnbProto = obs.gnbRrc->GetObject<nr::NrGnbRrcProtocolReal>();
+            obs.ueRrc = ueDev->GetRrc();
+            obs.ueProto = obs.ueRrc->GetObject<nr::UeRrcProtocolReal>();
+
+            NS_TEST_ASSERT_MSG_NE(obs.f1cProxy, nullptr, "[D1] F1-C proxy must be installed");
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeCallback(&RealRrcIdealUlObserver::OnEstRunSubcaseD1, &obs));
+
+            Simulator::Stop(Seconds(0.8));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(obs.gnbEstablished, true, "[D1] UE must attach before dispose");
+            NS_TEST_ASSERT_MSG_EQ(obs.disposeTriggered, true, "[D1] Proxy Dispose() must execute");
+            NS_TEST_ASSERT_MSG_EQ(obs.finalSampled, true, "[D1] Post-dispose probe must execute");
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                obs.ulCountBeforeDispose,
+                obs.ulCountBefore + 2,
+                "[D1] Both Ideal BWP switch and Ideal UE context remove must enter NrNtnF1CProxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.gnbHasUeFinal,
+                true,
+                "[D1] NrNtnF1CProxy::DoDispose() must cancel in-flight UeRrcProtocolReal "
+                "IdealUeContextRemoveRequest");
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(obs.primaryBwpFinal),
+                static_cast<uint32_t>(obs.initialPrimaryBwp),
+                "[D1] NrNtnF1CProxy::DoDispose() must cancel in-flight UeRrcProtocolReal "
+                "IdealBwpSwitchIndication");
+        }
+
+        // --- Sub-case D2: Non-split fallback when NrGnbRrcProtocolReal provider is null ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RealRrcIdealUlObserver obs;
+            RealRrcIdealUlCleanupGuard simGuard{obs};
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+            ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::BACKHAUL_KABAND_GW);
+            ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+            ntnHelper->SetUseIdealRrc(false);
+
+            NrNtnScenarioResult res = ntnHelper->InstallScenario(satNodes, ueNodes);
+            NS_TEST_ASSERT_MSG_EQ(res.f1SplitManagers.size(),
+                                  0U,
+                                  "[D2] REGENERATIVE_FULL_GNB must not install F1-C split manager");
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
+            obs.gnbRrc = gnbDev->GetRrc();
+            obs.gnbProto = obs.gnbRrc->GetObject<nr::NrGnbRrcProtocolReal>();
+            obs.ueRrc = ueDev->GetRrc();
+            obs.ueProto = obs.ueRrc->GetObject<nr::UeRrcProtocolReal>();
+
+            NS_TEST_ASSERT_MSG_NE(obs.gnbProto, nullptr, "[D2] Real gNB protocol must exist");
+            NS_TEST_ASSERT_MSG_NE(obs.ueProto, nullptr, "[D2] Real UE protocol must exist");
+            obs.gnbRrc->TraceConnectWithoutContext(
+                "ConnectionEstablished",
+                MakeCallback(&RealRrcIdealUlObserver::OnEstRunSubcaseD2, &obs));
+
+            Simulator::Stop(Seconds(0.8));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(obs.gnbEstablished, true, "[D2] UE must attach cleanly");
+            NS_TEST_ASSERT_MSG_EQ(obs.finalSampled, true, "[D2] Fallback probe must execute");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(obs.primaryBwpAfterFallback),
+                static_cast<uint32_t>(obs.targetPrimaryBwp),
+                "[D2] UeRrcProtocolReal must fall back to NrGnbRrc provider when protocol "
+                "provider is null (BWP switch)");
+            NS_TEST_EXPECT_MSG_EQ(
+                obs.gnbHasUeFinal,
+                false,
+                "[D2] UeRrcProtocolReal must fall back to NrGnbRrc provider when protocol "
+                "provider is null (UE context remove)");
+        }
     }
 };
 
@@ -5368,6 +6250,7 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrNtnF1CProxyIdealRrcUlAndReleaseTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1UProxyDddsLivenessAndCausalCreditTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1UProxySwitchDuRecoveryAckAndWindowTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1CProxyRealRrcIdealUlRoutingTestCase(), Duration::QUICK);
     }
 };
 

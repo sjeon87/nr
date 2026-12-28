@@ -299,9 +299,15 @@ UeRrcProtocolReal::SetGnbRrcSapProvider()
         NS_ABORT_MSG_IF(m_knownGnb.find(cellId) == m_knownGnb.end(),
                         " Unable to find gNB with CellId =" << cellId);
     }
-    m_gnbRrcSapProvider = m_knownGnb.at(cellId)->GetRrc()->GetNrGnbRrcSapProvider();
-    Ptr<NrGnbRrcProtocolReal> gnbRrcProtocolReal =
-        m_knownGnb.at(cellId)->GetRrc()->GetObject<NrGnbRrcProtocolReal>();
+    Ptr<NrGnbRrc> gnbRrc = m_knownGnb.at(cellId)->GetRrc();
+    Ptr<NrGnbRrcProtocolReal> gnbRrcProtocolReal = gnbRrc->GetObject<NrGnbRrcProtocolReal>();
+    NS_ASSERT_MSG(gnbRrcProtocolReal != nullptr,
+                  "Unable to find NrGnbRrcProtocolReal on gNB with CellId = " << cellId);
+    m_gnbRrcSapProvider = gnbRrcProtocolReal->GetNrGnbRrcSapProvider();
+    if (m_gnbRrcSapProvider == nullptr)
+    {
+        m_gnbRrcSapProvider = gnbRrc->GetNrGnbRrcSapProvider();
+    }
     gnbRrcProtocolReal->SetUeRrcSapProvider(m_rnti, m_ueRrcSapProvider);
     gnbRrcProtocolReal->SetUeRrc(m_rnti, m_rrc);
 }

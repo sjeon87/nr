@@ -92,6 +92,12 @@ NrGnbRrcProtocolReal::SetNrGnbRrcSapProvider(NrGnbRrcSapProvider* p)
     m_gnbRrcSapProvider = p;
 }
 
+NrGnbRrcSapProvider*
+NrGnbRrcProtocolReal::GetNrGnbRrcSapProvider() const
+{
+    return m_gnbRrcSapProvider;
+}
+
 NrGnbRrcSapUser*
 NrGnbRrcProtocolReal::GetNrGnbRrcSapUser()
 {
