@@ -9,10 +9,13 @@
 #include "nr-pdcp.h"
 #include "nr-rlc.h"
 
+#include "ns3/callback.h"
 #include "ns3/log.h"
 
 namespace ns3
 {
+
+NS_LOG_COMPONENT_DEFINE("NrRadioBearerInfo");
 
 NS_OBJECT_ENSURE_REGISTERED(NrRadioBearerInfo);
 
@@ -22,6 +25,30 @@ NrRadioBearerInfo::NrRadioBearerInfo()
 
 NrRadioBearerInfo::~NrRadioBearerInfo()
 {
+}
+
+void
+NrRadioBearerInfo::DoDispose()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_rlc)
+    {
+        m_rlc->SetNrRlcSapUser(nullptr);
+        m_rlc->SetMaxRetxReachedCallback(MakeNullCallback<void>());
+    }
+    if (m_pdcp)
+    {
+        m_pdcp->SetNrPdcpSapUser(nullptr);
+        m_pdcp->SetNrRlcSapProvider(nullptr);
+        m_pdcp->Dispose();
+        m_pdcp = nullptr;
+    }
+    if (m_rlc)
+    {
+        m_rlc->Dispose();
+        m_rlc = nullptr;
+    }
+    Object::DoDispose();
 }
 
 TypeId

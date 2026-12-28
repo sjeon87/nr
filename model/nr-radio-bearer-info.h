@@ -38,6 +38,9 @@ class NR_EXPORT NrRadioBearerInfo : public Object
 
     Ptr<NrRlc> m_rlc;   ///< RLC
     Ptr<NrPdcp> m_pdcp; ///< PDCP
+
+  protected:
+    void DoDispose() override;
 };
 
 /**
