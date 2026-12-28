@@ -78,6 +78,27 @@ class NR_EXPORT NrMacHarqVector : private std::unordered_map<uint8_t, HarqProces
     bool Insert(uint8_t* id, const HarqProcess& element);
 
     /**
+     * @brief Insert a process, preferring inactive feedback-enabled HARQ processes first
+     *
+     * Selects the lowest inactive HARQ process ID in deterministic ascending order, prioritizing
+     * processes with HARQ feedback enabled (bit h == 0 in @p feedbackDisabledMask when
+     * @p globalFeedbackDisabled is false) before falling back to inactive feedback-disabled
+     * processes (3GPP TS 38.331 downlinkHARQ-FeedbackDisabled-r17, uplinkHARQ-Mode-r17;
+     * 3GPP TS 38.321 Sec. 5.3.2, 5.4.2.1).
+     *
+     * @param id Will be overwritten with the selected process ID.
+     * @param element Process to store.
+     * @param feedbackDisabledMask Per-UE bitmask where bit h == 1 disables HARQ feedback for
+     *        process h.
+     * @param globalFeedbackDisabled True if HARQ feedback is disabled globally for this direction.
+     * @return true if the process was stored successfully.
+     */
+    bool Insert(uint8_t* id,
+                const HarqProcess& element,
+                uint32_t feedbackDisabledMask,
+                bool globalFeedbackDisabled = false);
+
+    /**
      * @brief Find a process
      * @param key ID of the process to find
      * @return an iterator to the process
@@ -158,19 +179,57 @@ class NR_EXPORT NrMacHarqVector : private std::unordered_map<uint8_t, HarqProces
     }
 
     /**
-     * @brief Find the first (INACTIVE) ID
+     * @brief Find the first (INACTIVE) ID in deterministic ascending order
      * @return an usable ID, or 255 in case no ID are available
      */
     uint8_t FirstAvailableId() const
     {
-        for (const auto& it : *this)
+        for (uint16_t id = 0; id < m_maxSize; ++id)
         {
-            if (!it.second.m_active)
+            const auto it = find(static_cast<uint8_t>(id));
+            if (it != end() && !it->second.m_active)
             {
-                return it.first;
+                return static_cast<uint8_t>(id);
             }
         }
         return 255;
+    }
+
+    /**
+     * @brief Find the first (INACTIVE) ID, preferring feedback-enabled HARQ processes first
+     *
+     * Scans HARQ process IDs deterministically in ascending order [0, m_maxSize). When
+     * @p globalFeedbackDisabled is false, any inactive process with feedback enabled
+     * (bit h == 0 in @p feedbackDisabledMask) is returned before falling back to inactive
+     * feedback-disabled processes, preventing starvation of feedback-enabled HARQ processes
+     * under 3GPP Rel-17 partial HARQ feedback disabling (3GPP TS 38.331, TS 38.321 Sec. 5.3.2,
+     * 5.4.2.1).
+     *
+     * @param feedbackDisabledMask Per-UE bitmask where bit h == 1 disables HARQ feedback for
+     *        process h.
+     * @param globalFeedbackDisabled True if HARQ feedback is disabled globally for this direction.
+     * @return An available process ID in [0, m_maxSize), or 255 if no ID is available.
+     */
+    uint8_t FirstAvailableId(uint32_t feedbackDisabledMask,
+                             bool globalFeedbackDisabled = false) const
+    {
+        if (!globalFeedbackDisabled)
+        {
+            for (uint16_t id = 0; id < m_maxSize; ++id)
+            {
+                const bool isDisabled = (id < 32) && (((feedbackDisabledMask >> id) & 1u) != 0u);
+                if (isDisabled)
+                {
+                    continue;
+                }
+                const auto it = find(static_cast<uint8_t>(id));
+                if (it != end() && !it->second.m_active)
+                {
+                    return static_cast<uint8_t>(id);
+                }
+            }
+        }
+        return FirstAvailableId();
     }
 
     /**

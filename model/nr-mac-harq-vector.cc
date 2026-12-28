@@ -28,6 +28,15 @@ NrMacHarqVector::Erase(uint8_t id)
 bool
 NrMacHarqVector::Insert(uint8_t* id, const HarqProcess& element)
 {
+    return Insert(id, element, 0, false);
+}
+
+bool
+NrMacHarqVector::Insert(uint8_t* id,
+                        const HarqProcess& element,
+                        uint32_t feedbackDisabledMask,
+                        bool globalFeedbackDisabled)
+{
     if (m_usedSize >= m_maxSize)
     {
         return false;
@@ -35,7 +44,7 @@ NrMacHarqVector::Insert(uint8_t* id, const HarqProcess& element)
 
     NS_ABORT_IF(element.m_active == false);
 
-    *id = FirstAvailableId();
+    *id = FirstAvailableId(feedbackDisabledMask, globalFeedbackDisabled);
     if (*id == 255)
     {
         return false;
@@ -45,7 +54,7 @@ NrMacHarqVector::Insert(uint8_t* id, const HarqProcess& element)
     at(*id) = element;
 
     NS_ABORT_IF(at(*id).m_active == false);
-    NS_ABORT_IF(this->FirstAvailableId() == *id);
+    NS_ABORT_IF(this->FirstAvailableId(feedbackDisabledMask, globalFeedbackDisabled) == *id);
 
     ++m_usedSize;
     return true;
