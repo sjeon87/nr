@@ -393,6 +393,11 @@ class NR_EXPORT NrUeMac : public Object
     void RefreshHarqProcessesPacketBuffer();
 
     /**
+     * @brief Flush all UL HARQ process packet buffers, timers, and tracked NDI state.
+     */
+    void FlushUlHarqBuffers();
+
+    /**
      * @brief Process the received UL DCI
      * @param dciMsg the UL DCI received
      *
@@ -564,6 +569,7 @@ class NR_EXPORT NrUeMac : public Object
     bool m_rachConfigured = false;                  ///< is RACH configured?
     NrUeCmacSapProvider::RachConfig m_rachConfig{}; ///< RACH configuration
     uint8_t m_preambleTransmissionCounter{0};       ///< preamble transmission counter
+    EventId m_startWaitingForRaResponseEvent;       ///< Start of ra-ResponseWindow event ID
     EventId m_noRaResponseReceivedEvent;            ///< no RA response received event ID
     bool m_enableMsg4ContentionResolution{false};   ///< Enable TS 38.321 ra-ContentionResolutionTimer
     Time m_raContentionResolutionTimer{MilliSeconds(64)}; ///< ra-ContentionResolutionTimer value
