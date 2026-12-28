@@ -22785,6 +22785,1745 @@ class NrPdcpZeroReorderingTimerTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Captured MAC sub-PDU metadata for NrUeMac small-grant multi-LC tests.
+ */
+struct SmallGrantSubPduRecord
+{
+    uint8_t lcid{0};      ///< Logical channel identity
+    uint32_t macBytes{0}; ///< Serialized MAC sub-PDU size (header + payload)
+    uint32_t rlcBytes{0}; ///< Deserialized RLC PDU payload size
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal UE PHY SAP provider capturing UL MAC sub-PDUs, SHORT_BSR CEs, and SRs across
+ *        multiple logical channels.
+ */
+class SmallGrantCapturePhySapProvider : public NrPhySapProvider
+{
+  public:
+    /**
+     * Record each UL MAC sub-PDU, decode SHORT_BSR CEs, and forward data sub-PDUs to per-LCID
+     * peer gNB RLC entities.
+     *
+     * @param p Transmitted MAC sub-PDU packet.
+     */
+    void SendMacPdu(const Ptr<Packet>& p, const SfnSf&, uint8_t, uint16_t) override
+    {
+        totalMacBytes += p->GetSize();
+        NrRadioBearerTag tag;
+        if (!p->PeekPacketTag(tag))
+        {
+            return;
+        }
+        if (tag.GetLcid() == NrMacHeaderFsUl::SHORT_BSR)
+        {
+            NrMacShortBsrCe bsr;
+            p->PeekHeader(bsr);
+            lastBsrLevels[0] = bsr.m_bufferSizeLevel_0;
+            lastBsrLevels[1] = bsr.m_bufferSizeLevel_1;
+            lastBsrLevels[2] = bsr.m_bufferSizeLevel_2;
+            lastBsrLevels[3] = bsr.m_bufferSizeLevel_3;
+            sawShortBsr = true;
+            if (scheduler != nullptr)
+            {
+                MacCeElement ce{};
+                ce.m_rnti = tag.GetRnti();
+                ce.m_macCeType = MacCeElement::BSR;
+                ce.m_macCeValue.m_bufferStatus = {bsr.m_bufferSizeLevel_0,
+                                                  bsr.m_bufferSizeLevel_1,
+                                                  bsr.m_bufferSizeLevel_2,
+                                                  bsr.m_bufferSizeLevel_3};
+                NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters req{};
+                req.m_sfnSf = currentSlot;
+                req.m_macCeList.push_back(ce);
+                scheduler->GetMacSchedSapProvider()->SchedUlMacCtrlInfoReq(req);
+            }
+            return;
+        }
+
+        Ptr<Packet> rlcPdu = p->Copy();
+        NrMacHeaderVs macHdr;
+        rlcPdu->RemoveHeader(macHdr);
+        dataSubPdus.push_back(
+            SmallGrantSubPduRecord{tag.GetLcid(), p->GetSize(), rlcPdu->GetSize()});
+
+        if (!dropAllData)
+        {
+            auto it = gnbRlcPeers.find(tag.GetLcid());
+            if (it != gnbRlcPeers.end() && it->second != nullptr)
+            {
+                NrMacSapUser::ReceivePduParameters rx{};
+                rx.p = rlcPdu;
+                rx.rnti = tag.GetRnti();
+                rx.lcid = tag.GetLcid();
+                it->second->ReceivePdu(rx);
+            }
+        }
+    }
+
+    /**
+     * Capture and optionally forward Scheduling Requests to a real gNB scheduler.
+     *
+     * @param msg Control message transmitted by UE MAC.
+     */
+    void SendControlMessage(Ptr<NrControlMessage> msg) override
+    {
+        if (msg && msg->GetMessageType() == NrControlMessage::SR)
+        {
+            ++srCount;
+            if (scheduler != nullptr)
+            {
+                NrMacSchedSapProvider::SchedUlSrInfoReqParameters sr{};
+                sr.m_snfSf = currentSlot;
+                sr.m_srList.push_back(DynamicCast<NrSRMessage>(msg)->GetRNTI());
+                scheduler->GetMacSchedSapProvider()->SchedUlSrInfoReq(sr);
+            }
+        }
+    }
+
+    void SendRachPreamble(uint8_t, uint8_t) override
+    {
+    }
+
+    void SetSlotAllocInfo(const SlotAllocInfo&) override
+    {
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    BeamId GetBeamId(uint8_t) const override
+    {
+        return BeamId(0, 0);
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() override
+    {
+        return nullptr;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return 0;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    uint32_t GetRbNum() const override
+    {
+        return rbNum;
+    }
+
+    void RegisterToGnb(uint16_t) override
+    {
+    }
+
+    uint32_t GetArfcn() const override
+    {
+        return 0;
+    }
+
+    /**
+     * Reset per-slot capture state before delivering the next UL DCI.
+     */
+    void ResetSlotCapture()
+    {
+        totalMacBytes = 0;
+        dataSubPdus.clear();
+        sawShortBsr = false;
+    }
+
+    /**
+     * Sum the byte upper bounds encoded in the most recent SHORT_BSR across all 4 LCGs.
+     *
+     * @return Total advertised BSR bytes across LCG 0..3.
+     */
+    uint32_t TotalBsrBytes() const
+    {
+        uint32_t sum = 0;
+        for (uint8_t lvl : lastBsrLevels)
+        {
+            sum += NrMacShortBsrCe::FromLevelToBytes(lvl);
+        }
+        return sum;
+    }
+
+    std::map<uint8_t, NrMacSapUser*> gnbRlcPeers; ///< Optional peer gNB RLC MAC SAP users per LCID
+    Ptr<NrMacSchedulerNs3> scheduler;             ///< Optional real gNB UL scheduler
+    SfnSf currentSlot{0, 0, 0, 0};                ///< Current slot for scheduler forwarding
+    uint32_t rbNum{10};                           ///< Number of UL RBs
+    bool dropAllData{false};                      ///< Drop UL data sub-PDUs when true
+    uint32_t totalMacBytes{0};                    ///< Total MAC bytes sent in current slot
+    std::vector<SmallGrantSubPduRecord> dataSubPdus; ///< Data/STATUS MAC sub-PDUs in current slot
+    uint32_t srCount{0};                             ///< Total SRs emitted by UE MAC
+    bool sawShortBsr{false};                         ///< True if SHORT_BSR emitted in current slot
+    uint8_t lastBsrLevels[4]{0, 0, 0, 0};            ///< Decoded SHORT_BSR LCG levels
+};
+
+/**
+ * @ingroup tests
+ * @brief Stateful mock RLC NrMacSapUser tracking STATUS, RETX, and TX queues for NrUeMac tests.
+ */
+class SmallGrantMockRlcUser : public NrMacSapUser
+{
+  public:
+    /**
+     * Report current STATUS, RETX, and TX queue sizes to the attached NrUeMac.
+     */
+    void ReportBsr()
+    {
+        if (macSapProvider == nullptr)
+        {
+            return;
+        }
+        NrMacSapProvider::BufferStatusReportParameters bsr{};
+        bsr.rnti = rnti;
+        bsr.lcid = lcid;
+        bsr.txQueueSize = txQueueBytes;
+        bsr.retxQueueSize = retxQueueBytes;
+        bsr.statusPduSize = statusPduBytes;
+        macSapProvider->BufferStatusReport(bsr);
+    }
+
+    /**
+     * Serve STATUS, then RETX, then TX from queued bytes, transmit a synthetic RLC PDU, and
+     * report the updated buffer status back to NrUeMac.
+     *
+     * @param params Transmission opportunity granted by NrUeMac.
+     */
+    void NotifyTxOpportunity(TxOpportunityParameters params) override
+    {
+        txOpps.push_back(params);
+        if (globalOrder != nullptr)
+        {
+            globalOrder->push_back(params.lcid);
+        }
+        if (macSapProvider == nullptr || params.bytes == 0)
+        {
+            return;
+        }
+
+        uint32_t pduBytes = 0;
+        if (statusPduBytes > 0)
+        {
+            pduBytes = std::min(statusPduBytes, params.bytes);
+            statusPduBytes = 0;
+        }
+        else if (retxQueueBytes > 0)
+        {
+            pduBytes = std::min(retxQueueBytes, params.bytes);
+            retxQueueBytes -= pduBytes;
+        }
+        else if (txQueueBytes > 0)
+        {
+            if (txHeaderOverhead > 0 && params.bytes > txHeaderOverhead)
+            {
+                const uint32_t sduBytes = std::min(txQueueBytes, params.bytes - txHeaderOverhead);
+                pduBytes = sduBytes + txHeaderOverhead;
+                txQueueBytes -= sduBytes;
+            }
+            else
+            {
+                pduBytes = std::min(txQueueBytes, params.bytes);
+                txQueueBytes -= pduBytes;
+            }
+        }
+
+        if (pduBytes > 0)
+        {
+            NrMacSapProvider::TransmitPduParameters tx{};
+            tx.pdu = Create<Packet>(pduBytes);
+            tx.rnti = params.rnti;
+            tx.lcid = params.lcid;
+            tx.layer = params.layer;
+            tx.harqProcessId = params.harqId;
+            tx.componentCarrierId = params.componentCarrierId;
+            macSapProvider->TransmitPdu(tx);
+        }
+        ReportBsr();
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+    void ReceivePdu(ReceivePduParameters) override
+    {
+    }
+
+    NrMacSapProvider* macSapProvider{nullptr};   ///< Target UE MAC SAP provider
+    uint16_t rnti{1};                            ///< Configured RNTI
+    uint8_t lcid{3};                             ///< Configured LCID
+    uint32_t statusPduBytes{0};                  ///< Pending STATUS PDU bytes
+    uint32_t retxQueueBytes{0};                  ///< Pending RETX queue bytes
+    uint32_t txQueueBytes{0};                    ///< Pending TX queue bytes
+    uint32_t txHeaderOverhead{0};                ///< Optional AM header bytes added per TX PDU
+    std::vector<uint8_t>* globalOrder{nullptr};  ///< Optional shared LCID serving-order log
+    std::vector<TxOpportunityParameters> txOpps; ///< Recorded TxOpportunities
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal gNB MAC SAP provider forwarding DL RLC PDUs (such as STATUS ACKs) to a peer UE
+ *        RLC entity.
+ */
+class SmallGrantGnbForwardMacProvider : public NrMacSapProvider
+{
+  public:
+    /**
+     * Forward transmitted DL RLC PDU directly to the configured peer UE RLC entity.
+     *
+     * @param params RLC TransmitPdu parameters from gNB RLC.
+     */
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        ++txCount;
+        if (peerUeRlc != nullptr && params.pdu != nullptr)
+        {
+            NrMacSapUser::ReceivePduParameters rx{};
+            rx.p = params.pdu->Copy();
+            rx.rnti = params.rnti;
+            rx.lcid = params.lcid;
+            peerUeRlc->ReceivePdu(rx);
+        }
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters) override
+    {
+    }
+
+    NrMacSapUser* peerUeRlc{nullptr}; ///< Optional peer UE RLC MAC SAP user
+    uint32_t txCount{0};              ///< Count of transmitted DL RLC PDUs
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.321 Sec. 5.4.3.1 UL LCP / sub-PDU packing in NrUeMac::SendNewData()
+ *        when tbLimit < activeLcs * MinDataSubPduBytes() (9 B): small UL grants must serve
+ *        highest-priority logical channels (such as SRB1) instead of dropping 100% of TX/RETX
+ *        payload and causing permanent UL deadlock, SRB1 starvation, or spurious RLC max-retx RLF.
+ */
+class NrUeMacSmallGrantMultiLcDeadlockTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrUeMacSmallGrantMultiLcDeadlockTestCase()
+        : TestCase("NrUeMac::SendNewData small-grant multi-LC TX and RETX admission, SRB1 "
+                   "priority, and UL deadlock prevention (3GPP TS 38.321 Sec. 5.4.3.1)")
+    {
+    }
+
+  private:
+    /**
+     * Create a packet filled uniformly with @p marker for byte-level integrity verification.
+     *
+     * @param size Packet payload size in bytes.
+     * @param marker Fill byte value.
+     * @return Newly allocated packet.
+     */
+    static Ptr<Packet> MakeUniformPacket(uint32_t size, uint8_t marker)
+    {
+        std::vector<uint8_t> buf(size, marker);
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * Build a LogicalChannelConfig with explicit priority and LCG.
+     *
+     * @param priority Logical channel priority (lower value = higher priority).
+     * @param lcg Logical channel group (0..3).
+     * @return Populated LogicalChannelConfig.
+     */
+    static NrUeCmacSapProvider::LogicalChannelConfig MakeLcConfig(uint8_t priority, uint8_t lcg)
+    {
+        NrUeCmacSapProvider::LogicalChannelConfig cfg{};
+        cfg.priority = priority;
+        cfg.fiveQi =
+            (priority == 1) ? NrQosFlow::GBR_CONV_VOICE : NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+        cfg.prioritizedBitRateKbps = 1000;
+        cfg.bucketSizeDurationMs = 100;
+        cfg.logicalChannelGroup = lcg;
+        return cfg;
+    }
+
+    /**
+     * Build a new-data UL DCI message carrying @p tbSize bytes on @p harqId.
+     *
+     * @param tbSize Transport block size in bytes.
+     * @param harqId UL HARQ process ID.
+     * @return Newly allocated NrUlDciMessage.
+     */
+    static Ptr<NrUlDciMessage> MakeUlDci(uint32_t tbSize, uint8_t harqId)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(1,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        0,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        1);
+        dci->m_harqProcess = harqId;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(0);
+        return msg;
+    }
+
+    /**
+     * Subtest 1: Verify 3 active UL TX logical channels (SRB1 + 2 DRBs) under 25 B (tbLimit = 20
+     * B < 3 * 9 = 27 B) and minimal 14 B (tbLimit = 9 B) UL grants serve SRB1 first, pack up to
+     * 2 sub-PDUs on a 25 B grant, reduce BSR, and drain completely across repeating grants.
+     */
+    void RunSmallGrantMultiLcTxAndSrb1Priority()
+    {
+        // --- Part 1A: Canonical 25 B grant (tbLimit = 20 B < 3 * 9 = 27 B) ---
+        {
+            Config::Reset();
+            const std::string tag = "[SmallGrantTx 25B 3LC] ";
+            SmallGrantCapturePhySapProvider phy;
+            std::vector<uint8_t> order;
+            SmallGrantMockRlcUser srb1;
+            SmallGrantMockRlcUser drb1;
+            SmallGrantMockRlcUser drb2;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                srb1.macSapProvider = nullptr;
+                drb1.macSapProvider = nullptr;
+                drb2.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            srb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            srb1.lcid = 1;
+            srb1.txQueueBytes = 5;
+            srb1.txHeaderOverhead = 4; // 5 B RRC SDU + 4 B AM header = 9 B RLC PDU (+2 B MAC = 11)
+            srb1.globalOrder = &order;
+
+            drb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb1.lcid = 3;
+            drb1.txQueueBytes = 40;
+            drb1.globalOrder = &order;
+
+            drb2.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb2.lcid = 4;
+            drb2.txQueueBytes = 80;
+            drb2.globalOrder = &order;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(1, MakeLcConfig(1, 0), &srb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &drb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(3, 2), &drb2);
+
+            srb1.ReportBsr();
+            drb1.ReportBsr();
+            drb2.ReportBsr();
+
+            // Grant #1: 25 B TB (tbLimit = 20 B < 3 * 9 = 27 B)
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(25, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  2u,
+                                  tag << "25 B grant (tbLimit=20 B) with 3 active TX LCs must "
+                                         "pack 2 sub-PDUs (SRB1 + 1 DRB) instead of dropping 100%");
+            NS_TEST_EXPECT_MSG_EQ(order.size(),
+                                  2u,
+                                  tag << "Two TxOpportunities must be issued in Grant #1");
+            if (!order.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(order[0]),
+                                      1u,
+                                      tag << "SRB1 (LCID 1) must be served first");
+            }
+            NS_TEST_EXPECT_MSG_EQ(srb1.txQueueBytes,
+                                  0u,
+                                  tag << "Entire SRB1 RRC message must drain on Grant #1");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(phy.lastBsrLevels[0]),
+                                  0u,
+                                  tag << "SRB1 LCG 0 BSR must drop to 0 after Grant #1");
+            NS_TEST_EXPECT_MSG_LT(drb1.txQueueBytes + drb2.txQueueBytes,
+                                  120u,
+                                  tag << "Second sub-PDU in Grant #1 must drain DRB queue bytes");
+            NS_TEST_EXPECT_MSG_EQ(phy.sawShortBsr, true, tag << "Grant #1 must include SHORT_BSR");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes,
+                                        25u,
+                                        tag << "Grant #1 MAC bytes must not exceed 25 B TB");
+
+            // Repeating 25 B grants must drain all 3 LCs without UL deadlock.
+            for (uint16_t slot = 2; slot <= 20; ++slot)
+            {
+                if (srb1.txQueueBytes == 0 && drb1.txQueueBytes == 0 && drb2.txQueueBytes == 0 &&
+                    phy.TotalBsrBytes() == 0)
+                {
+                    break;
+                }
+                phy.ResetSlotCapture();
+                ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, slot, 0));
+                ueMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDci(25, static_cast<uint8_t>(slot % 16)));
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes,
+                                            25u,
+                                            tag << "Repeating 25 B grant must not overflow TB");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(srb1.txQueueBytes, 0u, tag << "SRB1 must remain drained");
+            NS_TEST_EXPECT_MSG_EQ(drb1.txQueueBytes, 0u, tag << "DRB1 must drain completely");
+            NS_TEST_EXPECT_MSG_EQ(drb2.txQueueBytes, 0u, tag << "DRB2 must drain completely");
+            NS_TEST_EXPECT_MSG_EQ(phy.TotalBsrBytes(),
+                                  0u,
+                                  tag << "SHORT_BSR must drain to 0 across all LCGs");
+        }
+
+        // --- Part 1B: Minimal 14 B grant (tbLimit = 9 B == MinDataSubPduBytes < 3 * 9) ---
+        {
+            Config::Reset();
+            const std::string tag = "[SmallGrantTx 14B 3LC] ";
+            SmallGrantCapturePhySapProvider phy;
+            std::vector<uint8_t> order;
+            SmallGrantMockRlcUser srb1;
+            SmallGrantMockRlcUser drb1;
+            SmallGrantMockRlcUser drb2;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                srb1.macSapProvider = nullptr;
+                drb1.macSapProvider = nullptr;
+                drb2.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            srb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            srb1.lcid = 1;
+            srb1.txQueueBytes = 5;
+            srb1.txHeaderOverhead = 4;
+            srb1.globalOrder = &order;
+
+            drb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb1.lcid = 3;
+            drb1.txQueueBytes = 14;
+            drb1.globalOrder = &order;
+
+            drb2.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb2.lcid = 4;
+            drb2.txQueueBytes = 21;
+            drb2.globalOrder = &order;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(1, MakeLcConfig(1, 0), &srb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &drb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(3, 2), &drb2);
+
+            srb1.ReportBsr();
+            drb1.ReportBsr();
+            drb2.ReportBsr();
+
+            // Grant #1: exact minimum 14 B TB (tbLimit = 9 B) must serve SRB1 first.
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(14, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  1u,
+                                  tag << "14 B grant (tbLimit=9 B) with 3 active TX LCs must "
+                                         "transmit 1 sub-PDU instead of dropping 100%");
+            if (!order.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(order[0]),
+                                      1u,
+                                      tag << "Minimal 14 B grant must prioritize SRB1 first");
+            }
+            NS_TEST_EXPECT_MSG_EQ(phy.sawShortBsr, true, tag << "Grant #1 must include SHORT_BSR");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes,
+                                        14u,
+                                        tag << "Grant #1 must not overflow 14 B TB");
+
+            for (uint16_t slot = 2; slot <= 15; ++slot)
+            {
+                if (srb1.txQueueBytes == 0 && drb1.txQueueBytes == 0 && drb2.txQueueBytes == 0 &&
+                    phy.TotalBsrBytes() == 0)
+                {
+                    break;
+                }
+                phy.ResetSlotCapture();
+                ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, slot, 0));
+                ueMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDci(14, static_cast<uint8_t>(slot % 16)));
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes,
+                                            14u,
+                                            tag << "Repeating 14 B grant must not overflow TB");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(srb1.txQueueBytes + drb1.txQueueBytes + drb2.txQueueBytes,
+                                  0u,
+                                  tag << "Repeating 14 B grants must drain all 3 TX LCs");
+            NS_TEST_EXPECT_MSG_EQ(phy.TotalBsrBytes(),
+                                  0u,
+                                  tag << "SHORT_BSR must drain to 0 after repeating 14 B grants");
+        }
+    }
+
+    /**
+     * Subtest 2: Verify NrUeMac::SendNewData() RETX phase admits and drains active RETX logical
+     * channels when activeLcsRetx * MinDataSubPduBytes() > tbLimit >= MinDataSubPduBytes().
+     */
+    void RunSmallGrantMultiLcRetxAdmissionAndDrain()
+    {
+        // --- Part 2A: 3 active RETX LCs (8 B each) on 25 B grant (tbLimit = 20 B < 27 B) ---
+        {
+            Config::Reset();
+            const std::string tag = "[SmallGrantRetx 25B 3x8B] ";
+            SmallGrantCapturePhySapProvider phy;
+            SmallGrantMockRlcUser lc3;
+            SmallGrantMockRlcUser lc4;
+            SmallGrantMockRlcUser lc5;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                lc3.macSapProvider = nullptr;
+                lc4.macSapProvider = nullptr;
+                lc5.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            lc3.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc3.lcid = 3;
+            lc3.retxQueueBytes = 8;
+
+            lc4.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc4.lcid = 4;
+            lc4.retxQueueBytes = 8;
+
+            lc5.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc5.lcid = 5;
+            lc5.retxQueueBytes = 8;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(2, 2), &lc4);
+            ueMac->GetUeCmacSapProvider()->AddLc(5, MakeLcConfig(2, 3), &lc5);
+
+            lc3.ReportBsr();
+            lc4.ReportBsr();
+            lc5.ReportBsr();
+
+            // Grant #1: 25 B TB fits 2 of the 3 8-byte RETX sub-PDUs (2 * 10 B + 5 B BSR = 25 B).
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(25, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  2u,
+                                  tag << "25 B grant with 3 active 8 B RETX LCs must send 2 RETX "
+                                         "sub-PDUs instead of dropping 100%");
+            NS_TEST_EXPECT_MSG_EQ(lc3.retxQueueBytes + lc4.retxQueueBytes + lc5.retxQueueBytes,
+                                  8u,
+                                  tag << "Exactly 16 B of RETX must drain on Grant #1");
+            NS_TEST_EXPECT_MSG_EQ(phy.sawShortBsr, true, tag << "Grant #1 must include SHORT_BSR");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes,
+                                        25u,
+                                        tag << "Grant #1 must not overflow 25 B TB");
+
+            // Grant #2: remaining 1 RETX LC drains completely.
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 2, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(25, 1));
+
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  1u,
+                                  tag << "Grant #2 must send the 3rd RETX sub-PDU");
+            NS_TEST_EXPECT_MSG_EQ(lc3.retxQueueBytes + lc4.retxQueueBytes + lc5.retxQueueBytes,
+                                  0u,
+                                  tag << "All 3 RETX queues must drain to 0 after Grant #2");
+            NS_TEST_EXPECT_MSG_EQ(phy.TotalBsrBytes(),
+                                  0u,
+                                  tag << "SHORT_BSR must drain to 0 after all RETX LCs complete");
+        }
+
+        // --- Part 2B: 3 active RETX LCs (20 B each) on repeating 14 B and 25 B grants ---
+        for (uint32_t tbSize : {14u, 25u})
+        {
+            Config::Reset();
+            const std::string tag = "[SmallGrantRetx tb=" + std::to_string(tbSize) + "B 3x20B] ";
+            SmallGrantCapturePhySapProvider phy;
+            SmallGrantMockRlcUser lc3;
+            SmallGrantMockRlcUser lc4;
+            SmallGrantMockRlcUser lc5;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                lc3.macSapProvider = nullptr;
+                lc4.macSapProvider = nullptr;
+                lc5.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            lc3.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc3.lcid = 3;
+            lc3.retxQueueBytes = 20;
+
+            lc4.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc4.lcid = 4;
+            lc4.retxQueueBytes = 20;
+
+            lc5.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc5.lcid = 5;
+            lc5.retxQueueBytes = 20;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(2, 2), &lc4);
+            ueMac->GetUeCmacSapProvider()->AddLc(5, MakeLcConfig(2, 3), &lc5);
+
+            lc3.ReportBsr();
+            lc4.ReportBsr();
+            lc5.ReportBsr();
+
+            // Grant #1 must make immediate RETX progress.
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(tbSize, 0));
+
+            uint32_t grant1RlcBytes = 0;
+            for (const auto& rec : phy.dataSubPdus)
+            {
+                grant1RlcBytes += rec.rlcBytes;
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(phy.dataSubPdus.size(),
+                                        1u,
+                                        tag << "Grant #1 must transmit >= 1 RETX sub-PDU");
+            const uint32_t minExpectedGrant1Rlc = (tbSize == 14u) ? 7u : 14u;
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(grant1RlcBytes,
+                                        minExpectedGrant1Rlc,
+                                        tag << "Grant #1 must utilize TB room for RETX payload");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes,
+                                        tbSize,
+                                        tag << "Grant #1 must not overflow TB");
+
+            for (uint16_t slot = 2; slot <= 20; ++slot)
+            {
+                if (lc3.retxQueueBytes + lc4.retxQueueBytes + lc5.retxQueueBytes == 0 &&
+                    phy.TotalBsrBytes() == 0)
+                {
+                    break;
+                }
+                phy.ResetSlotCapture();
+                ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, slot, 0));
+                ueMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDci(tbSize, static_cast<uint8_t>(slot % 16)));
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes,
+                                            tbSize,
+                                            tag << "Repeating grant must not overflow TB");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(lc3.retxQueueBytes + lc4.retxQueueBytes + lc5.retxQueueBytes,
+                                  0u,
+                                  tag << "Repeating small grants must drain all 3 RETX LCs");
+            NS_TEST_EXPECT_MSG_EQ(phy.TotalBsrBytes(),
+                                  0u,
+                                  tag << "SHORT_BSR must drain to 0 after all RETX completes");
+        }
+    }
+
+    /**
+     * Subtest 3: Verify SendNewData() uses remaining TB room (tbLimit - m_ulDciTotalUsed) after
+     * STATUS or RETX sub-PDUs consume part of the TB, rather than skipping RETX/TX when
+     * m_ulDciTotalUsed + activeLcs * 9 > tbLimit while m_ulDciTotalUsed + 9 <= tbLimit.
+     */
+    void RunStatusAndRetxPartialTbBudgetRemainingRoom()
+    {
+        // --- Part 3A: 6 B STATUS (4 B + 2 B hdr) + 3 active TX LCs in 31 B TB (20 B left) ---
+        {
+            Config::Reset();
+            const std::string tag = "[PartialTb Status+3Tx] ";
+            SmallGrantCapturePhySapProvider phy;
+            SmallGrantMockRlcUser srb1;
+            SmallGrantMockRlcUser drb1;
+            SmallGrantMockRlcUser drb2;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                srb1.macSapProvider = nullptr;
+                drb1.macSapProvider = nullptr;
+                drb2.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            srb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            srb1.lcid = 1;
+            srb1.txQueueBytes = 5;
+            srb1.txHeaderOverhead = 4;
+
+            drb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb1.lcid = 3;
+            drb1.statusPduBytes = 4; // 4 B STATUS + 2 B subheader = 6 B
+            drb1.txQueueBytes = 40;
+
+            drb2.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb2.lcid = 4;
+            drb2.txQueueBytes = 80;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(1, MakeLcConfig(1, 0), &srb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &drb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(3, 2), &drb2);
+
+            srb1.ReportBsr();
+            drb1.ReportBsr();
+            drb2.ReportBsr();
+
+            // tbSize = 31 B -> tbLimit = 26 B; STATUS uses 6 B -> 20 B left (< 3 * 9 = 27 B).
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(31, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(drb1.statusPduBytes, 0u, tag << "STATUS PDU must be sent");
+            NS_TEST_EXPECT_MSG_EQ(srb1.txQueueBytes,
+                                  0u,
+                                  tag << "SRB1 must be served in remaining 20 B after STATUS");
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  3u,
+                                  tag << "Must pack STATUS + SRB1 + 1 DRB sub-PDU in 31 B TB");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes, 31u, tag << "Must not overflow 31 B TB");
+            NS_TEST_EXPECT_MSG_EQ(phy.sawShortBsr, true, tag << "Must include SHORT_BSR");
+        }
+
+        // --- Part 3B: 6 B STATUS + 3 active RETX LCs (8 B each) in 31 B TB (20 B left) ---
+        {
+            Config::Reset();
+            const std::string tag = "[PartialTb Status+3Retx] ";
+            SmallGrantCapturePhySapProvider phy;
+            SmallGrantMockRlcUser lc3;
+            SmallGrantMockRlcUser lc4;
+            SmallGrantMockRlcUser lc5;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                lc3.macSapProvider = nullptr;
+                lc4.macSapProvider = nullptr;
+                lc5.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            lc3.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc3.lcid = 3;
+            lc3.statusPduBytes = 4;
+            lc3.retxQueueBytes = 8;
+
+            lc4.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc4.lcid = 4;
+            lc4.retxQueueBytes = 8;
+
+            lc5.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc5.lcid = 5;
+            lc5.retxQueueBytes = 8;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(2, 2), &lc4);
+            ueMac->GetUeCmacSapProvider()->AddLc(5, MakeLcConfig(2, 3), &lc5);
+
+            lc3.ReportBsr();
+            lc4.ReportBsr();
+            lc5.ReportBsr();
+
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(31, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(lc3.statusPduBytes, 0u, tag << "STATUS PDU must be sent");
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  3u,
+                                  tag << "Must pack STATUS + 2 RETX sub-PDUs in 31 B TB");
+            NS_TEST_EXPECT_MSG_EQ(lc3.retxQueueBytes + lc4.retxQueueBytes + lc5.retxQueueBytes,
+                                  8u,
+                                  tag << "16 B of RETX must drain in remaining 20 B after STATUS");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes, 31u, tag << "Must not overflow 31 B TB");
+        }
+
+        // --- Part 3C: 1 RETX LC (8 B + 2 B = 10 B) + 3 active TX LCs in 35 B TB (20 B left) ---
+        {
+            Config::Reset();
+            const std::string tag = "[PartialTb 1Retx+3Tx] ";
+            SmallGrantCapturePhySapProvider phy;
+            SmallGrantMockRlcUser srb1;
+            SmallGrantMockRlcUser drb1;
+            SmallGrantMockRlcUser drb2;
+            SmallGrantMockRlcUser retxLc;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                srb1.macSapProvider = nullptr;
+                drb1.macSapProvider = nullptr;
+                drb2.macSapProvider = nullptr;
+                retxLc.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            srb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            srb1.lcid = 1;
+            srb1.txQueueBytes = 5;
+            srb1.txHeaderOverhead = 4;
+
+            drb1.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb1.lcid = 3;
+            drb1.txQueueBytes = 40;
+
+            drb2.macSapProvider = ueMac->GetUeMacSapProvider();
+            drb2.lcid = 4;
+            drb2.txQueueBytes = 80;
+
+            retxLc.macSapProvider = ueMac->GetUeMacSapProvider();
+            retxLc.lcid = 5;
+            retxLc.retxQueueBytes = 8;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(1, MakeLcConfig(1, 0), &srb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &drb1);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(3, 2), &drb2);
+            ueMac->GetUeCmacSapProvider()->AddLc(5, MakeLcConfig(2, 3), &retxLc);
+
+            srb1.ReportBsr();
+            drb1.ReportBsr();
+            drb2.ReportBsr();
+            retxLc.ReportBsr();
+
+            // tbSize = 35 B -> tbLimit = 30 B; RETX uses 10 B -> 20 B left (< 3 * 9 = 27 B).
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(35, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(retxLc.retxQueueBytes, 0u, tag << "RETX LC must drain");
+            NS_TEST_EXPECT_MSG_EQ(srb1.txQueueBytes,
+                                  0u,
+                                  tag << "SRB1 must be served in remaining 20 B after RETX");
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  3u,
+                                  tag << "Must pack RETX + SRB1 + 1 DRB sub-PDU in 35 B TB");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(phy.totalMacBytes, 35u, tag << "Must not overflow 35 B TB");
+            NS_TEST_EXPECT_MSG_EQ(phy.sawShortBsr, true, tag << "Must include SHORT_BSR");
+        }
+    }
+
+    /**
+     * Subtest 4: Negative boundary checks ensuring grants with remaining room < MinDataSubPduBytes
+     * (9 B) never emit data sub-PDUs or overflow the TB, while preserving SHORT_BSR and queues.
+     */
+    void RunNegativeBoundaryNoTbOverflow()
+    {
+        // --- Part 4A: tbSize = 13 B (tbLimit = 8 B < 9 B) with 3 TX + 3 RETX LCs ---
+        {
+            Config::Reset();
+            const std::string tag = "[NegBoundary tb=13B] ";
+            SmallGrantCapturePhySapProvider phy;
+            SmallGrantMockRlcUser lc1;
+            SmallGrantMockRlcUser lc3;
+            SmallGrantMockRlcUser lc4;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                lc1.macSapProvider = nullptr;
+                lc3.macSapProvider = nullptr;
+                lc4.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            lc1.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc1.lcid = 1;
+            lc1.txQueueBytes = 10;
+            lc1.retxQueueBytes = 10;
+
+            lc3.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc3.lcid = 3;
+            lc3.txQueueBytes = 20;
+            lc3.retxQueueBytes = 20;
+
+            lc4.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc4.lcid = 4;
+            lc4.txQueueBytes = 30;
+            lc4.retxQueueBytes = 30;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(1, MakeLcConfig(1, 0), &lc1);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(3, 2), &lc4);
+
+            lc1.ReportBsr();
+            lc3.ReportBsr();
+            lc4.ReportBsr();
+
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(13, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  0u,
+                                  tag << "tbLimit=8 < 9 B must not emit any TX/RETX sub-PDU");
+            NS_TEST_EXPECT_MSG_EQ(phy.sawShortBsr, true, tag << "Must still emit SHORT_BSR");
+            NS_TEST_EXPECT_MSG_EQ(phy.totalMacBytes, 5u, tag << "Only 5 B SHORT_BSR emitted");
+            NS_TEST_EXPECT_MSG_GT(phy.TotalBsrBytes(), 0u, tag << "BSR must stay non-zero");
+        }
+
+        // --- Part 4B: tbSize = 19 B (tbLimit = 14 B), 6 B STATUS leaves 8 B < 9 B ---
+        {
+            Config::Reset();
+            const std::string tag = "[NegBoundary Status+8BLeft] ";
+            SmallGrantCapturePhySapProvider phy;
+            SmallGrantMockRlcUser lc1;
+            SmallGrantMockRlcUser lc3;
+            SmallGrantMockRlcUser lc4;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                lc1.macSapProvider = nullptr;
+                lc3.macSapProvider = nullptr;
+                lc4.macSapProvider = nullptr;
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&phy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            lc1.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc1.lcid = 1;
+            lc1.txQueueBytes = 10;
+
+            lc3.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc3.lcid = 3;
+            lc3.statusPduBytes = 4; // 4 B + 2 B subheader = 6 B -> leaves 8 B < 9 B
+            lc3.txQueueBytes = 20;
+
+            lc4.macSapProvider = ueMac->GetUeMacSapProvider();
+            lc4.lcid = 4;
+            lc4.txQueueBytes = 30;
+
+            ueMac->GetUeCmacSapProvider()->AddLc(1, MakeLcConfig(1, 0), &lc1);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3);
+            ueMac->GetUeCmacSapProvider()->AddLc(4, MakeLcConfig(3, 2), &lc4);
+
+            lc1.ReportBsr();
+            lc3.ReportBsr();
+            lc4.ReportBsr();
+
+            phy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(19, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(lc3.statusPduBytes, 0u, tag << "STATUS must fit and be sent");
+            NS_TEST_EXPECT_MSG_EQ(phy.dataSubPdus.size(),
+                                  1u,
+                                  tag << "Only STATUS may be sent when 8 B < 9 B remains");
+            NS_TEST_EXPECT_MSG_EQ(lc1.txQueueBytes, 10u, tag << "TX data must wait for >= 9 B");
+            NS_TEST_EXPECT_MSG_EQ(phy.sawShortBsr, true, tag << "Must emit SHORT_BSR");
+            NS_TEST_EXPECT_MSG_EQ(phy.totalMacBytes,
+                                  11u,
+                                  tag << "6 B STATUS + 5 B SHORT_BSR = 11 B <= 19 B");
+        }
+    }
+
+    /**
+     * Subtest 5: Real NrUeMac + 3 real NrNtnRlcAm (18-bit SN) bearers (SRB1 + DRB1 + DRB2) under
+     * repeating 25 B UL grants verifying immediate SRB1 RRC message delivery on Grant #1 and
+     * complete multi-bearer delivery with zero UL deadlock.
+     */
+    void RunRealRlcAmSrb1PlusTwoDrbsSmallGrantsNoDeadlock()
+    {
+        Config::Reset();
+        const std::string tag = "[RealRlcAm Tx 25B 3LC] ";
+
+        SmallGrantCapturePhySapProvider uePhy;
+        SmallGrantGnbForwardMacProvider gnbMac1;
+        SmallGrantGnbForwardMacProvider gnbMac3;
+        SmallGrantGnbForwardMacProvider gnbMac4;
+        UlRetxSduVerifier gnbUser1;
+        UlRetxSduVerifier gnbUser3;
+        UlRetxSduVerifier gnbUser4;
+
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrNtnRlcAm> ueRlc1 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc3 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc4 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc1 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc3 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc4 = CreateObject<NrNtnRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            uePhy.gnbRlcPeers.clear();
+            gnbMac1.peerUeRlc = nullptr;
+            gnbMac3.peerUeRlc = nullptr;
+            gnbMac4.peerUeRlc = nullptr;
+            for (Ptr<NrNtnRlcAm>* ptr : {&ueRlc1, &ueRlc3, &ueRlc4, &gnbRlc1, &gnbRlc3, &gnbRlc4})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        auto wireBearer = [&](uint8_t lcid,
+                              uint8_t prio,
+                              uint8_t lcg,
+                              Ptr<NrNtnRlcAm> ueRlc,
+                              Ptr<NrNtnRlcAm> gnbRlc,
+                              SmallGrantGnbForwardMacProvider& gnbMac,
+                              UlRetxSduVerifier& gnbUser) {
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(lcid);
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(lcid);
+            ueRlc->SetNrMacSapProvider(ueMac->GetUeMacSapProvider());
+            gnbRlc->SetNrMacSapProvider(&gnbMac);
+            gnbRlc->SetNrRlcSapUser(&gnbUser);
+            uePhy.gnbRlcPeers[lcid] = gnbRlc->GetNrMacSapUser();
+            ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                                 MakeLcConfig(prio, lcg),
+                                                 ueRlc->GetNrMacSapUser());
+        };
+
+        wireBearer(1, 1, 0, ueRlc1, gnbRlc1, gnbMac1, gnbUser1);
+        wireBearer(3, 2, 1, ueRlc3, gnbRlc3, gnbMac3, gnbUser3);
+        wireBearer(4, 3, 2, ueRlc4, gnbRlc4, gnbMac4, gnbUser4);
+
+        // Enqueue SRB1 (5 B RRC message) + DRB1 (20 B) + DRB2 (24 B).
+        ueRlc1->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(5, 0xA1), 1, 1});
+        ueRlc3->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(20, 0xB3), 1, 3});
+        ueRlc4->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(24, 0xC4), 1, 4});
+
+        // Grant #1 (25 B -> tbLimit = 20 B < 3 * 9 = 27 B): SRB1 must deliver completely on
+        // Grant #1 along with a DRB1 segment in the remaining 9 B room.
+        uePhy.ResetSlotCapture();
+        ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+        ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(25, 0));
+
+        NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxSizes.size(),
+                              1u,
+                              tag << "Complete SRB1 RRC message must arrive at gNB on Grant #1");
+        NS_TEST_EXPECT_MSG_EQ(uePhy.dataSubPdus.size(),
+                              2u,
+                              tag << "Grant #1 must pack SRB1 + DRB1 sub-PDU into 25 B TB");
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(uePhy.lastBsrLevels[0]),
+                              0u,
+                              tag << "SRB1 LCG 0 BSR must drain to 0 on Grant #1");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                    25u,
+                                    tag << "Grant #1 must not overflow 25 B TB");
+
+        // Repeating 25 B grants must deliver DRB1 and DRB2 intact and drain BSR to 0.
+        for (uint16_t slot = 2; slot <= 20; ++slot)
+        {
+            if (gnbUser1.rxSizes.size() == 1u && gnbUser3.rxSizes.size() == 1u &&
+                gnbUser4.rxSizes.size() == 1u && uePhy.TotalBsrBytes() == 0u)
+            {
+                break;
+            }
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, slot, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(
+                MakeUlDci(25, static_cast<uint8_t>(slot % 16)));
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        25u,
+                                        tag << "Repeating 25 B grant must not overflow TB");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxSizes.size(), 1u, tag << "SRB1 SDU delivered");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxSizes.size(), 1u, tag << "DRB1 SDU delivered");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxSizes.size(), 1u, tag << "DRB2 SDU delivered");
+        if (gnbUser1.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxSizes[0], 5u, tag << "SRB1 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser1.rxMarkers[0]),
+                                  0xA1u,
+                                  tag << "SRB1 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxUniform[0], true, tag << "SRB1 SDU integrity");
+        }
+        if (gnbUser3.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxSizes[0], 20u, tag << "DRB1 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser3.rxMarkers[0]),
+                                  0xB3u,
+                                  tag << "DRB1 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxUniform[0], true, tag << "DRB1 SDU integrity");
+        }
+        if (gnbUser4.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxSizes[0], 24u, tag << "DRB2 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser4.rxMarkers[0]),
+                                  0xC4u,
+                                  tag << "DRB2 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxUniform[0], true, tag << "DRB2 SDU integrity");
+        }
+        NS_TEST_EXPECT_MSG_EQ(uePhy.TotalBsrBytes(),
+                              0u,
+                              tag << "All SHORT_BSR LCG levels must drain to 0");
+    }
+
+    /**
+     * Subtest 6: Real NrUeMac + 3 real NrNtnRlcAm (18-bit SN) bearers entering simultaneous RETX
+     * (activeLcsRetx = 3, 3 * 9 = 27 > tbLimit = 20 B) after initial-TX air loss and
+     * PollRetransmitTimer expiry: repeating 25 B grants must retransmit all 3 bearers intact and
+     * prevent RETX starvation and spurious RLC max-retx RLF.
+     */
+    void RunRealRlcAmMultiLcRetxNoSpuriousRlf()
+    {
+        Config::Reset();
+        const std::string tag = "[RealRlcAm Retx 25B 3LC] ";
+
+        SmallGrantCapturePhySapProvider uePhy;
+        SmallGrantGnbForwardMacProvider gnbMac1;
+        SmallGrantGnbForwardMacProvider gnbMac3;
+        SmallGrantGnbForwardMacProvider gnbMac4;
+        UlRetxSduVerifier gnbUser1;
+        UlRetxSduVerifier gnbUser3;
+        UlRetxSduVerifier gnbUser4;
+
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrNtnRlcAm> ueRlc1 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc3 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc4 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc1 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc3 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc4 = CreateObject<NrNtnRlcAm>();
+
+        uint32_t rlfCount = 0;
+
+        ScopedCleanupGuard cleanup([&]() {
+            uePhy.gnbRlcPeers.clear();
+            gnbMac1.peerUeRlc = nullptr;
+            gnbMac3.peerUeRlc = nullptr;
+            gnbMac4.peerUeRlc = nullptr;
+            for (Ptr<NrNtnRlcAm>* ptr : {&ueRlc1, &ueRlc3, &ueRlc4, &gnbRlc1, &gnbRlc3, &gnbRlc4})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetMaxRetxReachedCallback(MakeNullCallback<void>());
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        auto onMaxRetx = MakeBoundCallback(+[](uint32_t* count) { ++(*count); }, &rlfCount);
+
+        auto wireBearer = [&](uint8_t lcid,
+                              uint8_t prio,
+                              uint8_t lcg,
+                              Ptr<NrNtnRlcAm> ueRlc,
+                              Ptr<NrNtnRlcAm> gnbRlc,
+                              SmallGrantGnbForwardMacProvider& gnbMac,
+                              UlRetxSduVerifier& gnbUser) {
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            ueRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(20)));
+            ueRlc->SetAttribute("MaxRetxThreshold", UintegerValue(2));
+            ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(0)));
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(18));
+            gnbRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(0)));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(lcid);
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(lcid);
+            ueRlc->SetMaxRetxReachedCallback(onMaxRetx);
+            ueRlc->SetNrMacSapProvider(ueMac->GetUeMacSapProvider());
+            gnbMac.peerUeRlc = ueRlc->GetNrMacSapUser();
+            gnbRlc->SetNrMacSapProvider(&gnbMac);
+            gnbRlc->SetNrRlcSapUser(&gnbUser);
+            uePhy.gnbRlcPeers[lcid] = gnbRlc->GetNrMacSapUser();
+            ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                                 MakeLcConfig(prio, lcg),
+                                                 ueRlc->GetNrMacSapUser());
+        };
+
+        wireBearer(1, 1, 0, ueRlc1, gnbRlc1, gnbMac1, gnbUser1);
+        wireBearer(3, 2, 1, ueRlc3, gnbRlc3, gnbMac3, gnbUser3);
+        wireBearer(4, 3, 2, ueRlc4, gnbRlc4, gnbMac4, gnbUser4);
+
+        uint32_t grant1SubPdus = 0;
+        uint32_t grant1MacBytes = 0;
+        bool grant1SawBsr = false;
+        uint32_t maxSmallGrantMacBytes = 0;
+
+        // t = 1 ms: Initial TX on all 3 bearers dropped on air; all arm PollRetransmitTimer=20 ms.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            uePhy.dropAllData = true;
+            ueRlc1->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(8, 0xD1), 1, 1});
+            ueRlc3->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(8, 0xD3), 1, 3});
+            ueRlc4->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(8, 0xD4), 1, 4});
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(200, 0));
+        });
+
+        // At t = 21 ms, PollRetransmitTimer expires on all 3 bearers -> activeLcsRetx = 3.
+        // Deliver repeating 25 B UL grants (tbLimit = 20 B < 3 * 9 = 27 B) starting at t = 22 ms.
+        for (uint32_t tMs = 22; tMs <= 38; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), [&, tMs]() {
+                uePhy.dropAllData = false;
+                uePhy.ResetSlotCapture();
+                ueMac->GetPhySapUser()->SlotIndication(
+                    SfnSf(0, static_cast<uint8_t>(tMs / 10), static_cast<uint16_t>(tMs % 10), 0));
+                ueMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDci(25, static_cast<uint8_t>(tMs % 16)));
+                if (tMs == 22)
+                {
+                    grant1SubPdus = static_cast<uint32_t>(uePhy.dataSubPdus.size());
+                    grant1MacBytes = uePhy.totalMacBytes;
+                    grant1SawBsr = uePhy.sawShortBsr;
+                }
+                maxSmallGrantMacBytes = std::max(maxSmallGrantMacBytes, uePhy.totalMacBytes);
+                // Let peer gNB RLCs emit any triggered STATUS ACKs back to UE RLCs.
+                gnbRlc1->GetNrMacSapUser()->NotifyTxOpportunity({60, 0, 0, 0, 1, 1});
+                gnbRlc3->GetNrMacSapUser()->NotifyTxOpportunity({60, 0, 0, 0, 1, 3});
+                gnbRlc4->GetNrMacSapUser()->NotifyTxOpportunity({60, 0, 0, 0, 1, 4});
+            });
+        }
+
+        Simulator::Stop(MilliSeconds(60));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            grant1SubPdus,
+            1u,
+            tag << "First 25 B grant with activeLcsRetx=3 (3*9=27 > 20) must send >= 1 RETX PDU");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(grant1MacBytes,
+                                    25u,
+                                    tag << "First 25 B RETX grant must not overflow TB");
+        NS_TEST_EXPECT_MSG_EQ(grant1SawBsr, true, tag << "First RETX grant must emit SHORT_BSR");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(maxSmallGrantMacBytes,
+                                    25u,
+                                    tag << "All repeating 25 B RETX grants must fit 25 B TB");
+
+        NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxSizes.size(),
+                              1u,
+                              tag << "SRB1 retransmitted SDU must be delivered intact to gNB");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxSizes.size(),
+                              1u,
+                              tag << "DRB1 retransmitted SDU must be delivered intact to gNB");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxSizes.size(),
+                              1u,
+                              tag << "DRB2 retransmitted SDU must be delivered intact to gNB");
+        if (gnbUser1.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxSizes[0], 8u, tag << "SRB1 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser1.rxMarkers[0]),
+                                  0xD1u,
+                                  tag << "SRB1 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxUniform[0], true, tag << "SRB1 SDU integrity");
+        }
+        if (gnbUser3.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxSizes[0], 8u, tag << "DRB1 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser3.rxMarkers[0]),
+                                  0xD3u,
+                                  tag << "DRB1 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxUniform[0], true, tag << "DRB1 SDU integrity");
+        }
+        if (gnbUser4.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxSizes[0], 8u, tag << "DRB2 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser4.rxMarkers[0]),
+                                  0xD4u,
+                                  tag << "DRB2 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxUniform[0], true, tag << "DRB2 SDU integrity");
+        }
+        NS_TEST_EXPECT_MSG_EQ(ueRlc1->GetTxNextAck(), 1u, tag << "SRB1 SN 0 must be ACKed");
+        NS_TEST_EXPECT_MSG_EQ(ueRlc3->GetTxNextAck(), 1u, tag << "DRB1 SN 0 must be ACKed");
+        NS_TEST_EXPECT_MSG_EQ(ueRlc4->GetTxNextAck(), 1u, tag << "DRB2 SN 0 must be ACKed");
+        NS_TEST_EXPECT_MSG_EQ(rlfCount,
+                              0u,
+                              tag << "Multi-LC RETX recovery must not trigger spurious max-retx "
+                                     "RLF");
+        NS_TEST_EXPECT_MSG_EQ(uePhy.TotalBsrBytes(),
+                              0u,
+                              tag << "SHORT_BSR must drain to 0 after multi-LC RETX completes");
+    }
+
+    /**
+     * Subtest 7: Closed-loop real NrMacSchedulerTdmaRR at low-elevation NTN MCS 0 (narrow UL
+     * bandwidth producing grants with tbLimit < 3 * 9 = 27 B) <-> NrUeMac <-> 3 real NrNtnRlcAm
+     * bearers (SRB1 + 2 DRBs), verifying SR -> bootstrap grant -> BSR -> delivery -> idle with
+     * zero UL deadlock or SRB1 starvation.
+     */
+    void RunClosedLoopMcs0SchedulerThreeLcsNoDeadlock()
+    {
+        Config::Reset();
+        const std::string tag = "[ClosedLoopMcs0 3LC] ";
+
+        UlRetxNullCschedSapUser cschedUser;
+        UlRetxDciCollectorSchedSapUser schedUser;
+        SmallGrantCapturePhySapProvider uePhy;
+        SmallGrantGnbForwardMacProvider gnbMac1;
+        SmallGrantGnbForwardMacProvider gnbMac3;
+        SmallGrantGnbForwardMacProvider gnbMac4;
+        UlRetxSduVerifier gnbUser1;
+        UlRetxSduVerifier gnbUser3;
+        UlRetxSduVerifier gnbUser4;
+
+        Ptr<NrAmc> dlAmc = CreateObject<NrAmc>();
+        Ptr<NrAmc> ulAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+        ulAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+
+        // Pick UL bandwidth at MCS 0 where full-slot TB size is in [20, 29] B (tbLimit < 27 B).
+        uint32_t ulBwRbs = 1;
+        while (ulBwRbs < 50 && ulAmc->CalculateTbSize(0, 1, ulBwRbs * 13) < 20u)
+        {
+            ++ulBwRbs;
+        }
+        const uint32_t maxCellTb = ulAmc->CalculateTbSize(0, 1, ulBwRbs * 13);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(maxCellTb,
+                                    20u,
+                                    tag << "Precondition: MCS 0 cell TB must be >= 20 B");
+        NS_TEST_EXPECT_MSG_LT(maxCellTb,
+                              32u,
+                              tag << "Precondition: MCS 0 cell TB must have tbLimit < 3 * 9 B");
+
+        Ptr<NrMacSchedulerTdmaRR> scheduler = CreateObject<NrMacSchedulerTdmaRR>();
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrNtnRlcAm> ueRlc1 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc3 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> ueRlc4 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc1 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc3 = CreateObject<NrNtnRlcAm>();
+        Ptr<NrNtnRlcAm> gnbRlc4 = CreateObject<NrNtnRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            uePhy.gnbRlcPeers.clear();
+            uePhy.scheduler = nullptr;
+            gnbMac1.peerUeRlc = nullptr;
+            gnbMac3.peerUeRlc = nullptr;
+            gnbMac4.peerUeRlc = nullptr;
+            for (Ptr<NrNtnRlcAm>* ptr : {&ueRlc1, &ueRlc3, &ueRlc4, &gnbRlc1, &gnbRlc3, &gnbRlc4})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        scheduler->SetAttribute("FixedMcsUl", BooleanValue(true));
+        scheduler->SetAttribute("StartingMcsUl", UintegerValue(0));
+        scheduler->InstallDlAmc(dlAmc);
+        scheduler->InstallUlAmc(ulAmc);
+        scheduler->SetMacSchedSapUser(&schedUser);
+        scheduler->SetMacCschedSapUser(&cschedUser);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cell{};
+        cell.m_dlBandwidth = static_cast<uint16_t>(ulBwRbs);
+        cell.m_ulBandwidth = static_cast<uint16_t>(ulBwRbs);
+        scheduler->GetMacCschedSapProvider()->CschedCellConfigReq(cell);
+
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = 1;
+        ueCfg.m_beamId = BeamId(0, 0);
+        scheduler->GetMacCschedSapProvider()->CschedUeConfigReq(ueCfg);
+        scheduler->SetDlCtrlSyms(1);
+        scheduler->SetUlCtrlSyms(1);
+
+        auto addSchedLc = [&](uint8_t lcid, uint8_t lcg, uint8_t fiveQi) {
+            NrMacCschedSapProvider::CschedLcConfigReqParameters lcReq{};
+            lcReq.m_rnti = 1;
+            nr::LogicalChannelConfigListElement_s lcElem{};
+            lcElem.m_logicalChannelIdentity = lcid;
+            lcElem.m_logicalChannelGroup = lcg;
+            lcElem.m_direction = nr::LogicalChannelConfigListElement_s::DIR_BOTH;
+            lcElem.m_fiveQi = fiveQi;
+            lcReq.m_logicalChannelConfigList.push_back(lcElem);
+            scheduler->GetMacCschedSapProvider()->CschedLcConfigReq(lcReq);
+        };
+        addSchedLc(1, 0, 5);
+        addSchedLc(3, 1, 9);
+        addSchedLc(4, 2, 9);
+
+        uePhy.rbNum = ulBwRbs;
+        uePhy.scheduler = scheduler;
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(0)));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        auto wireBearer = [&](uint8_t lcid,
+                              uint8_t prio,
+                              uint8_t lcg,
+                              Ptr<NrNtnRlcAm> ueRlc,
+                              Ptr<NrNtnRlcAm> gnbRlc,
+                              SmallGrantGnbForwardMacProvider& gnbMac,
+                              UlRetxSduVerifier& gnbUser) {
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+            ueRlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(10)));
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(12));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(lcid);
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(lcid);
+            ueRlc->SetNrMacSapProvider(ueMac->GetUeMacSapProvider());
+            gnbRlc->SetNrMacSapProvider(&gnbMac);
+            gnbRlc->SetNrRlcSapUser(&gnbUser);
+            uePhy.gnbRlcPeers[lcid] = gnbRlc->GetNrMacSapUser();
+            ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                                 MakeLcConfig(prio, lcg),
+                                                 ueRlc->GetNrMacSapUser());
+        };
+
+        wireBearer(1, 1, 0, ueRlc1, gnbRlc1, gnbMac1, gnbUser1);
+        wireBearer(3, 2, 1, ueRlc3, gnbRlc3, gnbMac3, gnbUser3);
+        wireBearer(4, 3, 2, ueRlc4, gnbRlc4, gnbMac4, gnbUser4);
+
+        // 12-bit SN header = 3 B: SRB1 (6+3=9 B) and DRB1/DRB2 (4+3=7 B) each fit in a single
+        // TxOpportunity, while a lone 4 B DRB advertises 4+2+5=11 B (BSR level 2 = 14 B >= 14 B).
+        ueRlc1->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(6, 0xE1), 1, 1});
+        ueRlc3->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(4, 0xE3), 1, 3});
+        ueRlc4->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(4, 0xE4), 1, 4});
+
+        std::vector<UlHarqInfo> pendingHarqAcks;
+        uint32_t grantCount = 0;
+        uint32_t maxGrantedTb = 0;
+        bool idleAfterDelivery = false;
+
+        for (uint32_t s = 0; s < 40; ++s)
+        {
+            uePhy.ResetSlotCapture();
+            uePhy.currentSlot.Add(1);
+            ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+
+            schedUser.ulDcis.clear();
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+            req.m_snfSf = uePhy.currentSlot;
+            req.m_slotType = LteNrTddSlotType::UL;
+            req.m_ulHarqInfoList = pendingHarqAcks;
+            pendingHarqAcks.clear();
+            scheduler->GetMacSchedSapProvider()->SchedUlTriggerReq(req);
+
+            if (schedUser.ulDcis.empty())
+            {
+                if (gnbUser1.rxSizes.size() == 1u && gnbUser3.rxSizes.size() == 1u &&
+                    gnbUser4.rxSizes.size() == 1u)
+                {
+                    idleAfterDelivery = true;
+                    break;
+                }
+                continue;
+            }
+
+            const auto& dci = schedUser.ulDcis.front();
+            ++grantCount;
+            maxGrantedTb = std::max(maxGrantedTb, dci->m_tbSize);
+            Ptr<NrUlDciMessage> dciMsg = Create<NrUlDciMessage>(dci);
+            dciMsg->SetKDelay(0);
+            ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        dci->m_tbSize,
+                                        tag << "UE MAC must never overflow scheduled MCS 0 TB");
+
+            UlHarqInfo ack{};
+            ack.m_rnti = 1;
+            ack.m_harqProcessId = dci->m_harqProcess;
+            ack.m_bwpIndex = 0;
+            ack.m_receptionStatus = UlHarqInfo::Ok;
+            ack.m_numRetx = 0;
+            pendingHarqAcks.push_back(ack);
+        }
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(grantCount,
+                                    1u,
+                                    tag << "MCS 0 scheduler must issue UL grants after SR");
+        NS_TEST_EXPECT_MSG_LT(maxGrantedTb,
+                              32u,
+                              tag << "Scheduled MCS 0 grants must remain < 32 B (tbLimit < 27 B)");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxSizes.size(),
+                              1u,
+                              tag << "SRB1 SDU must be delivered under MCS 0 grants without "
+                                     "starvation");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxSizes.size(),
+                              1u,
+                              tag << "DRB1 SDU must be delivered under MCS 0 grants without "
+                                     "deadlock");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxSizes.size(),
+                              1u,
+                              tag << "DRB2 SDU must be delivered under MCS 0 grants without "
+                                     "deadlock");
+        if (gnbUser1.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxSizes[0], 6u, tag << "SRB1 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser1.rxMarkers[0]),
+                                  0xE1u,
+                                  tag << "SRB1 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser1.rxUniform[0], true, tag << "SRB1 SDU integrity");
+        }
+        if (gnbUser3.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxSizes[0], 4u, tag << "DRB1 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser3.rxMarkers[0]),
+                                  0xE3u,
+                                  tag << "DRB1 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser3.rxUniform[0], true, tag << "DRB1 SDU integrity");
+        }
+        if (gnbUser4.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxSizes[0], 4u, tag << "DRB2 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser4.rxMarkers[0]),
+                                  0xE4u,
+                                  tag << "DRB2 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser4.rxUniform[0], true, tag << "DRB2 SDU integrity");
+        }
+        NS_TEST_EXPECT_MSG_EQ(uePhy.TotalBsrBytes(),
+                              0u,
+                              tag << "SHORT_BSR must drain to 0 across all 4 LCGs");
+        NS_TEST_EXPECT_MSG_EQ(idleAfterDelivery,
+                              true,
+                              tag << "gNB UL scheduler must return to idle after draining all LCs");
+    }
+
+    void DoRun() override
+    {
+        RunSmallGrantMultiLcTxAndSrb1Priority();
+        RunSmallGrantMultiLcRetxAdmissionAndDrain();
+        RunStatusAndRetxPartialTbBudgetRemainingRoom();
+        RunNegativeBoundaryNoTbOverflow();
+        RunRealRlcAmSrb1PlusTwoDrbsSmallGrantsNoDeadlock();
+        RunRealRlcAmMultiLcRetxNoSpuriousRlf();
+        RunClosedLoopMcs0SchedulerThreeLcsNoDeadlock();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -22812,6 +24551,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrRlcUmIdleToActiveBsrTimerAndDeadlockTestCase(), Duration::QUICK);
         AddTestCase(new NrPdcpZeroReorderingTimerTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnPartialHarqFeedbackEnabledStarvationTestCase(), Duration::QUICK);
+        AddTestCase(new NrUeMacSmallGrantMultiLcDeadlockTestCase(), Duration::QUICK);
     }
 };
 
