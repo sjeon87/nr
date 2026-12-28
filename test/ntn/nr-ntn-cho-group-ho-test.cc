@@ -13,6 +13,9 @@
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/nr-channel-helper.h"
+#include "ns3/nr-epc-gnb-application.h"
+#include "ns3/nr-epc-gnb-s1-sap.h"
+#include "ns3/nr-epc-gtpu-header.h"
 #include "ns3/nr-epc-ue-nas.h"
 #include "ns3/nr-epc-x2-header.h"
 #include "ns3/nr-epc-x2-sap.h"
@@ -33,6 +36,8 @@
 #include "ns3/nr-pdcp.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-qos-flow-tag.h"
+#include "ns3/nr-qos-flow.h"
+#include "ns3/nr-qos-rule.h"
 #include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
@@ -15958,6 +15963,2193 @@ class NrNtnStaleCrossCellSib2GuardTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 14: NrGnbRrc QFI vs DRBID Mapping in X2-U Forwarding & S1-AP Release
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Build a minimal IPv4+UDP packet carrying a 5-byte tagged payload.
+ *
+ * @param srcIp Source IPv4 address.
+ * @param dstIp Destination IPv4 address.
+ * @param srcPort Source UDP port.
+ * @param dstPort Destination UDP port.
+ * @param seq Monotonic sequence number.
+ * @param tag One-byte phase/flow marker tag.
+ * @return Newly constructed IPv4+UDP packet with tagged payload.
+ */
+Ptr<Packet>
+CreateTaggedIpv4UdpPacket(Ipv4Address srcIp,
+                          Ipv4Address dstIp,
+                          uint16_t srcPort,
+                          uint16_t dstPort,
+                          uint32_t seq,
+                          uint8_t tag)
+{
+    Ptr<Packet> p = CreateTaggedPayloadPacket(seq, tag, 120);
+    UdpHeader udp;
+    udp.SetSourcePort(srcPort);
+    udp.SetDestinationPort(dstPort);
+    p->AddHeader(udp);
+    Ipv4Header ip;
+    ip.SetSource(srcIp);
+    ip.SetDestination(dstIp);
+    ip.SetProtocol(17);
+    ip.SetPayloadSize(p->GetSize());
+    ip.SetTtl(64);
+    p->AddHeader(ip);
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Extract inner UDP destination port and tagged payload from an IPv4+UDP packet.
+ *
+ * @param p Packet containing an IPv4+UDP datagram.
+ * @param dstPortOut Output UDP destination port.
+ * @param seqOut Output decoded sequence number.
+ * @param tagOut Output decoded one-byte tag.
+ * @return True if IPv4, UDP, and 5-byte tagged payload were all parsed.
+ */
+bool
+ParseTaggedIpv4UdpPacket(Ptr<const Packet> p,
+                         uint16_t& dstPortOut,
+                         uint32_t& seqOut,
+                         uint8_t& tagOut)
+{
+    if (!p || p->GetSize() < 28)
+    {
+        return false;
+    }
+    uint8_t firstByte = 0;
+    p->CopyData(&firstByte, 1);
+    if ((firstByte >> 4) != 4)
+    {
+        return false;
+    }
+    Ptr<Packet> copy = p->Copy();
+    Ipv4Header ip;
+    if (copy->RemoveHeader(ip) == 0 || ip.GetProtocol() != 17)
+    {
+        return false;
+    }
+    UdpHeader udp;
+    if (copy->RemoveHeader(udp) == 0)
+    {
+        return false;
+    }
+    dstPortOut = udp.GetDestinationPort();
+    return ParseTaggedPayloadPacket(copy, seqOut, tagOut);
+}
+
+/**
+ * @ingroup tests
+ * @brief Locate the NrEpcGnbApplication installed on a gNB node.
+ *
+ * @param gnbNode gNB node to inspect.
+ * @return Pointer to NrEpcGnbApplication if present, otherwise nullptr.
+ */
+Ptr<NrEpcGnbApplication>
+FindGnbEpcApplication(Ptr<Node> gnbNode)
+{
+    if (!gnbNode)
+    {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < gnbNode->GetNApplications(); ++i)
+    {
+        if (Ptr<NrEpcGnbApplication> app =
+                DynamicCast<NrEpcGnbApplication>(gnbNode->GetApplication(i)))
+        {
+            return app;
+        }
+    }
+    return nullptr;
+}
+
+/**
+ * @ingroup tests
+ * @brief Observed per-DRB PDCP PDU record intercepted between NrPdcp and NrRlc.
+ */
+struct DrbPdcpTxRecord
+{
+    uint8_t lcid{0};        ///< Logical channel ID supplied by NrPdcp
+    uint16_t udpDstPort{0}; ///< Parsed IPv4+UDP destination port (0 if unparsed)
+    bool hasTag{false};     ///< True if 5-byte tagged payload was decoded
+    uint32_t seq{0};        ///< Decoded sequence number
+    uint8_t tag{0};         ///< Decoded one-byte marker tag
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding NrRlcSapProvider spy inspecting per-DRB PDCP PDU routing (LCID, port, tag).
+ */
+class SpyPerDrbRlcSapProvider : public NrRlcSapProvider
+{
+  public:
+    /**
+     * @brief Attach this spy onto @p pdcp while forwarding PDUs to @p innerRlcSap.
+     *
+     * @param pdcp NrPdcp entity whose RLC SAP provider is intercepted.
+     * @param innerRlcSap Real underlying NrRlcSapProvider to forward to.
+     */
+    void Attach(Ptr<NrPdcp> pdcp, NrRlcSapProvider* innerRlcSap)
+    {
+        Detach();
+        if (!pdcp)
+        {
+            return;
+        }
+        m_pdcp = pdcp;
+        m_inner = innerRlcSap;
+        m_snBits = pdcp->GetSnFieldLength();
+        m_pdcp->SetNrRlcSapProvider(this);
+    }
+
+    /**
+     * @brief Restore the original NrRlcSapProvider on the observed NrPdcp.
+     */
+    void Detach()
+    {
+        if (m_pdcp)
+        {
+            m_pdcp->SetNrRlcSapProvider(m_inner);
+        }
+        m_pdcp = nullptr;
+        m_inner = nullptr;
+    }
+
+    void TransmitPdcpPdu(TransmitPdcpPduParameters params) override
+    {
+        DrbPdcpTxRecord rec{};
+        rec.lcid = params.lcid;
+        if (params.pdcpPdu)
+        {
+            Ptr<Packet> copy = params.pdcpPdu->Copy();
+            NrPdcpHeader hdr;
+            hdr.SetSnFieldLength(m_snBits);
+            copy->RemoveHeader(hdr);
+            rec.hasTag = ParseTaggedIpv4UdpPacket(copy, rec.udpDstPort, rec.seq, rec.tag);
+            if (!rec.hasTag)
+            {
+                rec.hasTag = ParseTaggedPayloadPacket(copy, rec.seq, rec.tag);
+            }
+        }
+        records.push_back(rec);
+        if (m_inner)
+        {
+            m_inner->TransmitPdcpPdu(params);
+        }
+    }
+
+    /**
+     * @brief Count transmitted PDCP PDUs matching @p tag and @p expectedLcid.
+     *
+     * @param tag One-byte marker tag to match.
+     * @param expectedLcid Expected LCID (0 ignores LCID).
+     * @return Number of matching PDCP PDU records.
+     */
+    uint32_t CountByTag(uint8_t tag, uint8_t expectedLcid = 0) const
+    {
+        uint32_t count = 0;
+        for (const auto& rec : records)
+        {
+            if (rec.hasTag && rec.tag == tag && (expectedLcid == 0 || rec.lcid == expectedLcid))
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    std::vector<DrbPdcpTxRecord> records; ///< Captured PDCP PDU records on this DRB
+
+  private:
+    Ptr<NrPdcp> m_pdcp;                 ///< Observed NrPdcp instance
+    NrRlcSapProvider* m_inner{nullptr}; ///< Original underlying NrRlcSapProvider
+    uint8_t m_snBits{12};               ///< Configured PDCP SN field length in bits
+};
+
+/**
+ * @ingroup tests
+ * @brief Record of an X2-U SendUeData call emitted by NrGnbRrc.
+ */
+struct ForwardedX2uRecord
+{
+    uint16_t sourceCellId{0}; ///< X2-U source cell ID
+    uint16_t targetCellId{0}; ///< X2-U target cell ID
+    uint32_t gtpTeid{0};      ///< X2-U GTP TEID
+    bool hasTag{false};       ///< True if inner tagged payload was parsed
+    uint32_t seq{0};          ///< Decoded sequence number
+    uint8_t tag{0};           ///< Decoded marker tag
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding NrEpcX2SapProvider spy observing X2-U SendUeData and X2-C HO messages.
+ */
+class SpyForwardingX2SapProvider : public NrEpcX2SapProvider
+{
+  public:
+    /**
+     * @brief Interpose this spy between @p gnbRrc and @p x2.
+     *
+     * @param gnbRrc gNB RRC instance whose X2 SAP provider is intercepted.
+     * @param x2 Underlying NrEpcX2 entity.
+     */
+    void Attach(Ptr<NrGnbRrc> gnbRrc, Ptr<NrEpcX2> x2)
+    {
+        Detach();
+        if (gnbRrc && x2)
+        {
+            m_gnbRrc = gnbRrc;
+            m_inner = x2->GetEpcX2SapProvider();
+            m_gnbRrc->SetEpcX2SapProvider(this);
+        }
+    }
+
+    /**
+     * @brief Restore the original NrEpcX2SapProvider before Simulator::Destroy().
+     */
+    void Detach()
+    {
+        if (m_gnbRrc && m_inner)
+        {
+            m_gnbRrc->SetEpcX2SapProvider(m_inner);
+        }
+        m_gnbRrc = nullptr;
+        m_inner = nullptr;
+    }
+
+    void SendHandoverRequest(HandoverRequestParams params) override
+    {
+        if (m_inner)
+        {
+            m_inner->SendHandoverRequest(params);
+        }
+    }
+
+    void SendHandoverRequestAck(HandoverRequestAckParams params) override
+    {
+        if (onSendHoRequestAck)
+        {
+            onSendHoRequestAck(params);
+        }
+        if (m_inner)
+        {
+            m_inner->SendHandoverRequestAck(params);
+        }
+    }
+
+    void SendHandoverPreparationFailure(HandoverPreparationFailureParams params) override
+    {
+        if (m_inner)
+        {
+            m_inner->SendHandoverPreparationFailure(params);
+        }
+    }
+
+    void SendSnStatusTransfer(SnStatusTransferParams params) override
+    {
+        if (onSendSnStatusTransfer)
+        {
+            onSendSnStatusTransfer(params);
+        }
+        if (m_inner)
+        {
+            m_inner->SendSnStatusTransfer(params);
+        }
+    }
+
+    void SendUeContextRelease(UeContextReleaseParams params) override
+    {
+        if (m_inner)
+        {
+            m_inner->SendUeContextRelease(params);
+        }
+    }
+
+    void SendLoadInformation(LoadInformationParams params) override
+    {
+        if (m_inner)
+        {
+            m_inner->SendLoadInformation(params);
+        }
+    }
+
+    void SendResourceStatusUpdate(ResourceStatusUpdateParams params) override
+    {
+        if (m_inner)
+        {
+            m_inner->SendResourceStatusUpdate(params);
+        }
+    }
+
+    void SendUeData(UeDataParams params) override
+    {
+        ForwardedX2uRecord rec{};
+        rec.sourceCellId = params.sourceCellId;
+        rec.targetCellId = params.targetCellId;
+        rec.gtpTeid = params.gtpTeid;
+        uint16_t dstPort = 0;
+        if (params.ueData)
+        {
+            rec.hasTag = ParseTaggedIpv4UdpPacket(params.ueData, dstPort, rec.seq, rec.tag);
+            if (!rec.hasTag)
+            {
+                rec.hasTag = ParseTaggedPayloadPacket(params.ueData, rec.seq, rec.tag);
+            }
+        }
+        forwardedUeData.push_back(rec);
+        if (m_inner)
+        {
+            m_inner->SendUeData(params);
+        }
+    }
+
+    void SendHandoverCancel(HandoverCancelParams params) override
+    {
+        if (m_inner)
+        {
+            m_inner->SendHandoverCancel(params);
+        }
+    }
+
+    std::vector<ForwardedX2uRecord> forwardedUeData; ///< Captured X2-U SendUeData records
+    std::function<void(const HandoverRequestAckParams&)>
+        onSendHoRequestAck; ///< Optional hook on SendHandoverRequestAck
+    std::function<void(const SnStatusTransferParams&)>
+        onSendSnStatusTransfer; ///< Optional hook on SendSnStatusTransfer
+
+  private:
+    Ptr<NrGnbRrc> m_gnbRrc;                ///< Observed NrGnbRrc instance
+    NrEpcX2SapProvider* m_inner{nullptr};  ///< Original underlying X2 SAP provider
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding NrEpcX2SapUser spy counting incoming X2-U RecvUeData calls and UE state.
+ */
+class SpyX2uRxSapUser : public NrEpcX2SapUser
+{
+  public:
+    /**
+     * @brief Interpose this spy between @p x2 and @p gnbRrc.
+     *
+     * @param x2 Target gNB NrEpcX2 entity.
+     * @param gnbRrc Target gNB NrGnbRrc entity.
+     */
+    void Attach(Ptr<NrEpcX2> x2, Ptr<NrGnbRrc> gnbRrc)
+    {
+        Detach();
+        if (x2 && gnbRrc)
+        {
+            m_x2 = x2;
+            m_gnbRrc = gnbRrc;
+            m_inner = gnbRrc->GetEpcX2SapUser();
+            m_x2->SetEpcX2SapUser(this);
+        }
+    }
+
+    /**
+     * @brief Restore the original NrEpcX2SapUser before Simulator::Destroy().
+     */
+    void Detach()
+    {
+        if (m_x2 && m_inner)
+        {
+            m_x2->SetEpcX2SapUser(m_inner);
+        }
+        m_x2 = nullptr;
+        m_gnbRrc = nullptr;
+        m_inner = nullptr;
+    }
+
+    void RecvHandoverRequest(HandoverRequestParams params) override
+    {
+        m_inner->RecvHandoverRequest(params);
+    }
+
+    void RecvHandoverRequestAck(HandoverRequestAckParams params) override
+    {
+        m_inner->RecvHandoverRequestAck(params);
+    }
+
+    void RecvHandoverPreparationFailure(HandoverPreparationFailureParams params) override
+    {
+        m_inner->RecvHandoverPreparationFailure(params);
+    }
+
+    void RecvSnStatusTransfer(SnStatusTransferParams params) override
+    {
+        m_inner->RecvSnStatusTransfer(params);
+    }
+
+    void RecvUeContextRelease(UeContextReleaseParams params) override
+    {
+        m_inner->RecvUeContextRelease(params);
+    }
+
+    void RecvLoadInformation(LoadInformationParams params) override
+    {
+        m_inner->RecvLoadInformation(params);
+    }
+
+    void RecvResourceStatusUpdate(ResourceStatusUpdateParams params) override
+    {
+        m_inner->RecvResourceStatusUpdate(params);
+    }
+
+    void RecvUeData(UeDataParams params) override
+    {
+        ++rxCount;
+        rxTeids.push_back(params.gtpTeid);
+        if (m_gnbRrc && trackedRnti != 0 && m_gnbRrc->HasUeManager(trackedRnti) &&
+            m_gnbRrc->GetUeManager(trackedRnti)->GetState() == NrUeManager::HANDOVER_JOINING)
+        {
+            ++rxWhileJoiningCount;
+        }
+        m_inner->RecvUeData(params);
+    }
+
+    void RecvHandoverCancel(HandoverCancelParams params) override
+    {
+        m_inner->RecvHandoverCancel(params);
+    }
+
+    uint16_t trackedRnti{0};         ///< Optional target RNTI to check HANDOVER_JOINING state
+    uint32_t rxCount{0};             ///< Total RecvUeData calls observed
+    uint32_t rxWhileJoiningCount{0}; ///< RecvUeData calls received while target is HANDOVER_JOINING
+    std::vector<uint32_t> rxTeids;   ///< TEIDs observed on RecvUeData
+
+  private:
+    Ptr<NrEpcX2> m_x2;                 ///< Observed NrEpcX2 entity
+    Ptr<NrGnbRrc> m_gnbRrc;            ///< Target NrGnbRrc entity
+    NrEpcX2SapUser* m_inner{nullptr};  ///< Original underlying X2 SAP user
+};
+
+/**
+ * @ingroup tests
+ * @brief Record of an S1-AP DoSendReleaseIndication call issued by NrGnbRrc.
+ */
+struct S1ReleaseIndicationRecord
+{
+    uint64_t imsi{0}; ///< UE IMSI
+    uint16_t rnti{0}; ///< UE RNTI
+    uint8_t qfi{0};   ///< Bearer/QFI argument passed to DoSendReleaseIndication
+};
+
+/**
+ * @ingroup tests
+ * @brief Forwarding NrEpcGnbS1SapProvider spy recording DoSendReleaseIndication arguments.
+ */
+class SpyForwardingS1SapProvider : public NrEpcGnbS1SapProvider
+{
+  public:
+    /**
+     * @brief Interpose this spy between @p gnbRrc and @p gnbApp.
+     *
+     * @param gnbRrc gNB RRC instance whose S1 SAP provider is intercepted.
+     * @param gnbApp gNB NrEpcGnbApplication providing the real S1 SAP provider.
+     */
+    void Attach(Ptr<NrGnbRrc> gnbRrc, Ptr<NrEpcGnbApplication> gnbApp)
+    {
+        Detach();
+        if (gnbRrc && gnbApp)
+        {
+            m_gnbRrc = gnbRrc;
+            m_inner = gnbApp->GetS1SapProvider();
+            m_gnbRrc->SetS1SapProvider(this);
+        }
+    }
+
+    /**
+     * @brief Restore the original NrEpcGnbS1SapProvider before Simulator::Destroy().
+     */
+    void Detach()
+    {
+        if (m_gnbRrc && m_inner)
+        {
+            m_gnbRrc->SetS1SapProvider(m_inner);
+        }
+        m_gnbRrc = nullptr;
+        m_inner = nullptr;
+    }
+
+    void InitialUeMessage(uint64_t imsi, uint16_t rnti) override
+    {
+        if (m_inner)
+        {
+            m_inner->InitialUeMessage(imsi, rnti);
+        }
+    }
+
+    void DoSendReleaseIndication(uint64_t imsi, uint16_t rnti, uint8_t qfi) override
+    {
+        releaseIndications.push_back(S1ReleaseIndicationRecord{imsi, rnti, qfi});
+        if (m_inner)
+        {
+            m_inner->DoSendReleaseIndication(imsi, rnti, qfi);
+        }
+    }
+
+    void PathSwitchRequest(PathSwitchRequestParameters params) override
+    {
+        if (m_inner)
+        {
+            m_inner->PathSwitchRequest(params);
+        }
+    }
+
+    void UeContextRelease(uint16_t rnti) override
+    {
+        if (m_inner)
+        {
+            m_inner->UeContextRelease(rnti);
+        }
+    }
+
+    std::vector<S1ReleaseIndicationRecord>
+        releaseIndications; ///< Recorded DoSendReleaseIndication calls
+
+  private:
+    Ptr<NrGnbRrc> m_gnbRrc;                    ///< Observed NrGnbRrc instance
+    NrEpcGnbS1SapProvider* m_inner{nullptr};   ///< Original underlying S1 SAP provider
+};
+
+/**
+ * @ingroup tests
+ * @brief Record of a downlink GTP-U packet transmitted by PGW onto S5-U (UDP port 2152).
+ */
+struct PgwS5uGtpuTxRecord
+{
+    Time txTime;              ///< Simulator timestamp of PGW S5-U TX
+    uint32_t teid{0};         ///< GTP-U tunnel endpoint identifier selected by PGW
+    uint16_t innerDstPort{0}; ///< Inner downlink UDP destination port
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII trace observer attached to PGW Ipv4L3Protocol::Tx to record S5-U GTP-U tunnels.
+ */
+class PgwS5uGtpuTxObserver
+{
+  public:
+    /**
+     * @brief Connect to @p pgwNode's Ipv4L3Protocol::Tx trace source.
+     *
+     * @param pgwNode EPC PGW node.
+     */
+    void Attach(Ptr<Node> pgwNode)
+    {
+        Detach();
+        if (!pgwNode)
+        {
+            return;
+        }
+        m_ipv4 = pgwNode->GetObject<Ipv4L3Protocol>();
+        if (m_ipv4)
+        {
+            m_ipv4->TraceConnectWithoutContext("Tx",
+                                               MakeCallback(&PgwS5uGtpuTxObserver::OnIpv4Tx, this));
+        }
+    }
+
+    /**
+     * @brief Disconnect trace sink before Simulator::Destroy().
+     */
+    void Detach()
+    {
+        if (m_ipv4)
+        {
+            m_ipv4->TraceDisconnectWithoutContext(
+                "Tx",
+                MakeCallback(&PgwS5uGtpuTxObserver::OnIpv4Tx, this));
+            m_ipv4 = nullptr;
+        }
+    }
+
+    /**
+     * @brief Collect all PGW S5-U GTP-U TX records matching @p dstPort on or after @p since.
+     *
+     * @param dstPort Inner UDP destination port to filter.
+     * @param since Minimum simulator timestamp (inclusive).
+     * @return Matching PGW S5-U GTP-U TX records.
+     */
+    std::vector<PgwS5uGtpuTxRecord> Filter(uint16_t dstPort, Time since) const
+    {
+        std::vector<PgwS5uGtpuTxRecord> out;
+        for (const auto& rec : records)
+        {
+            if (rec.innerDstPort == dstPort && rec.txTime >= since)
+            {
+                out.push_back(rec);
+            }
+        }
+        return out;
+    }
+
+    std::vector<PgwS5uGtpuTxRecord> records; ///< Recorded PGW S5-U GTP-U transmissions
+
+  private:
+    void OnIpv4Tx(Ptr<const Packet> packet, Ptr<Ipv4>, uint32_t)
+    {
+        if (!packet || packet->GetSize() < 28)
+        {
+            return;
+        }
+        Ptr<Packet> copy = packet->Copy();
+        Ipv4Header outerIp;
+        if (copy->RemoveHeader(outerIp) == 0 || outerIp.GetProtocol() != 17)
+        {
+            return;
+        }
+        UdpHeader outerUdp;
+        if (copy->RemoveHeader(outerUdp) == 0 || outerUdp.GetDestinationPort() != 2152)
+        {
+            return;
+        }
+        NrGtpuHeader gtpu;
+        if (copy->RemoveHeader(gtpu) == 0)
+        {
+            return;
+        }
+        uint16_t innerDstPort = 0;
+        uint32_t seq = 0;
+        uint8_t tag = 0;
+        ParseTaggedIpv4UdpPacket(copy, innerDstPort, seq, tag);
+        records.push_back(PgwS5uGtpuTxRecord{Simulator::Now(), gtpu.GetTeid(), innerDstPort});
+    }
+
+    Ptr<Ipv4L3Protocol> m_ipv4; ///< Observed PGW IPv4 L3 protocol
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII cleanup guard detaching all DRBID/QFI test spies, observers, and sockets before
+ *        destroying Simulator state.
+ */
+struct DrbidQfiTestCleanupGuard
+{
+    std::vector<SpyPerDrbRlcSapProvider*> rlcSpies;      ///< Per-DRB RLC SAP spies to detach
+    std::vector<SpyForwardingX2SapProvider*> x2TxSpies;  ///< X2 TX SAP spies to detach
+    std::vector<SpyX2uRxSapUser*> x2RxSpies;             ///< X2 RX SAP spies to detach
+    std::vector<SpyForwardingS1SapProvider*> s1Spies;    ///< S1 SAP spies to detach
+    std::vector<PgwS5uGtpuTxObserver*> pgwObservers;     ///< PGW S5-U observers to detach
+    std::vector<TaggedUdpReceiver*> udpReceivers;        ///< UDP receivers to close
+    std::vector<TaggedUdpSender*> udpSenders;            ///< UDP senders to close
+
+    /**
+     * @brief Detach all spies and observers, close sockets, and destroy ns-3 simulator state.
+     */
+    ~DrbidQfiTestCleanupGuard()
+    {
+        for (auto* s : rlcSpies)
+        {
+            if (s)
+            {
+                s->Detach();
+            }
+        }
+        for (auto* s : x2TxSpies)
+        {
+            if (s)
+            {
+                s->Detach();
+            }
+        }
+        for (auto* s : x2RxSpies)
+        {
+            if (s)
+            {
+                s->Detach();
+            }
+        }
+        for (auto* s : s1Spies)
+        {
+            if (s)
+            {
+                s->Detach();
+            }
+        }
+        for (auto* obs : pgwObservers)
+        {
+            if (obs)
+            {
+                obs->Detach();
+            }
+        }
+        for (auto* rx : udpReceivers)
+        {
+            if (rx)
+            {
+                rx->Close();
+            }
+        }
+        for (auto* tx : udpSenders)
+        {
+            if (tx)
+            {
+                tx->Close();
+            }
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.300 Sec. 9.2.3.2.1, TS 38.423 Sec. 9.2.1.1, and TS 38.413 Sec. 8.2.4
+ *        QFI vs DRBID mapping in NrGnbRrc:
+ *        (1a) Single-bearer UE (QFI 1 -> DRBID 3): X2-U forwarded DL packets arriving at target
+ *             gNB during HANDOVER_JOINING (buffered/drained) and CONNECTED_NORMALLY (direct)
+ *             must be delivered on DRBID 3 (LCID 3) instead of silently dropped via Qfi2Drbid(3)=5;
+ *        (1b) Multi-bearer UE (QFI 1 -> DRBID 3 + QFI 3 -> DRBID 5): X2-U forwarded QFI 1 packets
+ *             must route onto DRBID 3 (never misrouted onto DRBID 5), and QFI 3 packets must
+ *             route onto DRBID 5 (never silently dropped via Qfi2Drbid(5)=7);
+ *        (1c) Chained HO (Sat 0 -> Sat 1 -> Sat 2, HANDOVER_LEAVING): delayed X2-U packets
+ *             arriving at intermediate Sat 1 must forward to Sat 2 with the exact matching bearer
+ *             TEID without misrouting TEIDs (multi-bearer) or hitting NS_ABORT_IF in
+ *             GetDataRadioBearerInfo (single-bearer QFI 1 and multi-bearer QFI 3);
+ *        (2a) Single-bearer RecvIdealUeContextRemoveRequest must send DoSendReleaseIndication
+ *             with QFI 1 (not DRBID 3) so PGW deactivates QFI 1 classifier/TEID without leaking;
+ *        (2b) Multi-bearer full RecvIdealUeContextRemoveRequest must send QFIs {1, 3} (not
+ *             {3, 5}) so PGW deactivates both QFI 1 and QFI 3;
+ *        (2c) Partial-bearer RecvIdealUeContextRemoveRequest holding only QFI 1 (DRBID 3) while
+ *             EPC also holds dedicated QFI 3 must deactivate QFI 1 and preserve dedicated QFI 3
+ *             (never delete wrong dedicated QFI 3 via DRBID 3 collision).
+ */
+class NrNtnGnbRrcDrbidQfiMappingTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnGnbRrcDrbidQfiMappingTestCase()
+        : TestCase("3GPP TS 38.300 9.2.3.2.1, TS 38.423 9.2.1.1, TS 38.413 8.2.4 gNB RRC QFI "
+                   "vs DRBID mapping in X2-U forwarding and S1-AP E-RAB Release Indication")
+    {
+    }
+
+  private:
+    /**
+     * @brief Create a dedicated downlink NrQosFlow and NrQosRule matching UDP @p dstPort.
+     *
+     * @param dstPort Downlink UDP destination port on the UE.
+     * @param flowOut Output dedicated NrQosFlow.
+     * @param ruleOut Output dedicated NrQosRule (precedence 10 < default 255).
+     */
+    static void BuildDedicatedDlFlowAndRule(uint16_t dstPort,
+                                            NrQosFlow& flowOut,
+                                            Ptr<NrQosRule>& ruleOut)
+    {
+        NrGbrQosInformation qos;
+        qos.gbrDl = 100000;
+        qos.gbrUl = 100000;
+        qos.mbrDl = 200000;
+        qos.mbrUl = 200000;
+        flowOut = NrQosFlow(NrQosFlow::GBR_CONV_VOICE, qos);
+        flowOut.arp.priorityLevel = 8;
+        flowOut.arp.preemptionCapability = true;
+        flowOut.arp.preemptionVulnerability = true;
+
+        ruleOut = Create<NrQosRule>();
+        ruleOut->SetPrecedence(10);
+        NrQosRule::PacketFilter filter;
+        filter.direction = NrQosRule::DOWNLINK;
+        filter.localPortStart = dstPort;
+        filter.localPortEnd = dstPort;
+        ruleOut->Add(filter);
+    }
+
+    /**
+     * @brief Sub-test 1a: Single-bearer (QFI 1 -> DRBID 3) X2-U forwarding during
+     *        HANDOVER_JOINING (end-to-end) and CONNECTED_NORMALLY (direct RecvUeData).
+     *
+     * @return True if all single-bearer X2-U forwarding assertions passed.
+     */
+    bool VerifySingleBearerX2uForwarding()
+    {
+        const std::string tag = "[1a: Single-Bearer X2-U] ";
+        constexpr uint16_t kDlPort = 9301;
+        constexpr uint8_t kTagJoinX2u = 0x41;
+        constexpr uint8_t kTagDirectX2u = 0x42;
+        constexpr uint32_t kJoinCount = 5;
+        constexpr uint32_t kDirectCount = 3;
+
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint32_t teid1 = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t srcForwardedJoinCount = 0;
+        uint32_t tgtRxJoinCount = 0;
+        uint32_t tgtRxWhileJoiningCount = 0;
+        uint32_t tgtDrb3JoinPdcpCount = 0;
+        uint32_t tgtDrb3DirectPdcpCount = 0;
+        uint32_t ueRxJoinCount = 0;
+        uint32_t ueRxDirectCount = 0;
+
+        {
+            SpyPerDrbRlcSapProvider tgtDrb3Spy;
+            SpyForwardingX2SapProvider sat0X2TxSpy;
+            SpyForwardingX2SapProvider sat1X2TxSpy;
+            SpyX2uRxSapUser sat1X2RxSpy;
+            TaggedUdpReceiver ueDlRx;
+            TaggedUdpSender remoteDlTx;
+            DrbidQfiTestCleanupGuard cleanup;
+            cleanup.rlcSpies.push_back(&tgtDrb3Spy);
+            cleanup.x2TxSpies.push_back(&sat0X2TxSpy);
+            cleanup.x2TxSpies.push_back(&sat1X2TxSpy);
+            cleanup.x2RxSpies.push_back(&sat1X2RxSpy);
+            cleanup.udpReceivers.push_back(&ueDlRx);
+            cleanup.udpSenders.push_back(&remoteDlTx);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -2.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+
+            sat0X2TxSpy.Attach(sat0Rrc, s.satNodes.Get(0)->GetObject<NrEpcX2>());
+            sat1X2TxSpy.Attach(sat1Rrc, s.satNodes.Get(1)->GetObject<NrEpcX2>());
+            sat1X2RxSpy.Attach(s.satNodes.Get(1)->GetObject<NrEpcX2>(), sat1Rrc);
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            ueDlRx.Install(s.ueNodes.Get(0), kDlPort);
+            remoteDlTx.Install(remoteHost, ueAddr, kDlPort);
+
+            sat1X2TxSpy.onSendHoRequestAck =
+                [&, sat1Rrc](const NrEpcX2Sap::HandoverRequestAckParams& ack) {
+                    const uint16_t tgtRnti = ack.newGnbUeX2apId;
+                    sat1X2RxSpy.trackedRnti = tgtRnti;
+                    if (sat1Rrc->HasUeManager(tgtRnti))
+                    {
+                        const auto& drbs = sat1Rrc->GetUeManager(tgtRnti)->GetDrbMap();
+                        auto it3 = drbs.find(3);
+                        if (it3 != drbs.end() && it3->second && it3->second->m_pdcp &&
+                            it3->second->m_rlc)
+                        {
+                            tgtDrb3Spy.Attach(it3->second->m_pdcp,
+                                              it3->second->m_rlc->GetNrRlcSapProvider());
+                        }
+                    }
+                };
+
+            sat0X2TxSpy.onSendSnStatusTransfer =
+                [&](const NrEpcX2Sap::SnStatusTransferParams&) {
+                    for (uint32_t i = 0; i < kJoinCount; ++i)
+                    {
+                        Simulator::Schedule(MicroSeconds(500 + i * 1000),
+                                            [&, i]() { remoteDlTx.Send(i, kTagJoinX2u); });
+                    }
+                };
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* count, uint64_t, uint16_t, uint16_t) { ++(*count); },
+                    &hoEndOkCount));
+
+            Simulator::Schedule(MilliSeconds(200), [&, sat0Rrc, ueRrc]() {
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    const auto& drbs = sat0Rrc->GetUeManager(srcRnti)->GetDrbMap();
+                    auto it3 = drbs.find(3);
+                    if (it3 != drbs.end() && it3->second)
+                    {
+                        teid1 = it3->second->m_gtpTeid;
+                    }
+                }
+            });
+
+            s.nrHelper->HandoverRequest(MilliSeconds(240),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(0),
+                                        s.gnbDevs.Get(1));
+
+            // Direct X2-U forwarding while target UE is CONNECTED_NORMALLY.
+            Simulator::Schedule(MilliSeconds(460), [&, sat1Rrc, remoteHostAddr, ueAddr]() {
+                if (teid1 == 0)
+                {
+                    return;
+                }
+                for (uint32_t i = 0; i < kDirectCount; ++i)
+                {
+                    NrEpcX2SapUser::UeDataParams p{};
+                    p.sourceCellId = cell0;
+                    p.targetCellId = cell1;
+                    p.gtpTeid = teid1;
+                    p.ueData = CreateTaggedIpv4UdpPacket(remoteHostAddr,
+                                                         ueAddr,
+                                                         40000,
+                                                         kDlPort,
+                                                         i,
+                                                         kTagDirectX2u);
+                    sat1Rrc->GetEpcX2SapUser()->RecvUeData(p);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(580));
+            Simulator::Run();
+
+            ueFinalCell = ueRrc->GetCellId();
+            for (const auto& rec : sat0X2TxSpy.forwardedUeData)
+            {
+                if (rec.gtpTeid == teid1 && rec.hasTag && rec.tag == kTagJoinX2u)
+                {
+                    ++srcForwardedJoinCount;
+                }
+            }
+            tgtRxJoinCount = sat1X2RxSpy.rxCount;
+            tgtRxWhileJoiningCount = sat1X2RxSpy.rxWhileJoiningCount;
+            tgtDrb3JoinPdcpCount = tgtDrb3Spy.CountByTag(kTagJoinX2u, 3);
+            tgtDrb3DirectPdcpCount = tgtDrb3Spy.CountByTag(kTagDirectX2u, 3);
+            ueRxJoinCount = ueDlRx.CountUniqueSeqByTag(kTagJoinX2u);
+            ueRxDirectCount = ueDlRx.CountUniqueSeqByTag(kTagDirectX2u);
+        }
+
+        NS_TEST_EXPECT_MSG_NE(teid1, 0u, tag + "Default bearer DRBID 3 must have non-zero TEID");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, tag + "X2 handover Sat 0 -> Sat 1 must complete");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, tag + "UE must end attached to target Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(srcForwardedJoinCount,
+                              kJoinCount,
+                              tag + "Source Sat 0 must forward all DL packets over X2-U during "
+                                    "HANDOVER_LEAVING");
+        NS_TEST_EXPECT_MSG_EQ(tgtRxJoinCount,
+                              kJoinCount,
+                              tag + "Target Sat 1 must receive all forwarded X2-U packets");
+        NS_TEST_EXPECT_MSG_EQ(tgtRxWhileJoiningCount,
+                              kJoinCount,
+                              tag + "Forwarded X2-U packets must arrive during HANDOVER_JOINING");
+
+        NS_TEST_EXPECT_MSG_EQ(tgtDrb3JoinPdcpCount,
+                              kJoinCount,
+                              tag + "Target Sat 1 DRBID 3 (QFI 1) PDCP must transmit all "
+                                    "X2-U packets buffered during HANDOVER_JOINING (must not "
+                                    "silently drop via Qfi2Drbid(drbid=3)=5)");
+        NS_TEST_EXPECT_MSG_EQ(ueRxJoinCount,
+                              kJoinCount,
+                              tag + "UE must receive 100% of X2-U forwarded DL UDP packets "
+                                    "across handover");
+        NS_TEST_EXPECT_MSG_EQ(tgtDrb3DirectPdcpCount,
+                              kDirectCount,
+                              tag + "Target Sat 1 DRBID 3 (QFI 1) PDCP must transmit all direct "
+                                    "CONNECTED_NORMALLY X2-U forwarded packets");
+        NS_TEST_EXPECT_MSG_EQ(ueRxDirectCount,
+                              kDirectCount,
+                              tag + "UE must receive 100% of direct CONNECTED_NORMALLY X2-U "
+                                    "forwarded DL packets");
+
+        return (teid1 != 0u && hoEndOkCount == 1u && tgtDrb3JoinPdcpCount == kJoinCount &&
+                ueRxJoinCount == kJoinCount && tgtDrb3DirectPdcpCount == kDirectCount &&
+                ueRxDirectCount == kDirectCount);
+    }
+
+    /**
+     * @brief Sub-test 1b: Multi-bearer UE (QFI 1 -> DRBID 3 + QFI 3 -> DRBID 5) X2-U forwarding
+     *        verifying QFI 1 is never misrouted onto DRBID 5 and QFI 3 is never silently dropped.
+     *
+     * @return True if all multi-bearer X2-U routing assertions passed.
+     */
+    bool VerifyMultiBearerX2uForwarding()
+    {
+        const std::string tag = "[1b: Multi-Bearer X2-U] ";
+        constexpr uint16_t kDefaultPort = 9311;
+        constexpr uint16_t kDedicatedPort = 9313;
+        constexpr uint8_t kTagJoinQfi1 = 0x51;
+        constexpr uint8_t kTagJoinQfi3 = 0x53;
+        constexpr uint8_t kTagDirectQfi1 = 0x61;
+        constexpr uint8_t kTagDirectQfi3 = 0x63;
+        constexpr uint32_t kJoinCount = 3;
+        constexpr uint32_t kDirectCount = 2;
+
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint8_t dedicatedQfi = 0;
+        uint32_t teid1 = 0;
+        uint32_t teid3 = 0;
+        uint32_t hoEndOkCount = 0;
+        uint32_t srcFwdQfi1 = 0;
+        uint32_t srcFwdQfi3 = 0;
+        uint32_t drb3JoinQfi1 = 0;
+        uint32_t drb3JoinQfi3 = 0;
+        uint32_t drb5JoinQfi1 = 0;
+        uint32_t drb5JoinQfi3 = 0;
+        uint32_t drb3DirectQfi1 = 0;
+        uint32_t drb3DirectQfi3 = 0;
+        uint32_t drb5DirectQfi1 = 0;
+        uint32_t drb5DirectQfi3 = 0;
+        uint32_t ueRxJoinQfi1 = 0;
+        uint32_t ueRxJoinQfi3 = 0;
+        uint32_t ueRxDirectQfi1 = 0;
+        uint32_t ueRxDirectQfi3 = 0;
+
+        {
+            SpyPerDrbRlcSapProvider tgtDrb3Spy;
+            SpyPerDrbRlcSapProvider tgtDrb5Spy;
+            SpyForwardingX2SapProvider sat0X2TxSpy;
+            SpyForwardingX2SapProvider sat1X2TxSpy;
+            TaggedUdpReceiver ueDefaultRx;
+            TaggedUdpReceiver ueDedicatedRx;
+            TaggedUdpSender remoteDefaultTx;
+            TaggedUdpSender remoteDedicatedTx;
+            DrbidQfiTestCleanupGuard cleanup;
+            cleanup.rlcSpies.push_back(&tgtDrb3Spy);
+            cleanup.rlcSpies.push_back(&tgtDrb5Spy);
+            cleanup.x2TxSpies.push_back(&sat0X2TxSpy);
+            cleanup.x2TxSpies.push_back(&sat1X2TxSpy);
+            cleanup.udpReceivers.push_back(&ueDefaultRx);
+            cleanup.udpReceivers.push_back(&ueDedicatedRx);
+            cleanup.udpSenders.push_back(&remoteDefaultTx);
+            cleanup.udpSenders.push_back(&remoteDedicatedTx);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -2.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            NrQosFlow dedicatedFlow;
+            Ptr<NrQosRule> dedicatedRule;
+            BuildDedicatedDlFlowAndRule(kDedicatedPort, dedicatedFlow, dedicatedRule);
+            dedicatedQfi =
+                s.nrHelper->ActivateDedicatedQosFlow(s.ueDevs.Get(0), dedicatedFlow, dedicatedRule);
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+
+            sat0X2TxSpy.Attach(sat0Rrc, s.satNodes.Get(0)->GetObject<NrEpcX2>());
+            sat1X2TxSpy.Attach(sat1Rrc, s.satNodes.Get(1)->GetObject<NrEpcX2>());
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            ueDefaultRx.Install(s.ueNodes.Get(0), kDefaultPort);
+            ueDedicatedRx.Install(s.ueNodes.Get(0), kDedicatedPort);
+            remoteDefaultTx.Install(remoteHost, ueAddr, kDefaultPort);
+            remoteDedicatedTx.Install(remoteHost, ueAddr, kDedicatedPort);
+
+            sat1X2TxSpy.onSendHoRequestAck =
+                [&, sat1Rrc](const NrEpcX2Sap::HandoverRequestAckParams& ack) {
+                    const uint16_t tgtRnti = ack.newGnbUeX2apId;
+                    if (sat1Rrc->HasUeManager(tgtRnti))
+                    {
+                        const auto& drbs = sat1Rrc->GetUeManager(tgtRnti)->GetDrbMap();
+                        if (auto it3 = drbs.find(3);
+                            it3 != drbs.end() && it3->second && it3->second->m_pdcp &&
+                            it3->second->m_rlc)
+                        {
+                            tgtDrb3Spy.Attach(it3->second->m_pdcp,
+                                              it3->second->m_rlc->GetNrRlcSapProvider());
+                        }
+                        if (auto it5 = drbs.find(5);
+                            it5 != drbs.end() && it5->second && it5->second->m_pdcp &&
+                            it5->second->m_rlc)
+                        {
+                            tgtDrb5Spy.Attach(it5->second->m_pdcp,
+                                              it5->second->m_rlc->GetNrRlcSapProvider());
+                        }
+                    }
+                };
+
+            sat0X2TxSpy.onSendSnStatusTransfer =
+                [&](const NrEpcX2Sap::SnStatusTransferParams&) {
+                    for (uint32_t i = 0; i < kJoinCount; ++i)
+                    {
+                        Simulator::Schedule(MicroSeconds(500 + i * 1000), [&, i]() {
+                            remoteDefaultTx.Send(i, kTagJoinQfi1);
+                            remoteDedicatedTx.Send(i, kTagJoinQfi3);
+                        });
+                    }
+                };
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* count, uint64_t, uint16_t, uint16_t) { ++(*count); },
+                    &hoEndOkCount));
+
+            Simulator::Schedule(MilliSeconds(200), [&, sat0Rrc, ueRrc]() {
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    const auto& drbs = sat0Rrc->GetUeManager(srcRnti)->GetDrbMap();
+                    if (auto it3 = drbs.find(3); it3 != drbs.end() && it3->second)
+                    {
+                        teid1 = it3->second->m_gtpTeid;
+                    }
+                    if (auto it5 = drbs.find(5); it5 != drbs.end() && it5->second)
+                    {
+                        teid3 = it5->second->m_gtpTeid;
+                    }
+                }
+            });
+
+            s.nrHelper->HandoverRequest(MilliSeconds(240),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(0),
+                                        s.gnbDevs.Get(1));
+
+            Simulator::Schedule(MilliSeconds(460), [&, sat1Rrc, remoteHostAddr, ueAddr]() {
+                if (teid1 == 0 || teid3 == 0)
+                {
+                    return;
+                }
+                for (uint32_t i = 0; i < kDirectCount; ++i)
+                {
+                    NrEpcX2SapUser::UeDataParams p1{};
+                    p1.sourceCellId = cell0;
+                    p1.targetCellId = cell1;
+                    p1.gtpTeid = teid1;
+                    p1.ueData = CreateTaggedIpv4UdpPacket(remoteHostAddr,
+                                                          ueAddr,
+                                                          40100,
+                                                          kDefaultPort,
+                                                          i,
+                                                          kTagDirectQfi1);
+                    sat1Rrc->GetEpcX2SapUser()->RecvUeData(p1);
+
+                    NrEpcX2SapUser::UeDataParams p3{};
+                    p3.sourceCellId = cell0;
+                    p3.targetCellId = cell1;
+                    p3.gtpTeid = teid3;
+                    p3.ueData = CreateTaggedIpv4UdpPacket(remoteHostAddr,
+                                                          ueAddr,
+                                                          40101,
+                                                          kDedicatedPort,
+                                                          i,
+                                                          kTagDirectQfi3);
+                    sat1Rrc->GetEpcX2SapUser()->RecvUeData(p3);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(580));
+            Simulator::Run();
+
+            for (const auto& rec : sat0X2TxSpy.forwardedUeData)
+            {
+                if (rec.gtpTeid == teid1 && rec.hasTag && rec.tag == kTagJoinQfi1)
+                {
+                    ++srcFwdQfi1;
+                }
+                if (rec.gtpTeid == teid3 && rec.hasTag && rec.tag == kTagJoinQfi3)
+                {
+                    ++srcFwdQfi3;
+                }
+            }
+            drb3JoinQfi1 = tgtDrb3Spy.CountByTag(kTagJoinQfi1, 3);
+            drb3JoinQfi3 = tgtDrb3Spy.CountByTag(kTagJoinQfi3, 3);
+            drb5JoinQfi1 = tgtDrb5Spy.CountByTag(kTagJoinQfi1, 5);
+            drb5JoinQfi3 = tgtDrb5Spy.CountByTag(kTagJoinQfi3, 5);
+            drb3DirectQfi1 = tgtDrb3Spy.CountByTag(kTagDirectQfi1, 3);
+            drb3DirectQfi3 = tgtDrb3Spy.CountByTag(kTagDirectQfi3, 3);
+            drb5DirectQfi1 = tgtDrb5Spy.CountByTag(kTagDirectQfi1, 5);
+            drb5DirectQfi3 = tgtDrb5Spy.CountByTag(kTagDirectQfi3, 5);
+            ueRxJoinQfi1 = ueDefaultRx.CountUniqueSeqByTag(kTagJoinQfi1);
+            ueRxJoinQfi3 = ueDedicatedRx.CountUniqueSeqByTag(kTagJoinQfi3);
+            ueRxDirectQfi1 = ueDefaultRx.CountUniqueSeqByTag(kTagDirectQfi1);
+            ueRxDirectQfi3 = ueDedicatedRx.CountUniqueSeqByTag(kTagDirectQfi3);
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dedicatedQfi),
+                              3u,
+                              tag + "First dedicated QoS flow must be assigned QFI 3");
+        NS_TEST_EXPECT_MSG_NE(teid1, 0u, tag + "QFI 1 (DRBID 3) must have valid TEID");
+        NS_TEST_EXPECT_MSG_NE(teid3, 0u, tag + "QFI 3 (DRBID 5) must have valid TEID");
+        NS_TEST_EXPECT_MSG_NE(teid1, teid3, tag + "QFI 1 and QFI 3 must have distinct TEIDs");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, tag + "Multi-bearer X2 handover must complete");
+        NS_TEST_EXPECT_MSG_EQ(srcFwdQfi1,
+                              kJoinCount,
+                              tag + "Source Sat 0 must X2-U forward all QFI 1 packets");
+        NS_TEST_EXPECT_MSG_EQ(srcFwdQfi3,
+                              kJoinCount,
+                              tag + "Source Sat 0 must X2-U forward all QFI 3 packets");
+
+        NS_TEST_EXPECT_MSG_EQ(drb3JoinQfi1,
+                              kJoinCount,
+                              tag + "HANDOVER_JOINING QFI 1 packets must transmit on DRBID 3 "
+                                    "(LCID 3)");
+        NS_TEST_EXPECT_MSG_EQ(drb5JoinQfi1,
+                              0u,
+                              tag + "HANDOVER_JOINING QFI 1 packets must NOT be silently misrouted "
+                                    "onto DRBID 5 (QFI 3)");
+        NS_TEST_EXPECT_MSG_EQ(drb5JoinQfi3,
+                              kJoinCount,
+                              tag + "HANDOVER_JOINING QFI 3 packets must transmit on DRBID 5 "
+                                    "(LCID 5), not drop via Qfi2Drbid(5)=7");
+        NS_TEST_EXPECT_MSG_EQ(drb3JoinQfi3,
+                              0u,
+                              tag + "HANDOVER_JOINING QFI 3 packets must NOT appear on DRBID 3");
+        NS_TEST_EXPECT_MSG_EQ(ueRxJoinQfi1,
+                              kJoinCount,
+                              tag + "UE default port must receive all HANDOVER_JOINING QFI 1 "
+                                    "packets");
+        NS_TEST_EXPECT_MSG_EQ(ueRxJoinQfi3,
+                              kJoinCount,
+                              tag + "UE dedicated port must receive all HANDOVER_JOINING QFI 3 "
+                                    "packets");
+
+        NS_TEST_EXPECT_MSG_EQ(drb3DirectQfi1,
+                              kDirectCount,
+                              tag + "CONNECTED_NORMALLY QFI 1 packets must transmit on DRBID 3");
+        NS_TEST_EXPECT_MSG_EQ(drb5DirectQfi1,
+                              0u,
+                              tag + "CONNECTED_NORMALLY QFI 1 packets must NOT be misrouted onto "
+                                    "DRBID 5");
+        NS_TEST_EXPECT_MSG_EQ(drb5DirectQfi3,
+                              kDirectCount,
+                              tag + "CONNECTED_NORMALLY QFI 3 packets must transmit on DRBID 5");
+        NS_TEST_EXPECT_MSG_EQ(drb3DirectQfi3,
+                              0u,
+                              tag + "CONNECTED_NORMALLY QFI 3 packets must NOT appear on DRBID 3");
+        NS_TEST_EXPECT_MSG_EQ(ueRxDirectQfi1,
+                              kDirectCount,
+                              tag + "UE default port must receive direct X2-U QFI 1 packets");
+        NS_TEST_EXPECT_MSG_EQ(ueRxDirectQfi3,
+                              kDirectCount,
+                              tag + "UE dedicated port must receive direct X2-U QFI 3 packets");
+
+        return (dedicatedQfi == 3u && teid1 != 0u && teid3 != 0u && drb3JoinQfi1 == kJoinCount &&
+                drb5JoinQfi1 == 0u && drb5JoinQfi3 == kJoinCount &&
+                drb3DirectQfi1 == kDirectCount && drb5DirectQfi1 == 0u &&
+                drb5DirectQfi3 == kDirectCount);
+    }
+
+    /**
+     * @brief Sub-test 1c-i: Multi-bearer chained HO (Sat 0 -> Sat 1 -> Sat 2) verifying delayed
+     *        X2-U packets arriving at intermediate Sat 1 during HANDOVER_LEAVING forward to Sat 2
+     *        with the exact matching TEID (QFI 1 -> teid1, QFI 3 -> teid3) without misrouting or
+     *        crashing in GetDataRadioBearerInfo.
+     *
+     * @return True if chained HO forwarding preserved both QFI 1 and QFI 3 TEIDs cleanly.
+     */
+    bool VerifyChainedHoX2uForwardingMultiBearer()
+    {
+        const std::string tag = "[1c-i: Chained HO Multi-Bearer] ";
+        constexpr uint16_t kDefaultPort = 9321;
+        constexpr uint16_t kDedicatedPort = 9323;
+        constexpr uint8_t kTagChainQfi1 = 0x71;
+        constexpr uint8_t kTagChainQfi3 = 0x73;
+
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t cell2 = 0;
+        uint32_t teid1 = 0;
+        uint32_t teid3 = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t ueFinalCell = 0;
+        bool sat1WasLeavingAtInject = false;
+        bool qfi1Forwarded = false;
+        uint16_t qfi1FwdTargetCell = 0;
+        uint32_t qfi1FwdTeid = 0;
+        bool qfi3Forwarded = false;
+        uint16_t qfi3FwdTargetCell = 0;
+        uint32_t qfi3FwdTeid = 0;
+        uint32_t ueRxChainQfi1 = 0;
+        uint32_t ueRxChainQfi3 = 0;
+
+        {
+            SpyForwardingX2SapProvider sat1X2TxSpy;
+            TaggedUdpReceiver ueDefaultRx;
+            TaggedUdpReceiver ueDedicatedRx;
+            DrbidQfiTestCleanupGuard cleanup;
+            cleanup.x2TxSpies.push_back(&sat1X2TxSpy);
+            cleanup.udpReceivers.push_back(&ueDefaultRx);
+            cleanup.udpReceivers.push_back(&ueDedicatedRx);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, -2.0, 600000.0),
+                                                    Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, 2.0, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventT1");
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            NrQosFlow dedicatedFlow;
+            Ptr<NrQosRule> dedicatedRule;
+            BuildDedicatedDlFlowAndRule(kDedicatedPort, dedicatedFlow, dedicatedRule);
+            s.nrHelper->ActivateDedicatedQosFlow(s.ueDevs.Get(0), dedicatedFlow, dedicatedRule);
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+            sat2Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+
+            sat1X2TxSpy.Attach(sat1Rrc, s.satNodes.Get(1)->GetObject<NrEpcX2>());
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            ueDefaultRx.Install(s.ueNodes.Get(0), kDefaultPort);
+            ueDedicatedRx.Install(s.ueNodes.Get(0), kDedicatedPort);
+
+            uint16_t sat1Rnti = 0;
+            sat1X2TxSpy.onSendHoRequestAck =
+                [&](const NrEpcX2Sap::HandoverRequestAckParams& ack) {
+                    if (ack.sourceCellId == cell0 && ack.targetCellId == cell1)
+                    {
+                        sat1Rnti = ack.newGnbUeX2apId;
+                    }
+                };
+
+            sat1X2TxSpy.onSendSnStatusTransfer =
+                [&, sat1Rrc, remoteHostAddr, ueAddr](
+                    const NrEpcX2Sap::SnStatusTransferParams& sst) {
+                    if (sst.targetCellId != cell2)
+                    {
+                        return;
+                    }
+                    Simulator::Schedule(MicroSeconds(100), [&, sat1Rrc, remoteHostAddr, ueAddr]() {
+                        if (sat1Rnti == 0 || !sat1Rrc->HasUeManager(sat1Rnti))
+                        {
+                            return;
+                        }
+                        sat1WasLeavingAtInject = (sat1Rrc->GetUeManager(sat1Rnti)->GetState() ==
+                                                  NrUeManager::HANDOVER_LEAVING);
+                        if (!sat1WasLeavingAtInject || teid1 == 0 || teid3 == 0)
+                        {
+                            return;
+                        }
+
+                        const size_t beforeQfi1 = sat1X2TxSpy.forwardedUeData.size();
+                        NrEpcX2SapUser::UeDataParams p1{};
+                        p1.sourceCellId = cell0;
+                        p1.targetCellId = cell1;
+                        p1.gtpTeid = teid1;
+                        p1.ueData = CreateTaggedIpv4UdpPacket(remoteHostAddr,
+                                                              ueAddr,
+                                                              40200,
+                                                              kDefaultPort,
+                                                              1u,
+                                                              kTagChainQfi1);
+                        sat1Rrc->GetEpcX2SapUser()->RecvUeData(p1);
+                        if (sat1X2TxSpy.forwardedUeData.size() > beforeQfi1)
+                        {
+                            const auto& rec = sat1X2TxSpy.forwardedUeData.back();
+                            qfi1Forwarded = true;
+                            qfi1FwdTargetCell = rec.targetCellId;
+                            qfi1FwdTeid = rec.gtpTeid;
+                        }
+
+                        // Only exercise QFI 3 (DRBID 5 -> Qfi2Drbid(5)=7) in HANDOVER_LEAVING
+                        // after confirming QFI 1 was not shifted to DRBID 5, so TDD Red exits
+                        // cleanly with code 1 instead of triggering NS_ABORT_IF(7).
+                        if (qfi1Forwarded && qfi1FwdTeid == teid1)
+                        {
+                            const size_t beforeQfi3 = sat1X2TxSpy.forwardedUeData.size();
+                            NrEpcX2SapUser::UeDataParams p3{};
+                            p3.sourceCellId = cell0;
+                            p3.targetCellId = cell1;
+                            p3.gtpTeid = teid3;
+                            p3.ueData = CreateTaggedIpv4UdpPacket(remoteHostAddr,
+                                                                  ueAddr,
+                                                                  40201,
+                                                                  kDedicatedPort,
+                                                                  1u,
+                                                                  kTagChainQfi3);
+                            sat1Rrc->GetEpcX2SapUser()->RecvUeData(p3);
+                            if (sat1X2TxSpy.forwardedUeData.size() > beforeQfi3)
+                            {
+                                const auto& rec = sat1X2TxSpy.forwardedUeData.back();
+                                qfi3Forwarded = true;
+                                qfi3FwdTargetCell = rec.targetCellId;
+                                qfi3FwdTeid = rec.gtpTeid;
+                            }
+                        }
+                    });
+                };
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* count, uint64_t, uint16_t, uint16_t) { ++(*count); },
+                    &hoEndOkCount));
+
+            Simulator::Schedule(MilliSeconds(180), [&, sat0Rrc, ueRrc]() {
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    const auto& drbs = sat0Rrc->GetUeManager(srcRnti)->GetDrbMap();
+                    if (auto it3 = drbs.find(3); it3 != drbs.end() && it3->second)
+                    {
+                        teid1 = it3->second->m_gtpTeid;
+                    }
+                    if (auto it5 = drbs.find(5); it5 != drbs.end() && it5->second)
+                    {
+                        teid3 = it5->second->m_gtpTeid;
+                    }
+                }
+            });
+
+            // HO #1: Sat 0 -> Sat 1.
+            s.nrHelper->HandoverRequest(MilliSeconds(200),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(0),
+                                        s.gnbDevs.Get(1));
+            // HO #2: Sat 1 -> Sat 2 (chained HO while Sat 1 retains Sat 0->Sat 1 X2-U TEIDs).
+            s.nrHelper->HandoverRequest(MilliSeconds(400),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(1),
+                                        s.gnbDevs.Get(2));
+
+            Simulator::Stop(MilliSeconds(650));
+            Simulator::Run();
+
+            ueFinalCell = ueRrc->GetCellId();
+            ueRxChainQfi1 = ueDefaultRx.CountUniqueSeqByTag(kTagChainQfi1);
+            ueRxChainQfi3 = ueDedicatedRx.CountUniqueSeqByTag(kTagChainQfi3);
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              2u,
+                              tag + "Chained handovers Sat 0 -> Sat 1 -> Sat 2 must complete");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell2, tag + "UE must end attached to Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat1WasLeavingAtInject,
+                              true,
+                              tag + "Intermediate Sat 1 must be in HANDOVER_LEAVING when delayed "
+                                    "X2-U packet arrives");
+        NS_TEST_EXPECT_MSG_EQ(qfi1Forwarded,
+                              true,
+                              tag + "Delayed X2-U QFI 1 packet must be re-forwarded to Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(qfi1FwdTargetCell,
+                              cell2,
+                              tag + "Re-forwarded QFI 1 X2-U packet must target Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(qfi1FwdTeid,
+                              teid1,
+                              tag + "Chained HO HANDOVER_LEAVING must forward QFI 1 packet with "
+                                    "teid1 (must not look up DRBID 5 / teid3 via Qfi2Drbid(3)=5)");
+        NS_TEST_EXPECT_MSG_EQ(qfi3Forwarded,
+                              true,
+                              tag + "Delayed X2-U QFI 3 packet must re-forward to Sat 2 without "
+                                    "aborting in GetDataRadioBearerInfo(7)");
+        NS_TEST_EXPECT_MSG_EQ(qfi3FwdTargetCell,
+                              cell2,
+                              tag + "Re-forwarded QFI 3 X2-U packet must target Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(qfi3FwdTeid,
+                              teid3,
+                              tag + "Chained HO HANDOVER_LEAVING must forward QFI 3 packet with "
+                                    "teid3");
+        NS_TEST_EXPECT_MSG_EQ(ueRxChainQfi1,
+                              1u,
+                              tag + "UE on Sat 2 must receive chained X2-U forwarded QFI 1 packet");
+        NS_TEST_EXPECT_MSG_EQ(ueRxChainQfi3,
+                              1u,
+                              tag + "UE on Sat 2 must receive chained X2-U forwarded QFI 3 packet");
+
+        return (qfi1Forwarded && qfi1FwdTeid == teid1 && qfi3Forwarded && qfi3FwdTeid == teid3 &&
+                ueRxChainQfi1 == 1u && ueRxChainQfi3 == 1u);
+    }
+
+    /**
+     * @brief Sub-test 1c-ii: Single-bearer chained HO (Sat 0 -> Sat 1 -> Sat 2) with ONLY DRBID 3
+     *        in m_drbMap (no DRBID 5), proving DoRecvUeData in HANDOVER_LEAVING does not hit
+     *        NS_ABORT_IF in GetDataRadioBearerInfo(5) and forwards cleanly with teid1.
+     */
+    void VerifyChainedHoX2uForwardingSingleBearerNoAbort()
+    {
+        const std::string tag = "[1c-ii: Chained HO Single-Bearer No-Abort] ";
+        constexpr uint16_t kDefaultPort = 9331;
+        constexpr uint8_t kTagChainSingle = 0x75;
+
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t cell2 = 0;
+        uint32_t teid1 = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t ueFinalCell = 0;
+        bool sat1WasLeavingAtInject = false;
+        uint32_t sat1DrbCountAtInject = 0;
+        bool forwarded = false;
+        uint16_t fwdTargetCell = 0;
+        uint32_t fwdTeid = 0;
+        uint32_t ueRxChainSingle = 0;
+
+        {
+            SpyForwardingX2SapProvider sat1X2TxSpy;
+            TaggedUdpReceiver ueDefaultRx;
+            DrbidQfiTestCleanupGuard cleanup;
+            cleanup.x2TxSpies.push_back(&sat1X2TxSpy);
+            cleanup.udpReceivers.push_back(&ueDefaultRx);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, -2.0, 600000.0),
+                                                    Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, 2.0, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventT1");
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+            sat2Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+
+            sat1X2TxSpy.Attach(sat1Rrc, s.satNodes.Get(1)->GetObject<NrEpcX2>());
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+            ueDefaultRx.Install(s.ueNodes.Get(0), kDefaultPort);
+
+            uint16_t sat1Rnti = 0;
+            sat1X2TxSpy.onSendHoRequestAck =
+                [&](const NrEpcX2Sap::HandoverRequestAckParams& ack) {
+                    if (ack.sourceCellId == cell0 && ack.targetCellId == cell1)
+                    {
+                        sat1Rnti = ack.newGnbUeX2apId;
+                    }
+                };
+
+            sat1X2TxSpy.onSendSnStatusTransfer =
+                [&, sat1Rrc, remoteHostAddr, ueAddr](
+                    const NrEpcX2Sap::SnStatusTransferParams& sst) {
+                    if (sst.targetCellId != cell2)
+                    {
+                        return;
+                    }
+                    Simulator::Schedule(MicroSeconds(100), [&, sat1Rrc, remoteHostAddr, ueAddr]() {
+                        if (sat1Rnti == 0 || !sat1Rrc->HasUeManager(sat1Rnti))
+                        {
+                            return;
+                        }
+                        Ptr<NrUeManager> mgr = sat1Rrc->GetUeManager(sat1Rnti);
+                        sat1WasLeavingAtInject = (mgr->GetState() == NrUeManager::HANDOVER_LEAVING);
+                        sat1DrbCountAtInject = static_cast<uint32_t>(mgr->GetDrbMap().size());
+                        if (!sat1WasLeavingAtInject || teid1 == 0)
+                        {
+                            return;
+                        }
+
+                        const size_t before = sat1X2TxSpy.forwardedUeData.size();
+                        NrEpcX2SapUser::UeDataParams p{};
+                        p.sourceCellId = cell0;
+                        p.targetCellId = cell1;
+                        p.gtpTeid = teid1;
+                        p.ueData = CreateTaggedIpv4UdpPacket(remoteHostAddr,
+                                                             ueAddr,
+                                                             40300,
+                                                             kDefaultPort,
+                                                             1u,
+                                                             kTagChainSingle);
+                        sat1Rrc->GetEpcX2SapUser()->RecvUeData(p);
+                        if (sat1X2TxSpy.forwardedUeData.size() > before)
+                        {
+                            const auto& rec = sat1X2TxSpy.forwardedUeData.back();
+                            forwarded = true;
+                            fwdTargetCell = rec.targetCellId;
+                            fwdTeid = rec.gtpTeid;
+                        }
+                    });
+                };
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* count, uint64_t, uint16_t, uint16_t) { ++(*count); },
+                    &hoEndOkCount));
+
+            Simulator::Schedule(MilliSeconds(180), [&, sat0Rrc, ueRrc]() {
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    const auto& drbs = sat0Rrc->GetUeManager(srcRnti)->GetDrbMap();
+                    if (auto it3 = drbs.find(3); it3 != drbs.end() && it3->second)
+                    {
+                        teid1 = it3->second->m_gtpTeid;
+                    }
+                }
+            });
+
+            s.nrHelper->HandoverRequest(MilliSeconds(200),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(0),
+                                        s.gnbDevs.Get(1));
+            s.nrHelper->HandoverRequest(MilliSeconds(400),
+                                        s.ueDevs.Get(0),
+                                        s.gnbDevs.Get(1),
+                                        s.gnbDevs.Get(2));
+
+            Simulator::Stop(MilliSeconds(650));
+            Simulator::Run();
+
+            ueFinalCell = ueRrc->GetCellId();
+            ueRxChainSingle = ueDefaultRx.CountUniqueSeqByTag(kTagChainSingle);
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              2u,
+                              tag + "Single-bearer chained handovers Sat 0 -> Sat 1 -> Sat 2 must "
+                                    "complete");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell2, tag + "UE must end attached to Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(sat1WasLeavingAtInject,
+                              true,
+                              tag + "Sat 1 must be in HANDOVER_LEAVING during chained X2-U RX");
+        NS_TEST_EXPECT_MSG_EQ(sat1DrbCountAtInject,
+                              1u,
+                              tag + "Single-bearer UE must hold only DRBID 3 (no DRBID 5)");
+        NS_TEST_EXPECT_MSG_EQ(forwarded,
+                              true,
+                              tag + "Single-bearer HANDOVER_LEAVING must forward delayed X2-U "
+                                    "packet without NS_ABORT_IF in GetDataRadioBearerInfo(5)");
+        NS_TEST_EXPECT_MSG_EQ(fwdTargetCell, cell2, tag + "Forwarded packet must target Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(fwdTeid, teid1, tag + "Forwarded packet must carry teid1");
+        NS_TEST_EXPECT_MSG_EQ(ueRxChainSingle,
+                              1u,
+                              tag + "UE on Sat 2 must receive chained X2-U packet");
+    }
+
+    /**
+     * @brief Sub-test 2a: Single-bearer (QFI 1 -> DRBID 3) RecvIdealUeContextRemoveRequest must
+     *        call DoSendReleaseIndication with QFI 1 (not DRBID 3) so PGW deactivates QFI 1
+     *        classifier and TEID without permanent leak.
+     */
+    void VerifyS1ReleaseIndicationSingleBearer()
+    {
+        const std::string tag = "[2a: S1 Release Single-Bearer] ";
+        constexpr uint16_t kDlPort = 9401;
+        constexpr uint8_t kTagProbe = 0x81;
+
+        uint64_t ueImsi = 0;
+        uint16_t srcRnti = 0;
+        uint32_t teid1 = 0;
+        std::vector<S1ReleaseIndicationRecord> relInds;
+        std::vector<PgwS5uGtpuTxRecord> preReleaseGtpu;
+        std::vector<PgwS5uGtpuTxRecord> postReleaseGtpu;
+
+        {
+            SpyForwardingS1SapProvider s1Spy;
+            PgwS5uGtpuTxObserver pgwObs;
+            TaggedUdpSender remoteDlTx;
+            DrbidQfiTestCleanupGuard cleanup;
+            cleanup.s1Spies.push_back(&s1Spy);
+            cleanup.pgwObservers.push_back(&pgwObs);
+            cleanup.udpSenders.push_back(&remoteDlTx);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventT1");
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            ueImsi = s.ueDev->GetImsi();
+
+            Ptr<NrEpcGnbApplication> sat0App = FindGnbEpcApplication(s.satNodes.Get(0));
+            s1Spy.Attach(sat0Rrc, sat0App);
+            pgwObs.Attach(s.epcHelper->GetPgwNode());
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+            remoteDlTx.Install(remoteHost, ueAddr, kDlPort);
+
+            // Pre-release probe confirming QFI 1 classifier/TEID is active in PGW.
+            Simulator::Schedule(MilliSeconds(200), [&, sat0Rrc, ueRrc]() {
+                srcRnti = ueRrc->GetRnti();
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    const auto& drbs = sat0Rrc->GetUeManager(srcRnti)->GetDrbMap();
+                    if (auto it3 = drbs.find(3); it3 != drbs.end() && it3->second)
+                    {
+                        teid1 = it3->second->m_gtpTeid;
+                    }
+                }
+                remoteDlTx.Send(1u, kTagProbe);
+            });
+
+            // Trigger NrUeManager::RecvIdealUeContextRemoveRequest via gNB RRC SAP.
+            Simulator::Schedule(MilliSeconds(240), [&, sat0Rrc]() {
+                if (srcRnti != 0)
+                {
+                    sat0Rrc->GetNrGnbRrcSapProvider()->RecvIdealUeContextRemoveRequest(srcRnti);
+                }
+            });
+
+            // Post-release probes after S1-AP / GTP-C DeleteFlow* completes.
+            Simulator::Schedule(MilliSeconds(300), [&]() {
+                remoteDlTx.Send(2u, kTagProbe);
+                remoteDlTx.Send(3u, kTagProbe);
+            });
+
+            Simulator::Stop(MilliSeconds(360));
+            Simulator::Run();
+
+            relInds = s1Spy.releaseIndications;
+            preReleaseGtpu = pgwObs.Filter(kDlPort, MilliSeconds(190));
+            std::vector<PgwS5uGtpuTxRecord> preOnly;
+            for (const auto& rec : preReleaseGtpu)
+            {
+                if (rec.txTime < MilliSeconds(240))
+                {
+                    preOnly.push_back(rec);
+                }
+            }
+            preReleaseGtpu = std::move(preOnly);
+            postReleaseGtpu = pgwObs.Filter(kDlPort, MilliSeconds(295));
+        }
+
+        NS_TEST_EXPECT_MSG_NE(teid1, 0u, tag + "QFI 1 bearer must be active before release");
+        NS_TEST_EXPECT_MSG_EQ(preReleaseGtpu.size(),
+                              1u,
+                              tag + "PGW must tunnel pre-release DL probe on QFI 1");
+        if (!preReleaseGtpu.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(preReleaseGtpu[0].teid,
+                                  teid1,
+                                  tag + "Pre-release PGW GTP-U packet must carry teid1");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(relInds.size(),
+                              1u,
+                              tag + "RecvIdealUeContextRemoveRequest must send 1 S1-AP E-RAB "
+                                    "Release Indication");
+        if (!relInds.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(relInds[0].imsi,
+                                  ueImsi,
+                                  tag + "Release indication IMSI mismatch");
+            NS_TEST_EXPECT_MSG_EQ(relInds[0].rnti,
+                                  srcRnti,
+                                  tag + "Release indication RNTI mismatch");
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(relInds[0].qfi),
+                1u,
+                tag + "DoSendReleaseIndication must receive QFI 1 (it.second->m_qosFlowIdentity), "
+                      "not DRBID 3 (it.first)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(postReleaseGtpu.size(),
+                              0u,
+                              tag + "PGW must deactivate QFI 1 classifier and TEID so post-release "
+                                    "DL probes are NOT tunneled (must not leak QFI 1)");
+    }
+
+    /**
+     * @brief Sub-test 2b: Multi-bearer (QFI 1 -> DRBID 3 + QFI 3 -> DRBID 5) full context removal
+     *        via SendRrcConnectionRelease -> RecvIdealUeContextRemoveRequest must report QFIs
+     *        {1, 3} (not DRBIDs {3, 5}) so PGW deactivates both bearers cleanly.
+     */
+    void VerifyS1ReleaseIndicationMultiBearerFull()
+    {
+        const std::string tag = "[2b: S1 Release Multi-Bearer Full] ";
+        constexpr uint16_t kDefaultPort = 9411;
+        constexpr uint16_t kDedicatedPort = 9413;
+        constexpr uint8_t kTagProbe = 0x82;
+
+        uint8_t dedicatedQfi = 0;
+        uint16_t srcRnti = 0;
+        uint32_t teid1 = 0;
+        uint32_t teid3 = 0;
+        std::vector<uint8_t> releasedQfis;
+        std::vector<PgwS5uGtpuTxRecord> preDefault;
+        std::vector<PgwS5uGtpuTxRecord> preDedicated;
+        std::vector<PgwS5uGtpuTxRecord> postDefault;
+        std::vector<PgwS5uGtpuTxRecord> postDedicated;
+
+        {
+            SpyForwardingS1SapProvider s1Spy;
+            PgwS5uGtpuTxObserver pgwObs;
+            TaggedUdpSender remoteDefaultTx;
+            TaggedUdpSender remoteDedicatedTx;
+            DrbidQfiTestCleanupGuard cleanup;
+            cleanup.s1Spies.push_back(&s1Spy);
+            cleanup.pgwObservers.push_back(&pgwObs);
+            cleanup.udpSenders.push_back(&remoteDefaultTx);
+            cleanup.udpSenders.push_back(&remoteDedicatedTx);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventT1");
+            NrQosFlow dedicatedFlow;
+            Ptr<NrQosRule> dedicatedRule;
+            BuildDedicatedDlFlowAndRule(kDedicatedPort, dedicatedFlow, dedicatedRule);
+            dedicatedQfi =
+                s.nrHelper->ActivateDedicatedQosFlow(s.ueDevs.Get(0), dedicatedFlow, dedicatedRule);
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            Ptr<NrEpcGnbApplication> sat0App = FindGnbEpcApplication(s.satNodes.Get(0));
+            s1Spy.Attach(sat0Rrc, sat0App);
+            pgwObs.Attach(s.epcHelper->GetPgwNode());
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+            remoteDefaultTx.Install(remoteHost, ueAddr, kDefaultPort);
+            remoteDedicatedTx.Install(remoteHost, ueAddr, kDedicatedPort);
+
+            Simulator::Schedule(MilliSeconds(200), [&, sat0Rrc, ueRrc]() {
+                srcRnti = ueRrc->GetRnti();
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    const auto& drbs = sat0Rrc->GetUeManager(srcRnti)->GetDrbMap();
+                    if (auto it3 = drbs.find(3); it3 != drbs.end() && it3->second)
+                    {
+                        teid1 = it3->second->m_gtpTeid;
+                    }
+                    if (auto it5 = drbs.find(5); it5 != drbs.end() && it5->second)
+                    {
+                        teid3 = it5->second->m_gtpTeid;
+                    }
+                }
+                remoteDefaultTx.Send(1u, kTagProbe);
+                remoteDedicatedTx.Send(1u, kTagProbe);
+            });
+
+            // Release UE context via SendRrcConnectionRelease -> DoRecvIdealUeContextRemoveRequest.
+            Simulator::Schedule(MilliSeconds(240), [&, sat0Rrc]() {
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    sat0Rrc->GetUeManager(srcRnti)->SendRrcConnectionRelease();
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(300), [&]() {
+                remoteDefaultTx.Send(2u, kTagProbe);
+                remoteDedicatedTx.Send(2u, kTagProbe);
+            });
+
+            Simulator::Stop(MilliSeconds(360));
+            Simulator::Run();
+
+            for (const auto& rec : s1Spy.releaseIndications)
+            {
+                releasedQfis.push_back(rec.qfi);
+            }
+            std::sort(releasedQfis.begin(), releasedQfis.end());
+
+            for (const auto& rec : pgwObs.Filter(kDefaultPort, MilliSeconds(190)))
+            {
+                if (rec.txTime < MilliSeconds(240))
+                {
+                    preDefault.push_back(rec);
+                }
+            }
+            for (const auto& rec : pgwObs.Filter(kDedicatedPort, MilliSeconds(190)))
+            {
+                if (rec.txTime < MilliSeconds(240))
+                {
+                    preDedicated.push_back(rec);
+                }
+            }
+            postDefault = pgwObs.Filter(kDefaultPort, MilliSeconds(295));
+            postDedicated = pgwObs.Filter(kDedicatedPort, MilliSeconds(295));
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dedicatedQfi),
+                              3u,
+                              tag + "Dedicated QoS flow must be assigned QFI 3");
+        NS_TEST_EXPECT_MSG_EQ(preDefault.size(),
+                              1u,
+                              tag + "Pre-release default DL probe must be tunneled by PGW");
+        if (!preDefault.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(preDefault[0].teid, teid1, tag + "Pre-release QFI 1 TEID");
+        }
+        NS_TEST_EXPECT_MSG_EQ(preDedicated.size(),
+                              1u,
+                              tag + "Pre-release dedicated DL probe must be tunneled by PGW");
+        if (!preDedicated.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(preDedicated[0].teid, teid3, tag + "Pre-release QFI 3 TEID");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(releasedQfis.size(),
+                              2u,
+                              tag + "Multi-bearer context removal must send 2 release indications");
+        if (releasedQfis.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(releasedQfis[0]),
+                                  1u,
+                                  tag + "First released QFI must be 1 (not DRBID 3)");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(releasedQfis[1]),
+                                  3u,
+                                  tag + "Second released QFI must be 3 (not DRBID 5)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(postDefault.size(),
+                              0u,
+                              tag + "PGW must deactivate QFI 1 (default port probe must not leak "
+                                    "onto QFI 1 TEID)");
+        NS_TEST_EXPECT_MSG_EQ(postDedicated.size(),
+                              0u,
+                              tag + "PGW must deactivate QFI 3 and QFI 1 (dedicated port probe "
+                                    "must not fall back onto leaked QFI 1 TEID)");
+    }
+
+    /**
+     * @brief Sub-test 2c: Multi-bearer UE in EPC (QFI 1 + dedicated QFI 3) verifying:
+     *        (a) 3GPP TS 38.413 Sec. 8.2.4: a non-serving pre-Path-Switch HANDOVER_JOINING gNB
+     *            (Sat 1) holding DRBID 3 (QFI 1) emits QFI 1 (not DRBID 3) on context removal and
+     *            is rejected by MME so neither active flow on serving Sat 0 is torn down;
+     *        (b) When the active serving gNB (Sat 0) holds ONLY DRBID 3 (QFI 1) while PGW still
+     *            holds both QFI 1 and dedicated QFI 3, RecvIdealUeContextRemoveRequest on Sat 0
+     *            must deactivate QFI 1 and preserve dedicated QFI 3 (never delete QFI 3 via
+     *            DRBID 3).
+     */
+    void VerifyS1ReleaseIndicationWrongDedicatedQfiPreservation()
+    {
+        const std::string tag = "[2c: S1 Release Wrong Dedicated QFI 3 Guard] ";
+        constexpr uint16_t kDefaultPort = 9421;
+        constexpr uint16_t kDedicatedPort = 9423;
+        constexpr uint8_t kTagProbe = 0x83;
+
+        uint64_t ueImsi = 0;
+        uint16_t srcRnti = 0;
+        uint16_t sat1Rnti = 0;
+        uint32_t teid1 = 0;
+        uint32_t teid3 = 0;
+        std::vector<S1ReleaseIndicationRecord> sat1RelInds;
+        std::vector<S1ReleaseIndicationRecord> sat0RelInds;
+        std::vector<PgwS5uGtpuTxRecord> midDefault;
+        std::vector<PgwS5uGtpuTxRecord> midDedicated;
+        std::vector<PgwS5uGtpuTxRecord> postDefault;
+        std::vector<PgwS5uGtpuTxRecord> postDedicated;
+
+        {
+            SpyForwardingS1SapProvider sat0S1Spy;
+            SpyForwardingS1SapProvider sat1S1Spy;
+            PgwS5uGtpuTxObserver pgwObs;
+            TaggedUdpSender remoteDefaultTx;
+            TaggedUdpSender remoteDedicatedTx;
+            DrbidQfiTestCleanupGuard cleanup;
+            cleanup.s1Spies.push_back(&sat0S1Spy);
+            cleanup.s1Spies.push_back(&sat1S1Spy);
+            cleanup.pgwObservers.push_back(&pgwObs);
+            cleanup.udpSenders.push_back(&remoteDefaultTx);
+            cleanup.udpSenders.push_back(&remoteDedicatedTx);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -2.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1");
+            const uint16_t cell0 = s.cellIds[0];
+            const uint16_t cell1 = s.cellIds[1];
+
+            NrQosFlow dedicatedFlow;
+            Ptr<NrQosRule> dedicatedRule;
+            BuildDedicatedDlFlowAndRule(kDedicatedPort, dedicatedFlow, dedicatedRule);
+            s.nrHelper->ActivateDedicatedQosFlow(s.ueDevs.Get(0), dedicatedFlow, dedicatedRule);
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            ueImsi = s.ueDev->GetImsi();
+
+            Ptr<NrEpcGnbApplication> sat0App = FindGnbEpcApplication(s.satNodes.Get(0));
+            Ptr<NrEpcGnbApplication> sat1App = FindGnbEpcApplication(s.satNodes.Get(1));
+            sat0S1Spy.Attach(sat0Rrc, sat0App);
+            sat1S1Spy.Attach(sat1Rrc, sat1App);
+            pgwObs.Attach(s.epcHelper->GetPgwNode());
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+            remoteDefaultTx.Install(remoteHost, ueAddr, kDefaultPort);
+            remoteDedicatedTx.Install(remoteHost, ueAddr, kDedicatedPort);
+
+            // Set up a non-serving HANDOVER_JOINING context on Sat 1 containing ONLY QFI 1
+            // (DRBID 3) while Sat 0 remains the active serving gNB with QFI 1 + QFI 3.
+            Simulator::Schedule(MilliSeconds(220), [&, sat0Rrc, sat1Rrc, ueRrc, cell0, cell1]() {
+                srcRnti = ueRrc->GetRnti();
+                if (!sat0Rrc->HasUeManager(srcRnti))
+                {
+                    return;
+                }
+                Ptr<NrUeManager> srcMgr = sat0Rrc->GetUeManager(srcRnti);
+                const auto& drbs = srcMgr->GetDrbMap();
+                if (auto it3 = drbs.find(3); it3 != drbs.end() && it3->second)
+                {
+                    teid1 = it3->second->m_gtpTeid;
+                }
+                if (auto it5 = drbs.find(5); it5 != drbs.end() && it5->second)
+                {
+                    teid3 = it5->second->m_gtpTeid;
+                }
+
+                NrEpcX2SapUser::HandoverRequestParams req{};
+                req.oldGnbUeX2apId = 999; // Unused on Sat 0 so Sat 0 ignores prep-fail/ack
+                req.cause = NrEpcX2Sap::HandoverDesirableForRadioReason;
+                req.sourceCellId = cell0;
+                req.targetCellId = cell1;
+                req.mmeUeS1apId = ueImsi;
+                req.ueAggregateMaxBitRateDownlink = 200000;
+                req.ueAggregateMaxBitRateUplink = 100000;
+                req.rrcContext = Create<Packet>(16);
+                for (const auto& erab : srcMgr->GetErabList())
+                {
+                    if (erab.erabId == 1)
+                    {
+                        req.bearers.push_back(erab);
+                    }
+                }
+                sat1Rrc->GetEpcX2SapUser()->RecvHandoverRequest(req);
+                if (!sat1Rrc->GetUeMap().empty())
+                {
+                    sat1Rnti = sat1Rrc->GetUeMap().begin()->first;
+                }
+            });
+
+            // Phase A: Remove the non-serving pre-Path-Switch context on Sat 1. MME must reject
+            // it (3GPP TS 38.413 Sec. 8.2.4) so active serving Sat 0 flows remain intact.
+            Simulator::Schedule(MilliSeconds(250), [&, sat1Rrc]() {
+                if (sat1Rnti != 0)
+                {
+                    sat1Rrc->GetNrGnbRrcSapProvider()->RecvIdealUeContextRemoveRequest(sat1Rnti);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(290), [&]() {
+                remoteDefaultTx.Send(1u, kTagProbe);
+                remoteDedicatedTx.Send(1u, kTagProbe);
+            });
+
+            Simulator::Schedule(MilliSeconds(315), [&]() {
+                midDefault = pgwObs.Filter(kDefaultPort, MilliSeconds(285));
+                midDedicated = pgwObs.Filter(kDedicatedPort, MilliSeconds(285));
+            });
+
+            // Phase B: Locally drop DRBID 5 (QFI 3) on active serving Sat 0 (no S1-AP release)
+            // so Sat 0 holds ONLY DRBID 3 (QFI 1) while PGW still holds both QFI 1 and QFI 3.
+            Simulator::Schedule(MilliSeconds(320), [&, sat0Rrc]() {
+                if (srcRnti != 0 && sat0Rrc->HasUeManager(srcRnti))
+                {
+                    sat0Rrc->GetUeManager(srcRnti)->ReleaseDataRadioBearer(5);
+                }
+            });
+
+            // Trigger context removal on active serving Sat 0: must release QFI 1, NOT QFI 3.
+            Simulator::Schedule(MilliSeconds(350), [&, sat0Rrc]() {
+                if (srcRnti != 0)
+                {
+                    sat0Rrc->GetNrGnbRrcSapProvider()->RecvIdealUeContextRemoveRequest(srcRnti);
+                }
+            });
+
+            // Probe PGW classification for both default (QFI 1) and dedicated (QFI 3) ports.
+            Simulator::Schedule(MilliSeconds(400), [&]() {
+                remoteDefaultTx.Send(1u, kTagProbe);
+                remoteDedicatedTx.Send(1u, kTagProbe);
+            });
+
+            Simulator::Stop(MilliSeconds(460));
+            Simulator::Run();
+
+            sat1RelInds = sat1S1Spy.releaseIndications;
+            sat0RelInds = sat0S1Spy.releaseIndications;
+            postDefault = pgwObs.Filter(kDefaultPort, MilliSeconds(395));
+            postDedicated = pgwObs.Filter(kDedicatedPort, MilliSeconds(395));
+        }
+
+        NS_TEST_EXPECT_MSG_NE(srcRnti, 0u, tag + "Serving Sat 0 RNTI must be non-zero");
+        NS_TEST_EXPECT_MSG_NE(sat1Rnti,
+                              0u,
+                              tag + "Sat 1 must create HANDOVER_JOINING context for QFI 1");
+        NS_TEST_EXPECT_MSG_NE(teid1, 0u, tag + "QFI 1 TEID must be non-zero");
+        NS_TEST_EXPECT_MSG_NE(teid3, 0u, tag + "QFI 3 TEID must be non-zero");
+        NS_TEST_EXPECT_MSG_EQ(sat1RelInds.size(),
+                              1u,
+                              tag + "Non-serving Sat 1 context removal must emit 1 indication");
+        if (!sat1RelInds.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(sat1RelInds[0].qfi),
+                1u,
+                tag + "Sat 1 must report QFI 1, NOT DRBID 3 (which collides with dedicated QFI 3)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(midDefault.size(),
+                              1u,
+                              tag + "MME must reject non-serving pre-Path-Switch Sat 1 release so "
+                                    "serving Sat 0 QFI 1 remains active");
+        NS_TEST_EXPECT_MSG_EQ(midDedicated.size(),
+                              1u,
+                              tag + "MME must reject non-serving pre-Path-Switch Sat 1 release so "
+                                    "serving Sat 0 dedicated QFI 3 remains active");
+        NS_TEST_EXPECT_MSG_EQ(sat0RelInds.size(),
+                              1u,
+                              tag + "Active serving Sat 0 context removal must emit 1 indication");
+        if (!sat0RelInds.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(sat0RelInds[0].qfi),
+                1u,
+                tag + "Active serving Sat 0 must release QFI 1, NOT DRBID 3");
+        }
+        NS_TEST_EXPECT_MSG_EQ(postDefault.size(),
+                              0u,
+                              tag + "PGW must deactivate QFI 1 after active serving Sat 0 release");
+        NS_TEST_EXPECT_MSG_EQ(postDedicated.size(),
+                              1u,
+                              tag + "PGW must preserve dedicated QFI 3 (must not mistakenly delete "
+                                    "QFI 3 when releasing DRBID 3 / QFI 1)");
+        if (!postDedicated.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                postDedicated[0].teid,
+                teid3,
+                tag + "Dedicated port must remain classified on teid3 (QFI 3), not fall back onto "
+                      "leaked teid1 (QFI 1)");
+        }
+    }
+
+    void DoRun() override
+    {
+        // Part 1: NrGnbRrc::DoRecvUeData() QFI vs DRBID mapping in X2-U forwarding.
+        const bool singleOk = VerifySingleBearerX2uForwarding();
+        const bool multiOk = VerifyMultiBearerX2uForwarding();
+        const bool chainedMultiOk = VerifyChainedHoX2uForwardingMultiBearer();
+
+        // Part 2: NrUeManager::RecvIdealUeContextRemoveRequest() S1-AP E-RAB Release Indication.
+        VerifyS1ReleaseIndicationSingleBearer();
+        VerifyS1ReleaseIndicationMultiBearerFull();
+        VerifyS1ReleaseIndicationWrongDedicatedQfiPreservation();
+
+        // Part 1c-ii: Exercise single-bearer HANDOVER_LEAVING (only DRBID 3 in m_drbMap, no
+        // DRBID 5). Explicitly guarded with an if-check (since ns-3 test-runner continues past
+        // NS_TEST_ASSERT_* by default) so TDD Red exits cleanly with code 1 instead of aborting
+        // via NS_ABORT_IF in GetDataRadioBearerInfo(5), while TDD Green runs it in full.
+        const bool x2uQfiMappingOk = singleOk && multiOk && chainedMultiOk;
+        NS_TEST_EXPECT_MSG_EQ(
+            x2uQfiMappingOk,
+            true,
+            "DoRecvUeData X2-U QFI mapping must pass before running single-bearer "
+            "HANDOVER_LEAVING no-abort verification");
+        if (x2uQfiMappingOk)
+        {
+            VerifyChainedHoX2uForwardingSingleBearerNoAbort();
+        }
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -15987,6 +18179,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrRrcBearerDisposalLifecycleTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoLeavingPrepFailureReleaseTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnStaleCrossCellSib2GuardTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnGnbRrcDrbidQfiMappingTestCase(), Duration::QUICK);
     }
 };
 
