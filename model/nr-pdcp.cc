@@ -442,7 +442,7 @@ NrPdcp::ExpireReorderingTimer()
         m_rxDeliv = (m_rxDeliv + 1) % mod;
     }
     DeliverContiguousRxBuffer();
-    if (m_rxDeliv != m_rxNext && !m_reorderingTimerVal.IsZero())
+    if (m_rxDeliv != m_rxNext)
     {
         m_rxReord = m_rxNext;
         m_reorderingTimer =
@@ -671,7 +671,7 @@ NrPdcp::DoReceivePdu(Ptr<Packet> p)
         // RX_DELIV >= RX_REORD: stop t-Reordering
         m_reorderingTimer.Cancel();
     }
-    if (!m_reorderingTimer.IsPending() && m_rxDeliv != m_rxNext && !m_reorderingTimerVal.IsZero())
+    if (!m_reorderingTimer.IsPending() && m_rxDeliv != m_rxNext)
     {
         m_rxReord = m_rxNext;
         m_reorderingTimer =
