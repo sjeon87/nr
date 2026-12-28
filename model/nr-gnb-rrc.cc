@@ -4311,7 +4311,15 @@ void
 NrGnbRrc::DoInitialContextSetupRequest(NrEpcGnbS1SapUser::InitialContextSetupRequestParameters msg)
 {
     NS_LOG_FUNCTION(this);
-    Ptr<NrUeManager> ueManager = GetUeManager(msg.rnti);
+    // A delayed S1-AP response (e.g., over a regenerative feeder link) may arrive after the
+    // UE context was released (TS 38.413 Sec. 8.3.1)
+    Ptr<NrUeManager> ueManager = HasUeManager(msg.rnti) ? GetUeManager(msg.rnti) : nullptr;
+    if (!ueManager)
+    {
+        NS_LOG_WARN("InitialContextSetupRequest for RNTI " << msg.rnti
+                                                            << " without UE context, ignored");
+        return;
+    }
     ueManager->InitialContextSetupRequest();
 }
 
@@ -4368,7 +4376,14 @@ NrGnbRrc::DoDataRadioBearerSetupRequest(
     NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters request)
 {
     NS_LOG_FUNCTION(this);
-    Ptr<NrUeManager> ueManager = GetUeManager(request.rnti);
+    Ptr<NrUeManager> ueManager =
+        HasUeManager(request.rnti) ? GetUeManager(request.rnti) : nullptr;
+    if (!ueManager)
+    {
+        NS_LOG_WARN("DataRadioBearerSetupRequest for RNTI " << request.rnti
+                                                             << " without UE context, ignored");
+        return;
+    }
     ueManager->SetupDataRadioBearer(request.flow,
                                     request.qfi,
                                     request.gtpTeid,
@@ -4394,7 +4409,14 @@ NrGnbRrc::DoPathSwitchRequestAcknowledge(
     NrEpcGnbS1SapUser::PathSwitchRequestAcknowledgeParameters params)
 {
     NS_LOG_FUNCTION(this);
-    Ptr<NrUeManager> ueManager = GetUeManager(params.rnti);
+    // The UE may have left the target cell during the S1-AP round trip (TS 38.413 Sec. 8.4.4)
+    Ptr<NrUeManager> ueManager = HasUeManager(params.rnti) ? GetUeManager(params.rnti) : nullptr;
+    if (!ueManager)
+    {
+        NS_LOG_WARN("PathSwitchRequestAcknowledge for RNTI " << params.rnti
+                                                              << " without UE context, ignored");
+        return;
+    }
     ueManager->SendUeContextRelease();
 }
 

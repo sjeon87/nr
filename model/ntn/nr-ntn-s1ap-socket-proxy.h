@@ -4,6 +4,7 @@
 #define NR_NTN_S1AP_SOCKET_PROXY_H
 
 #include "ns3/callback.h"
+#include "ns3/event-id.h"
 #include "ns3/nr-epc-gnb-application.h"
 #include "ns3/nr-epc-mme-application.h"
 #include "ns3/nr-epc-s1ap-sap.h"
@@ -11,6 +12,9 @@
 #include "ns3/nstime.h"
 #include "ns3/object.h"
 #include "ns3/ptr.h"
+
+#include <deque>
+#include <functional>
 
 namespace ns3
 {
@@ -55,6 +59,30 @@ class NR_EXPORT NrNtnS1apDelayProxy : public Object
     class MmeSapProxy;
     class GnbSapProxy;
 
+    /**
+     * @brief Direction of an S1-AP message over the feeder link.
+     */
+    enum Direction
+    {
+        UPLINK,  ///< gNB -> MME
+        DOWNLINK ///< MME -> gNB
+    };
+
+    /**
+     * @brief Schedule the delivery of an S1-AP message after the current feeder one-way
+     *        delay, never before a message previously sent in the same direction (SCTP
+     *        in-order delivery), and keep track of it so that it can be cancelled.
+     *
+     * @param dir Direction of the message.
+     * @param deliver Function delivering the message to the real SAP.
+     */
+    void ScheduleInOrder(Direction dir, std::function<void()> deliver);
+
+    /**
+     * @brief Cancel every S1-AP delivery still in flight.
+     */
+    void CancelPendingDeliveries();
+
     NrEpcS1apSapMme* m_realMmeSap{nullptr};
     NrEpcS1apSapGnb* m_realGnbSap{nullptr};
     MmeSapProxy* m_mmeProxy{nullptr};
@@ -65,6 +93,10 @@ class NR_EXPORT NrNtnS1apDelayProxy : public Object
     uint32_t m_ulCount{0};
     uint32_t m_dlCount{0};
     Time m_lastDelay{Seconds(0)};
+    Time m_lastUlDelivery{Seconds(0)};  ///< Delivery time of the latest uplink message
+    Time m_lastDlDelivery{Seconds(0)};  ///< Delivery time of the latest downlink message
+    std::deque<EventId> m_pendingUl;    ///< In-flight uplink deliveries, in delivery order
+    std::deque<EventId> m_pendingDl;    ///< In-flight downlink deliveries, in delivery order
 };
 
 } // namespace ns3

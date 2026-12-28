@@ -24,16 +24,13 @@ class NrNtnS1apDelayProxy::MmeSapProxy : public NrEpcS1apSapMme
                           uint64_t stmsi,
                           uint16_t ecgi) override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_ulCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapMme::InitialUeMessage,
-                            m_owner->m_realMmeSap,
-                            mmeUeS1Id,
-                            gnbUeS1Id,
-                            stmsi,
-                            ecgi);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(UPLINK, [owner, mmeUeS1Id, gnbUeS1Id, stmsi, ecgi]() {
+            if (owner->m_realMmeSap != nullptr)
+            {
+                owner->m_realMmeSap->InitialUeMessage(mmeUeS1Id, gnbUeS1Id, stmsi, ecgi);
+            }
+        });
     }
 
     void ErabReleaseIndication(uint64_t mmeUeS1Id,
@@ -41,30 +38,32 @@ class NrNtnS1apDelayProxy::MmeSapProxy : public NrEpcS1apSapMme
                                std::list<ErabToBeReleasedIndication> erabToBeReleaseIndication)
         override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_ulCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapMme::ErabReleaseIndication,
-                            m_owner->m_realMmeSap,
-                            mmeUeS1Id,
-                            gnbUeS1Id,
-                            erabToBeReleaseIndication);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(
+            UPLINK,
+            [owner, mmeUeS1Id, gnbUeS1Id, erabToBeReleaseIndication]() {
+                if (owner->m_realMmeSap != nullptr)
+                {
+                    owner->m_realMmeSap->ErabReleaseIndication(mmeUeS1Id,
+                                                               gnbUeS1Id,
+                                                               erabToBeReleaseIndication);
+                }
+            });
     }
 
     void InitialContextSetupResponse(uint64_t mmeUeS1Id,
                                      uint16_t gnbUeS1Id,
                                      std::list<ErabSetupItem> erabSetupList) override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_ulCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapMme::InitialContextSetupResponse,
-                            m_owner->m_realMmeSap,
-                            mmeUeS1Id,
-                            gnbUeS1Id,
-                            erabSetupList);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(UPLINK, [owner, mmeUeS1Id, gnbUeS1Id, erabSetupList]() {
+            if (owner->m_realMmeSap != nullptr)
+            {
+                owner->m_realMmeSap->InitialContextSetupResponse(mmeUeS1Id,
+                                                                 gnbUeS1Id,
+                                                                 erabSetupList);
+            }
+        });
     }
 
     void PathSwitchRequest(
@@ -73,28 +72,29 @@ class NrNtnS1apDelayProxy::MmeSapProxy : public NrEpcS1apSapMme
         uint16_t gci,
         std::list<ErabSwitchedInDownlinkItem> erabToBeSwitchedInDownlinkList) override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_ulCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapMme::PathSwitchRequest,
-                            m_owner->m_realMmeSap,
-                            gnbUeS1Id,
-                            mmeUeS1Id,
-                            gci,
-                            erabToBeSwitchedInDownlinkList);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(
+            UPLINK,
+            [owner, gnbUeS1Id, mmeUeS1Id, gci, erabToBeSwitchedInDownlinkList]() {
+                if (owner->m_realMmeSap != nullptr)
+                {
+                    owner->m_realMmeSap->PathSwitchRequest(gnbUeS1Id,
+                                                           mmeUeS1Id,
+                                                           gci,
+                                                           erabToBeSwitchedInDownlinkList);
+                }
+            });
     }
 
     void UeContextReleaseComplete(uint64_t mmeUeS1Id, uint16_t gnbUeS1Id) override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_ulCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapMme::UeContextReleaseComplete,
-                            m_owner->m_realMmeSap,
-                            mmeUeS1Id,
-                            gnbUeS1Id);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(UPLINK, [owner, mmeUeS1Id, gnbUeS1Id]() {
+            if (owner->m_realMmeSap != nullptr)
+            {
+                owner->m_realMmeSap->UeContextReleaseComplete(mmeUeS1Id, gnbUeS1Id);
+            }
+        });
     }
 
   private:
@@ -113,15 +113,15 @@ class NrNtnS1apDelayProxy::GnbSapProxy : public NrEpcS1apSapGnb
                                     uint16_t gnbUeS1Id,
                                     std::list<ErabToBeSetupItem> erabToBeSetupList) override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_dlCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapGnb::InitialContextSetupRequest,
-                            m_owner->m_realGnbSap,
-                            mmeUeS1Id,
-                            gnbUeS1Id,
-                            erabToBeSetupList);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(DOWNLINK, [owner, mmeUeS1Id, gnbUeS1Id, erabToBeSetupList]() {
+            if (owner->m_realGnbSap != nullptr)
+            {
+                owner->m_realGnbSap->InitialContextSetupRequest(mmeUeS1Id,
+                                                                gnbUeS1Id,
+                                                                erabToBeSetupList);
+            }
+        });
     }
 
     void PathSwitchRequestAcknowledge(
@@ -130,28 +130,30 @@ class NrNtnS1apDelayProxy::GnbSapProxy : public NrEpcS1apSapGnb
         uint16_t cgi,
         std::list<ErabSwitchedInUplinkItem> erabToBeSwitchedInUplinkList) override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_dlCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapGnb::PathSwitchRequestAcknowledge,
-                            m_owner->m_realGnbSap,
-                            gnbUeS1Id,
-                            mmeUeS1Id,
-                            cgi,
-                            erabToBeSwitchedInUplinkList);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(
+            DOWNLINK,
+            [owner, gnbUeS1Id, mmeUeS1Id, cgi, erabToBeSwitchedInUplinkList]() {
+                if (owner->m_realGnbSap != nullptr)
+                {
+                    owner->m_realGnbSap->PathSwitchRequestAcknowledge(
+                        gnbUeS1Id,
+                        mmeUeS1Id,
+                        cgi,
+                        erabToBeSwitchedInUplinkList);
+                }
+            });
     }
 
     void UeContextReleaseCommand(uint64_t mmeUeS1Id, uint16_t gnbUeS1Id) override
     {
-        const Time d = m_owner->GetCurrentOneWayDelay();
-        m_owner->m_dlCount++;
-        m_owner->m_lastDelay = d;
-        Simulator::Schedule(d,
-                            &NrEpcS1apSapGnb::UeContextReleaseCommand,
-                            m_owner->m_realGnbSap,
-                            mmeUeS1Id,
-                            gnbUeS1Id);
+        NrNtnS1apDelayProxy* owner = m_owner;
+        m_owner->ScheduleInOrder(DOWNLINK, [owner, mmeUeS1Id, gnbUeS1Id]() {
+            if (owner->m_realGnbSap != nullptr)
+            {
+                owner->m_realGnbSap->UeContextReleaseCommand(mmeUeS1Id, gnbUeS1Id);
+            }
+        });
     }
 
   private:
@@ -172,6 +174,7 @@ NrNtnS1apDelayProxy::NrNtnS1apDelayProxy() = default;
 
 NrNtnS1apDelayProxy::~NrNtnS1apDelayProxy()
 {
+    CancelPendingDeliveries();
     delete m_mmeProxy;
     delete m_gnbProxy;
     m_mmeProxy = nullptr;
@@ -181,6 +184,8 @@ NrNtnS1apDelayProxy::~NrNtnS1apDelayProxy()
 void
 NrNtnS1apDelayProxy::DoDispose()
 {
+    // In-flight deliveries hold the raw SAP pointers released below
+    CancelPendingDeliveries();
     delete m_mmeProxy;
     delete m_gnbProxy;
     m_mmeProxy = nullptr;
@@ -208,6 +213,56 @@ NrNtnS1apDelayProxy::Install(uint16_t cellId,
 
     gnbApp->SetS1apSapMme(m_mmeProxy);
     mmeApp->AddGnb(cellId, gnbApp->GetGnbS1uAddress(), m_gnbProxy);
+}
+
+void
+NrNtnS1apDelayProxy::ScheduleInOrder(Direction dir, std::function<void()> deliver)
+{
+    Time d = GetCurrentOneWayDelay();
+    if (d.IsStrictlyNegative())
+    {
+        NS_LOG_WARN("Negative feeder one-way delay " << d.As(Time::MS) << " clamped to zero");
+        d = Time(0);
+    }
+    m_lastDelay = d;
+
+    const bool uplink = (dir == UPLINK);
+    (uplink ? m_ulCount : m_dlCount)++;
+    Time& lastDelivery = uplink ? m_lastUlDelivery : m_lastDlDelivery;
+    std::deque<EventId>& pending = uplink ? m_pendingUl : m_pendingDl;
+
+    // Deliveries complete in FIFO order, so the expired ones sit at the front
+    while (!pending.empty() && pending.front().IsExpired())
+    {
+        pending.pop_front();
+    }
+
+    // SCTP (TS 36.412 / TS 38.412) delivers the messages of a stream in order: when the
+    // feeder delay shrinks, a later message waits for the earlier one instead of overtaking
+    // it. Events with the same timestamp run in scheduling order.
+    const Time now = Simulator::Now();
+    Time deliveryTime = now + d;
+    if (deliveryTime < lastDelivery)
+    {
+        NS_LOG_LOGIC("Holding S1-AP message until " << lastDelivery.As(Time::MS)
+                                                    << " to preserve in-order delivery");
+        deliveryTime = lastDelivery;
+    }
+    lastDelivery = deliveryTime;
+    pending.push_back(Simulator::Schedule(deliveryTime - now, std::move(deliver)));
+}
+
+void
+NrNtnS1apDelayProxy::CancelPendingDeliveries()
+{
+    for (auto* pending : {&m_pendingUl, &m_pendingDl})
+    {
+        for (auto& ev : *pending)
+        {
+            ev.Cancel();
+        }
+        pending->clear();
+    }
 }
 
 void
