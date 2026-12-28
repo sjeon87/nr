@@ -188,6 +188,8 @@ NrMacSchedulerHarqRr::ScheduleDlHarq(
             dci->m_harqFeedbackDisabled = reshapedDci.m_harqFeedbackDisabled;
             dci->m_hasNdiToggle = reshapedDci.m_hasNdiToggle;
             dci->m_ndiToggle = reshapedDci.m_ndiToggle;
+            harqProcess.m_status = HarqProcess::WAITING_FEEDBACK;
+            harqProcess.m_timer = 0;
             harqProcess.m_dciElement = dci;
             harqProcess.m_txAttempts++;
             retransmittingUes.push_back(dci->m_rnti);
@@ -223,9 +225,6 @@ NrMacSchedulerHarqRr::ScheduleDlHarq(
             NS_ASSERT_MSG(harqProcess.m_status == HarqProcess::RECEIVED_FEEDBACK,
                           "Process " << static_cast<uint32_t>(it->first)
                                      << " is not in RECEIVED_FEEDBACK status");
-
-            harqProcess.m_status = HarqProcess::WAITING_FEEDBACK;
-            harqProcess.m_timer = 0;
 
             auto& dciInfoReTx = harqProcess.m_dciElement;
 

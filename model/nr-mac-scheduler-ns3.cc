@@ -1422,7 +1422,11 @@ NrMacSchedulerNs3::ProcessHARQFeedbacks(
         NS_ASSERT_MSG(ueProcess.m_txAttempts <= maxReTx + 1,
                       "Process has exceeded " << +(maxReTx + 1) << " attempts");
 
-        if (m_enableOlla && !ueProcess.m_dciElement->m_harqFeedbackDisabled)
+        // Update OLLA once per newly arrived HARQ feedback, skipping previously processed NACKs
+        // (m_status == RECEIVED_FEEDBACK) re-evaluated across deferred retransmission slots
+        // (3GPP TS 38.214 Sec. 5.1.3.1).
+        if (m_enableOlla && !ueProcess.m_dciElement->m_harqFeedbackDisabled &&
+            ueProcess.m_status != HarqProcess::RECEIVED_FEEDBACK)
         {
             auto& ueInfo = m_ueMap.find(rnti)->second;
             double& ollaOffset =

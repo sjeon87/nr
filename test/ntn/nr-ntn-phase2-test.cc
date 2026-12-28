@@ -32,6 +32,7 @@
 #include "ns3/nr-helper.h"
 #include "ns3/nr-mac-header-vs.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
+#include "ns3/nr-mac-scheduler-ofdma-rr.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-mac-short-bsr-ce.h"
 #include "ns3/nr-mimo-matrices.h"
@@ -74,6 +75,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 using namespace ns3;
@@ -24564,6 +24566,2027 @@ class NrUeMacSmallGrantMultiLcDeadlockTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief TDMA RR scheduler subclass exposing created NrMacSchedulerUeInfo pointers for
+ *        deterministic read-only OLLA offset and HARQ state inspection.
+ */
+class OllaProbeTdmaRrScheduler : public NrMacSchedulerTdmaRR
+{
+  public:
+    /**
+     * Get the TypeId of OllaProbeTdmaRrScheduler.
+     *
+     * @return TypeId registered under NrMacSchedulerTdmaRR.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::OllaProbeTdmaRrScheduler")
+                                .SetParent<NrMacSchedulerTdmaRR>()
+                                .AddConstructor<OllaProbeTdmaRrScheduler>();
+        return tid;
+    }
+
+    /**
+     * Retrieve the captured NrMacSchedulerUeInfo for a configured RNTI.
+     *
+     * @param rnti UE C-RNTI.
+     * @return Shared pointer to the UE info, or nullptr if not configured.
+     */
+    std::shared_ptr<NrMacSchedulerUeInfo> GetUeInfo(uint16_t rnti) const
+    {
+        auto it = m_capturedUes.find(rnti);
+        return (it != m_capturedUes.end()) ? it->second : nullptr;
+    }
+
+  protected:
+    std::shared_ptr<NrMacSchedulerUeInfo> CreateUeRepresentation(
+        const NrMacCschedSapProvider::CschedUeConfigReqParameters& params) const override
+    {
+        auto ue = NrMacSchedulerTdmaRR::CreateUeRepresentation(params);
+        m_capturedUes[params.m_rnti] = ue;
+        return ue;
+    }
+
+    void DoDispose() override
+    {
+        m_capturedUes.clear();
+        NrMacSchedulerTdmaRR::DoDispose();
+    }
+
+  private:
+    mutable std::unordered_map<uint16_t, std::shared_ptr<NrMacSchedulerUeInfo>>
+        m_capturedUes; ///< Captured UE representations keyed by RNTI
+};
+
+/**
+ * @ingroup tests
+ * @brief OFDMA RR scheduler subclass exposing created NrMacSchedulerUeInfo pointers for
+ *        multi-beam resource-contention OLLA tests.
+ */
+class OllaProbeOfdmaRrScheduler : public NrMacSchedulerOfdmaRR
+{
+  public:
+    /**
+     * Get the TypeId of OllaProbeOfdmaRrScheduler.
+     *
+     * @return TypeId registered under NrMacSchedulerOfdmaRR.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::OllaProbeOfdmaRrScheduler")
+                                .SetParent<NrMacSchedulerOfdmaRR>()
+                                .AddConstructor<OllaProbeOfdmaRrScheduler>();
+        return tid;
+    }
+
+    /**
+     * Retrieve the captured NrMacSchedulerUeInfo for a configured RNTI.
+     *
+     * @param rnti UE C-RNTI.
+     * @return Shared pointer to the UE info, or nullptr if not configured.
+     */
+    std::shared_ptr<NrMacSchedulerUeInfo> GetUeInfo(uint16_t rnti) const
+    {
+        auto it = m_capturedUes.find(rnti);
+        return (it != m_capturedUes.end()) ? it->second : nullptr;
+    }
+
+  protected:
+    std::shared_ptr<NrMacSchedulerUeInfo> CreateUeRepresentation(
+        const NrMacCschedSapProvider::CschedUeConfigReqParameters& params) const override
+    {
+        auto ue = NrMacSchedulerOfdmaRR::CreateUeRepresentation(params);
+        m_capturedUes[params.m_rnti] = ue;
+        return ue;
+    }
+
+    void DoDispose() override
+    {
+        m_capturedUes.clear();
+        NrMacSchedulerOfdmaRR::DoDispose();
+    }
+
+  private:
+    mutable std::unordered_map<uint16_t, std::shared_ptr<NrMacSchedulerUeInfo>>
+        m_capturedUes; ///< Captured UE representations keyed by RNTI
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal CSCHED SAP user mock for deferred-HARQ OLLA scheduler unit tests.
+ */
+class OllaDeferredTestCschedSapUser : public NrMacCschedSapUser
+{
+  public:
+    void CschedCellConfigCnf([[maybe_unused]] const CschedCellConfigCnfParameters& params) override
+    {
+    }
+
+    void CschedUeConfigCnf([[maybe_unused]] const CschedUeConfigCnfParameters& params) override
+    {
+    }
+
+    void CschedLcConfigCnf([[maybe_unused]] const CschedLcConfigCnfParameters& params) override
+    {
+    }
+
+    void CschedLcReleaseCnf([[maybe_unused]] const CschedLcReleaseCnfParameters& params) override
+    {
+    }
+
+    void CschedUeReleaseCnf([[maybe_unused]] const CschedUeReleaseCnfParameters& params) override
+    {
+    }
+
+    void CschedUeConfigUpdateInd(
+        [[maybe_unused]] const CschedUeConfigUpdateIndParameters& params) override
+    {
+    }
+
+    void CschedCellConfigUpdateInd(
+        [[maybe_unused]] const CschedCellConfigUpdateIndParameters& params) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Configurable SCHED SAP user mock providing a valid SpectrumModel and capturing
+ *        SlotAllocInfo per trigger for deferred-HARQ OLLA tests.
+ */
+class OllaDeferredTestSchedSapUser : public NrMacSchedSapUser
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param bwpId Bandwidth part index.
+     * @param numHarqProcess Number of HARQ processes supported by the MAC entity.
+     * @param numRbs Number of PRBs in the BWP SpectrumModel.
+     * @param cb Callback invoked on each SchedConfigInd.
+     */
+    OllaDeferredTestSchedSapUser(uint16_t bwpId,
+                                 uint8_t numHarqProcess,
+                                 uint32_t numRbs,
+                                 std::function<void(const SchedConfigIndParameters&)> cb)
+        : m_bwpId(bwpId),
+          m_numHarqProcess(numHarqProcess),
+          m_spectrumModel(NrSpectrumValueHelper::GetSpectrumModel(numRbs, 2.0e9, 15000.0)),
+          m_cb(std::move(cb))
+    {
+    }
+
+    void SchedConfigInd(const SchedConfigIndParameters& params) override
+    {
+        if (m_cb)
+        {
+            m_cb(params);
+        }
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() const override
+    {
+        return m_spectrumModel;
+    }
+
+    uint32_t GetNumRbPerRbg() const override
+    {
+        return 1;
+    }
+
+    uint8_t GetNumHarqProcess() const override
+    {
+        return m_numHarqProcess;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return m_bwpId;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    void BuildRarList([[maybe_unused]] SlotAllocInfo& allocInfo) override
+    {
+    }
+
+    uint8_t GetRaResponseWindowSize() const override
+    {
+        return 64;
+    }
+
+  private:
+    uint16_t m_bwpId{0};                                       ///< BWP index
+    uint8_t m_numHarqProcess{16};                              ///< Configured HARQ process count
+    Ptr<const SpectrumModel> m_spectrumModel;                  ///< Valid BWP SpectrumModel for UL CQI
+    std::function<void(const SchedConfigIndParameters&)> m_cb; ///< Slot allocation callback
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII rig wrapping a standalone TDMA or OFDMA probe scheduler with deterministic
+ *        SAP detachment, disposal, and Simulator teardown before stack mocks unwind.
+ */
+struct OllaDeferredHarqRig
+{
+    static constexpr uint16_t NUM_RBGS = 10; ///< Number of RBGs (1 PRB/RBG = 10 PRBs)
+
+    OllaDeferredTestCschedSapUser cschedUser; ///< Stack CSCHED SAP user mock
+    SlotAllocInfo lastAlloc{SfnSf(0, 0, 0, 0)}; ///< Most recent SlotAllocInfo from SchedConfigInd
+    OllaDeferredTestSchedSapUser schedUser;   ///< Stack SCHED SAP user mock
+    std::shared_ptr<NrMacSchedulerNs3::HdFddSlotMap> hdFddMap; ///< Shared HD-FDD map when enabled
+    Ptr<OllaProbeTdmaRrScheduler> tdmaSched;  ///< TDMA probe scheduler (non-null when !useOfdma)
+    Ptr<OllaProbeOfdmaRrScheduler> ofdmaSched; ///< OFDMA probe scheduler (non-null when useOfdma)
+    Ptr<NrMacSchedulerNs3> sched;             ///< Base pointer to active scheduler
+    SfnSf nextSlot{0, 0, 0, 0};               ///< Monotonic slot cursor (mu = 0, 1 ms slots)
+
+    /**
+     * Construct and configure the scheduler rig.
+     *
+     * @param useOfdma True to instantiate OFDMA RR probe scheduler, false for TDMA RR.
+     * @param enableOlla EnableOlla attribute value.
+     * @param targetBler OllaTargetBler attribute value.
+     * @param stepSizeDb OllaStepSizeDb attribute value.
+     * @param enableHdFdd True to enable AllUesHalfDuplexFdd and attach a shared HdFddSlotMap.
+     * @param fixedMcs True to fix DL/UL MCS; false to enable dynamic CQI + OLLA MCS updates.
+     * @param maxHarqReTx MaxHarqReTx attribute value.
+     * @param enableHarqReTx EnableHarqReTx attribute value.
+     * @param disableHarqFeedback DisableDlHarqFeedback / DisableUlHarqFeedback attribute value.
+     * @param blindHarqRetxCount BlindHarqRetxCount attribute value.
+     */
+    explicit OllaDeferredHarqRig(bool useOfdma = false,
+                                 bool enableOlla = true,
+                                 double targetBler = 0.1,
+                                 double stepSizeDb = 0.5,
+                                 bool enableHdFdd = false,
+                                 bool fixedMcs = false,
+                                 uint8_t maxHarqReTx = 3,
+                                 bool enableHarqReTx = true,
+                                 bool disableHarqFeedback = false,
+                                 uint8_t blindHarqRetxCount = 0)
+        : schedUser(0,
+                    16,
+                    NUM_RBGS,
+                    [this](const NrMacSchedSapUser::SchedConfigIndParameters& ind) {
+                        lastAlloc = ind.m_slotAllocInfo;
+                    })
+    {
+        Config::Reset();
+        if (useOfdma)
+        {
+            ofdmaSched = CreateObject<OllaProbeOfdmaRrScheduler>();
+            sched = ofdmaSched;
+        }
+        else
+        {
+            tdmaSched = CreateObject<OllaProbeTdmaRrScheduler>();
+            sched = tdmaSched;
+        }
+
+        sched->SetAttribute("FixedMcsDl", BooleanValue(fixedMcs));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(fixedMcs));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(12));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(12));
+        sched->SetAttribute("MaxDlMcs", IntegerValue(28));
+        sched->SetAttribute("CqiTimerThreshold", TimeValue(Seconds(10)));
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(200));
+        sched->SetAttribute("EnableHarqReTx", BooleanValue(enableHarqReTx));
+        sched->SetAttribute("MaxHarqReTx", UintegerValue(maxHarqReTx));
+        sched->SetAttribute("DisableDlHarqFeedback", BooleanValue(disableHarqFeedback));
+        sched->SetAttribute("DisableUlHarqFeedback", BooleanValue(disableHarqFeedback));
+        sched->SetAttribute("BlindHarqRetxCount", UintegerValue(blindHarqRetxCount));
+        sched->SetAttribute("EnableOlla", BooleanValue(enableOlla));
+        sched->SetAttribute("OllaTargetBler", DoubleValue(targetBler));
+        sched->SetAttribute("OllaStepSizeDb", DoubleValue(stepSizeDb));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+        sched->SetAttribute("RachUlGrantMcs", UintegerValue(5));
+        sched->SetAttribute("AllUesHalfDuplexFdd", BooleanValue(enableHdFdd));
+
+        auto dlAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+        auto ulAmc = CreateObject<NrAmc>();
+        ulAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+        sched->InstallDlAmc(dlAmc);
+        sched->InstallUlAmc(ulAmc);
+
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+        if (enableHdFdd)
+        {
+            hdFddMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
+            sched->SetHdFddSlotReservationMap(hdFddMap);
+        }
+        sched->SetMacSchedSapUser(&schedUser);
+        sched->SetMacCschedSapUser(&cschedUser);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cellCfg{};
+        cellCfg.m_dlBandwidth = NUM_RBGS;
+        cellCfg.m_ulBandwidth = NUM_RBGS;
+        sched->DoCschedCellConfigReq(cellCfg);
+    }
+
+    OllaDeferredHarqRig(const OllaDeferredHarqRig&) = delete;
+    OllaDeferredHarqRig& operator=(const OllaDeferredHarqRig&) = delete;
+
+    /**
+     * Detach SAPs, dispose scheduler, and destroy simulator state before stack mocks unwind.
+     */
+    ~OllaDeferredHarqRig()
+    {
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->SetHdFddSlotReservationMap(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+            tdmaSched = nullptr;
+            ofdmaSched = nullptr;
+        }
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    /**
+     * Attach a UE with bidirectional LCID 3 (LCG 1).
+     *
+     * @param rnti UE C-RNTI.
+     * @param beamId UE beam identifier.
+     */
+    void AddUe(uint16_t rnti, BeamId beamId = BeamId(0, 120.0))
+    {
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = rnti;
+        ueCfg.m_beamId = beamId;
+        sched->DoCschedUeConfigReq(ueCfg);
+
+        NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+        lcCfg.m_rnti = rnti;
+        lcCfg.m_reconfigureFlag = false;
+        nr::LogicalChannelConfigListElement_s lc{};
+        lc.m_logicalChannelIdentity = 3;
+        lc.m_logicalChannelGroup = 1;
+        lc.m_direction = nr::LogicalChannelConfigListElement_s::Direction_e::DIR_BOTH;
+        lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QosBearerType_e::QBT_NON_GBR;
+        lc.m_fiveQi = 9;
+        lcCfg.m_logicalChannelConfigList.push_back(lc);
+        sched->DoCschedLcConfigReq(lcCfg);
+    }
+
+    /**
+     * Retrieve the captured NrMacSchedulerUeInfo for a UE.
+     *
+     * @param rnti UE C-RNTI.
+     * @return Shared pointer to UE info.
+     */
+    std::shared_ptr<NrMacSchedulerUeInfo> GetUeInfo(uint16_t rnti) const
+    {
+        return ofdmaSched ? ofdmaSched->GetUeInfo(rnti) : tdmaSched->GetUeInfo(rnti);
+    }
+
+    /**
+     * Read the current DL or UL OLLA offset [dB] for a UE.
+     *
+     * @param isDl True for DL OLLA offset, false for UL OLLA offset.
+     * @param rnti UE C-RNTI.
+     * @return Current OLLA offset in dB.
+     */
+    double GetOllaOffsetDb(bool isDl, uint16_t rnti) const
+    {
+        auto ue = GetUeInfo(rnti);
+        NS_ABORT_IF(!ue);
+        return isDl ? ue->m_dlOllaOffsetDb : ue->m_ulOllaOffsetDb;
+    }
+
+    /**
+     * Reserve an opposite-direction HD-FDD interval covering inclusive slot range
+     * [startSlotIdx, endSlotIdx] in UE-local time (with TA = 0, slotPeriod = 1 ms).
+     *
+     * @param rnti UE C-RNTI.
+     * @param blockDl True to reserve TX intervals (blocks DL); false to reserve RX intervals
+     *        (blocks UL).
+     * @param startSlotIdx First blocked normalized slot index (inclusive).
+     * @param endSlotIdx Last blocked normalized slot index (inclusive).
+     */
+    void BlockHdFddSlots(uint16_t rnti, bool blockDl, uint64_t startSlotIdx, uint64_t endSlotIdx)
+    {
+        NS_ABORT_IF(!hdFddMap);
+        const Time ivStart = MilliSeconds(startSlotIdx) + MicroSeconds(100);
+        const Time ivEnd = MilliSeconds(endSlotIdx + 1) - MicroSeconds(100);
+        auto& ueRes = hdFddMap->perUe[rnti];
+        if (blockDl)
+        {
+            ueRes.txIntervals[ivStart] = ivEnd;
+        }
+        else
+        {
+            ueRes.rxIntervals[ivStart] = ivEnd;
+        }
+    }
+
+    /**
+     * Set DL RLC transmission queue occupancy on LCID 3 for a UE.
+     *
+     * @param rnti UE C-RNTI.
+     * @param bytes Pending DL RLC TX queue bytes (0 clears pending buffer).
+     */
+    void SetDlBuffer(uint16_t rnti, uint32_t bytes)
+    {
+        NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+        buf.m_rnti = rnti;
+        buf.m_logicalChannelIdentity = 3;
+        buf.m_rlcTransmissionQueueSize = bytes;
+        sched->DoSchedDlRlcBufferReq(buf);
+    }
+
+    /**
+     * Report UL Short BSR level on LCG 1 for a UE.
+     *
+     * @param rnti UE C-RNTI.
+     * @param bsrLevel Short BSR index (0 clears pending buffer, 31 saturates queue).
+     */
+    void ReportUlBsr(uint16_t rnti, uint8_t bsrLevel)
+    {
+        NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters req{};
+        MacCeElement bsr{};
+        bsr.m_rnti = rnti;
+        bsr.m_macCeType = MacCeElement::BSR;
+        bsr.m_macCeValue.m_bufferStatus = {0, bsrLevel, 0, 0};
+        req.m_macCeList.push_back(bsr);
+        sched->DoSchedUlMacCtrlInfoReq(req);
+    }
+
+    /**
+     * Deliver a wideband DL CQI report for a UE.
+     *
+     * @param rnti UE C-RNTI.
+     * @param wbCqi Wideband CQI value (1..15).
+     * @param sfn Slot timestamp for the report.
+     */
+    void ReportDlWbCqi(uint16_t rnti, uint8_t wbCqi, const SfnSf& sfn)
+    {
+        NrMacSchedSapProvider::SchedDlCqiInfoReqParameters cqiParams{};
+        cqiParams.m_sfnsf = sfn;
+        DlCqiInfo cqi{};
+        cqi.m_rnti = rnti;
+        cqi.m_cqiType = DlCqiInfo::WB;
+        cqi.m_wbCqi = wbCqi;
+        cqi.m_ri = 1;
+        cqiParams.m_cqiList.push_back(cqi);
+        sched->DoSchedDlCqiInfoReq(cqiParams);
+    }
+
+    /**
+     * Deliver a flat-SINR UL PUSCH CQI report matching a previously scheduled UL grant.
+     *
+     * @param ulGrantSlot Slot in which the UL grant was scheduled.
+     * @param symStart Starting OFDM symbol of the UL grant DCI.
+     * @param linearSinr Uniform linear SINR across all NUM_RBGS RBs.
+     */
+    void ReportUlPuschCqi(const SfnSf& ulGrantSlot, uint8_t symStart, double linearSinr)
+    {
+        NrMacSchedSapProvider::SchedUlCqiInfoReqParameters ulCqi{};
+        ulCqi.m_sfnSf = ulGrantSlot;
+        ulCqi.m_symStart = symStart;
+        ulCqi.m_ulCqi.m_type = UlCqiInfo::PUSCH;
+        ulCqi.m_ulCqi.m_sinr.assign(NUM_RBGS, linearSinr);
+        sched->DoSchedUlCqiInfoReq(ulCqi);
+    }
+
+    /**
+     * Enqueue a batch of RACH Msg3 requests consuming 1 UL symbol each at 10 RBGs, MCS 0.
+     *
+     * @param startTcRnti Starting TC-RNTI for the batch.
+     * @param count Number of RACH requests to enqueue.
+     * @param estimatedSizeBits Estimated Msg3 payload size in bits.
+     */
+    void EnqueueRachMsg3Batch(uint16_t startTcRnti, uint16_t count, uint16_t estimatedSizeBits = 7)
+    {
+        NrMacSchedSapProvider::SchedDlRachInfoReqParameters rachParams{};
+        for (uint16_t i = 0; i < count; ++i)
+        {
+            nr::RachListElement_s rach{};
+            rach.m_rnti = static_cast<uint16_t>(startTcRnti + i);
+            rach.m_estimatedSize = estimatedSizeBits;
+            rachParams.m_rachList.push_back(rach);
+        }
+        sched->DoSchedDlRachInfoReq(rachParams);
+    }
+
+    /**
+     * Trigger one DL slot at the specified SfnSf.
+     *
+     * @param sfn Target slot SfnSf.
+     * @param slotType TDD slot type (DL or F).
+     * @param feedbacks DL HARQ feedback entries delivered in this trigger.
+     */
+    void TriggerDlAt(const SfnSf& sfn,
+                     LteNrTddSlotType slotType = LteNrTddSlotType::DL,
+                     const std::vector<DlHarqInfo>& feedbacks = {})
+    {
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters req{};
+        req.m_snfSf = sfn;
+        req.m_slotType = slotType;
+        req.m_dlHarqInfoList = feedbacks;
+        sched->DoSchedDlTriggerReq(req);
+    }
+
+    /**
+     * Trigger one UL slot at the specified SfnSf.
+     *
+     * @param sfn Target slot SfnSf.
+     * @param slotType TDD slot type (UL or F).
+     * @param feedbacks UL HARQ feedback entries delivered in this trigger.
+     */
+    void TriggerUlAt(const SfnSf& sfn,
+                     LteNrTddSlotType slotType = LteNrTddSlotType::UL,
+                     const std::vector<UlHarqInfo>& feedbacks = {})
+    {
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+        req.m_snfSf = sfn;
+        req.m_slotType = slotType;
+        req.m_ulHarqInfoList = feedbacks;
+        sched->DoSchedUlTriggerReq(req);
+    }
+
+    /**
+     * Trigger one DL or UL slot at nextSlot and advance nextSlot by 1.
+     *
+     * @param isDl True for DL trigger, false for UL trigger.
+     * @param dlFeedbacks DL HARQ feedbacks (used when isDl is true).
+     * @param ulFeedbacks UL HARQ feedbacks (used when isDl is false).
+     * @return The SfnSf that was scheduled.
+     */
+    SfnSf TriggerNext(bool isDl,
+                      const std::vector<DlHarqInfo>& dlFeedbacks = {},
+                      const std::vector<UlHarqInfo>& ulFeedbacks = {})
+    {
+        const SfnSf sfn = nextSlot;
+        nextSlot.Add(1);
+        if (isDl)
+        {
+            TriggerDlAt(sfn, LteNrTddSlotType::DL, dlFeedbacks);
+        }
+        else
+        {
+            TriggerUlAt(sfn, LteNrTddSlotType::UL, ulFeedbacks);
+        }
+        return sfn;
+    }
+
+    /**
+     * Collect all DATA DCIs matching direction and optional RNTI filter from lastAlloc.
+     *
+     * @param isDl True for DL DATA DCIs, false for UL DATA DCIs.
+     * @param rnti Target UE RNTI, or 0 to match all RNTIs.
+     * @return Vector of matching DATA DCI shared pointers.
+     */
+    std::vector<std::shared_ptr<DciInfoElementTdma>> FindDataDcis(bool isDl,
+                                                                  uint16_t rnti = 0) const
+    {
+        const auto fmt = isDl ? DciInfoElementTdma::DL : DciInfoElementTdma::UL;
+        std::vector<std::shared_ptr<DciInfoElementTdma>> out;
+        for (const auto& alloc : lastAlloc.m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == fmt &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA &&
+                (rnti == 0 || alloc.m_dci->m_rnti == rnti))
+            {
+                out.push_back(alloc.m_dci);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Build a DL HARQ feedback entry.
+     *
+     * @param rnti UE C-RNTI.
+     * @param pid HARQ process ID.
+     * @param isAck True for ACK, false for NACK.
+     * @param numRetx Retransmission count.
+     * @return Populated DlHarqInfo.
+     */
+    static DlHarqInfo MakeDlFb(uint16_t rnti, uint8_t pid, bool isAck, uint8_t numRetx = 0)
+    {
+        DlHarqInfo fb{};
+        fb.m_rnti = rnti;
+        fb.m_harqProcessId = pid;
+        fb.m_bwpIndex = 0;
+        fb.m_harqStatus = isAck ? DlHarqInfo::ACK : DlHarqInfo::NACK;
+        fb.m_numRetx = numRetx;
+        return fb;
+    }
+
+    /**
+     * Build a UL HARQ feedback entry.
+     *
+     * @param rnti UE C-RNTI.
+     * @param pid HARQ process ID.
+     * @param isAck True for Ok, false for NotOk.
+     * @param numRetx Retransmission count.
+     * @return Populated UlHarqInfo.
+     */
+    static UlHarqInfo MakeUlFb(uint16_t rnti, uint8_t pid, bool isAck, uint8_t numRetx = 0)
+    {
+        UlHarqInfo fb{};
+        fb.m_rnti = rnti;
+        fb.m_harqProcessId = pid;
+        fb.m_bwpIndex = 0;
+        fb.m_receptionStatus = isAck ? UlHarqInfo::Ok : UlHarqInfo::NotOk;
+        fb.m_numRetx = numRetx;
+        return fb;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrMacSchedulerNs3::ProcessHARQFeedbacks updates OLLA offset exactly once per
+ *        real HARQ ACK/NACK and never re-penalizes m_dlOllaOffsetDb or m_ulOllaOffsetDb across
+ *        deferred retransmission slots caused by HD-FDD blocking, symbol exhaustion, or
+ *        resource contention (3GPP TS 38.214 Sec. 5.1.3.1).
+ */
+class NrMacSchedulerOllaDeferredHarqTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrMacSchedulerOllaDeferredHarqTestCase()
+        : TestCase("NrMacSchedulerNs3 OLLA single-penalty invariance across deferred HARQ slots "
+                   "(3GPP TS 38.214 Sec. 5.1.3.1)")
+    {
+    }
+
+  private:
+    /**
+     * Subtest 1: Single real NACK deferred across 35 HD-FDD blocked slots in DL or UL.
+     *
+     * Verifies:
+     *  - OLLA offset steps exactly once by -step*(1 - targetBler) = -0.45 dB on the slot the
+     *    real NACK arrives and remains invariant across all 34 subsequent deferred slots and the
+     *    retransmission slot (never slamming to the -15 dB floor).
+     *  - Post-deferral CQI update does not collapse MCS to 0 (orthogonal to SINR-vs-MCS AMC).
+     *  - Exactly 9 consecutive real ACKs recover the offset from -0.45 dB back to 0.0 dB
+     *    (instead of requiring 300 ACKs from -15.0 dB).
+     *
+     * @param isDl True for DL direction, false for UL direction.
+     */
+    void RunHdFddDeferredSingleNack(bool isDl)
+    {
+        const std::string tag = isDl ? "[OllaHdFddDeferDL] " : "[OllaHdFddDeferUL] ";
+        constexpr uint32_t kDeferSlots = 35u;
+        constexpr double kStepDb = 0.5;
+        constexpr double kTargetBler = 0.1;
+        constexpr double kNackDelta = -kStepDb * (1.0 - kTargetBler); // -0.45 dB
+        constexpr double kAckDelta = kStepDb * kTargetBler;          // +0.05 dB
+        constexpr uint8_t kDlWbCqi = 8u;
+        constexpr double kUlLinearSinr = 10.0; // 10 dB SINR
+
+        OllaDeferredHarqRig rig(false, true, kTargetBler, kStepDb, true, false);
+        rig.AddUe(1);
+
+        // Establish baseline MCS at ollaOffset == 0.0 dB before any NACK.
+        uint8_t baselineMcs = 0;
+        uint8_t pid0 = 255;
+        if (isDl)
+        {
+            rig.ReportDlWbCqi(1, kDlWbCqi, rig.nextSlot);
+            baselineMcs = rig.GetUeInfo(1)->m_dlMcs;
+            rig.SetDlBuffer(1, 20000);
+            rig.TriggerNext(true);
+            auto dcis = rig.FindDataDcis(true, 1);
+            NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "Initial DL TX DCI expected");
+            if (dcis.empty())
+            {
+                return;
+            }
+            pid0 = dcis[0]->m_harqProcess;
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_mcs),
+                                  static_cast<uint32_t>(baselineMcs),
+                                  tag << "Initial DL TX must use baseline MCS");
+        }
+        else
+        {
+            rig.ReportUlBsr(1, 31);
+            const SfnSf slot0 = rig.TriggerNext(false);
+            auto dcis = rig.FindDataDcis(false, 1);
+            NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "Initial UL TX DCI expected");
+            if (dcis.empty())
+            {
+                return;
+            }
+            pid0 = dcis[0]->m_harqProcess;
+            rig.ReportUlPuschCqi(slot0, dcis[0]->m_symStart, kUlLinearSinr);
+            baselineMcs = rig.GetUeInfo(1)->m_ulMcs;
+        }
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(baselineMcs),
+            10u,
+            tag << "Baseline MCS must be >= 10 so -15 dB collapse is observable");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(static_cast<uint32_t>(baselineMcs),
+                                    15u,
+                                    tag << "Baseline MCS must be <= 15 so -15 dB slams MCS to 0");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                  0.0,
+                                  1e-9,
+                                  tag << "Initial OLLA offset must start at 0.0 dB");
+
+        // Block UE 1 via HD-FDD opposite-direction reservation across slots 1..kDeferSlots.
+        rig.BlockHdFddSlots(1, isDl, 1, kDeferSlots);
+
+        // Slot 1: deliver ONE real NACK for pid0 while UE 1 is HD-FDD blocked.
+        if (isDl)
+        {
+            rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, false)});
+        }
+        else
+        {
+            rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, false)});
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(isDl, 1).size(),
+                              0u,
+                              tag << "Blocked slot 1 must defer HARQ retx");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                  kNackDelta,
+                                  1e-9,
+                                  tag << "Single real NACK must apply -0.45 dB once on arrival");
+
+        // Slots 2..kDeferSlots: NO new HARQ feedback arrives; deferred NACK stays queued.
+        uint32_t driftSlots = 0;
+        double worstOffsetDb = rig.GetOllaOffsetDb(isDl, 1);
+        for (uint32_t s = 2; s <= kDeferSlots; ++s)
+        {
+            rig.TriggerNext(isDl);
+            NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(isDl, 1).size(),
+                                  0u,
+                                  tag << "Blocked slot " << s << " must keep deferring HARQ retx");
+            const double cur = rig.GetOllaOffsetDb(isDl, 1);
+            if (std::abs(cur - kNackDelta) > 1e-9)
+            {
+                ++driftSlots;
+                worstOffsetDb = std::min(worstOffsetDb, cur);
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(driftSlots,
+                              0u,
+                              tag << "OLLA offset drifted across " << driftSlots
+                                  << " HD-FDD deferred slots (worst=" << worstOffsetDb
+                                  << " dB, expected=" << kNackDelta << " dB)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                  kNackDelta,
+                                  1e-9,
+                                  tag << "OLLA offset after 35 HD-FDD deferred slots must remain "
+                                         "-0.45 dB (not -15 dB floor)");
+
+        // Slot kDeferSlots + 1 (unblocked): deferred HARQ retx must transmit with OLLA intact.
+        const SfnSf retxSlot = rig.TriggerNext(isDl);
+        auto retxDcis = rig.FindDataDcis(isDl, 1);
+        NS_TEST_ASSERT_MSG_EQ(retxDcis.size(),
+                              1u,
+                              tag << "Unblocked slot must emit the deferred HARQ retx DCI");
+        if (retxDcis.empty())
+        {
+            return;
+        }
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_harqProcess),
+                              static_cast<uint32_t>(pid0),
+                              tag << "Retx PID mismatch");
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_ndi),
+                              0u,
+                              tag << "Retx must have NDI == 0");
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_rv),
+                              1u,
+                              tag << "First retx must have RV == 1");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                  kNackDelta,
+                                  1e-9,
+                                  tag << "Retx slot must not re-penalize OLLA offset");
+
+        // Re-apply identical CQI before any ACK arrives and confirm MCS does not collapse to 0
+        // (range bound >= baselineMcs - 2 stays valid both before and after SINR-domain AMC).
+        uint8_t postDeferMcs = 0;
+        uint8_t pid1 = 255;
+        if (isDl)
+        {
+            rig.ReportDlWbCqi(1, kDlWbCqi, retxSlot);
+            postDeferMcs = rig.GetUeInfo(1)->m_dlMcs;
+            rig.SetDlBuffer(1, 20000);
+            rig.TriggerNext(true);
+            auto newDcis = rig.FindDataDcis(true, 1);
+            NS_TEST_ASSERT_MSG_EQ(newDcis.size(), 1u, tag << "Post-deferral DL TX DCI expected");
+            if (newDcis.empty())
+            {
+                return;
+            }
+            pid1 = newDcis[0]->m_harqProcess;
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(newDcis[0]->m_mcs),
+                                  static_cast<uint32_t>(postDeferMcs),
+                                  tag << "Scheduled DL DCI MCS must reflect ueInfo->m_dlMcs");
+        }
+        else
+        {
+            rig.ReportUlPuschCqi(retxSlot, retxDcis[0]->m_symStart, kUlLinearSinr);
+            postDeferMcs = rig.GetUeInfo(1)->m_ulMcs;
+            rig.ReportUlBsr(1, 31);
+            rig.TriggerNext(false);
+            auto newDcis = rig.FindDataDcis(false, 1);
+            NS_TEST_ASSERT_MSG_EQ(newDcis.size(), 1u, tag << "Post-deferral UL TX DCI expected");
+            if (newDcis.empty())
+            {
+                return;
+            }
+            pid1 = newDcis[0]->m_harqProcess;
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(newDcis[0]->m_mcs),
+                                  static_cast<uint32_t>(postDeferMcs),
+                                  tag << "Scheduled UL DCI MCS must reflect ueInfo->m_ulMcs");
+        }
+        NS_TEST_EXPECT_MSG_GT(static_cast<uint32_t>(postDeferMcs),
+                              0u,
+                              tag << "Single deferred NACK must not collapse MCS to 0");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(postDeferMcs),
+            static_cast<uint32_t>(baselineMcs - 2u),
+            tag << "Single deferred NACK (-0.45 dB) must keep MCS near baseline");
+
+        // Verify 9 consecutive real ACKs recover OLLA offset to 0.0 dB (not 300 ACKs).
+        uint8_t pendingPid = pid1;
+        // ACK #1 for pid0, while scheduling a fresh TB for the next ACK cycle.
+        if (isDl)
+        {
+            rig.SetDlBuffer(1, 20000);
+            rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, true, 1)});
+        }
+        else
+        {
+            rig.ReportUlBsr(1, 31);
+            rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, true, 1)});
+        }
+        auto ack1Dcis = rig.FindDataDcis(isDl, 1);
+        NS_TEST_ASSERT_MSG_EQ(ack1Dcis.size(), 1u, tag << "Fresh TX expected on ACK #1 slot");
+        if (ack1Dcis.empty())
+        {
+            return;
+        }
+        uint8_t nextPendingPid = ack1Dcis[0]->m_harqProcess;
+
+        // ACKs #2..#8: each slot ACKs one active PID and transmits one new TB.
+        for (uint32_t ackNum = 2; ackNum <= 8; ++ackNum)
+        {
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 20000);
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pendingPid, true)});
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 31);
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pendingPid, true)});
+            }
+            auto dcis = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "Fresh TX expected on ACK #" << ackNum);
+            if (dcis.empty())
+            {
+                return;
+            }
+            pendingPid = nextPendingPid;
+            nextPendingPid = dcis[0]->m_harqProcess;
+        }
+
+        // ACK #9: final ACK brings -0.45 + 9 * 0.05 == 0.0 dB.
+        if (isDl)
+        {
+            rig.SetDlBuffer(1, 0);
+            rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pendingPid, true)});
+        }
+        else
+        {
+            rig.ReportUlBsr(1, 0);
+            rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pendingPid, true)});
+        }
+        NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                  kNackDelta + 9.0 * kAckDelta,
+                                  1e-9,
+                                  tag << "9 consecutive ACKs after a single deferred NACK must "
+                                         "recover OLLA offset to 0.0 dB");
+    }
+
+    /**
+     * Subtest 2: Single real NACK deferred across 35 symbol-exhausted slots (dlSymAvail == 0 in
+     * DL via full-slot UL reservation on F slots; ulSymAvail == 0 in UL via RACH Msg3 saturation).
+     */
+    void RunSymbolExhaustionDeferredSingleNack()
+    {
+        constexpr uint32_t kDeferSlots = 35u;
+        constexpr double kNackDelta = -0.45;
+
+        // --- Part 2A: DL symbol exhaustion (dlSymAvail == 0 on F slots) ---
+        {
+            const std::string tag = "[OllaSymExhaustDeferDL] ";
+            OllaDeferredHarqRig rig(false, true, 0.1, 0.5, false, false);
+            rig.AddUe(1); // DL victim
+            rig.AddUe(2); // UL blocker saturating F slots
+            // Disable UL HARQ feedback on UE 2 so it never exhausts its 16 UL HARQ PIDs.
+            rig.sched->SetUeUlHarqFeedbackDisabledMask(2, 0xFFFFFFFFu);
+
+            rig.ReportDlWbCqi(1, 8, rig.nextSlot);
+            const uint8_t baselineMcs = rig.GetUeInfo(1)->m_dlMcs;
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(static_cast<uint32_t>(baselineMcs),
+                                        10u,
+                                        tag << "Baseline DL MCS must be >= 10");
+
+            // Slot 0: DL initial TX for UE 1.
+            rig.SetDlBuffer(1, 20000);
+            const SfnSf slot0 = rig.nextSlot;
+            rig.nextSlot.Add(1);
+            rig.TriggerDlAt(slot0, LteNrTddSlotType::DL);
+            auto initDcis = rig.FindDataDcis(true, 1);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, tag << "Initial DL TX expected");
+            if (initDcis.empty())
+            {
+                return;
+            }
+            const uint8_t pid0 = initDcis[0]->m_harqProcess;
+            rig.SetDlBuffer(1, 0);
+
+            // Slots 1..kDeferSlots: UE 2 saturates all 12 UL data symbols in F slot so
+            // totUlSym == 13 -> dlSymAvail == 13 - 13 == 0.
+            uint32_t driftSlots = 0;
+            double worstOffsetDb = 0.0;
+            for (uint32_t s = 1; s <= kDeferSlots; ++s)
+            {
+                const SfnSf sfn = rig.nextSlot;
+                rig.nextSlot.Add(1);
+
+                rig.ReportUlBsr(2, 31);
+                rig.TriggerUlAt(sfn, LteNrTddSlotType::F);
+                auto ulBlockerDcis = rig.FindDataDcis(false, 2);
+                NS_TEST_ASSERT_MSG_EQ(ulBlockerDcis.size(),
+                                      1u,
+                                      tag << "UL blocker DCI expected on F slot " << s);
+                if (ulBlockerDcis.empty())
+                {
+                    return;
+                }
+                NS_TEST_ASSERT_MSG_EQ(static_cast<uint32_t>(ulBlockerDcis[0]->m_numSym),
+                                      12u,
+                                      tag << "UL blocker must consume all 12 data symbols");
+
+                std::vector<DlHarqInfo> dlFb;
+                if (s == 1)
+                {
+                    dlFb.push_back(OllaDeferredHarqRig::MakeDlFb(1, pid0, false));
+                }
+                rig.TriggerDlAt(sfn, LteNrTddSlotType::F, dlFb);
+                NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(true, 1).size(),
+                                      0u,
+                                      tag << "dlSymAvail == 0 must defer DL retx on slot " << s);
+                const double cur = rig.GetOllaOffsetDb(true, 1);
+                if (std::abs(cur - kNackDelta) > 1e-9)
+                {
+                    ++driftSlots;
+                    worstOffsetDb = std::min(worstOffsetDb, cur);
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(driftSlots,
+                                  0u,
+                                  tag << "DL OLLA drifted across " << driftSlots
+                                      << " dlSymAvail==0 slots (worst=" << worstOffsetDb << " dB)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(true, 1),
+                                      kNackDelta,
+                                      1e-9,
+                                      tag << "DL OLLA must stay -0.45 dB after 35 zero-sym slots");
+
+            // Slot kDeferSlots + 1: free DL slot -> retx transmits, OLLA remains -0.45 dB.
+            const SfnSf retxSlot = rig.TriggerNext(true);
+            auto retxDcis = rig.FindDataDcis(true, 1);
+            NS_TEST_ASSERT_MSG_EQ(retxDcis.size(), 1u, tag << "Deferred DL retx must transmit");
+            if (retxDcis.empty())
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_harqProcess),
+                                  static_cast<uint32_t>(pid0),
+                                  tag << "Retx PID mismatch");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_ndi),
+                                  0u,
+                                  tag << "Retx NDI must be 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_rv),
+                                  1u,
+                                  tag << "Retx RV must be 1");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(true, 1),
+                                      kNackDelta,
+                                      1e-9,
+                                      tag << "Retx slot must not re-penalize DL OLLA");
+
+            rig.ReportDlWbCqi(1, 8, retxSlot);
+            NS_TEST_EXPECT_MSG_GT(static_cast<uint32_t>(rig.GetUeInfo(1)->m_dlMcs),
+                                  0u,
+                                  tag << "DL MCS must not collapse to 0 after symbol exhaustion");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                static_cast<uint32_t>(rig.GetUeInfo(1)->m_dlMcs),
+                static_cast<uint32_t>(baselineMcs - 2u),
+                tag << "DL MCS must stay near baseline after single NACK");
+        }
+
+        // --- Part 2B: UL symbol exhaustion (ulSymAvail == 0 via RACH Msg3 saturation) ---
+        {
+            const std::string tag = "[OllaSymExhaustDeferUL] ";
+            OllaDeferredHarqRig rig(false, true, 0.1, 0.5, false, false);
+            rig.AddUe(1);
+
+            // Slot 0: UL initial TX for UE 1 and baseline UL CQI measurement.
+            rig.ReportUlBsr(1, 31);
+            const SfnSf slot0 = rig.TriggerNext(false);
+            auto initDcis = rig.FindDataDcis(false, 1);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, tag << "Initial UL TX expected");
+            if (initDcis.empty())
+            {
+                return;
+            }
+            const uint8_t pid0 = initDcis[0]->m_harqProcess;
+            rig.ReportUlPuschCqi(slot0, initDcis[0]->m_symStart, 10.0);
+            const uint8_t baselineMcs = rig.GetUeInfo(1)->m_ulMcs;
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(static_cast<uint32_t>(baselineMcs),
+                                        10u,
+                                        tag << "Baseline UL MCS must be >= 10");
+            rig.ReportUlBsr(1, 0);
+
+            // Slots 1..kDeferSlots: 13 RACH Msg3 grants (1 sym each at MCS 5, 10 RBGs) consume
+            // all 13 UL data symbols -> ulSymAvail == 0 with zero Msg3 backlog.
+            uint16_t nextTcRnti = 200;
+            uint32_t driftSlots = 0;
+            double worstOffsetDb = 0.0;
+            for (uint32_t s = 1; s <= kDeferSlots; ++s)
+            {
+                rig.EnqueueRachMsg3Batch(nextTcRnti, 13, 7);
+                nextTcRnti = static_cast<uint16_t>(nextTcRnti + 13);
+                std::vector<UlHarqInfo> ulFb;
+                if (s == 1)
+                {
+                    ulFb.push_back(OllaDeferredHarqRig::MakeUlFb(1, pid0, false));
+                }
+                rig.TriggerNext(false, {}, ulFb);
+                uint32_t msg3SymUsed = 0;
+                for (const auto& alloc : rig.lastAlloc.m_varTtiAllocInfo)
+                {
+                    if (alloc.m_dci && alloc.m_dci->m_type == DciInfoElementTdma::MSG3)
+                    {
+                        msg3SymUsed += alloc.m_dci->m_numSym;
+                    }
+                }
+                NS_TEST_EXPECT_MSG_EQ(msg3SymUsed,
+                                      13u,
+                                      tag << "Msg3 batch must consume all 13 UL data symbols on "
+                                             "slot "
+                                          << s);
+                NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(false, 1).size(),
+                                      0u,
+                                      tag << "ulSymAvail == 0 must defer UL retx on slot " << s);
+                const double cur = rig.GetOllaOffsetDb(false, 1);
+                if (std::abs(cur - kNackDelta) > 1e-9)
+                {
+                    ++driftSlots;
+                    worstOffsetDb = std::min(worstOffsetDb, cur);
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(driftSlots,
+                                  0u,
+                                  tag << "UL OLLA drifted across " << driftSlots
+                                      << " ulSymAvail==0 slots (worst=" << worstOffsetDb << " dB)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(false, 1),
+                                      kNackDelta,
+                                      1e-9,
+                                      tag << "UL OLLA must stay -0.45 dB after 35 zero-sym slots");
+
+            // Slot kDeferSlots + 1: free UL slot -> retx transmits, OLLA remains -0.45 dB.
+            const SfnSf retxSlot = rig.TriggerNext(false);
+            auto retxDcis = rig.FindDataDcis(false, 1);
+            NS_TEST_ASSERT_MSG_EQ(retxDcis.size(), 1u, tag << "Deferred UL retx must transmit");
+            if (retxDcis.empty())
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_harqProcess),
+                                  static_cast<uint32_t>(pid0),
+                                  tag << "Retx PID mismatch");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_ndi),
+                                  0u,
+                                  tag << "Retx NDI must be 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDcis[0]->m_rv),
+                                  1u,
+                                  tag << "Retx RV must be 1");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(false, 1),
+                                      kNackDelta,
+                                      1e-9,
+                                      tag << "Retx slot must not re-penalize UL OLLA");
+
+            rig.ReportUlPuschCqi(retxSlot, retxDcis[0]->m_symStart, 10.0);
+            NS_TEST_EXPECT_MSG_GT(static_cast<uint32_t>(rig.GetUeInfo(1)->m_ulMcs),
+                                  0u,
+                                  tag << "UL MCS must not collapse to 0 after symbol exhaustion");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                static_cast<uint32_t>(rig.GetUeInfo(1)->m_ulMcs),
+                static_cast<uint32_t>(baselineMcs - 2u),
+                tag << "UL MCS must stay near baseline after single NACK");
+        }
+    }
+
+    /**
+     * Subtest 3: Resource contention deferral inside ScheduleDlHarq / ScheduleUlHarq.
+     *
+     * Covers BOTH:
+     *  - Part 3A: Same-UE multi-PID contention (4 simultaneous NACKs for 1 UE; only 1 DCI per
+     *    slot -> 3 deferred across 3 subsequent slots; catches ScheduleDlHarq premature status
+     *    mutation to WAITING_FEEDBACK before BufferHARQFeedback).
+     *  - Part 3B: Multi-UE multi-beam contention under OFDMA (4 UEs on 4 beams each holding a
+     *    full-slot 13-symbol TB that all NACK in the same slot; 1 UE retransmits per slot, 3
+     *    deferred across subsequent slots; every UE must be penalized exactly once at -0.45 dB).
+     *
+     * @param isDl True for DL direction, false for UL direction.
+     */
+    void RunResourceContentionDeferredNacks(bool isDl)
+    {
+        constexpr double kNackDelta = -0.45;
+
+        // --- Part 3A: Same-UE 4-PID simultaneous NACK contention (TDMA RR) ---
+        {
+            const std::string tag =
+                isDl ? "[OllaContentionSameUeDL] " : "[OllaContentionSameUeUL] ";
+            OllaDeferredHarqRig rig(false, true, 0.1, 0.5, false, true);
+            rig.AddUe(1);
+
+            std::vector<uint8_t> pids;
+            for (uint32_t i = 0; i < 4; ++i)
+            {
+                if (isDl)
+                {
+                    rig.SetDlBuffer(1, 20000);
+                }
+                else
+                {
+                    rig.ReportUlBsr(1, 31);
+                }
+                rig.TriggerNext(isDl);
+                auto dcis = rig.FindDataDcis(isDl, 1);
+                NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "Initial TX #" << i << " expected");
+                if (dcis.empty())
+                {
+                    return;
+                }
+                pids.push_back(dcis[0]->m_harqProcess);
+            }
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 0);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 0);
+            }
+
+            // Deliver all 4 real NACKs simultaneously on slot 4.
+            const double expectedTotalDb = 4.0 * kNackDelta; // -1.80 dB (NOT 10 * -0.45 = -4.50)
+            std::set<uint8_t> retxPids;
+            if (isDl)
+            {
+                std::vector<DlHarqInfo> fbs;
+                for (uint8_t p : pids)
+                {
+                    fbs.push_back(OllaDeferredHarqRig::MakeDlFb(1, p, false));
+                }
+                rig.TriggerNext(true, fbs);
+            }
+            else
+            {
+                std::vector<UlHarqInfo> fbs;
+                for (uint8_t p : pids)
+                {
+                    fbs.push_back(OllaDeferredHarqRig::MakeUlFb(1, p, false));
+                }
+                rig.TriggerNext(false, {}, fbs);
+            }
+            {
+                auto dcis = rig.FindDataDcis(isDl, 1);
+                NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "Slot 4 must emit 1 retx DCI");
+                if (dcis.empty())
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_ndi),
+                                      0u,
+                                      tag << "Slot 4 DCI must be retx");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_rv),
+                                      1u,
+                                      tag << "Slot 4 retx RV must be 1");
+                retxPids.insert(dcis[0]->m_harqProcess);
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          expectedTotalDb,
+                                          1e-9,
+                                          tag << "4 real NACKs must apply exactly -1.80 dB");
+            }
+
+            // Slots 5, 6, 7: drain the 3 deferred NACKs with empty feedback lists.
+            for (uint32_t k = 1; k < 4; ++k)
+            {
+                rig.TriggerNext(isDl);
+                auto dcis = rig.FindDataDcis(isDl, 1);
+                NS_TEST_ASSERT_MSG_EQ(dcis.size(),
+                                      1u,
+                                      tag << "Deferred drain slot +" << k << " must emit 1 retx");
+                if (dcis.empty())
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_ndi),
+                                      0u,
+                                      tag << "Drain slot must be retx");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_rv),
+                                      1u,
+                                      tag << "Drain slot RV must be 1");
+                retxPids.insert(dcis[0]->m_harqProcess);
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          expectedTotalDb,
+                                          1e-9,
+                                          tag << "Deferred drain slot +" << k
+                                              << " must not re-penalize OLLA");
+            }
+            NS_TEST_EXPECT_MSG_EQ(retxPids.size(),
+                                  4u,
+                                  tag << "All 4 distinct NACKed PIDs must be retransmitted");
+        }
+
+        // --- Part 3B: Multi-UE 4-beam symbol-budget contention (OFDMA RR) ---
+        {
+            const std::string tag =
+                isDl ? "[OllaContentionMultiUeDL] " : "[OllaContentionMultiUeUL] ";
+            OllaDeferredHarqRig rig(true, true, 0.1, 0.5, false, true);
+            const std::vector<BeamId> beams = {BeamId(0, 60.0),
+                                               BeamId(0, 90.0),
+                                               BeamId(0, 120.0),
+                                               BeamId(0, 150.0)};
+            std::unordered_map<uint16_t, uint8_t> uePid;
+            for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+            {
+                rig.AddUe(rnti, beams[rnti - 1]);
+            }
+
+            // Schedule one UE alone per slot so each TB consumes all 13 symbols x 10 RBGs.
+            for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+            {
+                if (isDl)
+                {
+                    rig.SetDlBuffer(rnti, 20000);
+                }
+                else
+                {
+                    rig.ReportUlBsr(rnti, 31);
+                }
+                rig.TriggerNext(isDl);
+                auto dcis = rig.FindDataDcis(isDl, rnti);
+                NS_TEST_ASSERT_MSG_EQ(dcis.size(),
+                                      1u,
+                                      tag << "Initial TX expected for RNTI " << rnti);
+                if (dcis.empty())
+                {
+                    return;
+                }
+                NS_TEST_ASSERT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_numSym),
+                                      13u,
+                                      tag << "Full-slot 13-sym TB required for contention");
+                uePid[rnti] = dcis[0]->m_harqProcess;
+                if (isDl)
+                {
+                    rig.SetDlBuffer(rnti, 0);
+                }
+                else
+                {
+                    rig.ReportUlBsr(rnti, 0);
+                }
+            }
+
+            // Deliver 1 real NACK for each of the 4 UEs simultaneously on slot 4.
+            std::set<uint16_t> retxRntis;
+            if (isDl)
+            {
+                std::vector<DlHarqInfo> fbs;
+                for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+                {
+                    fbs.push_back(OllaDeferredHarqRig::MakeDlFb(rnti, uePid[rnti], false));
+                }
+                rig.TriggerNext(true, fbs);
+            }
+            else
+            {
+                std::vector<UlHarqInfo> fbs;
+                for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+                {
+                    fbs.push_back(OllaDeferredHarqRig::MakeUlFb(rnti, uePid[rnti], false));
+                }
+                rig.TriggerNext(false, {}, fbs);
+            }
+
+            for (uint32_t step = 0; step < 4; ++step)
+            {
+                if (step > 0)
+                {
+                    rig.TriggerNext(isDl);
+                }
+                auto dcis = rig.FindDataDcis(isDl);
+                NS_TEST_ASSERT_MSG_EQ(dcis.size(),
+                                      1u,
+                                      tag << "Contention step " << step
+                                          << " must fit exactly 1 full-slot retx");
+                if (dcis.empty())
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_ndi),
+                                      0u,
+                                      tag << "Step DCI must be retx");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_rv),
+                                      1u,
+                                      tag << "Step retx RV must be 1");
+                retxRntis.insert(dcis[0]->m_rnti);
+
+                for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, rnti),
+                                              kNackDelta,
+                                              1e-9,
+                                              tag << "RNTI " << rnti << " OLLA at contention step "
+                                                  << step << " must remain -0.45 dB");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(retxRntis.size(),
+                                  4u,
+                                  tag << "All 4 contending UEs must retransmit across 4 slots");
+        }
+    }
+
+    /**
+     * Subtest 4: Multi-attempt deferral lifecycle, mixed deferred+new feedback batch, and DL
+     * duplicate feedback while deferred.
+     *
+     * Verifies:
+     *  - A real second NACK after an actual retransmission DOES update OLLA again (not
+     *    over-suppressed), and a subsequent real ACK steps OLLA upward by +0.05 dB.
+     *  - When a previously deferred NACK for PID A coexists in the same trigger with a newly
+     *    arrived ACK for PID B or a newly arrived NACK for PID C, ONLY the newly arrived
+     *    feedbacks update OLLA.
+     *  - In DL, a duplicate NACK arriving in params.m_dlHarqInfoList for an already-deferred
+     *    (RNTI, PID) does not re-penalize OLLA.
+     *
+     * @param isDl True for DL direction, false for UL direction.
+     */
+    void RunMultiAttemptAndMixedBatch(bool isDl)
+    {
+        constexpr double kNackDelta = -0.45;
+        constexpr double kAckDelta = 0.05;
+
+        // --- Part 4A: Multi-attempt deferral lifecycle on same PID ---
+        {
+            const std::string tag =
+                isDl ? "[OllaMultiAttemptDeferDL] " : "[OllaMultiAttemptDeferUL] ";
+            OllaDeferredHarqRig rig(false, true, 0.1, 0.5, true, true);
+            rig.AddUe(1);
+
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 20000);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 31);
+            }
+            rig.TriggerNext(isDl); // slot 0
+            auto initDcis = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, tag << "Initial TX expected");
+            if (initDcis.empty())
+            {
+                return;
+            }
+            const uint8_t pid0 = initDcis[0]->m_harqProcess;
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 0);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 0);
+            }
+
+            // Defer attempt-1 NACK across slots 1..10.
+            rig.BlockHdFddSlots(1, isDl, 1, 10);
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, false, 0)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, false, 0)});
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      kNackDelta,
+                                      1e-9,
+                                      tag << "NACK #1 must yield -0.45 dB");
+            for (uint32_t s = 2; s <= 10; ++s)
+            {
+                rig.TriggerNext(isDl);
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          kNackDelta,
+                                          1e-9,
+                                          tag << "Deferred slot " << s << " must hold -0.45 dB");
+            }
+
+            // Slot 11 (unblocked): Retx #1 (RV == 1), OLLA still -0.45 dB.
+            rig.TriggerNext(isDl);
+            auto retx1 = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(retx1.size(), 1u, tag << "Retx #1 expected on slot 11");
+            if (retx1.empty())
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retx1[0]->m_rv),
+                                  1u,
+                                  tag << "Retx #1 RV must be 1");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      kNackDelta,
+                                      1e-9,
+                                      tag << "Retx #1 slot must hold -0.45 dB");
+
+            // Defer attempt-2 REAL NACK across slots 12..21 -> must step ONCE to -0.90 dB.
+            rig.BlockHdFddSlots(1, isDl, 12, 21);
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, false, 1)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, false, 1)});
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      2.0 * kNackDelta,
+                                      1e-9,
+                                      tag << "Real NACK #2 after Retx #1 must step to -0.90 dB");
+            for (uint32_t s = 13; s <= 21; ++s)
+            {
+                rig.TriggerNext(isDl);
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          2.0 * kNackDelta,
+                                          1e-9,
+                                          tag << "Second deferral slot " << s
+                                              << " must hold -0.90 dB");
+            }
+
+            // Slot 22 (unblocked): Retx #2 (RV == 2), OLLA still -0.90 dB.
+            rig.TriggerNext(isDl);
+            auto retx2 = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(retx2.size(), 1u, tag << "Retx #2 expected on slot 22");
+            if (retx2.empty())
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retx2[0]->m_rv),
+                                  2u,
+                                  tag << "Retx #2 RV must be 2");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      2.0 * kNackDelta,
+                                      1e-9,
+                                      tag << "Retx #2 slot must hold -0.90 dB");
+
+            // Slot 23: Real ACK for Retx #2 -> steps up by +0.05 dB to -0.85 dB.
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, true, 2)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, true, 2)});
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      2.0 * kNackDelta + kAckDelta,
+                                      1e-9,
+                                      tag << "Real ACK after Retx #2 must step to -0.85 dB");
+        }
+
+        // --- Part 4B: Mixed batch (deferred NACK + new ACK / new NACK on same trigger) ---
+        {
+            const std::string tag =
+                isDl ? "[OllaMixedDeferredBatchDL] " : "[OllaMixedDeferredBatchUL] ";
+            OllaDeferredHarqRig rig(false, true, 0.1, 0.5, true, true);
+            rig.AddUe(1);
+
+            // Create 3 active PIDs (p0, p1, p2) across slots 0, 1, 2.
+            std::vector<uint8_t> pids;
+            for (uint32_t i = 0; i < 3; ++i)
+            {
+                if (isDl)
+                {
+                    rig.SetDlBuffer(1, 20000);
+                }
+                else
+                {
+                    rig.ReportUlBsr(1, 31);
+                }
+                rig.TriggerNext(isDl);
+                auto dcis = rig.FindDataDcis(isDl, 1);
+                NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "Initial TX #" << i << " expected");
+                if (dcis.empty())
+                {
+                    return;
+                }
+                pids.push_back(dcis[0]->m_harqProcess);
+            }
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 0);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 0);
+            }
+
+            // Block slots 3..6 via HD-FDD.
+            rig.BlockHdFddSlots(1, isDl, 3, 6);
+
+            // Slot 3: Real NACK for p0 -> -0.45 dB, p0 deferred into m_*HarqToRetransmit.
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pids[0], false)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pids[0], false)});
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      kNackDelta,
+                                      1e-9,
+                                      tag << "Slot 3 real NACK for p0 must yield -0.45 dB");
+
+            // Slot 4: Deferred p0 is merged with NEW ACK for p1 -> must yield -0.40 dB.
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pids[1], true)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pids[1], true)});
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      kNackDelta + kAckDelta,
+                                      1e-9,
+                                      tag << "Slot 4 mixed (deferred p0 + new ACK p1) must yield "
+                                             "-0.40 dB");
+
+            // Slot 5: Deferred p0 is merged with NEW NACK for p2 -> must yield -0.85 dB.
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pids[2], false)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pids[2], false)});
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      2.0 * kNackDelta + kAckDelta,
+                                      1e-9,
+                                      tag << "Slot 5 mixed (deferred p0 + new NACK p2) must yield "
+                                             "-0.85 dB");
+
+            // Slot 6 (DL only): duplicate NACK for already-deferred p0 must not change OLLA.
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pids[0], false)});
+            }
+            else
+            {
+                rig.TriggerNext(false);
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      2.0 * kNackDelta + kAckDelta,
+                                      1e-9,
+                                      tag << "Slot 6 must preserve -0.85 dB without double-count");
+
+            // Slots 7 & 8 (unblocked): p0 and p2 both retransmit with OLLA unchanged at -0.85 dB.
+            std::set<uint8_t> drained;
+            for (uint32_t k = 0; k < 2; ++k)
+            {
+                rig.TriggerNext(isDl);
+                auto dcis = rig.FindDataDcis(isDl, 1);
+                NS_TEST_ASSERT_MSG_EQ(dcis.size(),
+                                      1u,
+                                      tag << "Unblocked drain slot +" << k << " must emit 1 retx");
+                if (dcis.empty())
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis[0]->m_ndi),
+                                      0u,
+                                      tag << "Drain DCI must be retx");
+                drained.insert(dcis[0]->m_harqProcess);
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          2.0 * kNackDelta + kAckDelta,
+                                          1e-9,
+                                          tag << "Drain slot +" << k << " must preserve -0.85 dB");
+            }
+            NS_TEST_EXPECT_MSG_EQ(drained.count(pids[0]), 1u, tag << "p0 must be retransmitted");
+            NS_TEST_EXPECT_MSG_EQ(drained.count(pids[2]), 1u, tag << "p2 must be retransmitted");
+        }
+    }
+
+    /**
+     * Subtest 5: Regression guards for custom OLLA attributes, EnableOlla == false, blind HARQ
+     * retransmissions with EnableOlla == true, MaxHarqReTx exhaustion, and [-15 dB, +10 dB]
+     * genuine clamping bounds.
+     */
+    void RunAttributesBlindHarqMaxRetxAndBoundsRegression()
+    {
+        // --- Part 5A: Custom OllaStepSizeDb = 1.0 dB, OllaTargetBler = 0.2 (DL & UL) ---
+        for (bool isDl : {true, false})
+        {
+            const std::string tag = isDl ? "[OllaCustomAttrDL] " : "[OllaCustomAttrUL] ";
+            OllaDeferredHarqRig rig(false, true, 0.2, 1.0, true, true);
+            rig.AddUe(1);
+
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 20000);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 31);
+            }
+            rig.TriggerNext(isDl);
+            auto initDcis = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, tag << "Initial TX expected");
+            if (initDcis.empty())
+            {
+                return;
+            }
+            const uint8_t pid0 = initDcis[0]->m_harqProcess;
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 0);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 0);
+            }
+
+            rig.BlockHdFddSlots(1, isDl, 1, 15);
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, false)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, false)});
+            }
+            for (uint32_t s = 2; s <= 15; ++s)
+            {
+                rig.TriggerNext(isDl);
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      -0.8,
+                                      1e-9,
+                                      tag << "Custom OLLA (-1.0 * 0.8 = -0.8 dB) must not drift");
+
+            rig.TriggerNext(isDl); // slot 16 retx
+            auto retx = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(retx.size(), 1u, tag << "Deferred retx expected");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      -0.8,
+                                      1e-9,
+                                      tag << "Retx slot must hold -0.8 dB");
+
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, true, 1)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, true, 1)});
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      -0.6,
+                                      1e-9,
+                                      tag << "Custom ACK (+0.2 dB) must advance to -0.6 dB");
+        }
+
+        // --- Part 5B: EnableOlla == false leaves OLLA offset at 0.0 dB (DL & UL) ---
+        for (bool isDl : {true, false})
+        {
+            const std::string tag = isDl ? "[OllaDisabledDL] " : "[OllaDisabledUL] ";
+            OllaDeferredHarqRig rig(false, false, 0.1, 0.5, true, true);
+            rig.AddUe(1);
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 20000);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 31);
+            }
+            rig.TriggerNext(isDl);
+            auto initDcis = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, tag << "Initial TX expected");
+            if (initDcis.empty())
+            {
+                return;
+            }
+            const uint8_t pid0 = initDcis[0]->m_harqProcess;
+            rig.BlockHdFddSlots(1, isDl, 1, 5);
+            if (isDl)
+            {
+                rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, false)});
+            }
+            else
+            {
+                rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, false)});
+            }
+            for (uint32_t s = 2; s <= 6; ++s)
+            {
+                rig.TriggerNext(isDl);
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      0.0,
+                                      1e-9,
+                                      tag << "EnableOlla == false must keep offset at 0.0 dB");
+        }
+
+        // --- Part 5C: Blind HARQ retx (BlindHarqRetxCount = 2) with EnableOlla == true ---
+        for (bool isDl : {true, false})
+        {
+            const std::string tag = isDl ? "[OllaBlindHarqDL] " : "[OllaBlindHarqUL] ";
+            OllaDeferredHarqRig rig(false, true, 0.1, 0.5, true, true, 3, true, true, 2);
+            rig.AddUe(1);
+
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 20000);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 31);
+            }
+            rig.TriggerNext(isDl); // slot 0: initial TX (blindNack queued into m_*HarqToRetransmit)
+            auto initDcis = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, tag << "Blind initial TX expected");
+            if (initDcis.empty())
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(initDcis[0]->m_harqFeedbackDisabled,
+                                  true,
+                                  tag << "Feedback must be disabled on blind HARQ DCI");
+            if (isDl)
+            {
+                rig.SetDlBuffer(1, 0);
+            }
+            else
+            {
+                rig.ReportUlBsr(1, 0);
+            }
+
+            // Defer blind retx #1 across slots 1..5 via HD-FDD.
+            rig.BlockHdFddSlots(1, isDl, 1, 5);
+            for (uint32_t s = 1; s <= 5; ++s)
+            {
+                rig.TriggerNext(isDl);
+                NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(isDl, 1).size(),
+                                      0u,
+                                      tag << "Blocked slot " << s << " must defer blind retx");
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          0.0,
+                                          1e-9,
+                                          tag << "Blind HARQ must never modify OLLA offset");
+            }
+
+            // Slot 6: blind retx #1 (RV == 1); Slot 7: blind retx #2 (RV == 2); Slot 8: idle.
+            rig.TriggerNext(isDl);
+            auto blind1 = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(blind1.size(), 1u, tag << "Blind retx #1 expected on slot 6");
+            if (blind1.empty())
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(blind1[0]->m_ndi),
+                                  0u,
+                                  tag << "Blind retx #1 NDI must be 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(blind1[0]->m_rv),
+                                  1u,
+                                  tag << "Blind retx #1 RV must be 1");
+
+            rig.TriggerNext(isDl);
+            auto blind2 = rig.FindDataDcis(isDl, 1);
+            NS_TEST_ASSERT_MSG_EQ(blind2.size(), 1u, tag << "Blind retx #2 expected on slot 7");
+            if (blind2.empty())
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(blind2[0]->m_ndi),
+                                  0u,
+                                  tag << "Blind retx #2 NDI must be 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(blind2[0]->m_rv),
+                                  2u,
+                                  tag << "Blind retx #2 RV must be 2");
+
+            rig.TriggerNext(isDl);
+            NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(isDl, 1).size(),
+                                  0u,
+                                  tag << "No 3rd blind retx beyond BlindHarqRetxCount == 2");
+            NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                      0.0,
+                                      1e-9,
+                                      tag << "OLLA must stay 0.0 dB after blind HARQ sequence");
+        }
+
+        // --- Part 5D: MaxHarqReTx exhaustion and genuine [-15 dB, +10 dB] clamp bounds ---
+        for (bool isDl : {true, false})
+        {
+            const std::string tag = isDl ? "[OllaMaxRetxAndClampDL] " : "[OllaMaxRetxAndClampUL] ";
+
+            // 5D-1: MaxHarqReTx = 1 -> attempt 1 NACK (deferred 5 slots -> -0.45 dB), attempt 2
+            // retx, attempt 2 NACK -> -0.90 dB and process erased.
+            {
+                OllaDeferredHarqRig rig(false, true, 0.1, 0.5, true, true, 1, true);
+                rig.AddUe(1);
+                if (isDl)
+                {
+                    rig.SetDlBuffer(1, 20000);
+                }
+                else
+                {
+                    rig.ReportUlBsr(1, 31);
+                }
+                rig.TriggerNext(isDl);
+                auto initDcis = rig.FindDataDcis(isDl, 1);
+                NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, tag << "Initial TX expected");
+                const uint8_t pid0 = initDcis[0]->m_harqProcess;
+                if (isDl)
+                {
+                    rig.SetDlBuffer(1, 0);
+                }
+                else
+                {
+                    rig.ReportUlBsr(1, 0);
+                }
+
+                rig.BlockHdFddSlots(1, isDl, 1, 5);
+                if (isDl)
+                {
+                    rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, false, 0)});
+                }
+                else
+                {
+                    rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, false, 0)});
+                }
+                for (uint32_t s = 2; s <= 5; ++s)
+                {
+                    rig.TriggerNext(isDl);
+                }
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          -0.45,
+                                          1e-9,
+                                          tag << "Attempt 1 deferred NACK must hold -0.45 dB");
+
+                rig.TriggerNext(isDl); // slot 6: attempt 2 retx
+                NS_TEST_ASSERT_MSG_EQ(rig.FindDataDcis(isDl, 1).size(),
+                                      1u,
+                                      tag << "Attempt 2 retx expected");
+
+                // Attempt 2 NACK exhausts MaxHarqReTx == 1 -> -0.90 dB and process erased.
+                if (isDl)
+                {
+                    rig.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid0, false, 1)});
+                }
+                else
+                {
+                    rig.TriggerNext(false, {}, {OllaDeferredHarqRig::MakeUlFb(1, pid0, false, 1)});
+                }
+                NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(isDl, 1).size(),
+                                      0u,
+                                      tag << "Exhausted HARQ process must not retransmit");
+                NS_TEST_EXPECT_MSG_EQ_TOL(rig.GetOllaOffsetDb(isDl, 1),
+                                          -0.90,
+                                          1e-9,
+                                          tag << "Final-attempt NACK must apply -0.45 dB once");
+            }
+
+            // 5D-2: Genuine 40 real NACKs clamp at -15.0 dB; genuine 15 real ACKs (+1.0 dB each)
+            // clamp at +10.0 dB.
+            {
+                OllaDeferredHarqRig rigNeg(false, true, 0.1, 0.5, false, true, 0, false);
+                rigNeg.AddUe(1);
+                for (uint32_t i = 0; i < 40; ++i)
+                {
+                    if (isDl)
+                    {
+                        rigNeg.SetDlBuffer(1, 20000);
+                    }
+                    else
+                    {
+                        rigNeg.ReportUlBsr(1, 31);
+                    }
+                    rigNeg.TriggerNext(isDl);
+                    auto dcis = rigNeg.FindDataDcis(isDl, 1);
+                    NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "TX expected for NACK #" << i);
+                    if (dcis.empty())
+                    {
+                        return;
+                    }
+                    const uint8_t pid = dcis[0]->m_harqProcess;
+                    if (isDl)
+                    {
+                        rigNeg.SetDlBuffer(1, 0);
+                        rigNeg.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid, false)});
+                    }
+                    else
+                    {
+                        rigNeg.ReportUlBsr(1, 0);
+                        rigNeg.TriggerNext(false,
+                                           {},
+                                           {OllaDeferredHarqRig::MakeUlFb(1, pid, false)});
+                    }
+                }
+                NS_TEST_EXPECT_MSG_EQ_TOL(rigNeg.GetOllaOffsetDb(isDl, 1),
+                                          -15.0,
+                                          1e-9,
+                                          tag << "40 real NACKs must clamp at -15.0 dB floor");
+            }
+            {
+                OllaDeferredHarqRig rigPos(false, true, 0.5, 2.0, false, true, 0, false);
+                rigPos.AddUe(1);
+                for (uint32_t i = 0; i < 15; ++i)
+                {
+                    if (isDl)
+                    {
+                        rigPos.SetDlBuffer(1, 20000);
+                    }
+                    else
+                    {
+                        rigPos.ReportUlBsr(1, 31);
+                    }
+                    rigPos.TriggerNext(isDl);
+                    auto dcis = rigPos.FindDataDcis(isDl, 1);
+                    NS_TEST_ASSERT_MSG_EQ(dcis.size(), 1u, tag << "TX expected for ACK #" << i);
+                    if (dcis.empty())
+                    {
+                        return;
+                    }
+                    const uint8_t pid = dcis[0]->m_harqProcess;
+                    if (isDl)
+                    {
+                        rigPos.SetDlBuffer(1, 0);
+                        rigPos.TriggerNext(true, {OllaDeferredHarqRig::MakeDlFb(1, pid, true)});
+                    }
+                    else
+                    {
+                        rigPos.ReportUlBsr(1, 0);
+                        rigPos.TriggerNext(false,
+                                           {},
+                                           {OllaDeferredHarqRig::MakeUlFb(1, pid, true)});
+                    }
+                }
+                NS_TEST_EXPECT_MSG_EQ_TOL(rigPos.GetOllaOffsetDb(isDl, 1),
+                                          10.0,
+                                          1e-9,
+                                          tag << "15 real ACKs (+1.0 dB each) must clamp at "
+                                                 "+10.0 dB ceiling");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunHdFddDeferredSingleNack(true);
+        RunHdFddDeferredSingleNack(false);
+        RunSymbolExhaustionDeferredSingleNack();
+        RunResourceContentionDeferredNacks(true);
+        RunResourceContentionDeferredNacks(false);
+        RunMultiAttemptAndMixedBatch(true);
+        RunMultiAttemptAndMixedBatch(false);
+        RunAttributesBlindHarqMaxRetxAndBoundsRegression();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -24592,6 +26615,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrPdcpZeroReorderingTimerTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnPartialHarqFeedbackEnabledStarvationTestCase(), Duration::QUICK);
         AddTestCase(new NrUeMacSmallGrantMultiLcDeadlockTestCase(), Duration::QUICK);
+        AddTestCase(new NrMacSchedulerOllaDeferredHarqTestCase(), Duration::QUICK);
     }
 };
 
