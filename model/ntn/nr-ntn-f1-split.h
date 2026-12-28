@@ -159,18 +159,20 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     void DeliverToCuPdcp(Ptr<Packet> p, uint64_t deliveryId);
 
     /**
-     * @brief Schedule a delayed CU pacing queue flush triggered by DDDS feedback.
+     * @brief Schedule a delayed CU DDDS credit release and pacing queue flush.
      *
      * @param delay One-way F1-U feedback propagation delay.
+     * @param drainedBytes DU buffer drain credit [bytes] carried by this DDDS report.
      */
-    void ScheduleDddsFlush(Time delay);
+    void ScheduleDddsFlush(Time delay, uint32_t drainedBytes);
 
     /**
-     * @brief Handle a scheduled DDDS pacing flush event.
+     * @brief Apply DU drain credit and flush the CU pacing queue when a DDDS report arrives at CU.
      *
      * @param flushId Tracking identifier for this flush event.
+     * @param drainedBytes DU buffer drain credit [bytes] carried by this DDDS report.
      */
-    void OnDddsFlushEvent(uint64_t flushId);
+    void OnDddsFlushEvent(uint64_t flushId, uint32_t drainedBytes);
 
     /**
      * @brief Cancel all pending DL DeliverToDuRlc events targeting the previous DU RLC.
@@ -205,6 +207,7 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     uint32_t m_duDrainBytesPerReport{65536}; //!< DU drain credit granted per DDDS report [bytes]
     Time m_dddsReportInterval{MilliSeconds(10)};
     uint32_t m_inFlightDlBytes{0};
+    uint32_t m_pendingDddsCreditBytes{0}; ///< DU drain credit in flight in pending DDDS reports
     uint32_t m_cuQueuedBytes{0};
     std::deque<TransmitPdcpPduParameters> m_cuPacingQueue;
     EventId m_dddsEvent;
