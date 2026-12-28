@@ -48,7 +48,9 @@
 #include "ns3/nr-radio-bearer-tag.h"
 #include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
+#include "ns3/nr-rlc-header.h"
 #include "ns3/nr-rlc-tag.h"
+#include "ns3/nr-rlc-um.h"
 #include "ns3/nr-simple-ue-component-carrier-manager.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-spectrum-signal-parameters.h"
@@ -19177,6 +19179,1353 @@ class NrRlcAmStatusNackAndPollRetxBsrTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Timestamped NrRlcUm BufferStatusReport snapshot for idle-to-active BSR timer tests.
+ */
+struct RlcUmBsrRecord
+{
+    Time time{Seconds(0)};       ///< Simulation timestamp when BufferStatusReport was called
+    uint8_t lcid{0};             ///< Logical channel ID
+    uint32_t txQueueSize{0};     ///< Reported TX queue size in bytes (including UM headers)
+    uint16_t txQueueHolDelay{0}; ///< Reported head-of-line delay in milliseconds
+    bool expBsrTimer{false};     ///< True when report was triggered by ExpireBsrTimer()
+};
+
+/**
+ * @ingroup tests
+ * @brief MAC SAP spy for NrRlcUm recording timestamped BSRs and PDUs, with optional forwarding
+ *        to real NrUeMac or direct loopback to a peer NrRlcUm.
+ */
+class RlcUmSpyMacProvider : public NrMacSapProvider
+{
+  public:
+    /**
+     * Record NrRlcUm PDU metadata and forward to real NrUeMac or peer NrRlcUm.
+     *
+     * @param params MAC transmit parameters from NrRlcUm.
+     */
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        ++txPduCount;
+        txPduSizes.push_back(params.pdu->GetSize());
+        if (forward != nullptr)
+        {
+            forward->TransmitPdu(params);
+            return;
+        }
+        if (peer != nullptr)
+        {
+            NrMacSapUser::ReceivePduParameters rx{};
+            rx.p = params.pdu->Copy();
+            rx.rnti = params.rnti;
+            rx.lcid = params.lcid;
+            peer->ReceivePdu(rx);
+        }
+    }
+
+    /**
+     * Record NrRlcUm BSR parameters and optionally forward to real NrUeMac.
+     *
+     * @param params Buffer status report parameters from NrRlcUm.
+     */
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        RlcUmBsrRecord rec;
+        rec.time = Simulator::Now();
+        rec.lcid = params.lcid;
+        rec.txQueueSize = params.txQueueSize;
+        rec.txQueueHolDelay = params.txQueueHolDelay;
+        rec.expBsrTimer = params.expBsrTimer;
+        bsrLog.push_back(rec);
+        lastBsr = params;
+
+        if (forward != nullptr)
+        {
+            forward->BufferStatusReport(params);
+        }
+    }
+
+    NrMacSapProvider* forward{nullptr};     ///< Optional real NrUeMac SAP provider
+    NrMacSapUser* peer{nullptr};            ///< Optional direct peer NrRlcUm MAC SAP user
+    BufferStatusReportParameters lastBsr{}; ///< Most recent BSR parameters
+    std::vector<RlcUmBsrRecord> bsrLog;     ///< Full timestamped BSR history
+    uint32_t txPduCount{0};                 ///< Total UMD PDUs handed down by NrRlcUm
+    std::vector<uint32_t> txPduSizes;       ///< Serialized sizes of transmitted UMD PDUs
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrUeCmacSapUser stub for NrUeMac sr-TransMax RACH fallback tests.
+ */
+class RlcUmNullUeCmacSapUser : public NrUeCmacSapUser
+{
+  public:
+    void SetTemporaryCellRnti(uint16_t) override
+    {
+    }
+
+    void NotifyRandomAccessSuccessful() override
+    {
+    }
+
+    void NotifyRandomAccessFailed() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief UE PHY spy extending RlcAmUlPhyDropSpy with deterministic SR loss, SR timestamping,
+ *        and RACH preamble counting for NrRlcUm idle-to-active BSR deadlock tests.
+ */
+class RlcUmUlPhyLossSpy : public RlcAmUlPhyDropSpy
+{
+  public:
+    /**
+     * Record SR timestamps and drop the first @ref dropRemainingSrs SRs before delegating.
+     *
+     * @param msg Control message transmitted by UE MAC.
+     */
+    void SendControlMessage(Ptr<NrControlMessage> msg) override
+    {
+        if (msg && msg->GetMessageType() == NrControlMessage::SR)
+        {
+            srTimes.push_back(Simulator::Now());
+            if (dropRemainingSrs > 0)
+            {
+                ++srCount;
+                ++droppedSrCount;
+                --dropRemainingSrs;
+                return;
+            }
+        }
+        RlcAmUlPhyDropSpy::SendControlMessage(msg);
+    }
+
+    /**
+     * Record contention-based RACH preamble transmissions triggered by sr-TransMax fallback.
+     *
+     * @param preambleId Selected RACH preamble ID.
+     * @param raRnti RA-RNTI for the preamble transmission.
+     */
+    void SendRachPreamble(uint8_t preambleId, uint8_t raRnti) override
+    {
+        (void)preambleId;
+        (void)raRnti;
+        ++rachPreambleCount;
+        rachTimes.push_back(Simulator::Now());
+    }
+
+    uint32_t dropRemainingSrs{0};  ///< Count of upcoming SRs to drop on the air
+    uint32_t droppedSrCount{0};    ///< Total SRs dropped on the air
+    uint32_t rachPreambleCount{0}; ///< Total RACH preambles emitted by UE MAC
+    std::vector<Time> srTimes;     ///< Simulation timestamps of all UE MAC SR transmissions
+    std::vector<Time> rachTimes;   ///< Simulation timestamps of all RACH preambles
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrRlcUm::DoTransmitPdcpPdu() arms m_bsrTimer on idle-to-active transition so
+ *        periodic BSRs drive NrUeMac SR retries up to sr-TransMax and prevent permanent UL
+ *        deadlock when initial SR #1, its UL DCI, or the bootstrap SHORT_BSR TB is lost
+ *        (3GPP TS 38.321 Sec. 5.4.4, 5.4.5).
+ */
+class NrRlcUmIdleToActiveBsrTimerAndDeadlockTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrRlcUmIdleToActiveBsrTimerAndDeadlockTestCase()
+        : TestCase("NrRlcUm idle-to-active m_bsrTimer arming and UL SR and BSR loss deadlock "
+                   "regression (TS 38.321 Sec. 5.4.4, 5.4.5)")
+    {
+    }
+
+  private:
+    /**
+     * Create a packet filled uniformly with @p marker for byte-level integrity checks.
+     *
+     * @param size SDU payload size in bytes.
+     * @param marker Uniform fill byte value.
+     * @return Newly created packet.
+     */
+    static Ptr<Packet> MakeUniformPacket(uint32_t size, uint8_t marker)
+    {
+        std::vector<uint8_t> buf(size, marker);
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * Build a new-TX UL DCI message for RNTI 1 with transport block size @p tbSize.
+     *
+     * @param tbSize Transport block size in bytes.
+     * @param harqId HARQ process ID.
+     * @return Newly constructed NrUlDciMessage.
+     */
+    static Ptr<NrUlDciMessage> MakeUlDci(uint32_t tbSize, uint8_t harqId)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(1,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        10,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        1);
+        dci->m_harqProcess = harqId;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(0);
+        return msg;
+    }
+
+    /**
+     * Build a logical channel configuration for an RLC UM DRB.
+     *
+     * @param lcg Logical channel group index (0..3).
+     * @return Logical channel configuration.
+     */
+    static NrUeCmacSapProvider::LogicalChannelConfig MakeUmDrbLcConfig(uint8_t lcg)
+    {
+        NrUeCmacSapProvider::LogicalChannelConfig lc{};
+        lc.priority = 3;
+        lc.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        lc.prioritizedBitRateKbps = 1000;
+        lc.bucketSizeDurationMs = 100;
+        lc.logicalChannelGroup = lcg;
+        return lc;
+    }
+
+    /**
+     * Configure a real NrMacSchedulerTdmaRR for single-UE closed-loop UM UL recovery tests.
+     *
+     * @param scheduler Target TDMA RR scheduler.
+     * @param schedUser SCHED SAP user collecting UL DCIs.
+     * @param cschedUser CSCHED SAP user.
+     * @param lcid Logical channel ID to configure.
+     * @param lcg Logical channel group for @p lcid.
+     */
+    static void ConfigureUlScheduler(Ptr<NrMacSchedulerTdmaRR> scheduler,
+                                     UlRetxDciCollectorSchedSapUser* schedUser,
+                                     UlRetxNullCschedSapUser* cschedUser,
+                                     uint8_t lcid,
+                                     uint8_t lcg)
+    {
+        scheduler->SetAttribute("FixedMcsUl", BooleanValue(true));
+        scheduler->SetAttribute("StartingMcsUl", UintegerValue(14));
+        scheduler->InstallDlAmc(CreateObject<NrAmc>());
+        scheduler->InstallUlAmc(CreateObject<NrAmc>());
+        scheduler->SetMacSchedSapUser(schedUser);
+        scheduler->SetMacCschedSapUser(cschedUser);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cell{};
+        cell.m_dlBandwidth = 25;
+        cell.m_ulBandwidth = 25;
+        scheduler->GetMacCschedSapProvider()->CschedCellConfigReq(cell);
+
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = 1;
+        ueCfg.m_beamId = BeamId(0, 0);
+        scheduler->GetMacCschedSapProvider()->CschedUeConfigReq(ueCfg);
+        scheduler->SetDlCtrlSyms(1);
+        scheduler->SetUlCtrlSyms(1);
+
+        NrMacCschedSapProvider::CschedLcConfigReqParameters lcReq{};
+        lcReq.m_rnti = 1;
+        nr::LogicalChannelConfigListElement_s lcElem{};
+        lcElem.m_logicalChannelIdentity = lcid;
+        lcElem.m_logicalChannelGroup = lcg;
+        lcElem.m_direction = nr::LogicalChannelConfigListElement_s::DIR_BOTH;
+        lcElem.m_fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        lcReq.m_logicalChannelConfigList.push_back(lcElem);
+        scheduler->GetMacCschedSapProvider()->CschedLcConfigReq(lcReq);
+    }
+
+    /**
+     * Subtest 1: Verify unit-level NrRlcUm m_bsrTimer lifecycle across idle-to-active
+     * transition (without any prior TxOpportunity), partial drain, full drain to idle, and a
+     * second idle-to-active transition.
+     */
+    void RunUnitIdleToActiveAndReActivationBsrLifecycle()
+    {
+        Config::Reset();
+        const std::string tag = "[UmUnitLifecycle] ";
+        constexpr uint8_t lcid = 3;
+
+        RlcUmSpyMacProvider txMac;
+        RlcUmSpyMacProvider rxMac;
+        UlRetxSduVerifier txUser;
+        UlRetxSduVerifier rxUser;
+
+        Ptr<NrRlcUm> txRlc = CreateObject<NrRlcUm>();
+        Ptr<NrRlcUm> rxRlc = CreateObject<NrRlcUm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            txMac.peer = nullptr;
+            for (Ptr<NrRlcUm>* ptr : {&txRlc, &rxRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            Simulator::Destroy();
+        });
+
+        txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        txRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(lcid);
+
+        rxRlc->SetRnti(1);
+        rxRlc->SetLcId(lcid);
+
+        txMac.peer = rxRlc->GetNrMacSapUser();
+        txRlc->SetNrMacSapProvider(&txMac);
+        rxRlc->SetNrMacSapProvider(&rxMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+        rxRlc->SetNrRlcSapUser(&rxUser);
+
+        std::size_t bsrCountBeforePartialGrant = 0;
+        std::size_t bsrCountBeforeFirstDrain = 0;
+        std::size_t bsrCountAfterFirstDrain = 0;
+        std::size_t bsrCountEndFirstIdle = 0;
+        std::size_t bsrCountBeforeSecondDrain = 0;
+        std::size_t bsrCountAfterSecondDrain = 0;
+
+        // Phase A: first idle-to-active arrival at t = 5 ms; hold grants across 3 timer periods
+        // (25, 45, 65 ms) so m_bsrTimer must be armed by DoTransmitPdcpPdu() itself.
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(80, 0xA1), 1, lcid});
+        });
+
+        // Phase B: partial TxOpportunity (42 B -> 40 B payload + 2 B UM header) leaves 40 B
+        // pending, then full drain at t = 120 ms stops m_bsrTimer.
+        Simulator::Schedule(MilliSeconds(69),
+                            [&]() { bsrCountBeforePartialGrant = txMac.bsrLog.size(); });
+        Simulator::Schedule(MilliSeconds(70), [&]() {
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({42, 0, 0, 0, 1, lcid});
+        });
+        Simulator::Schedule(MilliSeconds(119),
+                            [&]() { bsrCountBeforeFirstDrain = txMac.bsrLog.size(); });
+        Simulator::Schedule(MilliSeconds(120), [&]() {
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({100, 0, 1, 0, 1, lcid});
+            bsrCountAfterFirstDrain = txMac.bsrLog.size();
+        });
+
+        // Quiet idle window (120..199 ms): zero BSRs must fire while m_txBuffer is empty.
+        Simulator::Schedule(MilliSeconds(199),
+                            [&]() { bsrCountEndFirstIdle = txMac.bsrLog.size(); });
+
+        // Phase C: second idle-to-active arrival at t = 200 ms; hold grants across 3 periods
+        // (220, 240, 260 ms), then drain at t = 270 ms and confirm idle return.
+        Simulator::Schedule(MilliSeconds(200), [&]() {
+            txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(60, 0xB2), 1, lcid});
+        });
+        Simulator::Schedule(MilliSeconds(269),
+                            [&]() { bsrCountBeforeSecondDrain = txMac.bsrLog.size(); });
+        Simulator::Schedule(MilliSeconds(270), [&]() {
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity({100, 0, 2, 0, 1, lcid});
+            bsrCountAfterSecondDrain = txMac.bsrLog.size();
+        });
+
+        Simulator::Stop(MilliSeconds(350));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(txMac.bsrLog.size(),
+                                    1u,
+                                    tag << "Immediate BSR must fire on idle-to-active SDU arrival");
+        if (!txMac.bsrLog.empty())
+        {
+            const RlcUmBsrRecord& imm = txMac.bsrLog[0];
+            NS_TEST_EXPECT_MSG_EQ(imm.time, MilliSeconds(5), tag << "Immediate BSR timestamp");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(imm.lcid),
+                                  static_cast<uint32_t>(lcid),
+                                  tag << "Immediate BSR LCID");
+            NS_TEST_EXPECT_MSG_EQ(imm.txQueueSize,
+                                  82u,
+                                  tag << "Immediate BSR must report 80 B SDU + 2 B UM header");
+            NS_TEST_EXPECT_MSG_EQ(imm.expBsrTimer,
+                                  false,
+                                  tag << "Immediate BSR must not set expBsrTimer");
+        }
+
+        // Phase A periodic BSRs: exact expiries at 25, 45, 65 ms.
+        std::vector<RlcUmBsrRecord> phaseAPeriodic;
+        for (std::size_t i = 1; i < bsrCountBeforePartialGrant; ++i)
+        {
+            if (txMac.bsrLog[i].expBsrTimer)
+            {
+                phaseAPeriodic.push_back(txMac.bsrLog[i]);
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(phaseAPeriodic.size(),
+                              3u,
+                              tag << "DoTransmitPdcpPdu() must arm m_bsrTimer on idle-to-active "
+                                     "transition so periodic BSRs fire at 25, 45, 65 ms without "
+                                     "any prior TxOpportunity");
+        for (std::size_t k = 0; k < std::min<std::size_t>(phaseAPeriodic.size(), 3u); ++k)
+        {
+            const uint32_t expectedDelayMs = static_cast<uint32_t>((k + 1) * 20u);
+            NS_TEST_EXPECT_MSG_EQ(phaseAPeriodic[k].time,
+                                  MilliSeconds(5 + expectedDelayMs),
+                                  tag << "Phase A periodic BSR #" << (k + 1) << " timestamp");
+            NS_TEST_EXPECT_MSG_EQ(phaseAPeriodic[k].txQueueSize,
+                                  82u,
+                                  tag << "Phase A periodic BSR #" << (k + 1) << " txQueueSize");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(phaseAPeriodic[k].txQueueHolDelay),
+                                  expectedDelayMs,
+                                  tag << "Phase A periodic BSR #" << (k + 1) << " HOL delay");
+        }
+
+        // Phase B periodic BSRs after partial grant (90, 110 ms) with 42 B remaining.
+        uint32_t phaseBPeriodic = 0;
+        for (std::size_t i = bsrCountBeforePartialGrant; i < bsrCountBeforeFirstDrain; ++i)
+        {
+            const RlcUmBsrRecord& rec = txMac.bsrLog[i];
+            if (rec.expBsrTimer && rec.txQueueSize == 42u)
+            {
+                ++phaseBPeriodic;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(phaseBPeriodic,
+                              2u,
+                              tag << "Partial TxOpportunity must keep m_bsrTimer running for the "
+                                     "42 B remainder at 90 and 110 ms");
+
+        // Quiet idle window between bursts.
+        NS_TEST_EXPECT_MSG_EQ(bsrCountEndFirstIdle,
+                              bsrCountAfterFirstDrain,
+                              tag << "Draining m_txBuffer must stop m_bsrTimer (zero BSRs while "
+                                     "idle)");
+
+        // Phase C: second idle-to-active transition must arm m_bsrTimer again (220, 240, 260 ms).
+        std::vector<RlcUmBsrRecord> phaseCPeriodic;
+        for (std::size_t i = bsrCountEndFirstIdle; i < bsrCountBeforeSecondDrain; ++i)
+        {
+            const RlcUmBsrRecord& rec = txMac.bsrLog[i];
+            if (rec.expBsrTimer && rec.txQueueSize == 62u)
+            {
+                phaseCPeriodic.push_back(rec);
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(phaseCPeriodic.size(),
+                              3u,
+                              tag << "Second idle-to-active transition at t=200 ms must arm "
+                                     "m_bsrTimer again (periodic BSRs at 220, 240, 260 ms)");
+        for (std::size_t k = 0; k < std::min<std::size_t>(phaseCPeriodic.size(), 3u); ++k)
+        {
+            const uint32_t expectedDelayMs = static_cast<uint32_t>((k + 1) * 20u);
+            NS_TEST_EXPECT_MSG_EQ(phaseCPeriodic[k].time,
+                                  MilliSeconds(200 + expectedDelayMs),
+                                  tag << "Phase C periodic BSR #" << (k + 1) << " timestamp");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(txMac.bsrLog.size(),
+                              bsrCountAfterSecondDrain,
+                              tag << "Final drain must stop m_bsrTimer cleanly");
+
+        NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                              2u,
+                              tag << "Peer NrRlcUm must deliver both SDUs cleanly");
+        if (rxUser.rxSizes.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[0], 80u, tag << "SDU 0 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[0]),
+                                  0xA1u,
+                                  tag << "SDU 0 marker");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[0], true, tag << "SDU 0 integrity");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[1], 60u, tag << "SDU 1 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[1]),
+                                  0xB2u,
+                                  tag << "SDU 1 marker");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[1], true, tag << "SDU 1 integrity");
+        }
+    }
+
+    /**
+     * Subtest 2: Verify DoTransmitPdcpPdu() edge cases:
+     * (2A) empty-buffer MaxTxBufferSize overflow drop must not arm m_bsrTimer;
+     * (2B) non-empty MaxTxBufferSize overflow drop must keep m_bsrTimer running;
+     * (2C) PDCP discard early-return path must keep m_bsrTimer running for the buffered SDU;
+     * (2D) tiny <= 2 B TxOpportunity before any valid grant must not strand m_bsrTimer;
+     * (2E) multi-SDU idle burst followed by silence must keep periodic BSRs running.
+     */
+    void RunUnitEdgeCasesOverflowDiscardTinyGrantAndBurst()
+    {
+        constexpr uint8_t lcid = 4;
+
+        // 2A: Overflow on empty buffer must NOT arm m_bsrTimer.
+        {
+            Config::Reset();
+            const std::string tag = "[UmEdge EmptyOverflow] ";
+            RlcUmSpyMacProvider txMac;
+            uint32_t dropCount = 0;
+            Ptr<NrRlcUm> txRlc = CreateObject<NrRlcUm>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (txRlc)
+                {
+                    txRlc->SetNrMacSapProvider(nullptr);
+                    txRlc->Dispose();
+                    txRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+            txRlc->SetAttribute("MaxTxBufferSize", UintegerValue(50));
+            txRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(lcid);
+            txRlc->SetNrMacSapProvider(&txMac);
+            txRlc->TraceConnectWithoutContext(
+                "TxDrop",
+                MakeBoundCallback(
+                    +[](uint32_t* count, Ptr<const Packet>) { ++(*count); },
+                    &dropCount));
+
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(100, 0x10), 1, lcid});
+            });
+
+            Simulator::Stop(MilliSeconds(85));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dropCount, 1u, tag << "Oversized SDU must fire TxDrop once");
+            NS_TEST_EXPECT_MSG_EQ(txMac.bsrLog.size(),
+                                  1u,
+                                  tag << "Empty-buffer overflow must not arm periodic m_bsrTimer");
+            if (!txMac.bsrLog.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(txMac.bsrLog[0].txQueueSize,
+                                      0u,
+                                      tag << "Empty-buffer overflow BSR must report 0 bytes");
+                NS_TEST_EXPECT_MSG_EQ(txMac.bsrLog[0].expBsrTimer,
+                                      false,
+                                      tag << "Immediate overflow BSR must not set expBsrTimer");
+            }
+        }
+
+        // 2B: Overflow on non-empty buffer must keep m_bsrTimer running for stored SDU 1.
+        {
+            Config::Reset();
+            const std::string tag = "[UmEdge NonEmptyOverflow] ";
+            RlcUmSpyMacProvider txMac;
+            uint32_t dropCount = 0;
+            Ptr<NrRlcUm> txRlc = CreateObject<NrRlcUm>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (txRlc)
+                {
+                    txRlc->SetNrMacSapProvider(nullptr);
+                    txRlc->Dispose();
+                    txRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+            txRlc->SetAttribute("MaxTxBufferSize", UintegerValue(120));
+            txRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(lcid);
+            txRlc->SetNrMacSapProvider(&txMac);
+            txRlc->TraceConnectWithoutContext(
+                "TxDrop",
+                MakeBoundCallback(
+                    +[](uint32_t* count, Ptr<const Packet>) { ++(*count); },
+                    &dropCount));
+
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(80, 0x20), 1, lcid});
+            });
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(80, 0x21), 1, lcid});
+            });
+
+            Simulator::Stop(MilliSeconds(75));
+            Simulator::Run();
+
+            uint32_t periodicAfterDrop = 0;
+            for (const auto& rec : txMac.bsrLog)
+            {
+                if (rec.time > MilliSeconds(6) && rec.expBsrTimer && rec.txQueueSize == 82u)
+                {
+                    ++periodicAfterDrop;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(dropCount, 1u, tag << "Second SDU must overflow and drop once");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(periodicAfterDrop,
+                                        3u,
+                                        tag << "Periodic BSRs must continue firing for buffered "
+                                               "SDU 1 after non-empty overflow drop");
+        }
+
+        // 2C: PDCP discard early-return path must keep m_bsrTimer running for buffered SDU 1.
+        {
+            Config::Reset();
+            const std::string tag = "[UmEdge PdcpDiscard] ";
+            RlcUmSpyMacProvider txMac;
+            uint32_t dropCount = 0;
+            Ptr<NrRlcUm> txRlc = CreateObject<NrRlcUm>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (txRlc)
+                {
+                    txRlc->SetNrMacSapProvider(nullptr);
+                    txRlc->Dispose();
+                    txRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+            txRlc->SetAttribute("MaxTxBufferSize", UintegerValue(1000));
+            txRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(true));
+            txRlc->SetAttribute("DiscardTimerMs", UintegerValue(15));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(lcid);
+            txRlc->SetNrMacSapProvider(&txMac);
+            txRlc->TraceConnectWithoutContext(
+                "TxDrop",
+                MakeBoundCallback(
+                    +[](uint32_t* count, Ptr<const Packet>) { ++(*count); },
+                    &dropCount));
+
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(80, 0x30), 1, lcid});
+            });
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(80, 0x31), 1, lcid});
+            });
+
+            Simulator::Stop(MilliSeconds(95));
+            Simulator::Run();
+
+            uint32_t periodicBeforeDiscard = 0;
+            uint32_t periodicAfterDiscard = 0;
+            for (const auto& rec : txMac.bsrLog)
+            {
+                if (!rec.expBsrTimer || rec.txQueueSize != 82u)
+                {
+                    continue;
+                }
+                if (rec.time > MilliSeconds(1) && rec.time < MilliSeconds(25))
+                {
+                    ++periodicBeforeDiscard;
+                }
+                else if (rec.time > MilliSeconds(25))
+                {
+                    ++periodicAfterDiscard;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(dropCount, 1u, tag << "Delayed SDU 2 must be PDCP-discarded");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(periodicBeforeDiscard,
+                                        1u,
+                                        tag << "m_bsrTimer must fire before discard (t=21 ms)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(periodicAfterDiscard,
+                                        3u,
+                                        tag << "m_bsrTimer must continue firing after PDCP "
+                                               "discard early return while SDU 1 remains buffered");
+        }
+
+        // 2D: Tiny <= 2 B TxOpportunity returns early without arming m_bsrTimer; the timer
+        // armed by DoTransmitPdcpPdu() must still drive periodic BSRs.
+        {
+            Config::Reset();
+            const std::string tag = "[UmEdge TinyTxOpp] ";
+            RlcUmSpyMacProvider txMac;
+            Ptr<NrRlcUm> txRlc = CreateObject<NrRlcUm>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (txRlc)
+                {
+                    txRlc->SetNrMacSapProvider(nullptr);
+                    txRlc->Dispose();
+                    txRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+            txRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(lcid);
+            txRlc->SetNrMacSapProvider(&txMac);
+
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(80, 0x40), 1, lcid});
+            });
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                txRlc->GetNrMacSapUser()->NotifyTxOpportunity({2, 0, 0, 0, 1, lcid});
+            });
+
+            Simulator::Stop(MilliSeconds(70));
+            Simulator::Run();
+
+            uint32_t periodicBsrs = 0;
+            for (const auto& rec : txMac.bsrLog)
+            {
+                if (rec.expBsrTimer && rec.txQueueSize == 82u)
+                {
+                    ++periodicBsrs;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(txMac.txPduCount,
+                                  0u,
+                                  tag << "Precondition: 2 B TxOpportunity must not transmit a PDU");
+            NS_TEST_EXPECT_MSG_EQ(periodicBsrs,
+                                  3u,
+                                  tag << "Periodic BSRs must still fire at 21, 41, 61 ms after "
+                                         "an unusable 2 B TxOpportunity");
+        }
+
+        // 2E: Multi-SDU burst on idle bearer followed by silence keeps periodic BSRs running.
+        {
+            Config::Reset();
+            const std::string tag = "[UmEdge MultiSduBurst] ";
+            RlcUmSpyMacProvider txMac;
+            Ptr<NrRlcUm> txRlc = CreateObject<NrRlcUm>();
+            ScopedCleanupGuard cleanup([&]() {
+                if (txRlc)
+                {
+                    txRlc->SetNrMacSapProvider(nullptr);
+                    txRlc->Dispose();
+                    txRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+            txRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+            txRlc->SetRnti(1);
+            txRlc->SetLcId(lcid);
+            txRlc->SetNrMacSapProvider(&txMac);
+
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(40, 0x50), 1, lcid});
+            });
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                txRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(50, 0x51), 1, lcid});
+            });
+
+            Simulator::Stop(MilliSeconds(75));
+            Simulator::Run();
+
+            uint32_t periodicBsrs = 0;
+            for (const auto& rec : txMac.bsrLog)
+            {
+                if (rec.time > MilliSeconds(6) && rec.expBsrTimer && rec.txQueueSize == 94u)
+                {
+                    ++periodicBsrs;
+                }
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(periodicBsrs,
+                                        3u,
+                                        tag << "Periodic BSRs must fire at least 3 times after a "
+                                               "2-SDU burst stops with no UL grants");
+        }
+    }
+
+    /**
+     * Subtest 3: Closed-loop real NrMacSchedulerTdmaRR <-> NrUeMac <-> NrRlcUm recovery when
+     * initial SR #1 is lost on the air, verified across two separate idle-to-active bursts
+     * separated by a clean idle quiet window.
+     */
+    void RunClosedLoopLostInitialSrRecovery()
+    {
+        Config::Reset();
+        const std::string tag = "[UmClosedLoop LostInitialSr] ";
+        constexpr uint8_t lcid = 3;
+        constexpr uint8_t lcg = 1;
+
+        UlRetxNullCschedSapUser cschedUser;
+        UlRetxDciCollectorSchedSapUser schedUser;
+        RlcUmNullUeCmacSapUser cmacUser;
+        RlcUmUlPhyLossSpy uePhy;
+        RlcUmSpyMacProvider spyMac;
+        RlcUmSpyMacProvider gnbMockMac;
+        UlRetxSduVerifier gnbUser;
+
+        Ptr<NrMacSchedulerTdmaRR> scheduler = CreateObject<NrMacSchedulerTdmaRR>();
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrRlcUm> ueRlc = CreateObject<NrRlcUm>();
+        Ptr<NrRlcUm> gnbRlc = CreateObject<NrRlcUm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            uePhy.gnbRlcPeer = nullptr;
+            uePhy.scheduler = nullptr;
+            spyMac.forward = nullptr;
+            for (Ptr<NrRlcUm>* ptr : {&ueRlc, &gnbRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->SetUeCmacSapUser(nullptr);
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ConfigureUlScheduler(scheduler, &schedUser, &cschedUser, lcid, lcg);
+
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+        ueMac->SetAttribute("SrTransMax", UintegerValue(8));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->SetUeCmacSapUser(&cmacUser);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        ueRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        ueRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(lcid);
+
+        gnbRlc->SetRnti(1);
+        gnbRlc->SetLcId(lcid);
+
+        spyMac.forward = ueMac->GetUeMacSapProvider();
+        ueRlc->SetNrMacSapProvider(&spyMac);
+        gnbRlc->SetNrMacSapProvider(&gnbMockMac);
+        gnbRlc->SetNrRlcSapUser(&gnbUser);
+        uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+        uePhy.scheduler = scheduler;
+        ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                             MakeUmDrbLcConfig(lcg),
+                                             ueRlc->GetNrMacSapUser());
+
+        auto stepRealSlot = [&]() {
+            uePhy.ResetSlotCapture();
+            uePhy.currentSlot.Add(1);
+            ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+            schedUser.ulDcis.clear();
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+            req.m_snfSf = uePhy.currentSlot;
+            req.m_slotType = LteNrTddSlotType::UL;
+            scheduler->GetMacSchedSapProvider()->SchedUlTriggerReq(req);
+            if (!schedUser.ulDcis.empty())
+            {
+                Ptr<NrUlDciMessage> dciMsg = Create<NrUlDciMessage>(schedUser.ulDcis.front());
+                dciMsg->SetKDelay(0);
+                ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+            }
+        };
+
+        std::size_t bsrIdleStart = 0;
+        std::size_t bsrIdleEnd = 0;
+        uint32_t srIdleStart = 0;
+        uint32_t srIdleEnd = 0;
+
+        // Burst #1 at t = 1 ms: drop initial SR #1 on the air.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            uePhy.dropRemainingSrs = 1;
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(60, 0x31), 1, lcid});
+        });
+        for (uint32_t tMs = 2; tMs <= 115; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), stepRealSlot);
+        }
+
+        // Verify clean idle return between t = 70 ms and t = 115 ms.
+        Simulator::Schedule(MilliSeconds(70), [&]() {
+            bsrIdleStart = spyMac.bsrLog.size();
+            srIdleStart = uePhy.srCount;
+        });
+        Simulator::Schedule(MilliSeconds(115), [&]() {
+            bsrIdleEnd = spyMac.bsrLog.size();
+            srIdleEnd = uePhy.srCount;
+        });
+
+        // Burst #2 at t = 120 ms (second idle-to-active transition): drop its initial SR #1 too.
+        Simulator::Schedule(MilliSeconds(120), [&]() {
+            uePhy.dropRemainingSrs = 1;
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(75, 0x42), 1, lcid});
+        });
+        for (uint32_t tMs = 121; tMs <= 210; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), stepRealSlot);
+        }
+
+        Simulator::Stop(MilliSeconds(220));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(uePhy.droppedSrCount,
+                              2u,
+                              tag << "Precondition: initial SR #1 must be dropped on both bursts");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(uePhy.srCount,
+                                    4u,
+                                    tag << "Armed m_bsrTimer must re-trigger SR retries in "
+                                           "NrUeMac on both idle-to-active bursts");
+        NS_TEST_EXPECT_MSG_EQ(bsrIdleEnd,
+                              bsrIdleStart,
+                              tag << "Bearer must stop periodic BSRs during idle window between "
+                                     "bursts");
+        NS_TEST_EXPECT_MSG_EQ(srIdleEnd,
+                              srIdleStart,
+                              tag << "NrUeMac must stop sending SRs during idle window");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes.size(),
+                              2u,
+                              tag << "gNB NrRlcUm must recover both SDUs after lost initial SRs "
+                                     "without permanent UL deadlock");
+        if (gnbUser.rxSizes.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[0], 60u, tag << "Burst 1 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[0]),
+                                  0x31u,
+                                  tag << "Burst 1 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[0], true, tag << "Burst 1 SDU integrity");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[1], 75u, tag << "Burst 2 SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[1]),
+                                  0x42u,
+                                  tag << "Burst 2 SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[1], true, tag << "Burst 2 SDU integrity");
+        }
+    }
+
+    /**
+     * Subtest 4: Closed-loop real NrMacSchedulerTdmaRR <-> NrUeMac <-> NrRlcUm recovery when
+     * initial SR #1 reaches the gNB scheduler and triggers a bootstrap UL DCI, but that UL DCI
+     * is lost on the air (leaving gNB m_srBytesPending == 0 and UE MAC stuck in SR ACTIVE).
+     */
+    void RunClosedLoopLostInitialUlDciRecovery()
+    {
+        Config::Reset();
+        const std::string tag = "[UmClosedLoop LostInitialUlDci] ";
+        constexpr uint8_t lcid = 3;
+        constexpr uint8_t lcg = 1;
+
+        UlRetxNullCschedSapUser cschedUser;
+        UlRetxDciCollectorSchedSapUser schedUser;
+        RlcUmNullUeCmacSapUser cmacUser;
+        RlcUmUlPhyLossSpy uePhy;
+        RlcUmSpyMacProvider spyMac;
+        RlcUmSpyMacProvider gnbMockMac;
+        UlRetxSduVerifier gnbUser;
+
+        Ptr<NrMacSchedulerTdmaRR> scheduler = CreateObject<NrMacSchedulerTdmaRR>();
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrRlcUm> ueRlc = CreateObject<NrRlcUm>();
+        Ptr<NrRlcUm> gnbRlc = CreateObject<NrRlcUm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            uePhy.gnbRlcPeer = nullptr;
+            uePhy.scheduler = nullptr;
+            spyMac.forward = nullptr;
+            for (Ptr<NrRlcUm>* ptr : {&ueRlc, &gnbRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->SetUeCmacSapUser(nullptr);
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ConfigureUlScheduler(scheduler, &schedUser, &cschedUser, lcid, lcg);
+
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+        ueMac->SetAttribute("SrTransMax", UintegerValue(8));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->SetUeCmacSapUser(&cmacUser);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        ueRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        ueRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(lcid);
+
+        gnbRlc->SetRnti(1);
+        gnbRlc->SetLcId(lcid);
+
+        spyMac.forward = ueMac->GetUeMacSapProvider();
+        ueRlc->SetNrMacSapProvider(&spyMac);
+        gnbRlc->SetNrMacSapProvider(&gnbMockMac);
+        gnbRlc->SetNrRlcSapUser(&gnbUser);
+        uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+        uePhy.scheduler = scheduler;
+        ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                             MakeUmDrbLcConfig(lcg),
+                                             ueRlc->GetNrMacSapUser());
+
+        bool dropFirstUlDci = true;
+        uint32_t droppedUlDciCount = 0;
+
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(64, 0x53), 1, lcid});
+        });
+
+        for (uint32_t tMs = 2; tMs <= 100; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), [&]() {
+                uePhy.ResetSlotCapture();
+                uePhy.currentSlot.Add(1);
+                ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+                schedUser.ulDcis.clear();
+                NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+                req.m_snfSf = uePhy.currentSlot;
+                req.m_slotType = LteNrTddSlotType::UL;
+                scheduler->GetMacSchedSapProvider()->SchedUlTriggerReq(req);
+                if (!schedUser.ulDcis.empty())
+                {
+                    if (dropFirstUlDci)
+                    {
+                        dropFirstUlDci = false;
+                        ++droppedUlDciCount;
+                        return;
+                    }
+                    Ptr<NrUlDciMessage> dciMsg = Create<NrUlDciMessage>(schedUser.ulDcis.front());
+                    dciMsg->SetKDelay(0);
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+                }
+            });
+        }
+
+        Simulator::Stop(MilliSeconds(110));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(droppedUlDciCount,
+                              1u,
+                              tag << "Precondition: initial bootstrap UL DCI from SR #1 must be "
+                                     "emitted by scheduler and lost on the air");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(uePhy.srCount,
+                                    2u,
+                                    tag << "Periodic BSR from armed m_bsrTimer must re-trigger SR "
+                                           "#2 after initial UL DCI loss");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes.size(),
+                              1u,
+                              tag << "gNB NrRlcUm must deliver SDU after lost initial UL DCI "
+                                     "without permanent UL deadlock");
+        if (gnbUser.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[0], 64u, tag << "SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[0]),
+                                  0x53u,
+                                  tag << "SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[0], true, tag << "SDU integrity");
+        }
+    }
+
+    /**
+     * Subtest 5: Closed-loop real NrMacSchedulerTdmaRR <-> NrUeMac <-> NrRlcUm recovery when
+     * the initial bootstrap SHORT_BSR TB (from an 8 B BSR-only grant that never invokes
+     * NrRlcUm::DoNotifyTxOpportunity()) is lost on the air (as under NTN HARQ-disabled mode or
+     * low-SNR cell edges).
+     */
+    void RunClosedLoopLostBootstrapShortBsrTbRecovery()
+    {
+        Config::Reset();
+        const std::string tag = "[UmClosedLoop LostBootstrapBsrTb] ";
+        constexpr uint8_t lcid = 3;
+        constexpr uint8_t lcg = 1;
+
+        UlRetxNullCschedSapUser cschedUser;
+        UlRetxDciCollectorSchedSapUser schedUser;
+        RlcUmNullUeCmacSapUser cmacUser;
+        RlcUmUlPhyLossSpy uePhy;
+        RlcUmSpyMacProvider spyMac;
+        RlcUmSpyMacProvider gnbMockMac;
+        UlRetxSduVerifier gnbUser;
+
+        Ptr<NrMacSchedulerTdmaRR> scheduler = CreateObject<NrMacSchedulerTdmaRR>();
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrRlcUm> ueRlc = CreateObject<NrRlcUm>();
+        Ptr<NrRlcUm> gnbRlc = CreateObject<NrRlcUm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            uePhy.gnbRlcPeer = nullptr;
+            uePhy.scheduler = nullptr;
+            spyMac.forward = nullptr;
+            for (Ptr<NrRlcUm>* ptr : {&ueRlc, &gnbRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->SetUeCmacSapUser(nullptr);
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ConfigureUlScheduler(scheduler, &schedUser, &cschedUser, lcid, lcg);
+
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+        ueMac->SetAttribute("SrTransMax", UintegerValue(8));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->SetUeCmacSapUser(&cmacUser);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        ueRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        ueRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(lcid);
+
+        gnbRlc->SetRnti(1);
+        gnbRlc->SetLcId(lcid);
+
+        spyMac.forward = ueMac->GetUeMacSapProvider();
+        ueRlc->SetNrMacSapProvider(&spyMac);
+        gnbRlc->SetNrMacSapProvider(&gnbMockMac);
+        gnbRlc->SetNrRlcSapUser(&gnbUser);
+        uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+        uePhy.scheduler = scheduler;
+        ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                             MakeUmDrbLcConfig(lcg),
+                                             ueRlc->GetNrMacSapUser());
+
+        uint32_t txPduCountAfterBootstrap = 999u;
+        std::size_t bsrAfterDelivery = 0;
+
+        // t = 1 ms: enqueue single SDU on idle UM bearer; intercept SR #1 so we inject a
+        // deterministic 8 B BSR-only bootstrap UL grant whose SHORT_BSR TB is lost on the air.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            uePhy.interceptSr = true;
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(80, 0x64), 1, lcid});
+        });
+
+        // t = 2 ms: NrUeMac sends SR #1 (TO_SEND -> ACTIVE).
+        Simulator::Schedule(MilliSeconds(2), [&]() {
+            uePhy.ResetSlotCapture();
+            uePhy.currentSlot.Add(1);
+            ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+        });
+
+        // t = 3 ms: deliver 8 B bootstrap UL grant (fits 5 B SHORT_BSR only, no RLC UM TxOpp)
+        // and drop the entire UL TB on the air (simulating NTN HARQ-disabled / low-SNR loss).
+        Simulator::Schedule(MilliSeconds(3), [&]() {
+            uePhy.ResetSlotCapture();
+            uePhy.currentSlot.Add(1);
+            ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+            uePhy.dropEntireUlTb = true;
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(8, 0));
+            uePhy.dropEntireUlTb = false;
+            uePhy.interceptSr = false;
+            txPduCountAfterBootstrap = spyMac.txPduCount;
+        });
+
+        for (uint32_t tMs = 4; tMs <= 100; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), [&]() {
+                uePhy.ResetSlotCapture();
+                uePhy.currentSlot.Add(1);
+                ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+                schedUser.ulDcis.clear();
+                NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+                req.m_snfSf = uePhy.currentSlot;
+                req.m_slotType = LteNrTddSlotType::UL;
+                scheduler->GetMacSchedSapProvider()->SchedUlTriggerReq(req);
+                if (!schedUser.ulDcis.empty())
+                {
+                    Ptr<NrUlDciMessage> dciMsg = Create<NrUlDciMessage>(schedUser.ulDcis.front());
+                    dciMsg->SetKDelay(0);
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+                }
+            });
+        }
+
+        Simulator::Schedule(MilliSeconds(70), [&]() { bsrAfterDelivery = spyMac.bsrLog.size(); });
+
+        Simulator::Stop(MilliSeconds(120));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(txPduCountAfterBootstrap,
+                              0u,
+                              tag << "Precondition: 8 B bootstrap grant must carry SHORT_BSR only "
+                                     "without invoking NrRlcUm::DoNotifyTxOpportunity()");
+        NS_TEST_EXPECT_MSG_EQ(uePhy.droppedBsrTbCount,
+                              1u,
+                              tag << "Precondition: initial bootstrap SHORT_BSR TB must be sent "
+                                     "and lost on the air");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(uePhy.srCount,
+                                    2u,
+                                    tag << "Armed m_bsrTimer must emit periodic BSR to re-trigger "
+                                           "SR #2 after lost bootstrap SHORT_BSR TB");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes.size(),
+                              1u,
+                              tag << "gNB NrRlcUm must deliver 80 B SDU after lost bootstrap "
+                                     "SHORT_BSR TB without permanent UL deadlock");
+        if (gnbUser.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[0], 80u, tag << "SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[0]),
+                                  0x64u,
+                                  tag << "SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[0], true, tag << "SDU integrity");
+        }
+        NS_TEST_EXPECT_MSG_EQ(spyMac.bsrLog.size(),
+                              bsrAfterDelivery,
+                              tag << "m_bsrTimer must stop cleanly once UM buffer drains");
+    }
+
+    /**
+     * Subtest 6: Real NrUeMac <-> NrRlcUm under sustained SR outage verifies that periodic BSRs
+     * from the armed m_bsrTimer drive SR retries all the way up to sr-TransMax (respecting
+     * sr-ProhibitTimer) and trigger contention-based RACH fallback (TS 38.321 Sec. 5.4.4).
+     *
+     * @param srProhibitTimer Value of NrUeMac::SrProhibitTimer (tests both < and > BSR timer).
+     * @param lastSlotMs Final slot tick before stopping (prior to next BSR cycle and RA timeout).
+     */
+    void RunSrTransMaxProgressionAndRachFallback(Time srProhibitTimer, uint32_t lastSlotMs)
+    {
+        Config::Reset();
+        const std::string tag = std::string("[UmSrTransMax Prohibit=") +
+                                std::to_string(srProhibitTimer.GetMilliSeconds()) + "ms] ";
+        constexpr uint8_t lcid = 3;
+        constexpr uint8_t lcg = 1;
+        constexpr uint32_t srTransMax = 4;
+
+        RlcUmNullUeCmacSapUser cmacUser;
+        RlcUmUlPhyLossSpy uePhy;
+        RlcUmSpyMacProvider spyMac;
+
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrRlcUm> ueRlc = CreateObject<NrRlcUm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            spyMac.forward = nullptr;
+            if (ueRlc)
+            {
+                ueRlc->SetNrMacSapProvider(nullptr);
+                ueRlc->SetNrRlcSapUser(nullptr);
+                ueRlc->Dispose();
+                ueRlc = nullptr;
+            }
+            if (ueMac)
+            {
+                ueMac->SetUeCmacSapUser(nullptr);
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(srProhibitTimer));
+        ueMac->SetAttribute("SrTransMax", UintegerValue(srTransMax));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->SetUeCmacSapUser(&cmacUser);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        NrUeCmacSapProvider::RachConfig rc{};
+        rc.numberOfRaPreambles = 50;
+        rc.preambleTransMax = 10;
+        rc.raResponseWindowSize = 20;
+        rc.connEstFailCount = 1;
+        ueMac->GetUeCmacSapProvider()->ConfigureRach(rc);
+
+        ueRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        ueRlc->SetAttribute("EnablePdcpDiscarding", BooleanValue(false));
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(lcid);
+
+        spyMac.forward = ueMac->GetUeMacSapProvider();
+        ueRlc->SetNrMacSapProvider(&spyMac);
+        ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                             MakeUmDrbLcConfig(lcg),
+                                             ueRlc->GetNrMacSapUser());
+
+        // Drop all SRs (no UL grants ever arrive).
+        uePhy.dropRemainingSrs = 100;
+
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(60, 0x75), 1, lcid});
+        });
+
+        for (uint32_t tMs = 2; tMs <= lastSlotMs; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), [&]() {
+                uePhy.ResetSlotCapture();
+                uePhy.currentSlot.Add(1);
+                ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+            });
+        }
+
+        Simulator::Stop(MilliSeconds(lastSlotMs + 2));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(uePhy.srCount,
+                              srTransMax,
+                              tag << "Armed m_bsrTimer must drive NrUeMac SR retries up to "
+                                     "sr-TransMax instead of stalling after SR #1");
+        for (std::size_t i = 1; i < uePhy.srTimes.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(uePhy.srTimes[i] - uePhy.srTimes[i - 1],
+                                        srProhibitTimer,
+                                        tag << "Consecutive SR retries must obey sr-ProhibitTimer");
+        }
+        NS_TEST_EXPECT_MSG_EQ(uePhy.rachPreambleCount,
+                              1u,
+                              tag << "Reaching sr-TransMax without UL grant must trigger "
+                                     "contention-based RACH fallback (TS 38.321 Sec. 5.4.4)");
+    }
+
+    void DoRun() override
+    {
+        RunUnitIdleToActiveAndReActivationBsrLifecycle();
+        RunUnitEdgeCasesOverflowDiscardTinyGrantAndBurst();
+        RunClosedLoopLostInitialSrRecovery();
+        RunClosedLoopLostInitialUlDciRecovery();
+        RunClosedLoopLostBootstrapShortBsrTbRecovery();
+        RunSrTransMaxProgressionAndRachFallback(MilliSeconds(15), 85);
+        RunSrTransMaxProgressionAndRachFallback(MilliSeconds(50), 205);
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -19201,6 +20550,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrHarqPhyNdiToggleAndLifecycleFlushTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmUlRetxBsrAndMacDeadlockTestCase(), Duration::QUICK);
         AddTestCase(new NrRlcAmStatusNackAndPollRetxBsrTestCase(), Duration::QUICK);
+        AddTestCase(new NrRlcUmIdleToActiveBsrTimerAndDeadlockTestCase(), Duration::QUICK);
     }
 };
 
