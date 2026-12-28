@@ -360,6 +360,10 @@ NrUeManager::~NrUeManager()
 void
 NrUeManager::EraseX2uTeid(uint32_t gtpTeid)
 {
+    if (!m_rrc)
+    {
+        return;
+    }
     // Only an entry of this context: another context of the same UE may
     // have taken it over since (see SetupDataRadioBearer()).
     auto it = m_rrc->m_x2uTeidInfoMap.find(gtpTeid);
@@ -380,6 +384,7 @@ NrUeManager::CancelHandoverPreparation()
 void
 NrUeManager::DoDispose()
 {
+    NS_LOG_FUNCTION(this);
     CancelPendingEvents();
     m_choCandidates.clear();
     m_pendingChoRemoveIds.clear();
@@ -389,12 +394,34 @@ NrUeManager::DoDispose()
     m_choDelivered = false;
     m_awaitingSnStatusTransfer = false;
     m_ueConnectedNotified = false;
-    delete m_drbPdcpSapUser;
-    // delete eventual X2-U TEIDs
-    for (auto it = m_drbMap.begin(); it != m_drbMap.end(); ++it)
+    // Erase X2-U TEIDs and dispose DRB, SRB1, and SRB0 RLC/PDCP entities
+    // (3GPP TS 38.322 Sec. 5.1.3 / TS 38.323 Sec. 5.1.3) before deleting m_drbPdcpSapUser.
+    auto drbMap = std::move(m_drbMap);
+    m_drbMap.clear();
+    for (auto& [drbid, drbInfo] : drbMap)
     {
-        EraseX2uTeid(it->second->m_gtpTeid);
+        if (drbInfo)
+        {
+            EraseX2uTeid(drbInfo->m_gtpTeid);
+            drbInfo->Dispose();
+        }
     }
+    m_drbsToBeStarted.clear();
+    m_packetBuffer.clear();
+    if (m_srb1)
+    {
+        m_srb1->Dispose();
+        m_srb1 = nullptr;
+    }
+    if (m_srb0)
+    {
+        m_srb0->Dispose();
+        m_srb0 = nullptr;
+    }
+    delete m_drbPdcpSapUser;
+    m_drbPdcpSapUser = nullptr;
+    m_rrc = nullptr;
+    Object::DoDispose();
 }
 
 TypeId
@@ -645,10 +672,17 @@ NrUeManager::ReleaseDataRadioBearer(uint8_t drbid)
     NS_ASSERT_MSG(it != m_drbMap.end(),
                   "request to remove radio bearer with unknown drbid " << drbid);
 
-    // first delete eventual X2-U TEIDs
-    EraseX2uTeid(it->second->m_gtpTeid);
+    Ptr<NrDataRadioBearerInfo> drbInfo = it->second;
+    // Delete eventual X2-U TEIDs and dispose RLC/PDCP entities
+    // (3GPP TS 38.331 Sec. 5.3.5.5.2, TS 38.322 Sec. 5.1.3, TS 38.323 Sec. 5.1.3).
+    EraseX2uTeid(drbInfo->m_gtpTeid);
 
     m_drbMap.erase(it);
+    m_drbsToBeStarted.remove(drbid);
+    if (drbInfo)
+    {
+        drbInfo->Dispose();
+    }
     std::vector<uint8_t> ccToRelease =
         m_rrc->m_ccmRrcSapProvider->ReleaseDataRadioBearer(m_rnti, lcid);
 
@@ -2046,14 +2080,7 @@ NrUeManager::ResetContextForFreshConnection()
         {
             m_rrc->m_cmacSapProvider.at(ccId)->ReleaseLc(m_rnti, lcid);
         }
-        if (drbInfo->m_pdcp)
-        {
-            drbInfo->m_pdcp->Dispose();
-        }
-        if (drbInfo->m_rlc)
-        {
-            drbInfo->m_rlc->Dispose();
-        }
+        drbInfo->Dispose();
     }
     m_drbMap.clear();
     m_drbsToBeStarted.clear();
@@ -3092,13 +3119,29 @@ NrGnbRrc::DoDispose()
         tx.cleanupEvent.Cancel();
     }
     m_choPrepTransactions.clear();
+    auto ueMap = std::move(m_ueMap);
     m_ueMap.clear();
+    for (auto& [rnti, ueManager] : ueMap)
+    {
+        if (ueManager)
+        {
+            ueManager->Dispose();
+        }
+    }
+    m_x2uTeidInfoMap.clear();
     delete m_handoverManagementSapUser;
+    m_handoverManagementSapUser = nullptr;
     delete m_ccmRrcSapUser;
+    m_ccmRrcSapUser = nullptr;
     delete m_anrSapUser;
+    m_anrSapUser = nullptr;
     delete m_rrcSapProvider;
+    m_rrcSapProvider = nullptr;
     delete m_x2SapUser;
+    m_x2SapUser = nullptr;
     delete m_s1SapUser;
+    m_s1SapUser = nullptr;
+    Object::DoDispose();
 }
 
 TypeId
@@ -4800,12 +4843,16 @@ NrGnbRrc::DoRecvUeData(NrEpcX2SapUser::UeDataParams params)
     NS_LOG_LOGIC("ueData size = " << params.ueData->GetSize());
 
     auto teidInfoIt = m_x2uTeidInfoMap.find(params.gtpTeid);
-    if (teidInfoIt != m_x2uTeidInfoMap.end())
+    if (teidInfoIt != m_x2uTeidInfoMap.end() && HasUeManager(teidInfoIt->second.rnti))
     {
         GetUeManager(teidInfoIt->second.rnti)->SendData(teidInfoIt->second.drbid, params.ueData);
     }
     else
     {
+        if (teidInfoIt != m_x2uTeidInfoMap.end())
+        {
+            m_x2uTeidInfoMap.erase(teidInfoIt);
+        }
         // The X2-U TEID mapping is registered on the target gNB while the UE
         // manager is in HANDOVER_JOINING state (SetupDataRadioBearer), and is
         // removed once the bearer is released after the path switch. Packets
@@ -5104,12 +5151,14 @@ NrGnbRrc::RemoveUe(uint16_t rnti)
     NS_LOG_FUNCTION(this << (uint32_t)rnti);
     auto it = m_ueMap.find(rnti);
     NS_ASSERT_MSG(it != m_ueMap.end(), "request to remove UE info with unknown rnti " << rnti);
-    uint64_t imsi = it->second->GetImsi();
-    uint16_t srsCi = (*it).second->GetSrsConfigurationIndex();
+    Ptr<NrUeManager> ueManager = it->second;
+    uint64_t imsi = ueManager->GetImsi();
+    uint16_t srsCi = ueManager->GetSrsConfigurationIndex();
+    uint8_t ccId = ueManager->GetComponentCarrierId();
     // A context torn down with a handover still in progress leaves X2 messages in flight that
     // name this RNTI. Keep it out of the allocation pool until the handover concludes, so a
     // late message cannot address whichever UE would otherwise have inherited it.
-    NrUeManager::State state = it->second->GetState();
+    NrUeManager::State state = ueManager->GetState();
     const bool hasPendingChoPrepForRnti = HasPendingChoPrepForRnti(rnti);
     if (state == NrUeManager::HANDOVER_PREPARATION || state == NrUeManager::HANDOVER_JOINING ||
         state == NrUeManager::HANDOVER_PATH_SWITCH || state == NrUeManager::HANDOVER_LEAVING ||
@@ -5126,14 +5175,16 @@ NrGnbRrc::RemoveUe(uint16_t rnti)
     // completing a handover (e.g. handover failure), so the map does not leak.
     m_handoverTriggerTime.erase(imsi);
     // Cancel any remaining prepared CHO candidates (e.g. if UE leaves via RLF or release).
-    it->second->CancelAllChoCandidates(0);
+    ueManager->CancelAllChoCandidates(0);
     // cancel pending events
-    it->second->CancelPendingEvents();
+    ueManager->CancelPendingEvents();
     // fire trace upon connection release
-    m_connectionReleaseTrace(imsi,
-                             ComponentCarrierToCellId(it->second->GetComponentCarrierId()),
-                             rnti);
-    m_ueMap.erase(it);
+    m_connectionReleaseTrace(imsi, ComponentCarrierToCellId(ccId), rnti);
+    m_ueMap.erase(rnti);
+    // Dispose NrUeManager (and its SRB0/SRB1/DRB RLC/PDCP entities and X2-U TEIDs) before
+    // removing lower-layer contexts so no zombie timer can fire into a removed UE or SAP user.
+    ueManager->Dispose();
+    ueManager = nullptr;
     for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
     {
         m_cmacSapProvider.at(i)->RemoveUe(rnti);

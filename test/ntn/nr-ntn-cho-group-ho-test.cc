@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "ns3/applications-module.h"
+#include "ns3/bandwidth-part-gnb.h"
+#include "ns3/bwp-manager-algorithm.h"
 #include "ns3/bwp-manager-gnb.h"
 #include "ns3/cc-bwp-helper.h"
 #include "ns3/constant-position-mobility-model.h"
@@ -30,10 +32,13 @@
 #include "ns3/nr-pdcp-tag.h"
 #include "ns3/nr-pdcp.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
+#include "ns3/nr-qos-flow-tag.h"
 #include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
+#include "ns3/nr-rlc-header.h"
 #include "ns3/nr-rlc-tag.h"
+#include "ns3/nr-rlc-tm.h"
 #include "ns3/nr-rlc-um.h"
 #include "ns3/nr-rrc-header.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
@@ -11193,6 +11198,2947 @@ class NrNtnHoChoPdcpSnContinuityTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 14: RRC / RadioBearerInfo RLC & PDCP Disposal Lifecycle (TS 38.331/322/323)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Build a PDCP DATA PDU carrying an arbitrary payload with sequence number @p pdcpSn.
+ *
+ * @param pdcpSn PDCP sequence number.
+ * @param payloadBytes Payload length in bytes.
+ * @param snFieldLength PDCP SN field length in bits (12 or 18).
+ * @return Serialized PDCP DATA PDU with NrPdcpTag attached.
+ */
+Ptr<Packet>
+RrcDispBuildPdcpDataPdu(uint32_t pdcpSn, uint32_t payloadBytes = 40, uint8_t snFieldLength = 12)
+{
+    Ptr<Packet> p = Create<Packet>(payloadBytes);
+    NrPdcpHeader hdr;
+    hdr.SetSnFieldLength(snFieldLength);
+    hdr.SetDcBit(NrPdcpHeader::DATA_PDU);
+    hdr.SetSequenceNumber(pdcpSn);
+    p->AddHeader(hdr);
+    NrPdcpTag tag(Simulator::Now());
+    p->AddByteTag(tag, 1, hdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Wrap a PDCP PDU inside a complete NrRlcAm DATA PDU with sequence number @p rlcSn.
+ *
+ * @param rlcSn 10-bit AM RLC sequence number.
+ * @param pdcpPdu Inner PDCP PDU payload.
+ * @param poll If true, set the RLC AM polling bit.
+ * @return Serialized NrRlcAm DATA PDU with NrRlcTag attached.
+ */
+Ptr<Packet>
+RrcDispBuildRlcAmDataPdu(uint16_t rlcSn, Ptr<Packet> pdcpPdu, bool poll = false)
+{
+    Ptr<Packet> p = pdcpPdu->Copy();
+    NrRlcAmHeader hdr;
+    hdr.SetDataPdu();
+    hdr.SetResegmentationFlag(NrRlcAmHeader::PDU);
+    hdr.SetFramingInfo(NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE);
+    hdr.SetPollingBit(poll ? NrRlcAmHeader::STATUS_REPORT_IS_REQUESTED
+                           : NrRlcAmHeader::STATUS_REPORT_NOT_REQUESTED);
+    hdr.SetSequenceNumber(nr::SequenceNumber10(rlcSn));
+    hdr.PushExtensionBit(NrRlcAmHeader::DATA_FIELD_FOLLOWS);
+    p->AddHeader(hdr);
+    NrRlcTag tag(Simulator::Now());
+    p->AddByteTag(tag, 1, hdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Wrap a PDCP PDU inside a complete NrNtnRlcAm DATA PDU with sequence number @p rlcSn.
+ *
+ * @param rlcSn 18-bit NTN RLC AM sequence number.
+ * @param pdcpPdu Inner PDCP PDU payload.
+ * @param poll If true, set the NTN RLC AM polling bit.
+ * @return Serialized NrNtnRlcAm DATA PDU with NrRlcTag attached.
+ */
+Ptr<Packet>
+RrcDispBuildNtnRlcAmDataPdu(uint32_t rlcSn, Ptr<Packet> pdcpPdu, bool poll = false)
+{
+    Ptr<Packet> p = pdcpPdu->Copy();
+    NrNtnRlcAmHeader hdr;
+    hdr.SetDataPdu(true);
+    hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
+    hdr.SetPollingBit(poll);
+    hdr.SetSequenceNumber(rlcSn);
+    p->AddHeader(hdr);
+    NrRlcTag tag(Simulator::Now());
+    p->AddByteTag(tag, 1, hdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Wrap a PDCP PDU inside a complete NrRlcUm UMD PDU with sequence number @p rlcSn.
+ *
+ * @param rlcSn 10-bit UM RLC sequence number.
+ * @param pdcpPdu Inner PDCP PDU payload.
+ * @return Serialized NrRlcUm UMD PDU with NrRlcTag attached.
+ */
+Ptr<Packet>
+RrcDispBuildRlcUmDataPdu(uint16_t rlcSn, Ptr<Packet> pdcpPdu)
+{
+    Ptr<Packet> p = pdcpPdu->Copy();
+    NrRlcHeader hdr;
+    hdr.SetFramingInfo(NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE);
+    hdr.SetSequenceNumber(nr::SequenceNumber10(rlcSn));
+    hdr.PushExtensionBit(NrRlcHeader::DATA_FIELD_FOLLOWS);
+    p->AddHeader(hdr);
+    NrRlcTag tag(Simulator::Now());
+    p->AddByteTag(tag, 1, hdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Arm pending RLC timers (BSR, poll retransmit, reordering/reassembly) and PDCP timers
+ *        (reordering and TX discard) on a bearer before testing release/disposal.
+ *
+ * @param rlc RLC entity (NrRlcAm, NrNtnRlcAm, NrRlcUm, or NrRlcTm).
+ * @param pdcp Optional PDCP entity (nullptr for SRB0).
+ * @param rnti C-RNTI of the bearer.
+ * @param lcid Logical channel ID of the bearer.
+ */
+void
+RrcDispArmBearerTimers(Ptr<NrRlc> rlc, Ptr<NrPdcp> pdcp, uint16_t rnti, uint8_t lcid)
+{
+    if (!rlc)
+    {
+        return;
+    }
+
+    if (!pdcp)
+    {
+        // SRB0 (NrRlcTm): enqueue two SDUs and transmit one so m_txBuffer remains non-empty
+        // and RestartBsrTimer() arms m_bsrTimer.
+        NrRlcSapProvider::TransmitPdcpPduParameters tx{};
+        tx.rnti = rnti;
+        tx.lcid = lcid;
+        tx.pdcpPdu = Create<Packet>(32);
+        rlc->GetNrRlcSapProvider()->TransmitPdcpPdu(tx);
+        tx.pdcpPdu = Create<Packet>(32);
+        rlc->GetNrRlcSapProvider()->TransmitPdcpPdu(tx);
+
+        NrMacSapUser::TxOpportunityParameters opp{};
+        opp.bytes = 64;
+        opp.layer = 0;
+        opp.harqId = 0;
+        opp.componentCarrierId = 0;
+        opp.rnti = rnti;
+        opp.lcid = lcid;
+        rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        return;
+    }
+
+    // 1. Transmit two PDCP SDUs -> arms PDCP m_txDiscardTimer and RLC m_bsrTimer.
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        NrPdcpSapProvider::TransmitPdcpSduParameters sdu{};
+        sdu.pdcpSdu = Create<Packet>(40);
+        sdu.rnti = rnti;
+        sdu.lcid = lcid;
+        pdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(sdu);
+    }
+
+    // 2. For AM / NTN-AM RLC, grant one TxOpportunity to send SN=0 (P=1) and arm
+    // m_pollRetransmitTimer while leaving SDU #2 queued so m_bsrTimer stays active.
+    const bool isAm = (rlc->GetObject<NrRlcAm>() != nullptr);
+    const bool isNtnAm = (rlc->GetObject<NrNtnRlcAm>() != nullptr);
+    const bool isUm = (rlc->GetObject<NrRlcUm>() != nullptr);
+    if (isAm || isNtnAm)
+    {
+        NrMacSapUser::TxOpportunityParameters opp{};
+        opp.bytes = 52;
+        opp.layer = 0;
+        opp.harqId = 0;
+        opp.componentCarrierId = 0;
+        opp.rnti = rnti;
+        opp.lcid = lcid;
+        rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+    }
+
+    // 3. Deliver in-order RLC SN=0 carrying out-of-order PDCP SN=1 -> arms PDCP m_reorderingTimer.
+    // 4. Deliver out-of-order RLC SN=2 (skipping SN=1) -> arms RLC m_reorderingTimer/m_reassemblyTimer.
+    Ptr<Packet> oooPdcpPdu = RrcDispBuildPdcpDataPdu(1, 32, pdcp->GetSnFieldLength());
+    Ptr<Packet> fillerPdcpPdu = RrcDispBuildPdcpDataPdu(2, 32, pdcp->GetSnFieldLength());
+
+    NrMacSapUser::ReceivePduParameters rx0{};
+    rx0.rnti = rnti;
+    rx0.lcid = lcid;
+    NrMacSapUser::ReceivePduParameters rx2{};
+    rx2.rnti = rnti;
+    rx2.lcid = lcid;
+
+    if (isAm)
+    {
+        rx0.p = RrcDispBuildRlcAmDataPdu(0, oooPdcpPdu, false);
+        rx2.p = RrcDispBuildRlcAmDataPdu(2, fillerPdcpPdu, false);
+    }
+    else if (isNtnAm)
+    {
+        rx0.p = RrcDispBuildNtnRlcAmDataPdu(0, oooPdcpPdu, false);
+        rx2.p = RrcDispBuildNtnRlcAmDataPdu(2, fillerPdcpPdu, false);
+    }
+    else if (isUm)
+    {
+        rx0.p = RrcDispBuildRlcUmDataPdu(0, oooPdcpPdu);
+        rx2.p = RrcDispBuildRlcUmDataPdu(2, fillerPdcpPdu);
+    }
+
+    if (rx0.p)
+    {
+        rlc->GetNrMacSapUser()->ReceivePdu(rx0);
+    }
+    if (rx2.p)
+    {
+        rlc->GetNrMacSapUser()->ReceivePdu(rx2);
+    }
+}
+
+/**
+ * @ingroup tests
+ * @brief Spy NrMacSapProvider mirroring BwpManagerGnb active (RNTI, LCID) membership
+ *        without aborting, recording stale BSRs cleanly for TDD Red/Green verification.
+ */
+class RrcDispSpyMacSapProvider : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters /*params*/) override
+    {
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        ++totalBsrCount;
+        if (recordPostWindow)
+        {
+            ++postWindowBsrCount;
+            ++postWindowBsrByRnti[params.rnti];
+            ++postWindowBsrByLc[{params.rnti, params.lcid}];
+        }
+        if (trackMembership)
+        {
+            if (activeRntis.find(params.rnti) == activeRntis.end())
+            {
+                ++bsrForRemovedUeCount;
+                return;
+            }
+            if (activeLcs.find({params.rnti, params.lcid}) == activeLcs.end())
+            {
+                ++bsrForReleasedLcCount;
+                return;
+            }
+            ++bsrForActiveLcCount;
+            if (recordPostWindow)
+            {
+                ++postWindowActiveBsrByLc[{params.rnti, params.lcid}];
+            }
+        }
+    }
+
+    bool trackMembership{true};                     ///< Validate (rnti, lcid) membership on BSR
+    bool recordPostWindow{false};                   ///< True after release/dispose trigger point
+    std::set<uint16_t> activeRntis;                 ///< Active RNTIs mirrored from CCM
+    std::set<std::pair<uint16_t, uint8_t>> activeLcs; ///< Active (rnti, lcid) mirrored from CCM
+    uint32_t totalBsrCount{0};                      ///< Total BSRs received
+    uint32_t bsrForActiveLcCount{0};                ///< BSRs for active (rnti, lcid)
+    uint32_t bsrForRemovedUeCount{0};               ///< Stale BSRs after RemoveUe
+    uint32_t bsrForReleasedLcCount{0};              ///< Stale BSRs after LC release
+    uint32_t postWindowBsrCount{0};                 ///< Total BSRs after recordPostWindow=true
+    std::map<uint16_t, uint32_t> postWindowBsrByRnti; ///< Post-window BSRs per RNTI
+    std::map<std::pair<uint16_t, uint8_t>, uint32_t>
+        postWindowBsrByLc; ///< Post-window BSRs per (rnti, lcid)
+    std::map<std::pair<uint16_t, uint8_t>, uint32_t>
+        postWindowActiveBsrByLc; ///< Post-window active BSRs per (rnti, lcid)
+};
+
+/**
+ * @ingroup tests
+ * @brief NrMacSapProvider forwarding RLC BSRs to the real BwpManagerGnb MAC SAP (so zombie
+ *        timers still hit real CCM membership checks) while absorbing synthetic TransmitPdu
+ *        calls that have no scheduled MAC TB in the unscheduled real NrGnbMac.
+ */
+class RrcDispForwardingMacSapProvider : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters /*params*/) override
+    {
+        ++absorbedTxPduCount;
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        if (realProvider)
+        {
+            realProvider->BufferStatusReport(params);
+        }
+    }
+
+    NrMacSapProvider* realProvider{nullptr}; ///< Real BwpManagerGnb MAC SAP provider
+    uint32_t absorbedTxPduCount{0};          ///< Synthetic TransmitPdu calls absorbed
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrPdcpSapUser recording delivered PDCP SDUs and optionally running a hook
+ *        synchronously inside ReceivePdcpSdu().
+ */
+class RrcDispSpyPdcpSapUser : public NrPdcpSapUser
+{
+  public:
+    void ReceivePdcpSdu(ReceivePdcpSduParameters params) override
+    {
+        ++totalCount;
+        if (recordPostWindow)
+        {
+            ++postWindowCount;
+            ++postWindowByRnti[params.rnti];
+            ++postWindowByLc[{params.rnti, params.lcid}];
+        }
+        if (onReceive)
+        {
+            onReceive(params);
+        }
+    }
+
+    bool recordPostWindow{false};                             ///< True after release/dispose
+    uint32_t totalCount{0};                                   ///< Total SDUs received
+    uint32_t postWindowCount{0};                              ///< Post-window SDUs received
+    std::map<uint16_t, uint32_t> postWindowByRnti;            ///< Post-window SDUs per RNTI
+    std::map<std::pair<uint16_t, uint8_t>, uint32_t> postWindowByLc; ///< Post-window SDUs per LC
+    std::function<void(const ReceivePdcpSduParameters&)> onReceive;  ///< Optional synchronous hook
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrRlcSapUser stub for SRB0 in standalone RRC lifecycle tests.
+ */
+class RrcDispStubRlcSapUser : public NrRlcSapUser
+{
+  public:
+    void ReceivePdcpPdu(Ptr<Packet> /*p*/) override
+    {
+        ++rxCount;
+    }
+
+    uint32_t rxCount{0}; ///< Total RLC SDUs received
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrGnbCmacSapProvider stub for standalone NrGnbRrc disposal tests.
+ */
+class RrcDispStubGnbCmacSapProvider : public NrGnbCmacSapProvider
+{
+  public:
+    void ConfigureMac(uint16_t /*ulBandwidth*/, uint16_t /*dlBandwidth*/) override
+    {
+    }
+
+    void AddUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void RemoveUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void AddLc(LcInfo /*lcinfo*/, NrMacSapUser* /*msu*/) override
+    {
+    }
+
+    void ReconfigureLc(LcInfo /*lcinfo*/) override
+    {
+    }
+
+    void ReleaseLc(uint16_t /*rnti*/, uint8_t /*lcid*/) override
+    {
+    }
+
+    void UeUpdateConfigurationReq(UeConfig /*params*/) override
+    {
+    }
+
+    RachConfig GetRachConfig() override
+    {
+        RachConfig cfg{};
+        cfg.numberOfRaPreambles = 50;
+        cfg.preambleTransMax = 50;
+        cfg.raResponseWindowSize = 3;
+        cfg.connEstFailCount = 1;
+        return cfg;
+    }
+
+    AllocateNcRaPreambleReturnValue AllocateNcRaPreamble(uint16_t /*rnti*/) override
+    {
+        AllocateNcRaPreambleReturnValue ret{};
+        ret.valid = true;
+        ret.raPreambleId = 55;
+        ret.raPrachMaskIndex = 0;
+        return ret;
+    }
+
+    bool IsMaxSrsReached() const override
+    {
+        return false;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrGnbCphySapProvider stub for standalone NrGnbRrc disposal tests.
+ */
+class RrcDispStubGnbCphySapProvider : public NrGnbCphySapProvider
+{
+  public:
+    void SetCellId(uint16_t /*cellId*/) override
+    {
+    }
+
+    void SetBandwidth(uint16_t /*ulBandwidth*/, uint16_t /*dlBandwidth*/) override
+    {
+    }
+
+    void SetArfcn(uint32_t /*arfcn*/) override
+    {
+    }
+
+    void AddUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void RemoveUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void SetPa(uint16_t /*rnti*/, double /*pa*/) override
+    {
+    }
+
+    void SetTransmissionMode(uint16_t /*rnti*/, uint8_t /*txMode*/) override
+    {
+    }
+
+    void SetSrsConfigurationIndex(uint16_t /*rnti*/, uint16_t /*srsCi*/) override
+    {
+    }
+
+    void SetMasterInformationBlock(NrRrcSap::MasterInformationBlock /*mib*/) override
+    {
+    }
+
+    void SetSystemInformationBlockType1(NrRrcSap::SystemInformationBlockType1 /*sib1*/) override
+    {
+    }
+
+    int8_t GetReferenceSignalPower() override
+    {
+        return 0;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrCcmRrcSapProvider syncing active RNTIs and LCIDs into RrcDispSpyMacSapProvider.
+ */
+class RrcDispSpyGnbCcmRrcSapProvider : public NrCcmRrcSapProvider
+{
+  public:
+    /**
+     * @brief Constructor.
+     *
+     * @param macSpy Companion MAC spy tracking active RNTIs and LCIDs.
+     */
+    explicit RrcDispSpyGnbCcmRrcSapProvider(RrcDispSpyMacSapProvider* macSpy)
+        : m_macSpy(macSpy)
+    {
+    }
+
+    void ReportUeMeas(uint16_t /*rnti*/, NrRrcSap::MeasResults /*measResults*/) override
+    {
+    }
+
+    void AddUe(uint16_t rnti, uint8_t /*state*/) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeRntis.insert(rnti);
+        }
+    }
+
+    void AddLc(NrGnbCmacSapProvider::LcInfo lcInfo, NrMacSapUser* /*msu*/) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeLcs.insert({lcInfo.rnti, lcInfo.lcId});
+        }
+    }
+
+    void RemoveUe(uint16_t rnti) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeRntis.erase(rnti);
+            for (auto it = m_macSpy->activeLcs.begin(); it != m_macSpy->activeLcs.end();)
+            {
+                if (it->first == rnti)
+                {
+                    it = m_macSpy->activeLcs.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    std::vector<LcsConfig> SetupDataRadioBearer(NrQosFlow flow,
+                                                uint8_t /*qfi*/,
+                                                uint16_t rnti,
+                                                uint8_t lcid,
+                                                uint8_t lcGroup,
+                                                NrMacSapUser* msu) override
+    {
+        LcsConfig cfg{};
+        cfg.componentCarrierId = 0;
+        cfg.lc.rnti = rnti;
+        cfg.lc.lcId = lcid;
+        cfg.lc.lcGroup = lcGroup;
+        cfg.lc.fiveQi = flow.fiveQi;
+        cfg.lc.resourceType = flow.GetResourceType();
+        cfg.msu = msu;
+        return {cfg};
+    }
+
+    std::vector<uint8_t> ReleaseDataRadioBearer(uint16_t rnti, uint8_t lcid) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeLcs.erase({rnti, lcid});
+        }
+        return {0};
+    }
+
+    NrMacSapUser* ConfigureSignalBearer(NrGnbCmacSapProvider::LcInfo lcInfo,
+                                        NrMacSapUser* rlcMacSapUser) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeLcs.insert({lcInfo.rnti, lcInfo.lcId});
+        }
+        return rlcMacSapUser;
+    }
+
+    void RegisterSignalBearer(uint16_t rnti, uint8_t lcid, NrMacSapUser* /*rlcMacSapUser*/) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeLcs.insert({rnti, lcid});
+        }
+    }
+
+  private:
+    RrcDispSpyMacSapProvider* m_macSpy{nullptr}; ///< Companion MAC spy
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrEpcGnbS1SapProvider stub for standalone NrGnbRrc disposal tests.
+ */
+class RrcDispStubS1SapProvider : public NrEpcGnbS1SapProvider
+{
+  public:
+    void InitialUeMessage(uint64_t /*imsi*/, uint16_t /*rnti*/) override
+    {
+    }
+
+    void DoSendReleaseIndication(uint64_t /*imsi*/, uint16_t /*rnti*/, uint8_t /*qfi*/) override
+    {
+    }
+
+    void PathSwitchRequest(PathSwitchRequestParameters /*params*/) override
+    {
+    }
+
+    void UeContextRelease(uint16_t /*rnti*/) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrEpcX2SapProvider stub capturing target RNTI on HandoverRequestAck.
+ */
+class RrcDispSpyX2SapProvider : public NrEpcX2SapProvider
+{
+  public:
+    void SendHandoverRequest(HandoverRequestParams /*params*/) override
+    {
+    }
+
+    void SendHandoverRequestAck(HandoverRequestAckParams params) override
+    {
+        lastNewGnbUeX2apId = params.newGnbUeX2apId;
+    }
+
+    void SendHandoverPreparationFailure(HandoverPreparationFailureParams /*params*/) override
+    {
+    }
+
+    void SendSnStatusTransfer(SnStatusTransferParams /*params*/) override
+    {
+    }
+
+    void SendUeContextRelease(UeContextReleaseParams /*params*/) override
+    {
+    }
+
+    void SendLoadInformation(LoadInformationParams /*params*/) override
+    {
+    }
+
+    void SendResourceStatusUpdate(ResourceStatusUpdateParams /*params*/) override
+    {
+    }
+
+    void SendUeData(UeDataParams /*params*/) override
+    {
+    }
+
+    void SendHandoverCancel(HandoverCancelParams /*params*/) override
+    {
+    }
+
+    uint16_t lastNewGnbUeX2apId{0}; ///< Latest target RNTI returned in HandoverRequestAck
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrGnbRrcSapUser that completes UE setup with safe spy SRB0/SRB1 SAP users.
+ */
+class RrcDispSpyGnbRrcSapUser : public NrGnbRrcSapUser
+{
+  public:
+    void SetupUe(uint16_t rnti, SetupUeParameters /*params*/) override
+    {
+        if (gnbRrcSapProvider)
+        {
+            NrGnbRrcSapProvider::CompleteSetupUeParameters csup{};
+            csup.srb0SapUser = &srb0Spy;
+            csup.srb1SapUser = &srb1Spy;
+            gnbRrcSapProvider->CompleteSetupUe(rnti, csup);
+        }
+    }
+
+    void RemoveUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void SendSystemInformation(uint16_t /*cellId*/, SystemInformation /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionSetup(uint16_t /*rnti*/, RrcConnectionSetup /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReconfiguration(uint16_t /*rnti*/,
+                                          RrcConnectionReconfiguration /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReestablishment(uint16_t /*rnti*/,
+                                          RrcConnectionReestablishment /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReestablishmentReject(uint16_t /*rnti*/,
+                                                RrcConnectionReestablishmentReject /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionRelease(uint16_t /*rnti*/, RrcConnectionRelease /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReject(uint16_t /*rnti*/, RrcConnectionReject /*msg*/) override
+    {
+    }
+
+    Ptr<Packet> EncodeHandoverPreparationInformation(HandoverPreparationInfo /*msg*/) override
+    {
+        return Create<Packet>(10);
+    }
+
+    HandoverPreparationInfo DecodeHandoverPreparationInformation(Ptr<Packet> /*p*/) override
+    {
+        return HandoverPreparationInfo{};
+    }
+
+    Ptr<Packet> EncodeHandoverCommand(RrcConnectionReconfiguration /*msg*/) override
+    {
+        return Create<Packet>(10);
+    }
+
+    RrcConnectionReconfiguration DecodeHandoverCommand(Ptr<Packet> /*p*/) override
+    {
+        return RrcConnectionReconfiguration{};
+    }
+
+    NrGnbRrcSapProvider* gnbRrcSapProvider{nullptr}; ///< Target NrGnbRrc SAP provider
+    RrcDispStubRlcSapUser srb0Spy;                   ///< Safe SRB0 RLC SAP user spy
+    RrcDispSpyPdcpSapUser srb1Spy;                   ///< Safe SRB1 PDCP SAP user spy
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight standalone NrGnbRrc harness with RAII disposal before stack spies unwind.
+ */
+struct RrcDispGnbHarness
+{
+    RrcDispSpyMacSapProvider macSpy;                       ///< MAC SAP spy
+    RrcDispStubGnbCmacSapProvider cmacStub;                ///< CMAC SAP stub
+    RrcDispStubGnbCphySapProvider cphyStub;                ///< CPHY SAP stub
+    RrcDispSpyGnbCcmRrcSapProvider ccmSpy{&macSpy};        ///< CCM SAP spy
+    RrcDispStubS1SapProvider s1Stub;                       ///< S1 SAP stub
+    RrcDispSpyX2SapProvider x2Spy;                         ///< X2 SAP spy
+    RrcDispSpyGnbRrcSapUser rrcUserSpy;                    ///< RRC SAP user spy
+
+    Ptr<NrGnbRrc> gnbRrc;                                  ///< NrGnbRrc under test
+    Ptr<BandwidthPartGnb> bwp;                             ///< Single BWP metadata carrier
+    std::vector<Ptr<Object>> retainedObjects;              ///< Objects kept alive & disposed in RAII
+    uint32_t nextTeid{7000};                               ///< Monotonic X2/S1 TEID counter
+    uint16_t nextX2apId{10};                               ///< Monotonic source X2AP ID counter
+
+    /**
+     * @brief Configure short deterministic RLC/PDCP timers and instantiate NrGnbRrc.
+     *
+     * @param rlcMapping QosFlowToRlcMapping mode (AM, NTN-AM, or UM).
+     */
+    void Init(NrGnbRrc::NrQosFlowToRlcMapping_t rlcMapping)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+        Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(MilliSeconds(30)));
+        Config::SetDefault("ns3::NrPdcp::DiscardTimer", TimeValue(MilliSeconds(40)));
+        Config::SetDefault("ns3::NrRlcTm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcAm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(20)));
+        Config::SetDefault("ns3::NrRlcAm::ReorderingTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcAm::PollPdu", UintegerValue(1));
+        Config::SetDefault("ns3::NrNtnRlcAm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(25)));
+        Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer", TimeValue(MilliSeconds(20)));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollPdu", UintegerValue(1));
+        Config::SetDefault("ns3::NrRlcUm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcUm::ReorderingTimer", TimeValue(MilliSeconds(20)));
+
+        gnbRrc = CreateObject<NrGnbRrc>();
+        gnbRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(1);
+        gnbRrc->SetAttribute("QosFlowToRlcMapping", EnumValue(rlcMapping));
+        gnbRrc->SetAttribute("EnableRachLessHandover", BooleanValue(true));
+        gnbRrc->SetAttribute("RntiReservationDuration", TimeValue(MilliSeconds(1)));
+
+        rrcUserSpy.gnbRrcSapProvider = gnbRrc->GetNrGnbRrcSapProvider();
+        gnbRrc->SetNrGnbCmacSapProvider(&cmacStub, 0);
+        gnbRrc->SetNrGnbCphySapProvider(&cphyStub, 0);
+        gnbRrc->SetNrCcmRrcSapProvider(&ccmSpy);
+        gnbRrc->SetNrMacSapProvider(&macSpy);
+        gnbRrc->SetS1SapProvider(&s1Stub);
+        gnbRrc->SetEpcX2SapProvider(&x2Spy);
+        gnbRrc->SetNrGnbRrcSapUser(&rrcUserSpy);
+
+        bwp = CreateObject<BandwidthPartGnb>();
+        bwp->SetCellId(1);
+        bwp->SetBwpId(0);
+        Ptr<NrGnbPhy> phy = CreateObject<NrGnbPhy>();
+        Ptr<NrGnbMac> mac = CreateObject<NrGnbMac>();
+        Ptr<NrMacSchedulerTdmaRR> sched = CreateObject<NrMacSchedulerTdmaRR>();
+        phy->SetPhySapUser(mac->GetPhySapUser());
+        mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+        bwp->SetPhy(phy);
+        bwp->SetMac(mac);
+        bwp->SetNrMacScheduler(sched);
+        std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap;
+        ccMap[0] = bwp;
+        gnbRrc->ConfigureCarriers(ccMap);
+    }
+
+    /**
+     * @brief Attach a UE to CONNECTED_NORMALLY and establish @p numDrbs DRBs (QFI 1 and 3).
+     *
+     * @param imsi UE IMSI.
+     * @param numDrbs Number of DRBs to establish (1 or 2).
+     * @return Assigned C-RNTI.
+     */
+    uint16_t AttachUeWithDrbs(uint64_t imsi, uint8_t numDrbs)
+    {
+        const uint16_t rnti = gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+
+        NrRrcSap::RrcConnectionRequest req{};
+        req.ueIdentity = imsi;
+        gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+
+        NrRrcSap::RrcConnectionSetupCompleted setupComp{};
+        setupComp.rrcTransactionIdentifier = 0;
+        gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti, setupComp);
+
+        Simulator::ScheduleNow([this, rnti, numDrbs]() {
+            NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ctxReq{};
+            ctxReq.rnti = rnti;
+            gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ctxReq);
+
+            const uint8_t qfis[2] = {1, 3};
+            for (uint8_t i = 0; i < numDrbs && i < 2; ++i)
+            {
+                NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters drbReq{};
+                drbReq.rnti = rnti;
+                drbReq.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                drbReq.qfi = qfis[i];
+                drbReq.gtpTeid = nextTeid++;
+                drbReq.transportLayerAddress = Ipv4Address("10.0.0.1");
+                gnbRrc->GetS1SapUser()->DataRadioBearerSetupRequest(drbReq);
+            }
+            for (uint8_t i = 0; i < numDrbs && i < 2; ++i)
+            {
+                NrRrcSap::RrcConnectionReconfigurationCompleted reconfComp{};
+                reconfComp.rrcTransactionIdentifier = 0;
+                gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(
+                    rnti,
+                    reconfComp);
+            }
+        });
+        return rnti;
+    }
+
+    /**
+     * @brief Admit a handover-joining UE via X2 HandoverRequest with one DRB and known TEID.
+     *
+     * @param imsi UE IMSI.
+     * @param gtpTeid Explicit X2-U/S1-U GTP TEID to register in m_x2uTeidInfoMap.
+     * @param completeHandover If true, also complete handover to CONNECTED_NORMALLY.
+     * @param outOldX2apId Output source X2AP ID for optional HandoverCancel.
+     * @return Allocated target C-RNTI.
+     */
+    uint16_t AdmitHandoverUe(uint64_t imsi,
+                             uint32_t gtpTeid,
+                             bool completeHandover,
+                             uint16_t& outOldX2apId)
+    {
+        outOldX2apId = nextX2apId++;
+        NrEpcX2SapUser::HandoverRequestParams hoReq{};
+        hoReq.oldGnbUeX2apId = outOldX2apId;
+        hoReq.cause = NrEpcX2Sap::HandoverDesirableForRadioReason;
+        hoReq.sourceCellId = 99;
+        hoReq.targetCellId = 1;
+        hoReq.mmeUeS1apId = imsi;
+
+        NrEpcX2Sap::ErabToBeSetupItem item{};
+        item.erabId = 1;
+        item.erabLevelQosParameters = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+        item.dlForwarding = false;
+        item.transportLayerAddress = Ipv4Address("10.0.0.1");
+        item.gtpTeid = gtpTeid;
+        hoReq.bearers.push_back(item);
+
+        gnbRrc->GetEpcX2SapUser()->RecvHandoverRequest(hoReq);
+        const uint16_t targetRnti = x2Spy.lastNewGnbUeX2apId;
+
+        if (completeHandover)
+        {
+            NrEpcX2SapUser::SnStatusTransferParams snParams{};
+            snParams.oldGnbUeX2apId = outOldX2apId;
+            snParams.newGnbUeX2apId = targetRnti;
+            snParams.sourceCellId = 99;
+            snParams.targetCellId = 1;
+            NrEpcX2Sap::ErabsSubjectToStatusTransferItem st{};
+            st.erabId = 1;
+            st.dlPdcpSn = 0;
+            st.ulPdcpSn = 0;
+            snParams.erabsSubjectToStatusTransferList.push_back(st);
+            gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(snParams);
+
+            NrRrcSap::RrcConnectionReconfigurationCompleted hoComp{};
+            hoComp.rrcTransactionIdentifier = 0;
+            gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(targetRnti,
+                                                                                       hoComp);
+            Simulator::ScheduleNow([this, targetRnti]() {
+                NrEpcGnbS1SapUser::PathSwitchRequestAcknowledgeParameters ack{};
+                ack.rnti = targetRnti;
+                gnbRrc->GetS1SapUser()->PathSwitchRequestAcknowledge(ack);
+            });
+        }
+        return targetRnti;
+    }
+
+    /**
+     * @brief Dispose all ns-3 objects owned or retained by this harness before spies unwind.
+     */
+    ~RrcDispGnbHarness()
+    {
+        if (gnbRrc)
+        {
+            for (const auto& [rnti, ueMgr] : gnbRrc->GetUeMap())
+            {
+                if (!ueMgr)
+                {
+                    continue;
+                }
+                for (const auto& [drbId, drb] : ueMgr->GetDrbMap())
+                {
+                    if (drb)
+                    {
+                        if (drb->m_pdcp)
+                        {
+                            drb->m_pdcp->Dispose();
+                        }
+                        if (drb->m_rlc)
+                        {
+                            drb->m_rlc->Dispose();
+                        }
+                    }
+                }
+                PointerValue srb1Val;
+                ueMgr->GetAttribute("Srb1", srb1Val);
+                if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    if (srb1->m_pdcp)
+                    {
+                        srb1->m_pdcp->Dispose();
+                    }
+                    if (srb1->m_rlc)
+                    {
+                        srb1->m_rlc->Dispose();
+                    }
+                }
+                if (auto srb0 = ueMgr->GetSrb0())
+                {
+                    if (srb0->m_rlc)
+                    {
+                        srb0->m_rlc->Dispose();
+                    }
+                }
+                ueMgr->Dispose();
+            }
+            gnbRrc->Dispose();
+            gnbRrc = nullptr;
+        }
+        for (auto& obj : retainedObjects)
+        {
+            if (obj)
+            {
+                obj->Dispose();
+            }
+        }
+        retainedObjects.clear();
+        if (bwp)
+        {
+            bwp->Dispose();
+            bwp = nullptr;
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrUeRrcSapUser that completes SRB0/SRB1 setup with safe spy SAP users.
+ */
+class RrcDispSpyUeRrcSapUser : public NrUeRrcSapUser
+{
+  public:
+    void Setup(SetupParameters /*params*/) override
+    {
+        if (ueRrcSapProvider)
+        {
+            NrUeRrcSapProvider::CompleteSetupParameters csup{};
+            csup.srb0SapUser = &srb0Spy;
+            csup.srb1SapUser = &srb1Spy;
+            ueRrcSapProvider->CompleteSetup(csup);
+        }
+    }
+
+    void SendRrcConnectionRequest(RrcConnectionRequest /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionSetupCompleted(RrcConnectionSetupCompleted /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReconfigurationCompleted(
+        RrcConnectionReconfigurationCompleted /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReestablishmentRequest(
+        RrcConnectionReestablishmentRequest /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReestablishmentComplete(
+        RrcConnectionReestablishmentComplete /*msg*/) override
+    {
+    }
+
+    void SendMeasurementReport(MeasurementReport /*msg*/) override
+    {
+    }
+
+    void SendIdealUeContextRemoveRequest(uint16_t /*rnti*/) override
+    {
+    }
+
+    void SendIdealBwpSwitchIndication(uint16_t /*rnti*/, uint8_t /*bwpId*/) override
+    {
+    }
+
+    NrUeRrcSapProvider* ueRrcSapProvider{nullptr}; ///< Target NrUeRrc SAP provider
+    RrcDispStubRlcSapUser srb0Spy;                 ///< Safe SRB0 RLC SAP user spy
+    RrcDispSpyPdcpSapUser srb1Spy;                 ///< Safe SRB1 PDCP SAP user spy
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrAsSapUser forwarding optionally to real NrEpcUeNas while counting RecvData.
+ */
+class RrcDispSpyAsSapUser : public NrAsSapUser
+{
+  public:
+    void NotifyConnectionSuccessful() override
+    {
+        if (inner)
+        {
+            inner->NotifyConnectionSuccessful();
+        }
+    }
+
+    void NotifyConnectionFailed() override
+    {
+        if (inner)
+        {
+            inner->NotifyConnectionFailed();
+        }
+    }
+
+    void NotifyConnectionReleased() override
+    {
+        ++connectionReleasedCount;
+        if (inner)
+        {
+            inner->NotifyConnectionReleased();
+        }
+    }
+
+    void DeactivateQosFlow(uint8_t qfi) override
+    {
+        if (inner)
+        {
+            inner->DeactivateQosFlow(qfi);
+        }
+    }
+
+    void RecvData(Ptr<Packet> packet, uint8_t qfi) override
+    {
+        ++totalRecvDataCount;
+        if (recordPostWindow)
+        {
+            ++postWindowRecvDataCount;
+            ++postWindowRecvDataByQfi[qfi];
+        }
+        if (inner)
+        {
+            inner->RecvData(packet, qfi);
+        }
+    }
+
+    NrAsSapUser* inner{nullptr};                       ///< Optional real NrEpcUeNas AS SAP user
+    bool recordPostWindow{false};                      ///< True after release/dispose trigger
+    uint32_t connectionReleasedCount{0};               ///< NotifyConnectionReleased count
+    uint32_t totalRecvDataCount{0};                    ///< Total DL data packets received
+    uint32_t postWindowRecvDataCount{0};               ///< Post-window DL data packets received
+    std::map<uint8_t, uint32_t> postWindowRecvDataByQfi; ///< Post-window DL packets per QFI
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight standalone NrUeRrc harness with RAII cleanup before stack spies unwind.
+ */
+struct RrcDispUeHarness
+{
+    MockPdcpWrapCphySapProvider cphyStub;     ///< Mock UE CPHY SAP provider
+    MockPdcpWrapCmacSapProvider cmacStub;     ///< Mock UE CMAC SAP provider
+    MockPdcpWrapCcmRrcSapProvider ccmStub;    ///< Mock UE CCM SAP provider
+    RrcDispSpyMacSapProvider macSpy;          ///< UE MAC SAP spy recording BSRs by (rnti, lcid)
+    RrcDispSpyUeRrcSapUser rrcUserSpy;        ///< UE RRC SAP user spy completing SRB1 setup
+    RrcDispSpyAsSapUser asSpy;                ///< UE AS SAP user spy (optionally wrapping NAS)
+
+    Ptr<NrUeRrc> ueRrc;                       ///< NrUeRrc under test
+    Ptr<NrEpcUeNas> nas;                      ///< Optional real NrEpcUeNas for Release/RLF
+    std::vector<Ptr<Object>> retainedObjects; ///< Objects kept alive & disposed cleanly in RAII
+
+    /**
+     * @brief Configure deterministic RLC/PDCP timers and initialize standalone NrUeRrc.
+     *
+     * @param useNtnRlcAm If true, AM DRBs instantiate NrNtnRlcAm instead of NrRlcAm.
+     * @param attachRealNas If true, wire a real NrEpcUeNas behind asSpy.
+     */
+    void Init(bool useNtnRlcAm, bool attachRealNas)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+        Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(MilliSeconds(30)));
+        Config::SetDefault("ns3::NrPdcp::DiscardTimer", TimeValue(MilliSeconds(40)));
+        Config::SetDefault("ns3::NrRlcTm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcAm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(20)));
+        Config::SetDefault("ns3::NrRlcAm::ReorderingTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcAm::PollPdu", UintegerValue(1));
+        Config::SetDefault("ns3::NrNtnRlcAm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(25)));
+        Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer", TimeValue(MilliSeconds(20)));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollPdu", UintegerValue(1));
+        Config::SetDefault("ns3::NrRlcUm::BufferStatusReportTimer", TimeValue(MilliSeconds(15)));
+        Config::SetDefault("ns3::NrRlcUm::ReorderingTimer", TimeValue(MilliSeconds(20)));
+
+        macSpy.trackMembership = false;
+
+        ueRrc = CreateObject<NrUeRrc>();
+        ueRrc->SetUseRlcSm(false);
+        ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(useNtnRlcAm));
+        ueRrc->SetAttribute("EnableRachLessHandover", BooleanValue(false));
+        ueRrc->InitializeSap();
+        ueRrc->SetNrCcmRrcSapProvider(&ccmStub);
+        ueRrc->SetNrMacSapProvider(&macSpy);
+        ueRrc->SetNrUeCphySapProvider(&cphyStub, 0);
+        ueRrc->SetNrUeCmacSapProvider(&cmacStub, 0);
+        rrcUserSpy.ueRrcSapProvider = ueRrc->GetNrUeRrcSapProvider();
+        ueRrc->SetNrUeRrcSapUser(&rrcUserSpy);
+
+        if (attachRealNas)
+        {
+            nas = CreateObject<NrEpcUeNas>();
+            nas->SetImsi(1);
+            nas->SetAsSapProvider(ueRrc->GetAsSapProvider());
+            nas->SetForwardUpCallback(MakeBoundCallback(+[](int*, Ptr<Packet>, uint16_t) {},
+                                                        static_cast<int*>(nullptr)));
+            asSpy.inner = nas->GetAsSapUser();
+        }
+        ueRrc->SetAsSapUser(&asSpy);
+        ueRrc->SetImsi(1);
+        ueRrc->InitializeSrb0();
+    }
+
+    /**
+     * @brief Schedule attach to CONNECTED_NORMALLY with SRB1, DRB 3 (QFI 1), and DRB 4 (QFI 3).
+     *
+     * @param drb3IsAm True for RLC AM on DRB 3, false for RLC UM_BI_DIRECTIONAL.
+     * @param drb4IsAm True for RLC AM on DRB 4, false for RLC UM_BI_DIRECTIONAL.
+     */
+    void ScheduleAttachWithTwoDrbs(bool drb3IsAm, bool drb4IsAm)
+    {
+        Simulator::Schedule(MilliSeconds(1), [this]() {
+            if (nas)
+            {
+                nas->Connect(1, 100);
+            }
+            else
+            {
+                ueRrc->GetAsSapProvider()->ForceCampedOnGnb(1, 100);
+                ueRrc->GetAsSapProvider()->Connect();
+            }
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = 25;
+            mib.numerology = 0;
+            ueRrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(1, 100, mib);
+
+            NrRrcSap::SystemInformation si{};
+            si.haveSib2 = true;
+            si.sib2.freqInfo.ulCarrierFreq = 100;
+            si.sib2.freqInfo.ulBandwidth = 25;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+                52;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+                10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 2;
+            si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 0;
+            ueRrc->GetNrUeRrcSapProvider()->RecvSystemInformation(si);
+        });
+
+        Simulator::Schedule(MilliSeconds(2), [this]() {
+            ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(11);
+            ueRrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+        });
+
+        Simulator::Schedule(MilliSeconds(3), [this]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 1;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+
+        Simulator::Schedule(MilliSeconds(4), [this, drb3IsAm, drb4IsAm]() {
+            NrRrcSap::RrcConnectionReconfiguration reconf{};
+            reconf.rrcTransactionIdentifier = 2;
+            reconf.haveRadioResourceConfigDedicated = true;
+
+            NrRrcSap::DrbToAddMod drb3{};
+            drb3.qosFlowIdentity = 1;
+            drb3.drbIdentity = 3;
+            drb3.logicalChannelIdentity = 3;
+            drb3.rlcConfig.choice =
+                drb3IsAm ? NrRrcSap::RlcConfig::AM : NrRrcSap::RlcConfig::UM_BI_DIRECTIONAL;
+            drb3.logicalChannelConfig.priority = 5;
+            drb3.logicalChannelConfig.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            drb3.logicalChannelConfig.bucketSizeDurationMs = 1000;
+            drb3.logicalChannelConfig.logicalChannelGroup = 1;
+            reconf.radioResourceConfigDedicated.drbToAddModList.push_back(drb3);
+
+            NrRrcSap::DrbToAddMod drb5{};
+            drb5.qosFlowIdentity = 3;
+            drb5.drbIdentity = 5;
+            drb5.logicalChannelIdentity = 5;
+            drb5.rlcConfig.choice =
+                drb4IsAm ? NrRrcSap::RlcConfig::AM : NrRrcSap::RlcConfig::UM_BI_DIRECTIONAL;
+            drb5.logicalChannelConfig.priority = 6;
+            drb5.logicalChannelConfig.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            drb5.logicalChannelConfig.bucketSizeDurationMs = 1000;
+            drb5.logicalChannelConfig.logicalChannelGroup = 1;
+            reconf.radioResourceConfigDedicated.drbToAddModList.push_back(drb5);
+
+            ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(reconf);
+        });
+    }
+
+    /**
+     * @brief Retrieve a DRB entry by DRB identity from ueRrc DataRadioBearerMap.
+     *
+     * @param drbId DRB identity (e.g. 3 or 4).
+     * @return Matching NrDataRadioBearerInfo or nullptr if absent.
+     */
+    Ptr<NrDataRadioBearerInfo> GetDrb(uint8_t drbId) const
+    {
+        if (!ueRrc)
+        {
+            return nullptr;
+        }
+        ObjectMapValue drbMapVal;
+        ueRrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+        for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+        {
+            if (it->first == drbId)
+            {
+                return DynamicCast<NrDataRadioBearerInfo>(it->second);
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief Retrieve current SRB1 from ueRrc.
+     *
+     * @return Active NrSignalingRadioBearerInfo for SRB1, or nullptr.
+     */
+    Ptr<NrSignalingRadioBearerInfo> GetSrb1() const
+    {
+        if (!ueRrc)
+        {
+            return nullptr;
+        }
+        PointerValue srb1Val;
+        ueRrc->GetAttribute("Srb1", srb1Val);
+        return srb1Val.Get<NrSignalingRadioBearerInfo>();
+    }
+
+    /**
+     * @brief Dispose all active and retained ns-3 objects before stack spies unwind.
+     */
+    ~RrcDispUeHarness()
+    {
+        if (ueRrc)
+        {
+            ObjectMapValue drbMapVal;
+            ueRrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+            for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+            {
+                if (auto info = DynamicCast<NrDataRadioBearerInfo>(it->second))
+                {
+                    if (info->m_pdcp)
+                    {
+                        info->m_pdcp->Dispose();
+                    }
+                    if (info->m_rlc)
+                    {
+                        info->m_rlc->Dispose();
+                    }
+                }
+            }
+            if (auto srb1 = GetSrb1())
+            {
+                if (srb1->m_pdcp)
+                {
+                    srb1->m_pdcp->Dispose();
+                }
+                if (srb1->m_rlc)
+                {
+                    srb1->m_rlc->Dispose();
+                }
+            }
+            PointerValue srb0Val;
+            ueRrc->GetAttribute("Srb0", srb0Val);
+            if (auto srb0 = srb0Val.Get<NrSignalingRadioBearerInfo>())
+            {
+                if (srb0->m_rlc)
+                {
+                    srb0->m_rlc->Dispose();
+                }
+            }
+        }
+        for (auto& obj : retainedObjects)
+        {
+            if (obj)
+            {
+                obj->Dispose();
+            }
+        }
+        retainedObjects.clear();
+        if (nas)
+        {
+            nas->Dispose();
+            nas = nullptr;
+        }
+        if (ueRrc)
+        {
+            ueRrc->Dispose();
+            ueRrc = nullptr;
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.5.5.2 & 5.3.8.3, TS 38.322 Sec. 5.1.3, and
+ *        TS 38.323 Sec. 5.1.3 RLC/PDCP bearer disposal across gNB RRC, UE RRC, and
+ *        NrRadioBearerInfo:
+ *        1. NrRadioBearerInfo::DoDispose() disposes owned m_pdcp and m_rlc and cancels timers.
+ *        2. NrGnbRrc::RemoveUe() disposes NrUeManager and its SRB0/SRB1/DRB RLC and PDCP
+ *           entities across NrRlcAm, NrNtnRlcAm, and NrRlcUm, preventing zombie BSR timers
+ *           into BwpManagerGnb::GetBwpIndex() and zombie PDCP reordering UAFs.
+ *        3. NrGnbRrc::RemoveUe() invokes NrUeManager::DoDispose() so m_x2uTeidInfoMap entries
+ *           are erased for both HANDOVER_JOINING and post-HO CONNECTED_NORMALLY UEs, preventing
+ *           nullptr SIGSEGV and cross-UE TEID hijacking in NrGnbRrc::DoRecvUeData().
+ *        4. NrUeManager::DoDispose() disposes SRB0, SRB1, and all DRB RLC/PDCP entities.
+ *        5. NrUeManager::ReleaseDataRadioBearer() disposes released DRB RLC/PDCP entities
+ *           without disturbing sibling DRBs.
+ *        6. NrUeRrc::DisposeOldSrb1() disposes old SRB1 RLC/PDCP entities after handover.
+ *        7. NrUeRrc drbToReleaseList disposes released DRB RLC/PDCP entities across AM, NTN-AM,
+ *           and UM without disturbing sibling DRBs.
+ *        8. NrUeRrc::LeaveConnectedMode() disposes DRBs and defers SRB1 disposal so synchronous
+ *           call stacks through NrRlcAm::DoReceivePdu -> NrPdcp::DoReceivePdu unwind cleanly
+ *           before DisposeOldSrb1() cancels all SRB1 timers (including timers re-armed during
+ *           unwind), and handles RrcConnectionRelease and double-call ForceRadioLinkFailure.
+ *        9. Real unguarded BwpManagerGnb + NrGnbMac + NrMacSchedulerTdmaRR + NrGnbRrcProtocolReal
+ *           + NrUeRrc + NrEpcUeNas integration check (runs once Parts 1-8 pass).
+ */
+class NrRrcBearerDisposalLifecycleTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrRrcBearerDisposalLifecycleTestCase()
+        : TestCase("3GPP TS 38.331 38.322 38.323 RLC and PDCP bearer disposal on gNB and UE "
+                   "release, X2-U TEID cleanup, and synchronous SRB1 unwind safety")
+    {
+    }
+
+  private:
+    /**
+     * @brief Part 1: Verify NrRadioBearerInfo::DoDispose() disposes owned m_rlc and m_pdcp
+     *        for both NrDataRadioBearerInfo (AM, NTN-AM, UM) and NrSignalingRadioBearerInfo
+     *        (SRB1 AM+PDCP and SRB0 TM).
+     */
+    void VerifyRadioBearerInfoDispose()
+    {
+        struct CaseSpec
+        {
+            std::string label;
+            bool isSrb{false};
+            bool hasPdcp{true};
+            TypeId rlcTid;
+        };
+
+        const std::vector<CaseSpec> specs = {
+            {"[Part 1: DRB-AM] ", false, true, NrRlcAm::GetTypeId()},
+            {"[Part 1: DRB-NTN-AM] ", false, true, NrNtnRlcAm::GetTypeId()},
+            {"[Part 1: DRB-UM] ", false, true, NrRlcUm::GetTypeId()},
+            {"[Part 1: SRB1-AM] ", true, true, NrRlcAm::GetTypeId()},
+            {"[Part 1: SRB0-TM] ", true, false, NrRlcTm::GetTypeId()},
+        };
+
+        for (const auto& spec : specs)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(MilliSeconds(30)));
+            Config::SetDefault("ns3::NrPdcp::DiscardTimer", TimeValue(MilliSeconds(40)));
+            Config::SetDefault("ns3::NrRlcTm::BufferStatusReportTimer",
+                               TimeValue(MilliSeconds(15)));
+            Config::SetDefault("ns3::NrRlcAm::BufferStatusReportTimer",
+                               TimeValue(MilliSeconds(15)));
+            Config::SetDefault("ns3::NrRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(20)));
+            Config::SetDefault("ns3::NrRlcAm::ReorderingTimer", TimeValue(MilliSeconds(15)));
+            Config::SetDefault("ns3::NrRlcAm::PollPdu", UintegerValue(1));
+            Config::SetDefault("ns3::NrNtnRlcAm::BufferStatusReportTimer",
+                               TimeValue(MilliSeconds(15)));
+            Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer",
+                               TimeValue(MilliSeconds(25)));
+            Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer", TimeValue(MilliSeconds(20)));
+            Config::SetDefault("ns3::NrNtnRlcAm::PollPdu", UintegerValue(1));
+            Config::SetDefault("ns3::NrRlcUm::BufferStatusReportTimer",
+                               TimeValue(MilliSeconds(15)));
+            Config::SetDefault("ns3::NrRlcUm::ReorderingTimer", TimeValue(MilliSeconds(20)));
+
+            RrcDispSpyMacSapProvider macSpy;
+            macSpy.trackMembership = false;
+            RrcDispSpyPdcpSapUser pdcpSpy;
+            RrcDispStubRlcSapUser rlcUserStub;
+
+            Ptr<NrRadioBearerInfo> bearer;
+            Ptr<NrRlc> obsRlc;
+            Ptr<NrPdcp> obsPdcp;
+            bool txBufEmptyRightAfterDispose = false;
+
+            {
+                PdcpHoCleanupGuard cleanup;
+                cleanup.extraCleanup = [&]() {
+                    if (obsPdcp)
+                    {
+                        obsPdcp->Dispose();
+                        obsPdcp = nullptr;
+                    }
+                    if (obsRlc)
+                    {
+                        obsRlc->Dispose();
+                        obsRlc = nullptr;
+                    }
+                    if (bearer)
+                    {
+                        bearer->Dispose();
+                        bearer = nullptr;
+                    }
+                };
+
+                if (spec.isSrb)
+                {
+                    bearer = CreateObject<NrSignalingRadioBearerInfo>();
+                }
+                else
+                {
+                    bearer = CreateObject<NrDataRadioBearerInfo>();
+                }
+
+                ObjectFactory fac;
+                fac.SetTypeId(spec.rlcTid);
+                obsRlc = fac.Create()->GetObject<NrRlc>();
+                obsRlc->SetRnti(1);
+                obsRlc->SetLcId(spec.hasPdcp ? (spec.isSrb ? 1 : 3) : 0);
+                obsRlc->SetNrMacSapProvider(&macSpy);
+                bearer->m_rlc = obsRlc;
+
+                if (spec.hasPdcp)
+                {
+                    obsPdcp = CreateObject<NrPdcp>();
+                    obsPdcp->SetRnti(1);
+                    obsPdcp->SetLcId(spec.isSrb ? 1 : 3);
+                    obsPdcp->SetNrPdcpSapUser(&pdcpSpy);
+                    obsPdcp->SetNrRlcSapProvider(obsRlc->GetNrRlcSapProvider());
+                    obsRlc->SetNrRlcSapUser(obsPdcp->GetNrRlcSapUser());
+                    bearer->m_pdcp = obsPdcp;
+                }
+                else
+                {
+                    obsRlc->SetNrRlcSapUser(&rlcUserStub);
+                }
+
+                Simulator::Schedule(MilliSeconds(2), [&]() {
+                    RrcDispArmBearerTimers(obsRlc,
+                                           obsPdcp,
+                                           1,
+                                           spec.hasPdcp ? (spec.isSrb ? 1 : 3) : 0);
+                });
+
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    bearer->Dispose();
+                    if (obsPdcp)
+                    {
+                        txBufEmptyRightAfterDispose = obsPdcp->GetBufferedTxSdus().empty();
+                    }
+                    macSpy.recordPostWindow = true;
+                    pdcpSpy.recordPostWindow = true;
+                });
+
+                Simulator::Stop(MilliSeconds(100));
+                Simulator::Run();
+
+                NS_TEST_EXPECT_MSG_EQ(
+                    obsRlc->GetNrRlcSapProvider(),
+                    nullptr,
+                    spec.label + "NrRadioBearerInfo::Dispose() must dispose m_rlc (null "
+                                 "NrRlcSapProvider)");
+                NS_TEST_EXPECT_MSG_EQ(
+                    obsRlc->GetNrMacSapUser(),
+                    nullptr,
+                    spec.label + "NrRadioBearerInfo::Dispose() must dispose m_rlc (null "
+                                 "NrMacSapUser)");
+                NS_TEST_EXPECT_MSG_EQ(
+                    macSpy.postWindowBsrCount,
+                    0u,
+                    spec.label + "NrRadioBearerInfo::Dispose() must cancel all pending RLC "
+                                 "BSR/poll/reordering timers");
+
+                if (spec.hasPdcp)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        obsPdcp->GetNrPdcpSapProvider(),
+                        nullptr,
+                        spec.label + "NrRadioBearerInfo::Dispose() must dispose m_pdcp (null "
+                                     "NrPdcpSapProvider)");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        obsPdcp->GetNrRlcSapUser(),
+                        nullptr,
+                        spec.label + "NrRadioBearerInfo::Dispose() must dispose m_pdcp (null "
+                                     "NrRlcSapUser)");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        pdcpSpy.postWindowCount,
+                        0u,
+                        spec.label + "NrRadioBearerInfo::Dispose() must cancel pending PDCP "
+                                     "m_reorderingTimer");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        txBufEmptyRightAfterDispose,
+                        true,
+                        spec.label + "NrRadioBearerInfo::Dispose() must immediately clear PDCP "
+                                     "TX buffer and cancel m_txDiscardTimer");
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Part 2: Verify NrGnbRrc::RemoveUe() disposes NrUeManager and all owned SRB0/SRB1/DRB
+     *        RLC and PDCP entities across AM, NTN-AM, and UM bearers without disturbing sibling
+     *        UEs.
+     */
+    void VerifyGnbRemoveUeDisposesBearers()
+    {
+        struct CaseSpec
+        {
+            std::string label;
+            NrGnbRrc::NrQosFlowToRlcMapping_t mapping;
+            bool releaseViaSendRrcConnRelease{false};
+        };
+
+        const std::vector<CaseSpec> specs = {
+            {"[Part 2: RemoveUe AM] ", NrGnbRrc::RLC_AM_ALWAYS, false},
+            {"[Part 2: RemoveUe NTN-AM] ", NrGnbRrc::RLC_NTN_AM_ALWAYS, true},
+            {"[Part 2: RemoveUe UM] ", NrGnbRrc::RLC_UM_ALWAYS, false},
+        };
+
+        for (const auto& spec : specs)
+        {
+            RrcDispGnbHarness h;
+            h.Init(spec.mapping);
+
+            uint32_t ulDrbForRemovedUeCount = 0;
+            h.gnbRrc->SetForwardUpCallback(MakeBoundCallback(
+                +[](std::pair<Ptr<NrGnbRrc>, uint32_t*> ctx, Ptr<Packet> p) {
+                    NrQosFlowTag tag;
+                    if (p && p->PeekPacketTag(tag))
+                    {
+                        if (!ctx.first->HasUeManager(tag.GetRnti()))
+                        {
+                            ++(*ctx.second);
+                        }
+                    }
+                },
+                std::make_pair(h.gnbRrc, &ulDrbForRemovedUeCount)));
+
+            uint16_t rntiA = 0;
+            uint16_t rntiB = 0;
+            Ptr<NrUeManager> obsUeMgr;
+            Ptr<NrRlc> obsSrb0Rlc;
+            Ptr<NrRlc> obsSrb1Rlc;
+            Ptr<NrPdcp> obsSrb1Pdcp;
+            Ptr<NrRlc> obsDrbRlc;
+            Ptr<NrPdcp> obsDrbPdcp;
+            bool drbTxBufEmptyRightAfterRemove = false;
+
+            Simulator::Schedule(MilliSeconds(2), [&]() {
+                rntiA = h.AttachUeWithDrbs(1001, 1);
+                rntiB = h.AttachUeWithDrbs(1002, 1);
+            });
+
+            // t = 6 ms: arm timers on SRB0, SRB1, and DRB 3 of UE A. Retain Ptr handles so
+            // TDD Red never suffers heap UAF when undisposed timers expire.
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                obsUeMgr = h.gnbRrc->GetUeManager(rntiA);
+                NS_ASSERT(obsUeMgr != nullptr);
+                h.retainedObjects.push_back(obsUeMgr);
+
+                if (auto srb0 = obsUeMgr->GetSrb0())
+                {
+                    obsSrb0Rlc = srb0->m_rlc;
+                    h.retainedObjects.push_back(obsSrb0Rlc);
+                    RrcDispArmBearerTimers(obsSrb0Rlc, nullptr, rntiA, 0);
+                }
+
+                PointerValue srb1Val;
+                obsUeMgr->GetAttribute("Srb1", srb1Val);
+                if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    obsSrb1Rlc = srb1->m_rlc;
+                    obsSrb1Pdcp = srb1->m_pdcp;
+                    h.retainedObjects.push_back(obsSrb1Rlc);
+                    h.retainedObjects.push_back(obsSrb1Pdcp);
+                    RrcDispArmBearerTimers(obsSrb1Rlc, obsSrb1Pdcp, rntiA, 1);
+                }
+
+                auto drbIt = obsUeMgr->GetDrbMap().find(3);
+                NS_ASSERT(drbIt != obsUeMgr->GetDrbMap().end());
+                obsDrbRlc = drbIt->second->m_rlc;
+                obsDrbPdcp = drbIt->second->m_pdcp;
+                h.retainedObjects.push_back(obsDrbRlc);
+                h.retainedObjects.push_back(obsDrbPdcp);
+                RrcDispArmBearerTimers(obsDrbRlc, obsDrbPdcp, rntiA, 3);
+            });
+
+            // t = 10 ms: trigger RemoveUe(rntiA).
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                if (spec.releaseViaSendRrcConnRelease)
+                {
+                    h.gnbRrc->GetUeManager(rntiA)->SendRrcConnectionRelease();
+                }
+                else
+                {
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvIdealUeContextRemoveRequest(rntiA);
+                }
+            });
+
+            // t = 11 ms: sample immediate PDCP TX buffer clearance (before 40 ms DiscardTimer),
+            // start post-release observation, and verify sibling UE B stays live.
+            Simulator::Schedule(MilliSeconds(11), [&]() {
+                drbTxBufEmptyRightAfterRemove = obsDrbPdcp->GetBufferedTxSdus().empty();
+                h.macSpy.recordPostWindow = true;
+                h.rrcUserSpy.srb1Spy.recordPostWindow = true;
+
+                auto drbB = h.gnbRrc->GetUeManager(rntiB)->GetDrbMap().at(3);
+                NrPdcpSapProvider::TransmitPdcpSduParameters sdu{};
+                sdu.pdcpSdu = Create<Packet>(60);
+                sdu.rnti = rntiB;
+                sdu.lcid = 3;
+                drbB->m_pdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(sdu);
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(h.gnbRrc->HasUeManager(rntiA),
+                                  false,
+                                  spec.label + "UE A must be removed from m_ueMap");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb0Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label + "RemoveUe() must dispose SRB0 NrRlcTm (null NrRlcSapProvider)");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb1Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label + "RemoveUe() must dispose SRB1 NrRlcAm (null NrRlcSapProvider)");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb1Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                spec.label + "RemoveUe() must dispose SRB1 NrPdcp (null NrPdcpSapProvider)");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrbRlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label + "RemoveUe() must dispose DRB NrRlc (null NrRlcSapProvider)");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrbPdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                spec.label + "RemoveUe() must dispose DRB NrPdcp (null NrPdcpSapProvider)");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.macSpy.bsrForRemovedUeCount,
+                0u,
+                spec.label + "No zombie RLC timer (BSR/poll/reordering) may emit a BSR for "
+                             "removed RNTI (would assert BwpManagerGnb::GetBwpIndex Unknown UE)");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulDrbForRemovedUeCount,
+                0u,
+                spec.label + "No zombie DRB NrPdcp::m_reorderingTimer may deliver an UL SDU into "
+                             "freed NrUeManager::DoReceivePdcpSdu");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.rrcUserSpy.srb1Spy.postWindowByRnti[rntiA],
+                0u,
+                spec.label + "No zombie SRB1 NrPdcp::m_reorderingTimer may deliver an UL SDU "
+                             "after RemoveUe (would UAF deleted srb1SapUser)");
+            NS_TEST_EXPECT_MSG_EQ(
+                drbTxBufEmptyRightAfterRemove,
+                true,
+                spec.label + "DRB NrPdcp TX buffer must be cleared immediately by RemoveUe()");
+            const uint32_t siblingBsrCount = h.macSpy.postWindowActiveBsrByLc[{rntiB, 3}];
+            NS_TEST_EXPECT_MSG_GT(
+                siblingBsrCount,
+                0u,
+                spec.label + "Sibling UE B must remain active and emit BSRs after UE A release");
+        }
+    }
+
+    /**
+     * @brief Part 3: Verify NrGnbRrc::RemoveUe() erases m_x2uTeidInfoMap entries via
+     *        NrUeManager::DoDispose() for both HANDOVER_JOINING (RecvHandoverCancel) and
+     *        post-HO CONNECTED_NORMALLY releases, preventing nullptr SIGSEGV and cross-UE
+     *        X2-U forwarding hijacking in DoRecvUeData().
+     */
+    void VerifyGnbRemoveUeErasesX2uTeidMap()
+    {
+        RrcDispGnbHarness h;
+        h.Init(NrGnbRrc::RLC_AM_ALWAYS);
+
+        uint32_t x2DropCount = 0;
+        std::vector<uint32_t> droppedTeids;
+        bool connected = h.gnbRrc->TraceConnectWithoutContext(
+            "X2DataForwardingDrop",
+            MakeBoundCallback(
+                +[](std::pair<uint32_t*, std::vector<uint32_t>*> out,
+                    uint16_t,
+                    uint16_t,
+                    uint32_t teid,
+                    Ptr<const Packet>) {
+                    ++(*out.first);
+                    out.second->push_back(teid);
+                },
+                std::make_pair(&x2DropCount, &droppedTeids)));
+        NS_TEST_ASSERT_MSG_EQ(connected,
+                              true,
+                              "[Part 3] Must connect X2DataForwardingDrop trace");
+
+        constexpr uint32_t kTeidJoining = 7777;
+        constexpr uint32_t kTeidConnected = 8888;
+        uint16_t rntiJoining = 0;
+        uint16_t rntiConnected = 0;
+        uint16_t oldX2apJoining = 0;
+        uint16_t oldX2apConnected = 0;
+        Ptr<NrPdcp> obsJoiningPdcp;
+        Ptr<NrPdcp> obsConnectedPdcp;
+
+        uint32_t emptyMapDropCount = 0;
+        bool checkedEmptyMap = false;
+        uint16_t reused1 = 0;
+        uint16_t reused2 = 0;
+        uint32_t reusedRntiDropCount = 0;
+
+        // t = 2 ms: admit UE1 (HANDOVER_JOINING, TEID 7777) and UE2 (post-HO CONNECTED, TEID 8888).
+        Simulator::Schedule(MilliSeconds(2), [&]() {
+            rntiJoining = h.AdmitHandoverUe(2001, kTeidJoining, false, oldX2apJoining);
+            rntiConnected = h.AdmitHandoverUe(2002, kTeidConnected, true, oldX2apConnected);
+        });
+
+        // t = 5 ms: retain NrUeManager handles (mirroring callers/observers that hold a
+        // Ptr<NrUeManager> across RemoveUe() so Object::DoDelete() cannot mask missing
+        // explicit Dispose()), then release both UEs through RemoveUe().
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            Ptr<NrUeManager> mgr1 = h.gnbRrc->GetUeManager(rntiJoining);
+            Ptr<NrUeManager> mgr2 = h.gnbRrc->GetUeManager(rntiConnected);
+            NS_ASSERT(mgr1 && mgr2);
+            obsJoiningPdcp = mgr1->GetDrbMap().at(3)->m_pdcp;
+            obsConnectedPdcp = mgr2->GetDrbMap().at(3)->m_pdcp;
+            h.retainedObjects.push_back(mgr1);
+            h.retainedObjects.push_back(mgr2);
+            h.retainedObjects.push_back(obsJoiningPdcp);
+            h.retainedObjects.push_back(obsConnectedPdcp);
+
+            // Cancel UE1 while in HANDOVER_JOINING -> DoRecvHandoverCancel -> RemoveUe().
+            NrEpcX2SapUser::HandoverCancelParams cancel{};
+            cancel.oldGnbUeX2apId = oldX2apJoining;
+            cancel.newGnbUeX2apId = rntiJoining;
+            cancel.sourceCellId = 99;
+            cancel.targetCellId = 1;
+            cancel.cause = NrEpcX2Sap::HandoverDesirableForRadioReason;
+            h.gnbRrc->GetEpcX2SapUser()->RecvHandoverCancel(cancel);
+
+            // Release UE2 after handover completed -> SendRrcConnectionRelease -> RemoveUe().
+            mgr2->SendRrcConnectionRelease();
+        });
+
+        // t = 10 ms (past 1 ms RntiReservationDuration):
+        // Step 1: When Dispose() ran (Green), directly probe DoRecvUeData() while HasUeManager
+        // is false (verifies zero nullptr SIGSEGV).
+        // Step 2: Unconditionally wrap RNTI allocator so fresh UEs occupy the exact released
+        // RNTIs (GetUeManager != nullptr -> zero SIGSEGV in Red), then send X2-U packets for
+        // both stale TEIDs. Leaked m_x2uTeidInfoMap entries route to the new UEs and yield 0
+        // drops; properly erased entries fire X2DataForwardingDrop twice.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            const bool bothDisposed = (obsJoiningPdcp->GetNrPdcpSapProvider() == nullptr) &&
+                                      (obsConnectedPdcp->GetNrPdcpSapProvider() == nullptr);
+            if (bothDisposed)
+            {
+                checkedEmptyMap = true;
+                x2DropCount = 0;
+                for (uint32_t teid : {kTeidJoining, kTeidConnected})
+                {
+                    NrEpcX2SapUser::UeDataParams p{};
+                    p.sourceCellId = 99;
+                    p.targetCellId = 1;
+                    p.gtpTeid = teid;
+                    p.ueData = Create<Packet>(100);
+                    h.gnbRrc->GetEpcX2SapUser()->RecvUeData(p);
+                }
+                emptyMapDropCount = x2DropCount;
+            }
+
+            // Advance 16-bit RNTI allocator from rntiConnected (2) around 65535 back to 1.
+            for (uint32_t i = 0; i < 65533u; ++i)
+            {
+                const uint16_t tmp = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                h.gnbRrc->GetUeManager(tmp)->SendRrcConnectionRelease();
+            }
+            reused1 = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+            reused2 = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+
+            x2DropCount = 0;
+            for (uint32_t teid : {kTeidJoining, kTeidConnected})
+            {
+                NrEpcX2SapUser::UeDataParams p{};
+                p.sourceCellId = 99;
+                p.targetCellId = 1;
+                p.gtpTeid = teid;
+                p.ueData = Create<Packet>(100);
+                h.gnbRrc->GetEpcX2SapUser()->RecvUeData(p);
+            }
+            reusedRntiDropCount = x2DropCount;
+        });
+
+        Simulator::Stop(MilliSeconds(20));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(rntiJoining, 1u, "[Part 3] Expected initial RNTI 1");
+        NS_TEST_ASSERT_MSG_EQ(rntiConnected, 2u, "[Part 3] Expected initial RNTI 2");
+        NS_TEST_ASSERT_MSG_EQ(reused1, rntiJoining, "[Part 3] RNTI 1 must be reused");
+        NS_TEST_ASSERT_MSG_EQ(reused2, rntiConnected, "[Part 3] RNTI 2 must be reused");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            obsJoiningPdcp->GetNrPdcpSapProvider(),
+            nullptr,
+            "[Part 3] RemoveUe() on HANDOVER_JOINING must dispose NrUeManager and DRB PDCP");
+        NS_TEST_EXPECT_MSG_EQ(
+            obsConnectedPdcp->GetNrPdcpSapProvider(),
+            nullptr,
+            "[Part 3] RemoveUe() on post-HO CONNECTED UE must dispose NrUeManager and DRB PDCP");
+        NS_TEST_EXPECT_MSG_EQ(
+            reusedRntiDropCount,
+            2u,
+            "[Part 3] Both stale X2-U TEIDs (HANDOVER_JOINING cancel and post-HO release) must "
+            "be erased from m_x2uTeidInfoMap on RemoveUe() so DoRecvUeData() drops them instead "
+            "of hitting nullptr SIGSEGV or hijacking a reused RNTI");
+        if (checkedEmptyMap)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                emptyMapDropCount,
+                2u,
+                "[Part 3] DoRecvUeData() with HasUeManager==false must drop both stale TEIDs "
+                "without nullptr SIGSEGV");
+        }
+    }
+
+    /**
+     * @brief Part 4: Verify NrUeManager::DoDispose() directly disposes SRB0, SRB1, and all DRB
+     *        RLC/PDCP entities across AM, NTN-AM, and UM modes.
+     */
+    void VerifyUeManagerDirectDispose()
+    {
+        struct CaseSpec
+        {
+            std::string label;
+            NrGnbRrc::NrQosFlowToRlcMapping_t mapping;
+        };
+
+        const std::vector<CaseSpec> specs = {
+            {"[Part 4: NrUeManager::DoDispose AM] ", NrGnbRrc::RLC_AM_ALWAYS},
+            {"[Part 4: NrUeManager::DoDispose NTN-AM] ", NrGnbRrc::RLC_NTN_AM_ALWAYS},
+            {"[Part 4: NrUeManager::DoDispose UM] ", NrGnbRrc::RLC_UM_ALWAYS},
+        };
+
+        for (const auto& spec : specs)
+        {
+            RrcDispGnbHarness h;
+            h.Init(spec.mapping);
+            h.macSpy.trackMembership = false;
+            RrcDispSpyPdcpSapUser safeDrbPdcpSpy;
+
+            uint16_t rnti = 0;
+            Ptr<NrRlc> obsSrb0Rlc;
+            Ptr<NrRlc> obsSrb1Rlc;
+            Ptr<NrPdcp> obsSrb1Pdcp;
+            Ptr<NrRlc> obsDrbRlc;
+            Ptr<NrPdcp> obsDrbPdcp;
+
+            Simulator::Schedule(MilliSeconds(2), [&]() { rnti = h.AttachUeWithDrbs(3001, 1); });
+
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+                NS_ASSERT(ueMgr != nullptr);
+
+                obsSrb0Rlc = ueMgr->GetSrb0()->m_rlc;
+                h.retainedObjects.push_back(obsSrb0Rlc);
+                RrcDispArmBearerTimers(obsSrb0Rlc, nullptr, rnti, 0);
+
+                PointerValue srb1Val;
+                ueMgr->GetAttribute("Srb1", srb1Val);
+                auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>();
+                obsSrb1Rlc = srb1->m_rlc;
+                obsSrb1Pdcp = srb1->m_pdcp;
+                h.retainedObjects.push_back(obsSrb1Rlc);
+                h.retainedObjects.push_back(obsSrb1Pdcp);
+                RrcDispArmBearerTimers(obsSrb1Rlc, obsSrb1Pdcp, rnti, 1);
+
+                auto drb3 = ueMgr->GetDrbMap().at(3);
+                obsDrbRlc = drb3->m_rlc;
+                obsDrbPdcp = drb3->m_pdcp;
+                h.retainedObjects.push_back(obsDrbRlc);
+                h.retainedObjects.push_back(obsDrbPdcp);
+                RrcDispArmBearerTimers(obsDrbRlc, obsDrbPdcp, rnti, 3);
+
+                // Guard DRB PDCP SAP user before calling ueMgr->Dispose() directly so that in
+                // TDD Red (where NrUeManager::DoDispose deletes m_drbPdcpSapUser without
+                // disposing obsDrbPdcp), the undisposed m_reorderingTimer records cleanly
+                // instead of triggering heap UAF.
+                obsDrbPdcp->SetNrPdcpSapUser(&safeDrbPdcpSpy);
+            });
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+                ueMgr->Dispose();
+                h.macSpy.recordPostWindow = true;
+                h.rrcUserSpy.srb1Spy.recordPostWindow = true;
+                safeDrbPdcpSpy.recordPostWindow = true;
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb0Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label << "NrUeManager::DoDispose() must dispose SRB0 NrRlcTm");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb1Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label << "NrUeManager::DoDispose() must dispose SRB1 NrRlcAm");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb1Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                spec.label << "NrUeManager::DoDispose() must dispose SRB1 NrPdcp");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrbRlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label << "NrUeManager::DoDispose() must dispose DRB NrRlc");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrbPdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                spec.label << "NrUeManager::DoDispose() must dispose DRB NrPdcp");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.macSpy.postWindowBsrCount,
+                0u,
+                spec.label << "NrUeManager::DoDispose() must cancel all SRB0/SRB1/DRB RLC timers");
+            NS_TEST_EXPECT_MSG_EQ(
+                safeDrbPdcpSpy.postWindowCount,
+                0u,
+                spec.label << "NrUeManager::DoDispose() must cancel DRB PDCP m_reorderingTimer");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.rrcUserSpy.srb1Spy.postWindowCount,
+                0u,
+                spec.label << "NrUeManager::DoDispose() must cancel SRB1 PDCP m_reorderingTimer");
+        }
+    }
+
+    /**
+     * @brief Part 5: Verify NrUeManager::ReleaseDataRadioBearer() disposes only the released
+     *        DRB's RLC and PDCP entities across AM, NTN-AM, and UM while keeping sibling DRBs
+     *        operational.
+     */
+    void VerifyGnbReleaseDataRadioBearer()
+    {
+        struct CaseSpec
+        {
+            std::string label;
+            NrGnbRrc::NrQosFlowToRlcMapping_t mapping;
+        };
+
+        const std::vector<CaseSpec> specs = {
+            {"[Part 5: ReleaseDRB AM] ", NrGnbRrc::RLC_AM_ALWAYS},
+            {"[Part 5: ReleaseDRB NTN-AM] ", NrGnbRrc::RLC_NTN_AM_ALWAYS},
+            {"[Part 5: ReleaseDRB UM] ", NrGnbRrc::RLC_UM_ALWAYS},
+        };
+
+        for (const auto& spec : specs)
+        {
+            RrcDispGnbHarness h;
+            h.Init(spec.mapping);
+
+            bool drb3Released = false;
+            uint32_t ulSduForReleasedQfiCount = 0;
+            h.gnbRrc->SetForwardUpCallback(MakeBoundCallback(
+                +[](std::pair<const bool*, uint32_t*> ctx, Ptr<Packet> p) {
+                    NrQosFlowTag tag;
+                    if (*(ctx.first) && p && p->PeekPacketTag(tag) && tag.GetQfi() == 1)
+                    {
+                        ++(*ctx.second);
+                    }
+                },
+                std::make_pair(&drb3Released, &ulSduForReleasedQfiCount)));
+
+            uint16_t rnti = 0;
+            Ptr<NrRlc> obsDrb3Rlc;
+            Ptr<NrPdcp> obsDrb3Pdcp;
+            Ptr<NrRlc> obsDrb4Rlc;
+            Ptr<NrPdcp> obsDrb4Pdcp;
+
+            Simulator::Schedule(MilliSeconds(2), [&]() { rnti = h.AttachUeWithDrbs(4001, 2); });
+
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+                NS_ASSERT(ueMgr != nullptr);
+                auto drb3 = ueMgr->GetDrbMap().at(3);
+                auto drb4 = ueMgr->GetDrbMap().at(5);
+                obsDrb3Rlc = drb3->m_rlc;
+                obsDrb3Pdcp = drb3->m_pdcp;
+                obsDrb4Rlc = drb4->m_rlc;
+                obsDrb4Pdcp = drb4->m_pdcp;
+                h.retainedObjects.push_back(obsDrb3Rlc);
+                h.retainedObjects.push_back(obsDrb3Pdcp);
+                h.retainedObjects.push_back(obsDrb4Rlc);
+                h.retainedObjects.push_back(obsDrb4Pdcp);
+
+                RrcDispArmBearerTimers(obsDrb3Rlc, obsDrb3Pdcp, rnti, 3);
+            });
+
+            // t = 10 ms: release DRB 3 (QFI 1, LCID 3) while DRB 4 (QFI 3, LCID 4) stays active.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+                ueMgr->ReleaseDataRadioBearer(3);
+                drb3Released = true;
+                h.macSpy.recordPostWindow = true;
+
+                // Send DL SDU on sibling DRB 5 (QFI 3, LCID 5) to prove it remains operational.
+                NrPdcpSapProvider::TransmitPdcpSduParameters sdu{};
+                sdu.pdcpSdu = Create<Packet>(60);
+                sdu.rnti = rnti;
+                sdu.lcid = 5;
+                obsDrb4Pdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(sdu);
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb3Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label << "ReleaseDataRadioBearer() must dispose DRB 3 NrRlc");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb3Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                spec.label << "ReleaseDataRadioBearer() must dispose DRB 3 NrPdcp");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.macSpy.bsrForReleasedLcCount,
+                0u,
+                spec.label << "No zombie RLC timer may emit a BSR for released LCID 3 (would "
+                              "assert BwpManagerGnb::GetBwpIndex Unknown logical channel)");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulSduForReleasedQfiCount,
+                0u,
+                spec.label << "No zombie PDCP m_reorderingTimer may deliver an UL SDU for "
+                              "released DRB 3 (QFI 1)");
+            NS_TEST_EXPECT_MSG_NE(
+                obsDrb4Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label << "Sibling DRB 5 NrRlc must remain undisposed");
+            NS_TEST_EXPECT_MSG_NE(
+                obsDrb4Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                spec.label << "Sibling DRB 5 NrPdcp must remain undisposed");
+            const uint32_t drb4BsrCount = h.macSpy.postWindowActiveBsrByLc[{rnti, 5}];
+            NS_TEST_EXPECT_MSG_GT(
+                drb4BsrCount,
+                0u,
+                spec.label + "Sibling DRB 5 must continue emitting active BSRs after DRB 3 "
+                             "release");
+        }
+    }
+
+    /**
+     * @brief Part 6: Verify UE NrUeRrc::DisposeOldSrb1() disposes old SRB1 RLC and PDCP
+     *        entities after handover (ApplyMobilityControlInfoReconfiguration) so no zombie
+     *        old-RNTI timers fire into MAC or RRC SAP user.
+     */
+    void VerifyUeDisposeOldSrb1()
+    {
+        RrcDispUeHarness h;
+        h.Init(false, false);
+        h.ScheduleAttachWithTwoDrbs(true, true);
+
+        Ptr<NrSignalingRadioBearerInfo> obsOldSrb1;
+        Ptr<NrRlc> obsOldSrb1Rlc;
+        Ptr<NrPdcp> obsOldSrb1Pdcp;
+        Ptr<NrSignalingRadioBearerInfo> newSrb1;
+        uint32_t oldSrb1RefAfterDispose = 0;
+        bool oldSrb1TxBufEmptyRightAfterDispose = false;
+
+        // t = 6 ms: arm all RLC and PDCP timers on old SRB1 (RNTI 11).
+        Simulator::Schedule(MilliSeconds(6), [&]() {
+            obsOldSrb1 = h.GetSrb1();
+            NS_ASSERT(obsOldSrb1 && obsOldSrb1->m_rlc && obsOldSrb1->m_pdcp);
+            obsOldSrb1Rlc = obsOldSrb1->m_rlc;
+            obsOldSrb1Pdcp = obsOldSrb1->m_pdcp;
+            h.retainedObjects.push_back(obsOldSrb1Rlc);
+            h.retainedObjects.push_back(obsOldSrb1Pdcp);
+            RrcDispArmBearerTimers(obsOldSrb1Rlc, obsOldSrb1Pdcp, 11, 1);
+        });
+
+        // t = 10 ms: trigger handover to RNTI 22 -> ApplyMobilityControlInfoReconfiguration ->
+        // ScheduleNow(&NrUeRrc::DisposeOldSrb1).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            NrRrcSap::RrcConnectionReconfiguration hoCmd{};
+            hoCmd.rrcTransactionIdentifier = 3;
+            hoCmd.haveMobilityControlInfo = true;
+            hoCmd.mobilityControlInfo.targetPhysCellId = 1;
+            hoCmd.mobilityControlInfo.newUeIdentity = 22;
+            hoCmd.mobilityControlInfo.haveCarrierFreq = true;
+            hoCmd.mobilityControlInfo.carrierFreq.dlCarrierFreq = 100;
+            hoCmd.mobilityControlInfo.carrierFreq.ulCarrierFreq = 100;
+            hoCmd.mobilityControlInfo.haveCarrierBandwidth = true;
+            hoCmd.mobilityControlInfo.carrierBandwidth.dlBandwidth = 25;
+            hoCmd.mobilityControlInfo.carrierBandwidth.ulBandwidth = 25;
+            hoCmd.mobilityControlInfo.haveServingCellConfigCommon = true;
+            hoCmd.mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+            hoCmd.mobilityControlInfo.servingCellConfigCommon.ulNumerology = 0;
+            hoCmd.mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+            hoCmd.mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+            hoCmd.mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+            hoCmd.mobilityControlInfo.servingCellConfigCommon.tddPattern =
+                "DL|DL|DL|DL|DL|S|UL|UL|UL|UL|";
+            hoCmd.mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+            hoCmd.mobilityControlInfo.haveRachConfigDedicated = true;
+            hoCmd.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 60;
+            hoCmd.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+            hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+                .numberOfRaPreambles = 52;
+            hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .preambleTransMax = 10;
+            hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+                .connEstFailCount = 2;
+            hoCmd.haveRadioResourceConfigDedicated = true;
+            NrRrcSap::SrbToAddMod srb1Cfg{};
+            srb1Cfg.srbIdentity = 1;
+            srb1Cfg.logicalChannelConfig.priority = 1;
+            srb1Cfg.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1Cfg.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1Cfg.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1Cfg.logicalChannelConfig.logicalChannelGroup = 0;
+            hoCmd.radioResourceConfigDedicated.srbToAddModList.push_back(srb1Cfg);
+
+            h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(hoCmd);
+        });
+
+        // t = 11 ms: after ScheduleNow(&DisposeOldSrb1) ran at t = 10 ms, begin post-HO window.
+        Simulator::Schedule(MilliSeconds(11), [&]() {
+            oldSrb1RefAfterDispose = obsOldSrb1->GetReferenceCount();
+            oldSrb1TxBufEmptyRightAfterDispose = obsOldSrb1Pdcp->GetBufferedTxSdus().empty();
+            newSrb1 = h.GetSrb1();
+            h.macSpy.recordPostWindow = true;
+            h.rrcUserSpy.srb1Spy.recordPostWindow = true;
+        });
+
+        Simulator::Stop(MilliSeconds(150));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(
+            oldSrb1RefAfterDispose,
+            1u,
+            "[Part 6: DisposeOldSrb1] NrUeRrc must release m_srb1Old reference");
+        NS_TEST_EXPECT_MSG_EQ(
+            obsOldSrb1Rlc->GetNrRlcSapProvider(),
+            nullptr,
+            "[Part 6: DisposeOldSrb1] DisposeOldSrb1() must dispose old SRB1 NrRlcAm");
+        NS_TEST_EXPECT_MSG_EQ(
+            obsOldSrb1Pdcp->GetNrPdcpSapProvider(),
+            nullptr,
+            "[Part 6: DisposeOldSrb1] DisposeOldSrb1() must dispose old SRB1 NrPdcp");
+        NS_TEST_EXPECT_MSG_EQ(
+            h.macSpy.postWindowBsrByRnti[11],
+            0u,
+            "[Part 6: DisposeOldSrb1] No zombie old-SRB1 (RNTI 11) RLC timer may emit BSR "
+            "after handover");
+        NS_TEST_EXPECT_MSG_EQ(
+            h.rrcUserSpy.srb1Spy.postWindowByRnti[11],
+            0u,
+            "[Part 6: DisposeOldSrb1] No zombie old-SRB1 (RNTI 11) PDCP m_reorderingTimer "
+            "may deliver stale RRC SDUs after handover");
+        NS_TEST_EXPECT_MSG_EQ(
+            oldSrb1TxBufEmptyRightAfterDispose,
+            true,
+            "[Part 6: DisposeOldSrb1] Old SRB1 PDCP TX buffer must be cleared immediately");
+        NS_TEST_ASSERT_MSG_NE(newSrb1,
+                              nullptr,
+                              "[Part 6: DisposeOldSrb1] New target SRB1 must be instantiated");
+        NS_TEST_EXPECT_MSG_NE(
+            newSrb1->m_rlc->GetNrRlcSapProvider(),
+            nullptr,
+            "[Part 6: DisposeOldSrb1] New target SRB1 NrRlcAm must remain active");
+    }
+
+    /**
+     * @brief Part 7: Verify UE drbToReleaseList (3GPP TS 38.331 Sec. 5.3.5.5.2) disposes
+     *        released DRB RLC/PDCP entities across AM, NTN-AM, and UM without disturbing
+     *        sibling DRBs.
+     */
+    void VerifyUeDrbToReleaseList()
+    {
+        struct CaseSpec
+        {
+            std::string label;
+            bool useNtnRlcAm;
+            bool drb3IsAm;
+        };
+
+        const std::vector<CaseSpec> specs = {
+            {"[Part 7: UE drbToReleaseList AM] ", false, true},
+            {"[Part 7: UE drbToReleaseList NTN-AM] ", true, true},
+            {"[Part 7: UE drbToReleaseList UM] ", false, false},
+        };
+
+        for (const auto& spec : specs)
+        {
+            RrcDispUeHarness h;
+            h.Init(spec.useNtnRlcAm, false);
+            h.ScheduleAttachWithTwoDrbs(spec.drb3IsAm, true);
+
+            Ptr<NrRlc> obsDrb3Rlc;
+            Ptr<NrPdcp> obsDrb3Pdcp;
+            Ptr<NrRlc> obsDrb4Rlc;
+            Ptr<NrPdcp> obsDrb4Pdcp;
+
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                auto drb3 = h.GetDrb(3);
+                auto drb4 = h.GetDrb(5);
+                NS_ASSERT(drb3 && drb4);
+                obsDrb3Rlc = drb3->m_rlc;
+                obsDrb3Pdcp = drb3->m_pdcp;
+                obsDrb4Rlc = drb4->m_rlc;
+                obsDrb4Pdcp = drb4->m_pdcp;
+                h.retainedObjects.push_back(obsDrb3Rlc);
+                h.retainedObjects.push_back(obsDrb3Pdcp);
+                h.retainedObjects.push_back(obsDrb4Rlc);
+                h.retainedObjects.push_back(obsDrb4Pdcp);
+
+                RrcDispArmBearerTimers(obsDrb3Rlc, obsDrb3Pdcp, 11, 3);
+            });
+
+            // t = 10 ms: deliver RrcConnectionReconfiguration releasing DRB 3 only.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                NrRrcSap::RrcConnectionReconfiguration rel{};
+                rel.rrcTransactionIdentifier = 3;
+                rel.haveRadioResourceConfigDedicated = true;
+                rel.radioResourceConfigDedicated.drbToReleaseList.push_back(3);
+                h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(rel);
+            });
+
+            // t = 11 ms: begin post-release window and verify sibling DRB 4 still works.
+            Simulator::Schedule(MilliSeconds(11), [&]() {
+                h.macSpy.recordPostWindow = true;
+                h.asSpy.recordPostWindow = true;
+                h.ueRrc->GetAsSapProvider()->SendData(Create<Packet>(60), 3);
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(h.GetDrb(3),
+                                  nullptr,
+                                  spec.label << "DRB 3 must be removed from UE DataRadioBearerMap");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb3Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label << "drbToReleaseList must dispose released DRB 3 NrRlc");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb3Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                spec.label << "drbToReleaseList must dispose released DRB 3 NrPdcp");
+            const uint32_t lcid3PostBsr = h.macSpy.postWindowBsrByLc[{11, 3}];
+            const uint32_t lcid4PostBsr = h.macSpy.postWindowBsrByLc[{11, 5}];
+            NS_TEST_EXPECT_MSG_EQ(
+                lcid3PostBsr,
+                0u,
+                spec.label + "No zombie RLC timer may emit BSR for released UE LCID 3");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.asSpy.postWindowRecvDataByQfi[1],
+                0u,
+                spec.label + "No zombie PDCP m_reorderingTimer may deliver DL data for "
+                             "released QFI 1");
+            NS_TEST_EXPECT_MSG_NE(
+                obsDrb4Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                spec.label + "Sibling UE DRB 5 NrRlc must remain undisposed");
+            NS_TEST_EXPECT_MSG_GT(
+                lcid4PostBsr,
+                0u,
+                spec.label + "Sibling UE DRB 5 must remain functional after DRB 3 release");
+        }
+    }
+
+    /**
+     * @brief Part 8A: Verify UE NrUeRrc::LeaveConnectedMode() invoked synchronously on the
+     *        active NrRlcAm::DoReceivePdu -> NrPdcp::DoReceivePdu call stack defers SRB1
+     *        disposal until after stack unwind, disposes all DRBs (AM/NTN-AM and UM), and
+     *        cancels even SRB1 reordering timers re-armed during stack unwind.
+     */
+    void VerifyUeLeaveConnectedModeSynchronousSrb1Unwind()
+    {
+        for (bool useNtnRlcAm : {false, true})
+        {
+            const std::string tag = useNtnRlcAm ? "[Part 8A: SyncLeave NTN-AM+UM] "
+                                                : "[Part 8A: SyncLeave AM+UM] ";
+
+            RrcDispUeHarness h;
+            h.Init(useNtnRlcAm, false);
+            h.ScheduleAttachWithTwoDrbs(true, false);
+
+            Ptr<NrSignalingRadioBearerInfo> obsSrb1;
+            Ptr<NrRlc> obsSrb1Rlc;
+            Ptr<NrPdcp> obsSrb1Pdcp;
+            Ptr<NrRlc> obsDrb3Rlc;
+            Ptr<NrPdcp> obsDrb3Pdcp;
+            Ptr<NrRlc> obsDrb4Rlc;
+            Ptr<NrPdcp> obsDrb4Pdcp;
+
+            bool triggeredSyncDisconnect = false;
+            bool srb1NullOnRrcAtT1 = false;
+            uint32_t srb1RefAtT1 = 0;
+            bool srb1RlcAliveAtT1 = false;
+            bool srb1PdcpAliveAtT1 = false;
+            uint32_t srb1RefAtT2 = 0;
+
+            // t = 6 ms: arm timers on DRB 3, DRB 4, and SRB1, and pre-load out-of-order PDCP
+            // SN=2 (via RLC SN=0) and out-of-order RLC SN=3 (skipping SN=2) on SRB1 so that
+            // delivering RLC SN=1 (PDCP SN=0) exercises BOTH NrPdcp::DeliverContiguousRxBuffer()
+            // iterator erase AND NrRlcAm::DoReceivePdu() post-delivery reordering timer arming
+            // during synchronous stack unwind.
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                obsSrb1 = h.GetSrb1();
+                auto drb3 = h.GetDrb(3);
+                auto drb4 = h.GetDrb(5);
+                NS_ASSERT(obsSrb1 && drb3 && drb4);
+
+                obsSrb1Rlc = obsSrb1->m_rlc;
+                obsSrb1Pdcp = obsSrb1->m_pdcp;
+                obsDrb3Rlc = drb3->m_rlc;
+                obsDrb3Pdcp = drb3->m_pdcp;
+                obsDrb4Rlc = drb4->m_rlc;
+                obsDrb4Pdcp = drb4->m_pdcp;
+
+                h.retainedObjects.push_back(obsSrb1Rlc);
+                h.retainedObjects.push_back(obsSrb1Pdcp);
+                h.retainedObjects.push_back(obsDrb3Rlc);
+                h.retainedObjects.push_back(obsDrb3Pdcp);
+                h.retainedObjects.push_back(obsDrb4Rlc);
+                h.retainedObjects.push_back(obsDrb4Pdcp);
+
+                RrcDispArmBearerTimers(obsDrb3Rlc, obsDrb3Pdcp, 11, 3);
+                RrcDispArmBearerTimers(obsDrb4Rlc, obsDrb4Pdcp, 11, 5);
+
+                // Arm SRB1 UL BSR + PollRetransmit + TX DiscardTimer.
+                for (uint32_t i = 0; i < 2; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters sdu{};
+                    sdu.pdcpSdu = Create<Packet>(36);
+                    sdu.rnti = 11;
+                    sdu.lcid = 1;
+                    obsSrb1Pdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(sdu);
+                }
+                NrMacSapUser::TxOpportunityParameters opp{};
+                opp.bytes = 48;
+                opp.layer = 0;
+                opp.harqId = 0;
+                opp.componentCarrierId = 0;
+                opp.rnti = 11;
+                opp.lcid = 1;
+                obsSrb1Rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+
+                // Pre-load SRB1 RX with RLC SN=0 carrying out-of-order PDCP SN=2 (leaves gap at
+                // PDCP SN=0,1) and out-of-order RLC SN=3 (leaves gap at RLC SN=2).
+                NrMacSapUser::ReceivePduParameters rx0{};
+                rx0.rnti = 11;
+                rx0.lcid = 1;
+                rx0.p = RrcDispBuildRlcAmDataPdu(0, RrcDispBuildPdcpDataPdu(2, 32, 12), false);
+                obsSrb1Rlc->GetNrMacSapUser()->ReceivePdu(rx0);
+
+                NrMacSapUser::ReceivePduParameters rx3{};
+                rx3.rnti = 11;
+                rx3.lcid = 1;
+                rx3.p = RrcDispBuildRlcAmDataPdu(3, RrcDispBuildPdcpDataPdu(3, 32, 12), false);
+                obsSrb1Rlc->GetNrMacSapUser()->ReceivePdu(rx3);
+            });
+
+            // t = 10 ms: deliver RLC SN=1 carrying PDCP SN=0; inside srb1Spy::ReceivePdcpSdu
+            // (with NrRlcAm::DoReceivePdu and NrPdcp::DoReceivePdu live on the C++ call stack),
+            // synchronously invoke Disconnect() -> DoDisconnect() -> LeaveConnectedMode().
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                h.rrcUserSpy.srb1Spy.onReceive = [&](const NrPdcpSapUser::ReceivePdcpSduParameters&) {
+                    if (triggeredSyncDisconnect)
+                    {
+                        return;
+                    }
+                    triggeredSyncDisconnect = true;
+                    h.ueRrc->GetAsSapProvider()->Disconnect();
+
+                    // Instant T1: still on active NrRlcAm::DoReceivePdu -> NrPdcp::DoReceivePdu
+                    // stack before stack unwind completes.
+                    srb1NullOnRrcAtT1 = (h.GetSrb1() == nullptr);
+                    srb1RefAtT1 = obsSrb1->GetReferenceCount();
+                    srb1RlcAliveAtT1 = (obsSrb1Rlc->GetNrRlcSapProvider() != nullptr);
+                    srb1PdcpAliveAtT1 = (obsSrb1Pdcp->GetNrPdcpSapProvider() != nullptr);
+                };
+
+                NrMacSapUser::ReceivePduParameters rx1{};
+                rx1.rnti = 11;
+                rx1.lcid = 1;
+                rx1.p = RrcDispBuildRlcAmDataPdu(1, RrcDispBuildPdcpDataPdu(0, 32, 12), false);
+                obsSrb1Rlc->GetNrMacSapUser()->ReceivePdu(rx1);
+                h.rrcUserSpy.srb1Spy.onReceive = nullptr;
+            });
+
+            // t = 11 ms (Instant T2: after ScheduleNow(&DisposeOldSrb1) ran at t = 10 ms):
+            // sample refcount and start post-release timer silence observation.
+            Simulator::Schedule(MilliSeconds(11), [&]() {
+                srb1RefAtT2 = obsSrb1->GetReferenceCount();
+                h.macSpy.recordPostWindow = true;
+                h.rrcUserSpy.srb1Spy.recordPostWindow = true;
+                h.asSpy.recordPostWindow = true;
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(triggeredSyncDisconnect,
+                                  true,
+                                  tag << "Precondition: synchronous SRB1 delivery must trigger");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1NullOnRrcAtT1,
+                true,
+                tag << "[T1] LeaveConnectedMode() must clear NrUeRrc::m_srb1 immediately");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                srb1RefAtT1,
+                2u,
+                tag + "[T1] LeaveConnectedMode() must defer SRB1 destruction (keep refcount >= 2 "
+                      "on active NrRlcAm::DoReceivePdu -> NrPdcp::DoReceivePdu call stack to "
+                      "prevent synchronous heap UAF during stack unwind)");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1RlcAliveAtT1,
+                true,
+                tag << "[T1] SRB1 NrRlcAm must stay undisposed until DoReceivePdu unwinds");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1PdcpAliveAtT1,
+                true,
+                tag << "[T1] SRB1 NrPdcp must stay undisposed until DeliverContiguousRxBuffer "
+                       "unwinds");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1RefAtT2,
+                1u,
+                tag << "[T2] Deferred DisposeOldSrb1() must release m_srb1Old at same timestamp");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb1Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                tag << "[T2] Deferred DisposeOldSrb1() must dispose SRB1 NrRlcAm");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsSrb1Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                tag << "[T2] Deferred DisposeOldSrb1() must dispose SRB1 NrPdcp");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb3Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                tag << "[T2] LeaveConnectedMode() must dispose AM/NTN-AM DRB 3 NrRlc");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb3Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                tag << "[T2] LeaveConnectedMode() must dispose AM/NTN-AM DRB 3 NrPdcp");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb4Rlc->GetNrRlcSapProvider(),
+                nullptr,
+                tag + "[T2] LeaveConnectedMode() must dispose UM DRB 5 NrRlc");
+            NS_TEST_EXPECT_MSG_EQ(
+                obsDrb4Pdcp->GetNrPdcpSapProvider(),
+                nullptr,
+                tag + "[T2] LeaveConnectedMode() must dispose UM DRB 5 NrPdcp");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.macSpy.postWindowBsrCount,
+                0u,
+                tag + "No zombie RLC timer from SRB1, DRB 3, or DRB 5 (including reordering "
+                      "timers re-armed during DoReceivePdu unwind) may fire after release");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.rrcUserSpy.srb1Spy.postWindowCount,
+                0u,
+                tag << "No zombie SRB1 PDCP m_reorderingTimer may fire after release");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.asSpy.postWindowRecvDataCount,
+                0u,
+                tag << "No zombie DRB PDCP m_reorderingTimer may deliver DL data after release");
+        }
+    }
+
+    /**
+     * @brief Part 8B: Verify RecvRrcConnectionRelease() (3GPP TS 38.331 Sec. 5.3.8.3) and
+     *        ForceRadioLinkFailure() (which invokes LeaveConnectedMode() twice back-to-back
+     *        with real NrEpcUeNas) both dispose SRB1 and all DRBs without clobbering m_srb1Old.
+     */
+    void VerifyUeRrcReleaseAndDoubleLeaveConnectedMode()
+    {
+        for (bool useForceRlf : {false, true})
+        {
+            const std::string tag = useForceRlf ? "[Part 8B: ForceRlf DoubleLeave] "
+                                                : "[Part 8B: RrcConnectionRelease] ";
+
+            RrcDispUeHarness h;
+            h.Init(false, true);
+            h.ScheduleAttachWithTwoDrbs(true, false);
+
+            Ptr<NrSignalingRadioBearerInfo> obsSrb1;
+            Ptr<NrRlc> obsSrb1Rlc;
+            Ptr<NrPdcp> obsSrb1Pdcp;
+            Ptr<NrRlc> obsDrb3Rlc;
+            Ptr<NrPdcp> obsDrb3Pdcp;
+            Ptr<NrRlc> obsDrb4Rlc;
+            Ptr<NrPdcp> obsDrb4Pdcp;
+            uint32_t srb1RefAfter = 0;
+
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                obsSrb1 = h.GetSrb1();
+                auto drb3 = h.GetDrb(3);
+                auto drb4 = h.GetDrb(5);
+                NS_ASSERT(obsSrb1 && drb3 && drb4);
+
+                obsSrb1Rlc = obsSrb1->m_rlc;
+                obsSrb1Pdcp = obsSrb1->m_pdcp;
+                obsDrb3Rlc = drb3->m_rlc;
+                obsDrb3Pdcp = drb3->m_pdcp;
+                obsDrb4Rlc = drb4->m_rlc;
+                obsDrb4Pdcp = drb4->m_pdcp;
+
+                h.retainedObjects.push_back(obsSrb1Rlc);
+                h.retainedObjects.push_back(obsSrb1Pdcp);
+                h.retainedObjects.push_back(obsDrb3Rlc);
+                h.retainedObjects.push_back(obsDrb3Pdcp);
+                h.retainedObjects.push_back(obsDrb4Rlc);
+                h.retainedObjects.push_back(obsDrb4Pdcp);
+
+                RrcDispArmBearerTimers(obsSrb1Rlc, obsSrb1Pdcp, 11, 1);
+                RrcDispArmBearerTimers(obsDrb3Rlc, obsDrb3Pdcp, 11, 3);
+                RrcDispArmBearerTimers(obsDrb4Rlc, obsDrb4Pdcp, 11, 5);
+            });
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                if (useForceRlf)
+                {
+                    // Calls NotifyConnectionReleased() -> NAS::Disconnect -> LeaveConnectedMode(),
+                    // then calls LeaveConnectedMode() a second time with m_srb1 == nullptr.
+                    h.ueRrc->ForceRadioLinkFailure();
+                }
+                else
+                {
+                    NrRrcSap::RrcConnectionRelease rel{};
+                    rel.rrcTransactionIdentifier = 1;
+                    h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionRelease(rel);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(11), [&]() {
+                srb1RefAfter = obsSrb1->GetReferenceCount();
+                h.macSpy.recordPostWindow = true;
+                h.rrcUserSpy.srb1Spy.recordPostWindow = true;
+                h.asSpy.recordPostWindow = true;
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(h.asSpy.connectionReleasedCount,
+                                  1u,
+                                  tag << "NAS must be notified of connection release once");
+            NS_TEST_EXPECT_MSG_EQ(srb1RefAfter,
+                                  1u,
+                                  tag << "Deferred m_srb1Old must be released (not leaked or "
+                                         "clobbered by second LeaveConnectedMode call)");
+            NS_TEST_EXPECT_MSG_EQ(obsSrb1Rlc->GetNrRlcSapProvider(),
+                                  nullptr,
+                                  tag << "SRB1 NrRlcAm must be disposed");
+            NS_TEST_EXPECT_MSG_EQ(obsSrb1Pdcp->GetNrPdcpSapProvider(),
+                                  nullptr,
+                                  tag << "SRB1 NrPdcp must be disposed");
+            NS_TEST_EXPECT_MSG_EQ(obsDrb3Rlc->GetNrRlcSapProvider(),
+                                  nullptr,
+                                  tag << "DRB 3 NrRlcAm must be disposed");
+            NS_TEST_EXPECT_MSG_EQ(obsDrb3Pdcp->GetNrPdcpSapProvider(),
+                                  nullptr,
+                                  tag << "DRB 3 NrPdcp must be disposed");
+            NS_TEST_EXPECT_MSG_EQ(obsDrb4Rlc->GetNrRlcSapProvider(),
+                                  nullptr,
+                                  tag + "DRB 5 NrRlcUm must be disposed");
+            NS_TEST_EXPECT_MSG_EQ(obsDrb4Pdcp->GetNrPdcpSapProvider(),
+                                  nullptr,
+                                  tag + "DRB 5 NrPdcp must be disposed");
+            NS_TEST_EXPECT_MSG_EQ(h.macSpy.postWindowBsrCount,
+                                  0u,
+                                  tag << "Zero zombie RLC BSRs may fire after release");
+            NS_TEST_EXPECT_MSG_EQ(h.rrcUserSpy.srb1Spy.postWindowCount,
+                                  0u,
+                                  tag << "Zero zombie SRB1 PDCP SDUs may fire after release");
+            NS_TEST_EXPECT_MSG_EQ(h.asSpy.postWindowRecvDataCount,
+                                  0u,
+                                  tag << "Zero zombie DRB PDCP SDUs may fire after release");
+        }
+    }
+
+    /**
+     * @brief Part 9 (Tier 2): Unguarded real-stack integration verification with real
+     *        BwpManagerGnb, real NrGnbMac, real NrMacSchedulerTdmaRR, real NrGnbRrcProtocolReal,
+     *        and real NrUeRrc + NrEpcUeNas WITHOUT retaining any Ptr to released bearers or
+     *        NrUeManager. Executed only once Parts 1-8 pass so TDD Red exits cleanly with code 1
+     *        while TDD Green proves real-heap crash freedom end to end.
+     */
+    void VerifyUnguardedRealBwpAndStackUnwindIntegration()
+    {
+        // --- 9A: Real BwpManagerGnb + NrGnbMac + NrMacSchedulerTdmaRR + NrGnbRrcProtocolReal ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(MilliSeconds(30)));
+            Config::SetDefault("ns3::NrPdcp::DiscardTimer", TimeValue(MilliSeconds(40)));
+            Config::SetDefault("ns3::NrRlcAm::BufferStatusReportTimer",
+                               TimeValue(MilliSeconds(15)));
+            Config::SetDefault("ns3::NrRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(20)));
+            Config::SetDefault("ns3::NrRlcAm::ReorderingTimer", TimeValue(MilliSeconds(15)));
+            Config::SetDefault("ns3::NrRlcAm::PollPdu", UintegerValue(1));
+
+            RrcDispStubGnbCphySapProvider cphyStub;
+            RrcDispStubS1SapProvider s1Stub;
+            RrcDispSpyX2SapProvider x2Spy;
+            RrcDispForwardingMacSapProvider macFwd;
+
+            Ptr<NrGnbRrc> gnbRrc;
+            Ptr<nr::NrGnbRrcProtocolReal> proto;
+            Ptr<BwpManagerGnb> bwpMgr;
+            Ptr<BandwidthPartGnb> bwp;
+            uint32_t x2DropCount = 0;
+            uint32_t ulForwardAfterRelease = 0;
+            bool ueReleased = false;
+
+            {
+                PdcpHoCleanupGuard cleanup;
+                cleanup.extraCleanup = [&]() {
+                    if (gnbRrc)
+                    {
+                        gnbRrc->Dispose();
+                        gnbRrc = nullptr;
+                    }
+                    if (bwpMgr)
+                    {
+                        bwpMgr->Dispose();
+                        bwpMgr = nullptr;
+                    }
+                    if (bwp)
+                    {
+                        bwp->Dispose();
+                        bwp = nullptr;
+                    }
+                };
+
+                bwpMgr = CreateObject<BwpManagerGnb>();
+                bwpMgr->SetBwpManagerAlgorithm(CreateObject<BwpManagerAlgorithmStatic>());
+
+                bwp = CreateObject<BandwidthPartGnb>();
+                bwp->SetCellId(1);
+                bwp->SetBwpId(0);
+                bwp->SetUlBandwidth(50); // 5 MHz in NR 100 kHz units
+                bwp->SetDlBandwidth(50);
+
+                Ptr<NrGnbPhy> phy = CreateObject<NrGnbPhy>();
+                Ptr<NrGnbMac> mac = CreateObject<NrGnbMac>();
+                Ptr<NrMacSchedulerTdmaRR> sched = CreateObject<NrMacSchedulerTdmaRR>();
+                sched->InstallDlAmc(CreateObject<NrAmc>());
+                sched->InstallUlAmc(CreateObject<NrAmc>());
+                phy->SetPhySapUser(mac->GetPhySapUser());
+                mac->SetPhySapProvider(phy->GetPhySapProvider());
+                mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+                mac->SetNrMacCschedSapProvider(sched->GetMacCschedSapProvider());
+                sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+                sched->SetMacCschedSapUser(mac->GetNrMacCschedSapUser());
+                bwp->SetPhy(phy);
+                bwp->SetMac(mac);
+                bwp->SetNrMacScheduler(sched);
+
+                gnbRrc = CreateObject<NrGnbRrc>();
+                gnbRrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+                gnbRrc->SetAttribute("EnableRachLessHandover", BooleanValue(true));
+                gnbRrc->SetNrCcmRrcSapProvider(bwpMgr->GetNrCcmRrcSapProvider());
+                bwpMgr->SetNrCcmRrcSapUser(gnbRrc->GetNrCcmRrcSapUser());
+                bwpMgr->SetNumberOfComponentCarriers(1);
+                std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap{{0, bwp}};
+                gnbRrc->ConfigureCarriers(ccMap);
+
+                proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+                proto->SetNrGnbRrcSapProvider(gnbRrc->GetNrGnbRrcSapProvider());
+                gnbRrc->SetNrGnbRrcSapUser(proto->GetNrGnbRrcSapUser());
+                gnbRrc->AggregateObject(proto);
+
+                macFwd.realProvider = bwpMgr->GetNrMacSapProvider();
+                gnbRrc->SetNrMacSapProvider(&macFwd);
+                gnbRrc->SetNrGnbCmacSapProvider(mac->GetGnbCmacSapProvider(), 0);
+                mac->SetGnbCmacSapUser(gnbRrc->GetNrGnbCmacSapUser(0));
+                gnbRrc->SetNrGnbCphySapProvider(&cphyStub, 0);
+                mac->SetNrCcmMacSapUser(bwpMgr->GetNrCcmMacSapUser());
+                bwpMgr->SetCcmMacSapProviders(0, mac->GetNrCcmMacSapProvider());
+                bwpMgr->SetMacSapProvider(0, mac->GetMacSapProvider());
+                gnbRrc->SetS1SapProvider(&s1Stub);
+                gnbRrc->SetEpcX2SapProvider(&x2Spy);
+                gnbRrc->SetForwardUpCallback(MakeBoundCallback(
+                    +[](std::pair<const bool*, uint32_t*> ctx, Ptr<Packet>) {
+                        if (*(ctx.first))
+                        {
+                            ++(*ctx.second);
+                        }
+                    },
+                    std::make_pair(&ueReleased, &ulForwardAfterRelease)));
+                gnbRrc->TraceConnectWithoutContext(
+                    "X2DataForwardingDrop",
+                    MakeBoundCallback(
+                        +[](uint32_t* c, uint16_t, uint16_t, uint32_t, Ptr<const Packet>) {
+                            ++(*c);
+                        },
+                        &x2DropCount));
+
+                uint16_t hoRnti = 0;
+                constexpr uint32_t kRealTeid = 9191;
+
+                Simulator::Schedule(MilliSeconds(2), [&]() {
+                    NrEpcX2SapUser::HandoverRequestParams hoReq{};
+                    hoReq.oldGnbUeX2apId = 50;
+                    hoReq.cause = NrEpcX2Sap::HandoverDesirableForRadioReason;
+                    hoReq.sourceCellId = 99;
+                    hoReq.targetCellId = 1;
+                    hoReq.mmeUeS1apId = 9001;
+                    for (uint8_t idx = 0; idx < 2; ++idx)
+                    {
+                        NrEpcX2Sap::ErabToBeSetupItem item{};
+                        item.erabId = (idx == 0) ? 1 : 3;
+                        item.erabLevelQosParameters = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                        item.dlForwarding = false;
+                        item.transportLayerAddress = Ipv4Address("10.0.0.1");
+                        item.gtpTeid = kRealTeid + idx;
+                        hoReq.bearers.push_back(item);
+                    }
+                    gnbRrc->GetEpcX2SapUser()->RecvHandoverRequest(hoReq);
+                    hoRnti = x2Spy.lastNewGnbUeX2apId;
+
+                    // Arm timers on SRB1, DRB 3, and DRB 4 without retaining any Ptr outside RRC.
+                    Ptr<NrUeManager> mgr = gnbRrc->GetUeManager(hoRnti);
+                    PointerValue srb1Val;
+                    mgr->GetAttribute("Srb1", srb1Val);
+                    auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>();
+                    RrcDispArmBearerTimers(srb1->m_rlc, srb1->m_pdcp, hoRnti, 1);
+                    RrcDispArmBearerTimers(mgr->GetDrbMap().at(3)->m_rlc,
+                                           mgr->GetDrbMap().at(3)->m_pdcp,
+                                           hoRnti,
+                                           3);
+                    RrcDispArmBearerTimers(mgr->GetDrbMap().at(5)->m_rlc,
+                                           mgr->GetDrbMap().at(5)->m_pdcp,
+                                           hoRnti,
+                                           5);
+                });
+
+                // t = 6 ms: release DRB 3 via ReleaseDataRadioBearer() (no Ptr retained!).
+                Simulator::Schedule(MilliSeconds(6), [&]() {
+                    gnbRrc->GetUeManager(hoRnti)->ReleaseDataRadioBearer(3);
+                });
+
+                // t = 10 ms: cancel/remove UE via RecvHandoverCancel -> RemoveUe() (no Ptr
+                // retained!), then immediately deliver X2-U data for both stale TEIDs.
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    NrEpcX2SapUser::HandoverCancelParams cancel{};
+                    cancel.oldGnbUeX2apId = 50;
+                    cancel.newGnbUeX2apId = hoRnti;
+                    cancel.sourceCellId = 99;
+                    cancel.targetCellId = 1;
+                    cancel.cause = NrEpcX2Sap::HandoverDesirableForRadioReason;
+                    gnbRrc->GetEpcX2SapUser()->RecvHandoverCancel(cancel);
+                    ueReleased = true;
+
+                    for (uint32_t teid : {kRealTeid, kRealTeid + 1})
+                    {
+                        NrEpcX2SapUser::UeDataParams p{};
+                        p.sourceCellId = 99;
+                        p.targetCellId = 1;
+                        p.gtpTeid = teid;
+                        p.ueData = Create<Packet>(100);
+                        gnbRrc->GetEpcX2SapUser()->RecvUeData(p);
+                    }
+                });
+
+                // Advance well past all RLC and PDCP timers: any zombie timer would assert in
+                // BwpManagerGnb::GetBwpIndex("Unknown UE"), abort in NrMacSchedulerNs3, or UAF.
+                Simulator::Stop(MilliSeconds(150));
+                Simulator::Run();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                x2DropCount,
+                2u,
+                "[Part 9A: RealBwp] Stale X2-U packets after real-BWP RemoveUe() must drop "
+                "cleanly without nullptr SIGSEGV");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulForwardAfterRelease,
+                0u,
+                "[Part 9A: RealBwp] Zero UL PDCP packets may forward after real-BWP RemoveUe()");
+        }
+
+        // --- 9B: Unguarded UE synchronous SRB1 NrRlcAm::DoReceivePdu -> NrPdcp::DoReceivePdu ->
+        // LeaveConnectedMode() with ZERO external Ptr keeping m_srb1 alive ---
+        {
+            RrcDispUeHarness h;
+            h.Init(false, true);
+            h.ScheduleAttachWithTwoDrbs(true, false);
+
+            bool syncUnwindCompleted = false;
+
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                auto srb1 = h.GetSrb1();
+                auto drb3 = h.GetDrb(3);
+                auto drb4 = h.GetDrb(5);
+                NS_ASSERT(srb1 && drb3 && drb4);
+
+                RrcDispArmBearerTimers(drb3->m_rlc, drb3->m_pdcp, 11, 3);
+                RrcDispArmBearerTimers(drb4->m_rlc, drb4->m_pdcp, 11, 5);
+
+                // Pre-load out-of-order PDCP SN=2 (RLC SN=0) and out-of-order RLC SN=3 on SRB1.
+                NrMacSapUser::ReceivePduParameters rx0{};
+                rx0.rnti = 11;
+                rx0.lcid = 1;
+                rx0.p = RrcDispBuildRlcAmDataPdu(0, RrcDispBuildPdcpDataPdu(2, 32, 12), false);
+                srb1->m_rlc->GetNrMacSapUser()->ReceivePdu(rx0);
+
+                NrMacSapUser::ReceivePduParameters rx3{};
+                rx3.rnti = 11;
+                rx3.lcid = 1;
+                rx3.p = RrcDispBuildRlcAmDataPdu(3, RrcDispBuildPdcpDataPdu(3, 32, 12), false);
+                srb1->m_rlc->GetNrMacSapUser()->ReceivePdu(rx3);
+            });
+
+            // t = 10 ms: invoke ReceivePdu via raw NrMacSapUser* without holding any local Ptr
+            // to m_srb1, m_srb1->m_rlc, or m_srb1->m_pdcp on the stack!
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                NrMacSapUser* rawSrb1MacUser = h.GetSrb1()->m_rlc->GetNrMacSapUser();
+                h.rrcUserSpy.srb1Spy.onReceive = [&](const NrPdcpSapUser::ReceivePdcpSduParameters&) {
+                    h.ueRrc->GetAsSapProvider()->Disconnect();
+                };
+                NrMacSapUser::ReceivePduParameters rx1{};
+                rx1.rnti = 11;
+                rx1.lcid = 1;
+                rx1.p = RrcDispBuildRlcAmDataPdu(1, RrcDispBuildPdcpDataPdu(0, 32, 12), false);
+                rawSrb1MacUser->ReceivePdu(rx1);
+                h.rrcUserSpy.srb1Spy.onReceive = nullptr;
+                syncUnwindCompleted = true;
+            });
+
+            Simulator::Schedule(MilliSeconds(11), [&]() {
+                h.macSpy.recordPostWindow = true;
+                h.rrcUserSpy.srb1Spy.recordPostWindow = true;
+                h.asSpy.recordPostWindow = true;
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                syncUnwindCompleted,
+                true,
+                "[Part 9B: UnguardedSyncUnwind] Synchronous LeaveConnectedMode() inside "
+                "NrRlcAm::DoReceivePdu -> NrPdcp::DoReceivePdu must unwind cleanly with zero "
+                "external Ptr references");
+            NS_TEST_EXPECT_MSG_EQ(h.macSpy.postWindowBsrCount,
+                                  0u,
+                                  "[Part 9B: UnguardedSyncUnwind] Zero zombie RLC BSRs after "
+                                  "unguarded synchronous LeaveConnectedMode()");
+            NS_TEST_EXPECT_MSG_EQ(h.rrcUserSpy.srb1Spy.postWindowCount,
+                                  0u,
+                                  "[Part 9B: UnguardedSyncUnwind] Zero zombie SRB1 PDCP SDUs");
+            NS_TEST_EXPECT_MSG_EQ(h.asSpy.postWindowRecvDataCount,
+                                  0u,
+                                  "[Part 9B: UnguardedSyncUnwind] Zero zombie DRB PDCP SDUs");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyRadioBearerInfoDispose();
+        VerifyGnbRemoveUeDisposesBearers();
+        VerifyGnbRemoveUeErasesX2uTeidMap();
+        VerifyUeManagerDirectDispose();
+        VerifyGnbReleaseDataRadioBearer();
+        VerifyUeDisposeOldSrb1();
+        VerifyUeDrbToReleaseList();
+        VerifyUeLeaveConnectedModeSynchronousSrb1Unwind();
+        VerifyUeRrcReleaseAndDoubleLeaveConnectedMode();
+
+        if (!IsStatusFailure())
+        {
+            VerifyUnguardedRealBwpAndStackUnwindIntegration();
+        }
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -11219,6 +14165,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnRealRrcConnectionReleaseGuardTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbRrcConnRequestReconnectionTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoChoPdcpSnContinuityTestCase(), Duration::QUICK);
+        AddTestCase(new NrRrcBearerDisposalLifecycleTestCase(), Duration::QUICK);
     }
 };
 

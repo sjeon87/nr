@@ -200,22 +200,36 @@ NrUeRrc::DoDispose()
     m_ueMobility = nullptr;
     m_bwpInactivityEvent.Cancel();
     m_rlcMaxRetxRlfEvent.Cancel();
-    for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
-    {
-        delete m_cphySapUser.at(i);
-        delete m_cmacSapUser.at(i);
-    }
-    m_cphySapUser.clear();
-    m_cmacSapUser.clear();
-    delete m_rrcSapProvider;
-    delete m_drbPdcpSapUser;
-    delete m_asSapProvider;
-    delete m_ccmRrcSapUser;
-    m_cphySapProvider.erase(m_cphySapProvider.begin(), m_cphySapProvider.end());
-    m_cphySapProvider.clear();
-    m_cmacSapProvider.erase(m_cmacSapProvider.begin(), m_cmacSapProvider.end());
-    m_cmacSapProvider.clear();
+    m_disposeOldSrb1Event.Cancel();
+    auto drbMap = std::move(m_drbMap);
     m_drbMap.clear();
+    for (auto& [drbid, drbInfo] : drbMap)
+    {
+        if (drbInfo)
+        {
+            drbInfo->Dispose();
+        }
+    }
+    auto oldSrb1List = std::move(m_srb1Old);
+    m_srb1Old.clear();
+    for (auto& srb1 : oldSrb1List)
+    {
+        if (srb1)
+        {
+            srb1->Dispose();
+        }
+    }
+    if (m_srb1)
+    {
+        m_srb1->Dispose();
+        m_srb1 = nullptr;
+        m_srb1MacSapUser = nullptr;
+    }
+    if (m_srb0)
+    {
+        m_srb0->Dispose();
+        m_srb0 = nullptr;
+    }
     for (auto& [drbid, preservedPdcp] : m_preservedAmPdcpMap)
     {
         if (preservedPdcp)
@@ -226,11 +240,31 @@ NrUeRrc::DoDispose()
     m_preservedAmPdcpMap.clear();
     m_pendingAmDrbReestablishIds.clear();
     m_hoSuspendedUlSdus.clear();
+    for (uint16_t i = 0; i < m_numberOfComponentCarriers; i++)
+    {
+        delete m_cphySapUser.at(i);
+        delete m_cmacSapUser.at(i);
+    }
+    m_cphySapUser.clear();
+    m_cmacSapUser.clear();
+    delete m_rrcSapProvider;
+    m_rrcSapProvider = nullptr;
+    delete m_drbPdcpSapUser;
+    m_drbPdcpSapUser = nullptr;
+    delete m_asSapProvider;
+    m_asSapProvider = nullptr;
+    delete m_ccmRrcSapUser;
+    m_ccmRrcSapUser = nullptr;
+    m_cphySapProvider.erase(m_cphySapProvider.begin(), m_cphySapProvider.end());
+    m_cphySapProvider.clear();
+    m_cmacSapProvider.erase(m_cmacSapProvider.begin(), m_cmacSapProvider.end());
+    m_cmacSapProvider.clear();
     // These callbacks capture a Ptr to the BWP manager, which in turn holds a callback capturing
     // this RRC. Release them to break the reference cycle.
     m_updateBwpOutputLinkFn = nullptr;
     m_updateQosFlowBwpFn = nullptr;
     m_clearBwpOutputLinksFn = nullptr;
+    Object::DoDispose();
 }
 
 TypeId
@@ -1780,13 +1814,18 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
     m_lastRrcTransactionIdentifier = msg.rrcTransactionIdentifier;
     NS_ASSERT(msg.haveRadioResourceConfigDedicated);
 
-    m_srb1Old = m_srb1;
-    Simulator::ScheduleNow(&NrUeRrc::DisposeOldSrb1, this);
-    m_srb1 = nullptr;
+    DeferDisposeSrb1();
 
     // 3GPP TS 38.323 Sec. 5.1.2 / TS 38.331 Sec. 5.3.5.5.2: preserve AM DRB PDCP entities
     // across handover/CHO so TX_NEXT, RX_NEXT, RX_DELIV, and unconfirmed TX SDUs survive
     // while lower-layer RLC entities are re-created for the target cell. UM DRBs reset to SN=0.
+    for (auto& [drbid, preservedPdcp] : m_preservedAmPdcpMap)
+    {
+        if (preservedPdcp)
+        {
+            preservedPdcp->Dispose();
+        }
+    }
     m_preservedAmPdcpMap.clear();
     m_pendingAmDrbReestablishIds.clear();
     for (auto& [drbid, oldDrbInfo] : m_drbMap)
@@ -1798,20 +1837,12 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
         const bool isOldAm = oldDrbInfo->m_rlc &&
                              (oldDrbInfo->m_rlc->GetObject<NrRlcAm>() != nullptr ||
                               oldDrbInfo->m_rlc->GetObject<NrNtnRlcAm>() != nullptr);
-        if (oldDrbInfo->m_rlc)
-        {
-            oldDrbInfo->m_rlc->SetNrRlcSapUser(nullptr);
-            oldDrbInfo->m_rlc->SetMaxRetxReachedCallback(MakeNullCallback<void>());
-            oldDrbInfo->m_rlc->Dispose();
-        }
         if (isOldAm && oldDrbInfo->m_pdcp)
         {
             m_preservedAmPdcpMap[drbid] = oldDrbInfo->m_pdcp;
+            oldDrbInfo->m_pdcp = nullptr;
         }
-        else if (oldDrbInfo->m_pdcp)
-        {
-            oldDrbInfo->m_pdcp->Dispose();
-        }
+        oldDrbInfo->Dispose();
     }
     m_drbMap.clear();
     ApplyRadioResourceConfigDedicated(msg.radioResourceConfigDedicated);
@@ -2918,8 +2949,13 @@ NrUeRrc::ApplyRadioResourceConfigDedicated(NrRrcSap::RadioResourceConfigDedicate
         NS_LOG_INFO(this << " IMSI " << m_imsi << " releasing DRB " << (uint32_t)drbid);
         auto it = m_drbMap.find(drbid);
         NS_ASSERT_MSG(it != m_drbMap.end(), "could not find bearer with given lcid");
-        uint8_t qfi = it->second->m_qosFlowIdentity;
+        Ptr<NrDataRadioBearerInfo> drbInfo = it->second;
+        uint8_t qfi = drbInfo->m_qosFlowIdentity;
         m_drbMap.erase(it);
+        if (drbInfo)
+        {
+            drbInfo->Dispose();
+        }
         m_qfi2DrbidMap.erase(qfi);
         NS_LOG_INFO("IMSI " << m_imsi << " releasing QFI " << +qfi);
 
@@ -4573,7 +4609,15 @@ NrUeRrc::LeaveConnectedMode()
         m_cmacSapProvider.at(i)->Reset(); // reset the MAC
     }
 
+    auto drbMap = std::move(m_drbMap);
     m_drbMap.clear();
+    for (auto& [drbid, drbInfo] : drbMap)
+    {
+        if (drbInfo)
+        {
+            drbInfo->Dispose();
+        }
+    }
     for (auto& [drbid, preservedPdcp] : m_preservedAmPdcpMap)
     {
         if (preservedPdcp)
@@ -4585,7 +4629,7 @@ NrUeRrc::LeaveConnectedMode()
     m_pendingAmDrbReestablishIds.clear();
     m_hoSuspendedUlSdus.clear();
     m_qfi2DrbidMap.clear();
-    m_srb1 = nullptr;
+    DeferDisposeSrb1();
     m_hasReceivedMib = false;
     m_hasReceivedSib1 = false;
     m_hasReceivedSib2 = false;
@@ -4647,10 +4691,35 @@ NrUeRrc::ConnectionTimeout()
 }
 
 void
+NrUeRrc::DeferDisposeSrb1()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_srb1)
+    {
+        m_srb1Old.push_back(m_srb1);
+        m_srb1 = nullptr;
+        m_srb1MacSapUser = nullptr;
+        if (!m_disposeOldSrb1Event.IsPending())
+        {
+            m_disposeOldSrb1Event = Simulator::ScheduleNow(&NrUeRrc::DisposeOldSrb1, this);
+        }
+    }
+}
+
+void
 NrUeRrc::DisposeOldSrb1()
 {
     NS_LOG_FUNCTION(this);
-    m_srb1Old = nullptr;
+    m_disposeOldSrb1Event = EventId();
+    auto oldSrb1List = std::move(m_srb1Old);
+    m_srb1Old.clear();
+    for (auto& srb1 : oldSrb1List)
+    {
+        if (srb1)
+        {
+            srb1->Dispose();
+        }
+    }
 }
 
 uint8_t

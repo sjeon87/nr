@@ -953,6 +953,13 @@ class NR_EXPORT NrUeRrc : public Object
      * end of a handover: the PHYs start monitoring the radio link.
      */
     void NotifyPrimaryCarriersConnected();
+    /**
+     * @brief Move active SRB1 to deferred disposal queue and schedule DisposeOldSrb1().
+     *
+     * Keeps SRB1 alive across synchronous NrRlcAm::DoReceivePdu -> NrPdcp::DoReceivePdu
+     * call stacks while clearing m_srb1 immediately.
+     */
+    void DeferDisposeSrb1();
     /// Dispose old SRB1
     void DisposeOldSrb1();
     /**
@@ -1046,10 +1053,11 @@ class NR_EXPORT NrUeRrc : public Object
     /// Logical channel configuration of SRB1, see #m_srb1MacSapUser
     NrUeCmacSapProvider::LogicalChannelConfig m_srb1LcConfig;
     /**
-     * SRB1 configuration before RRC connection reconfiguration. To be deleted
-     * soon by DisposeOldSrb1().
+     * Previous SRB1 instances awaiting deferred disposal by DisposeOldSrb1() after active
+     * receive call stacks unwind.
      */
-    Ptr<NrSignalingRadioBearerInfo> m_srb1Old;
+    std::vector<Ptr<NrSignalingRadioBearerInfo>> m_srb1Old;
+    EventId m_disposeOldSrb1Event; ///< Scheduled deferred DisposeOldSrb1() event
     /**
      * The `DataRadioBearerMap` attribute. List of UE RadioBearerInfo for Data
      * Radio Bearers by LCID.
