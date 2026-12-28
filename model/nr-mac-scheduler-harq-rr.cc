@@ -479,6 +479,16 @@ NrMacSchedulerHarqRr::ScheduleUlHarq(
     uint8_t symUsed = 0;
     NS_ASSERT(startingPoint->m_rbg == 0);
 
+    if (symAvail == 0)
+    {
+        NS_LOG_INFO("No symbols available for UL HARQ retx; buffering "
+                    << ulHarqFeedback.size() << " pending UL HARQ feedbacks");
+        ulHarqToRetransmit->insert(ulHarqToRetransmit->end(),
+                                   ulHarqFeedback.begin(),
+                                   ulHarqFeedback.end());
+        return 0;
+    }
+
     /// Symbols already given to UL retransmissions in this slot
     struct RetxSpan
     {
@@ -513,7 +523,7 @@ NrMacSchedulerHarqRr::ScheduleUlHarq(
     }
     NS_ASSERT(orderedFeedback.size() == ulHarqFeedback.size());
 
-    for (std::size_t i = 0; i < orderedFeedback.size() && (symAvail > 0 || !spans.empty()); i++)
+    for (std::size_t i = 0; i < orderedFeedback.size(); i++)
     {
         const UlHarqInfo& harqInfo = orderedFeedback.at(i);
         uint8_t harqId = harqInfo.m_harqProcessId;
@@ -525,8 +535,6 @@ NrMacSchedulerHarqRr::ScheduleUlHarq(
         HarqProcess& harqProcess = ueMap.find(rnti)->second->m_ulHarq.Find(harqId)->second;
         NS_ASSERT(harqProcess.m_status == HarqProcess::RECEIVED_FEEDBACK);
 
-        harqProcess.m_status = HarqProcess::WAITING_FEEDBACK;
-        harqProcess.m_timer = 0;
         auto& dciInfoReTx = harqProcess.m_dciElement;
 
         NS_LOG_INFO("Feedback is for UE " << rnti << " process " << +harqId
@@ -583,6 +591,8 @@ NrMacSchedulerHarqRr::ScheduleUlHarq(
 
         if (span != spans.end())
         {
+            harqProcess.m_status = HarqProcess::WAITING_FEEDBACK;
+            harqProcess.m_timer = 0;
             for (std::size_t rbg = 0; rbg < rbgs.size(); ++rbg)
             {
                 span->rbgs[rbg] = span->rbgs[rbg] || rbgs[rbg];

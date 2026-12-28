@@ -2713,18 +2713,31 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
 
     if (!activeUlHarq.empty())
     {
-        uint8_t usedHarq = ScheduleUlHarq(&ulAssignationStartPoint,
-                                          ulSymAvail,
-                                          activeUlHarq,
-                                          m_ueMap,
-                                          &m_ulHarqToRetransmit,
-                                          eligibleUlHarq,
-                                          allocInfo);
-        NS_ASSERT_MSG(ulSymAvail >= usedHarq,
-                      "Available: " << +ulSymAvail << " used by HARQ: " << +usedHarq);
-        NS_LOG_INFO("For the slot " << ulSfn << " reserved " << static_cast<uint32_t>(usedHarq)
-                                    << " symbols for UL HARQ retx");
-        ulSymAvail -= usedHarq;
+        if (ulSymAvail == 0)
+        {
+            NS_LOG_WARN("No symbols available for UL HARQ retx; buffering "
+                        << eligibleUlHarq.size() << " pending UL HARQ feedbacks");
+            // MergeHARQ() emptied m_ulHarqToRetransmit, so re-queue eligible pending
+            // retransmissions here without invoking ScheduleUlHarq() (preserving RR beam order).
+            m_ulHarqToRetransmit.insert(m_ulHarqToRetransmit.end(),
+                                        eligibleUlHarq.begin(),
+                                        eligibleUlHarq.end());
+        }
+        else
+        {
+            uint8_t usedHarq = ScheduleUlHarq(&ulAssignationStartPoint,
+                                              ulSymAvail,
+                                              activeUlHarq,
+                                              m_ueMap,
+                                              &m_ulHarqToRetransmit,
+                                              eligibleUlHarq,
+                                              allocInfo);
+            NS_ASSERT_MSG(ulSymAvail >= usedHarq,
+                          "Available: " << +ulSymAvail << " used by HARQ: " << +usedHarq);
+            NS_LOG_INFO("For the slot " << ulSfn << " reserved " << static_cast<uint32_t>(usedHarq)
+                                        << " symbols for UL HARQ retx");
+            ulSymAvail -= usedHarq;
+        }
     }
 
     NS_ASSERT(ulAssignationStartPoint.m_rbg == 0);
