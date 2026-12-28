@@ -66,6 +66,12 @@ class NR_EXPORT NrGnbRrcProtocolReal : public Object
      */
     void SetNrGnbRrcSapProvider(NrGnbRrcSapProvider* p);
     /**
+     * Get the configured NR gNB RRC SAP provider.
+     *
+     * @return Pointer to the configured NrGnbRrcSapProvider.
+     */
+    NrGnbRrcSapProvider* GetNrGnbRrcSapProvider() const;
+    /**
      * Get NR gNB RRC SAP user function
      *
      * @returns NrGnbRrcSapUser *
