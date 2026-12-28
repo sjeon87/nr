@@ -743,11 +743,13 @@ NrUeManager::RecvIdealUeContextRemoveRequest(uint16_t rnti)
     {
         for (const auto& it : m_drbMap)
         {
-            NS_LOG_DEBUG("Sending release of bearer id : "
-                         << (uint16_t)(it.first)
-                         << "LCID : " << (uint16_t)(it.second->m_logicalChannelIdentity));
-            // Bearer de-activation indication towards epc-gnb application
-            m_rrc->m_s1SapProvider->DoSendReleaseIndication(GetImsi(), rnti, it.first);
+            const uint8_t qfi = it.second->m_qosFlowIdentity;
+            NS_LOG_DEBUG("Sending release of QFI : "
+                         << (uint16_t)qfi << " DRBID : " << (uint16_t)(it.first)
+                         << " LCID : " << (uint16_t)(it.second->m_logicalChannelIdentity));
+            // 3GPP TS 38.413 Sec. 8.2.4: S1-AP E-RAB Release Indication carries the QoS flow
+            // identity (QFI), not the radio-interface DRBID (= QFI + 2).
+            m_rrc->m_s1SapProvider->DoSendReleaseIndication(GetImsi(), rnti, qfi);
         }
     }
 }
@@ -4192,7 +4194,30 @@ NrGnbRrc::HandoverLeavingTimeout(uint16_t rnti)
         Ptr<NrUeManager> ueManager = GetUeManager(rnti);
         NrEpcX2Sap::HandoverCancelParams msg = ueManager->BuildHoCancelMsg();
         m_x2SapProvider->SendHandoverCancel(msg);
-        ueManager->SendRrcConnectionRelease();
+        // If this gNB already holds another context for the same IMSI (e.g., the UE handed back
+        // here after a lost X2 UE CONTEXT RELEASE), only clean up this stale leaving context
+        // locally so S1-AP E-RAB Release Indication does not tear down the active UE's QoS flows.
+        const uint64_t imsi = ueManager->GetImsi();
+        bool supersededByNewerContext = false;
+        if (imsi != 0)
+        {
+            for (const auto& [otherRnti, otherMgr] : m_ueMap)
+            {
+                if (otherRnti != rnti && otherMgr && otherMgr->GetImsi() == imsi)
+                {
+                    supersededByNewerContext = true;
+                    break;
+                }
+            }
+        }
+        if (supersededByNewerContext)
+        {
+            RemoveUe(rnti);
+        }
+        else
+        {
+            ueManager->SendRrcConnectionRelease();
+        }
     }
 }
 
@@ -4885,7 +4910,10 @@ NrGnbRrc::DoRecvUeData(NrEpcX2SapUser::UeDataParams params)
     auto teidInfoIt = m_x2uTeidInfoMap.find(params.gtpTeid);
     if (teidInfoIt != m_x2uTeidInfoMap.end() && HasUeManager(teidInfoIt->second.rnti))
     {
-        GetUeManager(teidInfoIt->second.rnti)->SendData(teidInfoIt->second.drbid, params.ueData);
+        // 3GPP TS 38.300 Sec. 9.2.3.2.1 / TS 38.423 Sec. 9.2.1.1: X2uTeidInfo stores
+        // DRBID (= QFI + 2), whereas NrUeManager::SendData() expects QFI.
+        const uint8_t qfi = nr::Drbid2Qfi(teidInfoIt->second.drbid);
+        GetUeManager(teidInfoIt->second.rnti)->SendData(qfi, params.ueData);
     }
     else
     {
