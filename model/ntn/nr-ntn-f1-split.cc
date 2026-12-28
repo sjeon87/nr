@@ -186,7 +186,9 @@ NrNtnF1UProxy::TransmitPdcpPdu(TransmitPdcpPduParameters params)
         ++m_stats.dddsStallEvents;
         m_cuPacingQueue.push_back(params);
         m_cuQueuedBytes += pktSize;
-        if (!m_dddsEvent.IsPending() && m_dddsReportInterval > Time(0))
+        if (!m_dddsEvent.IsPending() && m_dddsReportInterval > Time(0) &&
+            (m_inFlightDlBytes > m_pendingDddsCreditBytes ||
+             (m_inFlightDlBytes == 0 && m_pendingFlushEvents.empty())))
         {
             ScheduleNextDdds();
         }
@@ -197,6 +199,12 @@ NrNtnF1UProxy::TransmitPdcpPdu(TransmitPdcpPduParameters params)
     m_stats.lastOneWayDelay = d;
     m_inFlightDlBytes += pktSize;
     ScheduleDeliverToDuRlc(d, params, m_duRlc);
+
+    if (m_enableDddsFlowControl && !m_dddsEvent.IsPending() && m_dddsReportInterval > Time(0) &&
+        m_inFlightDlBytes > m_pendingDddsCreditBytes)
+    {
+        ScheduleNextDdds();
+    }
 }
 
 void
@@ -265,17 +273,27 @@ NrNtnF1UProxy::DeliverToCuPdcp(Ptr<Packet> p, uint64_t deliveryId)
 }
 
 void
-NrNtnF1UProxy::ScheduleDddsFlush(Time delay)
+NrNtnF1UProxy::ScheduleDddsFlush(Time delay, uint32_t drainedBytes)
 {
     const uint64_t flushId = ++m_nextFlushId;
-    EventId ev = Simulator::Schedule(delay, &NrNtnF1UProxy::OnDddsFlushEvent, this, flushId);
+    m_pendingDddsCreditBytes += drainedBytes;
+    EventId ev = Simulator::Schedule(delay,
+                                     &NrNtnF1UProxy::OnDddsFlushEvent,
+                                     this,
+                                     flushId,
+                                     drainedBytes);
     m_pendingFlushEvents.emplace(flushId, ev);
 }
 
 void
-NrNtnF1UProxy::OnDddsFlushEvent(uint64_t flushId)
+NrNtnF1UProxy::OnDddsFlushEvent(uint64_t flushId, uint32_t drainedBytes)
 {
     m_pendingFlushEvents.erase(flushId);
+    m_pendingDddsCreditBytes = (m_pendingDddsCreditBytes > drainedBytes)
+                                   ? (m_pendingDddsCreditBytes - drainedBytes)
+                                   : 0;
+    m_inFlightDlBytes =
+        (m_inFlightDlBytes > drainedBytes) ? (m_inFlightDlBytes - drainedBytes) : 0;
     FlushCuPacingQueue();
 }
 
@@ -302,6 +320,7 @@ NrNtnF1UProxy::CancelPendingDddsEvents()
     }
     auto pendingFlushes = std::move(m_pendingFlushEvents);
     m_pendingFlushEvents.clear();
+    m_pendingDddsCreditBytes = 0;
     for (auto& [id, ev] : pendingFlushes)
     {
         if (ev.IsPending())
@@ -334,19 +353,33 @@ NrNtnF1UProxy::ScheduleNextDdds()
 void
 NrNtnF1UProxy::SendDddsFeedback()
 {
-    if (m_inFlightDlBytes == 0 && m_cuPacingQueue.empty())
+    if (!m_enableDddsFlowControl)
     {
         return;
     }
+    const uint32_t uncreditedInFlightBytes =
+        (m_inFlightDlBytes > m_pendingDddsCreditBytes)
+            ? (m_inFlightDlBytes - m_pendingDddsCreditBytes)
+            : 0;
+    if (uncreditedInFlightBytes == 0)
+    {
+        if (m_inFlightDlBytes == 0 && !m_cuPacingQueue.empty() && m_pendingFlushEvents.empty())
+        {
+            ++m_stats.dddsReportsSent;
+            const Time feedbackDelay = GetCurrentOneWayDelay();
+            ScheduleDddsFlush(feedbackDelay, 0);
+        }
+        return;
+    }
     ++m_stats.dddsReportsSent;
-    // Simulate DU air-interface draining up to m_duDrainBytesPerReport and reporting DDDS to CU
-    const uint32_t drained = std::min(m_inFlightDlBytes, m_duDrainBytesPerReport);
-    m_inFlightDlBytes -= drained;
+    // Model TS 38.425 DDDS credit generation at DU; CU applies the credit upon arrival at
+    // t + feedbackDelay in OnDddsFlushEvent.
+    const uint32_t drained = std::min(uncreditedInFlightBytes, m_duDrainBytesPerReport);
 
     const Time feedbackDelay = GetCurrentOneWayDelay();
-    ScheduleDddsFlush(feedbackDelay);
+    ScheduleDddsFlush(feedbackDelay, drained);
 
-    if (m_inFlightDlBytes > 0 || !m_cuPacingQueue.empty())
+    if (m_inFlightDlBytes > m_pendingDddsCreditBytes && m_dddsReportInterval > Time(0))
     {
         ScheduleNextDdds();
     }
@@ -376,6 +409,12 @@ NrNtnF1UProxy::FlushCuPacingQueue()
         m_cuQueuedBytes = (m_cuQueuedBytes > sz) ? (m_cuQueuedBytes - sz) : 0;
         m_inFlightDlBytes += sz;
         ScheduleDeliverToDuRlc(d, item, m_duRlc);
+    }
+
+    if (m_enableDddsFlowControl && !m_dddsEvent.IsPending() && m_dddsReportInterval > Time(0) &&
+        m_inFlightDlBytes > m_pendingDddsCreditBytes)
+    {
+        ScheduleNextDdds();
     }
 }
 

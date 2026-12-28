@@ -2556,6 +2556,737 @@ class NrNtnF1CProxyIdealRrcUlAndReleaseTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.425 Sec. 5.4.2 / Sec. 5.5.2.1 DDDS flow-control liveness and causal
+ *        credit release in NrNtnF1UProxy:
+ *        - Sub-cases 1A-1C: DDDS timer restarts on normal TX after idle startup, idle pause, and
+ *          idle SwitchDuBearer() without monotonic m_inFlightDlBytes growth or spurious stalls.
+ *        - Sub-cases 2A-2D: DDDS credit is released causally upon CU reception at t + feedbackDelay
+ *          (OnDddsFlushEvent) without non-causal TX, GEO/MEO pacing-queue burst-dumping, phantom
+ *          over-crediting across traffic waves, or SwitchDuBearer() pending-credit leaks.
+ */
+class NrNtnF1UProxyDddsLivenessAndCausalCreditTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnF1UProxyDddsLivenessAndCausalCreditTestCase()
+        : TestCase("NrNtnF1UProxy restarts DDDS timer after idle pauses and releases DU credit "
+                   "causally at t + feedbackDelay without GEO or MEO burst-dumping")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // --- Sub-case 1A: Idle startup before spaced sub-capacity traffic ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp;
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc;
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+            F1UProxyTestCleanupGuard guard{f1u, cuPdcp, uePdcp, du1Rlc, du2Rlc};
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(3000));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(2000));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->SetFixedOneWayDelay(MilliSeconds(5));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Allow initial idle startup (35 ms > 3 * DddsReportInterval) so the idle DDDS tick
+            // fires with m_inFlightDlBytes == 0. Then send 6 x 1000 B SDUs spaced 30 ms apart
+            // (offered load 33.4 kB/s << 200 kB/s DU drain rate, total 6018 B > 3000 B budget).
+            for (uint32_t i = 0; i < 6; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(35 + 30 * i), [cuPdcp, i]() {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x11 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                });
+            }
+
+            uint32_t inFlightBeforePdu1 = 0;
+            uint64_t reportsBeforePdu1 = 0;
+            Simulator::Schedule(MilliSeconds(64),
+                                [f1u, &inFlightBeforePdu1, &reportsBeforePdu1]() {
+                                    inFlightBeforePdu1 = f1u->GetDuInFlightBytes();
+                                    reportsBeforePdu1 = f1u->GetStats().dddsReportsSent;
+                                });
+
+            uint32_t inFlightBeforePdu2 = 0;
+            uint64_t reportsBeforePdu2 = 0;
+            Simulator::Schedule(MilliSeconds(94),
+                                [f1u, &inFlightBeforePdu2, &reportsBeforePdu2]() {
+                                    inFlightBeforePdu2 = f1u->GetDuInFlightBytes();
+                                    reportsBeforePdu2 = f1u->GetStats().dddsReportsSent;
+                                });
+
+            Simulator::Stop(MilliSeconds(250));
+            Simulator::Run();
+
+            const auto stats = f1u->GetStats();
+            NS_TEST_EXPECT_MSG_EQ(
+                inFlightBeforePdu1,
+                0U,
+                "[1A] Normal TX after idle startup must restart DDDS and drain PDU 0 credit");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                reportsBeforePdu1,
+                1U,
+                "[1A] dddsReportsSent must advance after normal TX resumes from idle startup");
+            NS_TEST_EXPECT_MSG_EQ(
+                inFlightBeforePdu2,
+                0U,
+                "[1A] m_inFlightDlBytes must not climb monotonically across spaced PDUs");
+            NS_TEST_EXPECT_MSG_GT(
+                reportsBeforePdu2,
+                reportsBeforePdu1,
+                "[1A] DDDS reporting must keep firing for subsequent spaced PDUs");
+            NS_TEST_EXPECT_MSG_EQ(
+                stats.dddsStallEvents,
+                0U,
+                "[1A] Spaced sub-capacity traffic after idle startup must not trigger spurious "
+                "DDDS stalls");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                stats.dddsReportsSent,
+                6U,
+                "[1A] Each spaced PDU must be drained by at least one DDDS feedback report");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetDuInFlightBytes(),
+                                  0U,
+                                  "[1A] DU in-flight bytes must drain to 0 after traffic ends");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetCuPacingQueueBytes(),
+                                  0U,
+                                  "[1A] CU pacing queue must remain empty");
+            NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxCount,
+                                  6U,
+                                  "[1A] All 6 spaced PDUs must reach satellite DU RLC");
+            if (du1Rlc->rxTimes.size() == 6U)
+            {
+                for (uint32_t i = 0; i < 6; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du1Rlc->receivedSns[i], i, "[1A] PDCP SN continuity");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        du1Rlc->rxTimes[i],
+                        MilliSeconds(35 + 30 * i + 5),
+                        "[1A] Spaced sub-capacity PDU must incur only 5 ms feeder delay without "
+                        "spurious DDDS stall");
+                }
+            }
+        }
+
+        // --- Sub-case 1B: Idle pause between an initial stalled burst and sub-capacity traffic ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp;
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc;
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+            F1UProxyTestCleanupGuard guard{f1u, cuPdcp, uePdcp, du1Rlc, du2Rlc};
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(3000));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(2000));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->SetFixedOneWayDelay(MilliSeconds(5));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Episode 1 at t=5 ms: 4 x 1000 B burst intentionally stalls and then drains cleanly.
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 4; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x21 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // Capture quiescent state after an idle pause (t=149 ms).
+            uint64_t stallsAfterEp1 = 0;
+            uint64_t reportsAfterEp1 = 0;
+            uint32_t inFlightAtIdle = 0;
+            Simulator::Schedule(MilliSeconds(149),
+                                [f1u, &stallsAfterEp1, &reportsAfterEp1, &inFlightAtIdle]() {
+                                    const auto st = f1u->GetStats();
+                                    stallsAfterEp1 = st.dddsStallEvents;
+                                    reportsAfterEp1 = st.dddsReportsSent;
+                                    inFlightAtIdle = f1u->GetDuInFlightBytes();
+                                });
+
+            // Episode 2 starting at t=150 ms: 5 x 1000 B SDUs spaced 30 ms apart (total 5015 B).
+            for (uint32_t k = 0; k < 5; ++k)
+            {
+                Simulator::Schedule(MilliSeconds(150 + 30 * k), [cuPdcp, k]() {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x31 + k)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                });
+            }
+
+            uint32_t inFlightBeforeEp2Pdu2 = 0;
+            uint64_t reportsBeforeEp2Pdu2 = 0;
+            Simulator::Schedule(MilliSeconds(209),
+                                [f1u, &inFlightBeforeEp2Pdu2, &reportsBeforeEp2Pdu2]() {
+                                    inFlightBeforeEp2Pdu2 = f1u->GetDuInFlightBytes();
+                                    reportsBeforeEp2Pdu2 = f1u->GetStats().dddsReportsSent;
+                                });
+
+            Simulator::Stop(MilliSeconds(350));
+            Simulator::Run();
+
+            const auto stats = f1u->GetStats();
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                stallsAfterEp1,
+                2U,
+                "[1B] Episode 1 burst exceeding budget must trigger stalls");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(reportsAfterEp1,
+                                        2U,
+                                        "[1B] Episode 1 must emit DDDS feedback reports");
+            NS_TEST_EXPECT_MSG_EQ(inFlightAtIdle,
+                                  0U,
+                                  "[1B] Episode 1 must drain completely before idle pause ends");
+            NS_TEST_EXPECT_MSG_EQ(
+                inFlightBeforeEp2Pdu2,
+                0U,
+                "[1B] Normal TX after idle pause must restart DDDS and drain in-flight credit");
+            NS_TEST_EXPECT_MSG_GT(
+                reportsBeforeEp2Pdu2,
+                reportsAfterEp1,
+                "[1B] dddsReportsSent must advance during Episode 2 after idle pause");
+            NS_TEST_EXPECT_MSG_EQ(
+                stats.dddsStallEvents,
+                stallsAfterEp1,
+                "[1B] Episode 2 sub-capacity traffic after idle pause must cause zero new stalls");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                stats.dddsReportsSent,
+                reportsAfterEp1 + 5U,
+                "[1B] All 5 spaced Episode 2 PDUs must be drained by DDDS reports");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetDuInFlightBytes(),
+                                  0U,
+                                  "[1B] Final DU in-flight bytes must be 0");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetCuPacingQueueBytes(),
+                                  0U,
+                                  "[1B] Final CU pacing queue bytes must be 0");
+            NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxCount,
+                                  9U,
+                                  "[1B] All 9 PDUs across both episodes must reach DU RLC");
+            if (du1Rlc->rxTimes.size() == 9U)
+            {
+                for (uint32_t k = 0; k < 5; ++k)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du1Rlc->receivedSns[4 + k],
+                                          4U + k,
+                                          "[1B] Episode 2 PDCP SN continuity");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        du1Rlc->rxTimes[4 + k],
+                        MilliSeconds(150 + 30 * k + 5),
+                        "[1B] Episode 2 spaced PDU must incur only 5 ms feeder delay without "
+                        "spurious stall");
+                }
+            }
+        }
+
+        // --- Sub-case 1C: Idle SwitchDuBearer() cancels DDDS timer; normal TX on DU2 restarts ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp;
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+            F1UProxyTestCleanupGuard guard{f1u, cuPdcp, uePdcp, du1Rlc, du2Rlc};
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(3000));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(2000));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->SetFixedOneWayDelay(MilliSeconds(5));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Switch bearer while idle at t=25 ms (m_inFlightDlBytes == 0, empty pacing queue).
+            Simulator::Schedule(MilliSeconds(25), [f1u, cuPdcp, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(5)),
+                                    7,
+                                    3);
+                cuPdcp->SetRnti(7);
+                cuPdcp->SetLcId(3);
+            });
+
+            // Send 5 x 1000 B SDUs spaced 30 ms apart on DU2 (total 5015 B > 3000 B budget).
+            for (uint32_t i = 0; i < 5; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(35 + 30 * i), [cuPdcp, i]() {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x41 + i)),
+                        7,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                });
+            }
+
+            uint32_t inFlightBeforePdu1 = 0;
+            uint64_t reportsBeforePdu1 = 0;
+            Simulator::Schedule(MilliSeconds(64),
+                                [f1u, &inFlightBeforePdu1, &reportsBeforePdu1]() {
+                                    inFlightBeforePdu1 = f1u->GetDuInFlightBytes();
+                                    reportsBeforePdu1 = f1u->GetStats().dddsReportsSent;
+                                });
+
+            Simulator::Stop(MilliSeconds(230));
+            Simulator::Run();
+
+            const auto stats = f1u->GetStats();
+            NS_TEST_EXPECT_MSG_EQ(
+                inFlightBeforePdu1,
+                0U,
+                "[1C] Normal TX on DU2 after idle SwitchDuBearer must re-arm DDDS timer");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                reportsBeforePdu1,
+                1U,
+                "[1C] DU2 must emit DDDS feedback after idle SwitchDuBearer");
+            NS_TEST_EXPECT_MSG_EQ(
+                stats.dddsStallEvents,
+                0U,
+                "[1C] Spaced sub-capacity traffic on DU2 after idle switch must not stall");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(stats.dddsReportsSent,
+                                        5U,
+                                        "[1C] All 5 spaced DU2 PDUs must be drained by DDDS");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetDuInFlightBytes(),
+                                  0U,
+                                  "[1C] Final DU2 in-flight bytes must be 0");
+            NS_TEST_EXPECT_MSG_EQ(du2Rlc->rxCount,
+                                  5U,
+                                  "[1C] All 5 spaced PDUs must reach target DU2 RLC");
+            if (du2Rlc->rxTimes.size() == 5U)
+            {
+                for (uint32_t i = 0; i < 5; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du2Rlc->rxTimes[i],
+                                          MilliSeconds(35 + 30 * i + 5),
+                                          "[1C] DU2 spaced PDU must incur only 5 ms feeder delay");
+                }
+            }
+        }
+        // --- Sub-case 2A: No non-causal credit release or TX before GEO DDDS arrival ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp;
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc;
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+            F1UProxyTestCleanupGuard guard{f1u, cuPdcp, uePdcp, du1Rlc, du2Rlc};
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            // GEO one-way feeder delay = 120 ms; DddsReportInterval = 10 ms.
+            // First DDDS report at t=10 ms cannot arrive at CU before t=130 ms.
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(2500));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(2000));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->SetFixedOneWayDelay(MilliSeconds(120));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // At t=5 ms: send SN 0 and SN 1 (2 x 1003 B = 2006 B <= 2500 B).
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 2; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x11 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // At t=25 ms (after t=10/20 ms DDDS ticks, 105 ms before earliest CU DDDS arrival):
+            // sample DU in-flight bytes and submit SN 2 (2006 + 1003 = 3009 B > 2500 B).
+            uint32_t inFlightAt25Ms = 0;
+            Simulator::Schedule(MilliSeconds(25), [f1u, cuPdcp, &inFlightAt25Ms]() {
+                inFlightAt25Ms = f1u->GetDuInFlightBytes();
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{CreateMarkedSdu(1000, 0x13), 1, 3};
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            });
+
+            uint32_t cuQueuedAt26Ms = 0;
+            uint64_t stallsAt26Ms = 0;
+            Simulator::Schedule(MilliSeconds(26), [f1u, &cuQueuedAt26Ms, &stallsAt26Ms]() {
+                cuQueuedAt26Ms = f1u->GetCuPacingQueueBytes();
+                stallsAt26Ms = f1u->GetStats().dddsStallEvents;
+            });
+
+            // At t=120 ms (still < 130 ms earliest DDDS arrival): credit must still be unreleased.
+            uint32_t inFlightAt120Ms = 0;
+            uint32_t cuQueuedAt120Ms = 0;
+            Simulator::Schedule(MilliSeconds(120), [f1u, &inFlightAt120Ms, &cuQueuedAt120Ms]() {
+                inFlightAt120Ms = f1u->GetDuInFlightBytes();
+                cuQueuedAt120Ms = f1u->GetCuPacingQueueBytes();
+            });
+
+            Simulator::Stop(MilliSeconds(700));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                inFlightAt25Ms,
+                2006U,
+                "[2A] m_inFlightDlBytes must not decrement at t=10/20 ms before DDDS reaches CU");
+            NS_TEST_EXPECT_MSG_EQ(
+                stallsAt26Ms,
+                1U,
+                "[2A] SN 2 arriving before DDDS reaches CU must stall in CU pacing queue");
+            NS_TEST_EXPECT_MSG_EQ(cuQueuedAt26Ms,
+                                  1003U,
+                                  "[2A] SN 2 (1003 B) must be queued at CU while awaiting DDDS");
+            NS_TEST_EXPECT_MSG_EQ(
+                inFlightAt120Ms,
+                2006U,
+                "[2A] DU credit must remain unreleased until t + feedbackDelay (130 ms)");
+            NS_TEST_EXPECT_MSG_EQ(
+                cuQueuedAt120Ms,
+                1003U,
+                "[2A] SN 2 must remain in CU pacing queue prior to DDDS arrival at CU");
+            NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxCount,
+                                  3U,
+                                  "[2A] All 3 PDUs must eventually reach satellite DU RLC");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetCuPacingQueueBytes(),
+                                  0U,
+                                  "[2A] CU pacing queue must drain completely");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetDuInFlightBytes(),
+                                  0U,
+                                  "[2A] DU in-flight bytes must drain to 0");
+            if (du1Rlc->rxTimes.size() == 3U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxTimes[0],
+                                      MilliSeconds(125),
+                                      "[2A] SN 0 must arrive at DU at 5 + 120 ms");
+                NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxTimes[1],
+                                      MilliSeconds(125),
+                                      "[2A] SN 1 must arrive at DU at 5 + 120 ms");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    du1Rlc->rxTimes[2],
+                    MilliSeconds(250),
+                    "[2A] SN 2 cannot arrive at DU before earliest causal DDDS arrival "
+                    "(10 + 120 ms) plus DL feeder delay (120 ms) = 250 ms");
+                for (uint32_t i = 0; i < 3; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du1Rlc->receivedSns[i], i, "[2A] PDCP SN order 0..2");
+                }
+            }
+        }
+
+        // --- Sub-case 2B: No pacing-queue burst-dumping on first GEO DDDS report arrival ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp;
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc;
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+            F1UProxyTestCleanupGuard guard{f1u, cuPdcp, uePdcp, du1Rlc, du2Rlc};
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            // GEO delay = 120 ms (12 DDDS intervals in flight).
+            // Initial wave: 4 x 1003 B = 4012 B (988 B unused headroom).
+            // Each 1000 B DDDS report opens 988 + 1000 = 1988 B < 2 * 1003 B, so at most 1 queued
+            // PDU may be released per DDDS report arrival (no burst-dumping 4 PDUs at t=130 ms).
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(5000));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(1000));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->AttachToBearer(cuPdcp,
+                                du1Rlc,
+                                MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(120)));
+
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 10; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x20 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // Sample CU pacing queue 1 ms after earliest possible first DDDS arrival (t=130 ms).
+            uint32_t cuQueuedAt131Ms = 0;
+            Simulator::Schedule(MilliSeconds(131),
+                                [f1u, &cuQueuedAt131Ms]() {
+                                    cuQueuedAt131Ms = f1u->GetCuPacingQueueBytes();
+                                });
+
+            Simulator::Stop(MilliSeconds(1000));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                cuQueuedAt131Ms,
+                5U * 1003U,
+                "[2B] First 1000 B DDDS arrival at t=130 ms may release at most 1 queued PDU "
+                "(>= 5015 B must remain queued), not burst-dump 4 PDUs");
+            NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxCount,
+                                  10U,
+                                  "[2B] All 10 PDUs must drain to satellite DU RLC");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetCuPacingQueueBytes(),
+                                  0U,
+                                  "[2B] CU pacing queue must drain completely");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetDuInFlightBytes(),
+                                  0U,
+                                  "[2B] DU in-flight bytes must drain to 0");
+            if (du1Rlc->rxTimes.size() == 10U)
+            {
+                for (uint32_t i = 0; i < 4; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxTimes[i],
+                                          MilliSeconds(125),
+                                          "[2B] Initial wave SN 0..3 must arrive at 5 + 120 ms");
+                }
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    du1Rlc->rxTimes[4],
+                    MilliSeconds(250),
+                    "[2B] First paced PDU (SN 4) cannot arrive before 10 + 120 + 120 ms");
+                for (uint32_t i = 4; i < 9; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                        du1Rlc->rxTimes[i + 1] - du1Rlc->rxTimes[i],
+                        MilliSeconds(10),
+                        "[2B] Consecutive paced PDUs must be separated by at least one "
+                        "DddsReportInterval (10 ms) rather than burst-dumped together");
+                }
+                for (uint32_t i = 0; i < 10; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du1Rlc->receivedSns[i], i, "[2B] PDCP SN order 0..9");
+                }
+            }
+        }
+
+        // --- Sub-case 2C: No phantom over-crediting from earlier wave under MEO delay (60 ms) ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp;
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc;
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+            F1UProxyTestCleanupGuard guard{f1u, cuPdcp, uePdcp, du1Rlc, du2Rlc};
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            // MEO one-way feeder delay = 60 ms (6 DDDS intervals in flight).
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(2500));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(1000));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->SetFixedOneWayDelay(MilliSeconds(60));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Wave 1 at t=5 ms: single 1003 B PDU. DU must not fabricate > 1003 B of credit while
+            // waiting 60 ms for DDDS #1/#2 to reach CU.
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{CreateMarkedSdu(1000, 0x30), 1, 3};
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            });
+
+            // Wave 2 at t=85 ms: 4 x 1000 B burst (SN 1..4). SN 3 and SN 4 must stall and cannot
+            // be prematurely flushed by phantom credits generated during Wave 1.
+            Simulator::Schedule(MilliSeconds(85), [cuPdcp]() {
+                for (uint32_t i = 0; i < 4; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x31 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(600));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxCount,
+                                  5U,
+                                  "[2C] All 5 PDUs across Wave 1 and Wave 2 must reach DU RLC");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetCuPacingQueueBytes(),
+                                  0U,
+                                  "[2C] CU pacing queue must drain completely");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetDuInFlightBytes(),
+                                  0U,
+                                  "[2C] DU in-flight bytes must drain to 0");
+            if (du1Rlc->rxTimes.size() == 5U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du1Rlc->rxTimes[0],
+                                      MilliSeconds(65),
+                                      "[2C] Wave 1 SN 0 must arrive at 5 + 60 ms");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    du1Rlc->rxTimes[3],
+                    MilliSeconds(205),
+                    "[2C] Wave 2 SN 3 must not be flushed early by phantom Wave 1 DDDS credits "
+                    "(earliest causal arrival >= 85 + 60 + 60 ms)");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    du1Rlc->rxTimes[4] - du1Rlc->rxTimes[3],
+                    MilliSeconds(10),
+                    "[2C] Wave 2 SN 3 and SN 4 must be paced across distinct DDDS reports");
+                for (uint32_t i = 0; i < 5; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du1Rlc->receivedSns[i], i, "[2C] PDCP SN order 0..4");
+                }
+            }
+        }
+
+        // --- Sub-case 2D: SwitchDuBearer while DDDS reports with pending credit are in flight ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp;
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+            F1UProxyTestCleanupGuard guard{f1u, cuPdcp, uePdcp, du1Rlc, du2Rlc};
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(MilliSeconds(500)));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(2500));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(1000));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->SetFixedOneWayDelay(MilliSeconds(60));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // At t=5 ms: 4 x 1000 B burst -> SN 0..1 in-flight to DU1, SN 2..3 queued.
+            // DU1 emits DDDS #1 (t=10 ms) and DDDS #2 (t=20 ms), still in flight at t=25 ms.
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 4; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000, static_cast<uint8_t>(0x51 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // Switch at t=25 ms while DU1 DDDS reports (due t=70/80 ms) are still in flight.
+            Simulator::Schedule(MilliSeconds(25), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(20)),
+                                    9,
+                                    4);
+            });
+
+            Simulator::Stop(MilliSeconds(300));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                du1Rlc->rxCount,
+                0U,
+                "[2D] Pending DU1 DeliverToDuRlc events must be cancelled on SwitchDuBearer");
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->rxCount,
+                4U,
+                "[2D] All 4 forwarded SDUs must drain to DU2 without deadlocking from stale "
+                "pending DDDS credit accounting");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetCuPacingQueueBytes(),
+                                  0U,
+                                  "[2D] DU2 CU pacing queue must drain completely");
+            NS_TEST_EXPECT_MSG_EQ(f1u->GetDuInFlightBytes(),
+                                  0U,
+                                  "[2D] DU2 in-flight bytes must drain to 0");
+            if (du2Rlc->rxTimes.size() == 4U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->rxTimes[0],
+                                      MilliSeconds(45),
+                                      "[2D] Forwarded SN 0 must arrive at DU2 at 25 + 20 ms");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->rxTimes[1],
+                                      MilliSeconds(45),
+                                      "[2D] Forwarded SN 1 must arrive at DU2 at 25 + 20 ms");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    du2Rlc->rxTimes[2],
+                    MilliSeconds(75),
+                    "[2D] Forwarded SN 2 must wait for DU2 causal DDDS cycle "
+                    "(25 + 10 + 20 + 20 ms = 75 ms)");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    du2Rlc->rxTimes[3] - du2Rlc->rxTimes[2],
+                    MilliSeconds(10),
+                    "[2D] Forwarded SN 2 and SN 3 must be causally paced on DU2");
+                for (uint32_t i = 0; i < 4; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[i], i, "[2D] DU2 SN order 0..3");
+                    NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedRntis[i], 9U, "[2D] DU2 target RNTI");
+                    NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedLcids[i], 4U, "[2D] DU2 target LCID");
+                }
+            }
+        }
+    }
+};
+
 class NrNtnF1SplitTestSuite : public TestSuite
 {
   public:
@@ -2569,6 +3300,7 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrNtnF1CProxyRemoveUeOrderingAndDisposeTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1CProxyUeReleaseRealRrcTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1CProxyIdealRrcUlAndReleaseTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1UProxyDddsLivenessAndCausalCreditTestCase(), Duration::QUICK);
     }
 };
 
