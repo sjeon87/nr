@@ -103,7 +103,8 @@ BuildFddNtnLink(double satAltM,
                 bool useNtnRlcAm,
                 bool hdFdd,
                 Ptr<NrNtnDopplerModel> dopplerModel = nullptr,
-                double fixedFeederSnrLinear = 0.0)
+                double fixedFeederSnrLinear = 0.0,
+                uint8_t numHarqProcesses = 16)
 {
     NtnLinkSetup s;
     Config::Reset();
@@ -131,8 +132,8 @@ BuildFddNtnLink(double satAltM,
     Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(Seconds(2.0)));
     Config::SetDefault("ns3::NrUeRrc::UseNtnRlcAm", BooleanValue(useNtnRlcAm));
     Config::SetDefault("ns3::NrGnbMac::RaResponseWindowSize", UintegerValue(64));
-    Config::SetDefault("ns3::NrGnbMac::NumHarqProcess", UintegerValue(16));
-    Config::SetDefault("ns3::NrUeMac::NumHarqProcess", UintegerValue(16));
+    Config::SetDefault("ns3::NrGnbMac::NumHarqProcess", UintegerValue(numHarqProcesses));
+    Config::SetDefault("ns3::NrUeMac::NumHarqProcess", UintegerValue(numHarqProcesses));
     Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(2 * 1024 * 1024));
     Config::SetDefault("ns3::NrNtnRlcAm::MaxTxBufferSize", UintegerValue(4 * 1024 * 1024));
     Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(600)));
@@ -3853,6 +3854,1303 @@ class NrNtnPartialHarqDisablingPidCollisionTestCase : public TestCase
 
         // 8. End-to-end MEO 8000 km FDD partial DL & UL HARQ mask check.
         RunE2eMeoPartialHarqMask();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief SCHED SAP user mock extending PartialHarqTestSchedSapUser with configurable UE TA and
+ *        DL K1 delay for HD-FDD partial HARQ feedback disabling consistency tests.
+ */
+class PartialHarqHdFddSchedSapUser : public PartialHarqTestSchedSapUser
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param bwpId Bandwidth part index (0 for DL, 1 for UL).
+     * @param numHarqProcess Number of configured HARQ processes.
+     * @param ueTa UE timing advance reported to the HD-FDD scheduler.
+     * @param dlK1Delay PDSCH-to-HARQ-ACK K1 delay in slots.
+     * @param cb Callback invoked on each SchedConfigInd.
+     */
+    PartialHarqHdFddSchedSapUser(uint16_t bwpId,
+                                 uint8_t numHarqProcess,
+                                 Time ueTa,
+                                 uint32_t dlK1Delay,
+                                 std::function<void(const SchedConfigIndParameters&)> cb)
+        : PartialHarqTestSchedSapUser(bwpId, numHarqProcess, std::move(cb)),
+          m_ueTa(ueTa),
+          m_dlK1Delay(dlK1Delay)
+    {
+    }
+
+    Time GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const override
+    {
+        return m_ueTa;
+    }
+
+    uint32_t GetDlK1Delay([[maybe_unused]] const SfnSf& dlSfn) const override
+    {
+        return m_dlK1Delay;
+    }
+
+  private:
+    Time m_ueTa{Time(0)};    ///< Mock UE timing advance
+    uint32_t m_dlK1Delay{0}; ///< Mock DL K1 delay in slots
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify Rel-17 partial HARQ feedback disabling (3GPP TS 38.331
+ *        downlinkHARQ-FeedbackDisabled-r17, uplinkHARQ-Mode-r17; TS 38.321 Sec. 5.3.2, 5.4.2.1)
+ *        never starves feedback-enabled HARQ processes due to FirstAvailableId() hash order.
+ */
+class NrNtnPartialHarqFeedbackEnabledStarvationTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnPartialHarqFeedbackEnabledStarvationTestCase()
+        : TestCase("Rel-17 partial HARQ feedback disabling zero starvation of enabled HARQ "
+                   "processes (3GPP TS 38.331, TS 38.321 Sec. 5.3.2, 5.4.2.1)")
+    {
+    }
+
+  private:
+    /**
+     * Specification entry for one partial HARQ disabled-mask starvation sweep.
+     */
+    struct MaskSweepCase
+    {
+        const char* label; ///< Descriptive label for diagnostics
+        uint8_t numHarq;   ///< Configured HARQ process count (16 or 32)
+        uint32_t mask;     ///< Per-UE disabled HARQ bitmask
+        uint32_t numSlots; ///< Number of consecutive scheduling slots
+    };
+
+    /**
+     * Attach a UE with bidirectional LCIDs 0..3 (LCID 1 = SRB1 on LCG 1, LCID 3 = DRB on LCG 3).
+     *
+     * @param sched Target scheduler.
+     * @param rnti UE RNTI.
+     */
+    static void AttachUe(const Ptr<NrMacSchedulerNs3>& sched, uint16_t rnti)
+    {
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = rnti;
+        ueCfg.m_beamId = BeamId(0, 120.0);
+        sched->DoCschedUeConfigReq(ueCfg);
+
+        NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+        lcCfg.m_rnti = rnti;
+        lcCfg.m_reconfigureFlag = false;
+        nr::LogicalChannelConfigListElement_s lc{};
+        lc.m_direction = nr::LogicalChannelConfigListElement_s::Direction_e::DIR_BOTH;
+        lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QosBearerType_e::QBT_NON_GBR;
+        lc.m_fiveQi = 9;
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            lc.m_logicalChannelGroup = i;
+            lc.m_logicalChannelIdentity = i;
+            lcCfg.m_logicalChannelConfigList.emplace_back(lc);
+        }
+        sched->DoCschedLcConfigReq(lcCfg);
+    }
+
+    /**
+     * Create and initialize a TDMA RR scheduler for partial HARQ starvation tests.
+     *
+     * @param schedUser SCHED SAP user mock.
+     * @param cschedUser CSCHED SAP user mock.
+     * @param blindRetxCount Value of BlindHarqRetxCount attribute.
+     * @param hdFdd Enable AllUesHalfDuplexFdd if true.
+     * @param hdFddMap Optional shared HD-FDD reservation map.
+     * @return Configured scheduler instance with RNTI 1 attached.
+     */
+    static Ptr<NrMacSchedulerTdmaRR> CreateScheduler(
+        NrMacSchedSapUser* schedUser,
+        HdFddTestCschedSapUser* cschedUser,
+        uint8_t blindRetxCount = 0,
+        bool hdFdd = false,
+        std::shared_ptr<NrMacSchedulerNs3::HdFddSlotMap> hdFddMap = nullptr)
+    {
+        Config::Reset();
+        auto sched = CreateObject<NrMacSchedulerTdmaRR>();
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(10));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(10));
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(200));
+        sched->SetAttribute("DisableDlHarqFeedback", BooleanValue(false));
+        sched->SetAttribute("DisableUlHarqFeedback", BooleanValue(false));
+        sched->SetAttribute("BlindHarqRetxCount", UintegerValue(blindRetxCount));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("AllUesHalfDuplexFdd", BooleanValue(hdFdd));
+        sched->InstallDlAmc(CreateObject<NrAmc>());
+        sched->InstallUlAmc(CreateObject<NrAmc>());
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+        if (hdFddMap)
+        {
+            sched->SetHdFddSlotReservationMap(std::move(hdFddMap));
+        }
+        sched->SetMacSchedSapUser(schedUser);
+        sched->SetMacCschedSapUser(cschedUser);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cellCfg{};
+        cellCfg.m_dlBandwidth = 10;
+        cellCfg.m_ulBandwidth = 10;
+        sched->DoCschedCellConfigReq(cellCfg);
+
+        AttachUe(sched, 1);
+        return sched;
+    }
+
+    /**
+     * Enqueue DL RLC buffer bytes on a specific LCID for RNTI 1.
+     *
+     * @param sched Target DL scheduler.
+     * @param lcId Logical channel identity (e.g., 1 for SRB1, 3 for DRB).
+     * @param bytes Pending transmission queue bytes.
+     */
+    static void EnqueueDlBuffer(const Ptr<NrMacSchedulerNs3>& sched, uint8_t lcId, uint32_t bytes)
+    {
+        NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+        buf.m_rnti = 1;
+        buf.m_logicalChannelIdentity = lcId;
+        buf.m_rlcTransmissionQueueSize = bytes;
+        sched->DoSchedDlRlcBufferReq(buf);
+    }
+
+    /**
+     * Report UL short BSR level on a specific LCG for RNTI 1.
+     *
+     * @param sched Target UL scheduler.
+     * @param lcg Logical channel group (0..3).
+     * @param bsrLevel Short BSR level (0..31).
+     */
+    static void ReportUlBsr(const Ptr<NrMacSchedulerNs3>& sched, uint8_t lcg, uint8_t bsrLevel)
+    {
+        NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters bsrParams{};
+        MacCeElement bsr{};
+        bsr.m_rnti = 1;
+        bsr.m_macCeType = MacCeElement::BSR;
+        bsr.m_macCeValue.m_bufferStatus = {0, 0, 0, 0};
+        bsr.m_macCeValue.m_bufferStatus.at(lcg) = bsrLevel;
+        bsrParams.m_macCeList.push_back(bsr);
+        sched->DoSchedUlMacCtrlInfoReq(bsrParams);
+    }
+
+    /**
+     * Find the VarTtiAllocInfo entry carrying DATA DCI for RNTI 1 in the given direction.
+     *
+     * @param info Slot allocation output.
+     * @param isDl True for DL DATA, false for UL DATA.
+     * @return Pointer to matching VarTtiAllocInfo, or nullptr if absent.
+     */
+    static const VarTtiAllocInfo* FindDataVarTti(const SlotAllocInfo& info, bool isDl)
+    {
+        const auto fmt = isDl ? DciInfoElementTdma::DL : DciInfoElementTdma::UL;
+        for (const auto& alloc : info.m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == fmt &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA && alloc.m_dci->m_rnti == 1)
+            {
+                return &alloc;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * Trigger one DL or UL scheduling slot with optional buffer replenishment and HARQ feedback.
+     *
+     * @param sched Scheduler instance.
+     * @param isDl True for DL trigger, false for UL trigger.
+     * @param sfn Slot number to schedule.
+     * @param replenishData If true, replenish DRB (LCID 3 / LCG 0) buffer before triggering.
+     * @param dlHarqList Optional DL HARQ feedback list.
+     * @param ulHarqList Optional UL HARQ feedback list.
+     */
+    static void TriggerSlot(const Ptr<NrMacSchedulerNs3>& sched,
+                            bool isDl,
+                            const SfnSf& sfn,
+                            bool replenishData,
+                            const std::vector<DlHarqInfo>& dlHarqList = {},
+                            const std::vector<UlHarqInfo>& ulHarqList = {})
+    {
+        if (isDl)
+        {
+            if (replenishData)
+            {
+                EnqueueDlBuffer(sched, 3, 20000);
+            }
+            NrMacSchedSapProvider::SchedDlTriggerReqParameters req{};
+            req.m_snfSf = sfn;
+            req.m_slotType = LteNrTddSlotType::DL;
+            req.m_dlHarqInfoList = dlHarqList;
+            sched->DoSchedDlTriggerReq(req);
+        }
+        else
+        {
+            if (replenishData)
+            {
+                ReportUlBsr(sched, 0, 31);
+            }
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+            req.m_snfSf = sfn;
+            req.m_slotType = LteNrTddSlotType::UL;
+            req.m_ulHarqInfoList = ulHarqList;
+            sched->DoSchedUlTriggerReq(req);
+        }
+    }
+
+    /**
+     * Build a DL or UL HARQ feedback entry for RNTI 1.
+     *
+     * @param pid HARQ process ID.
+     * @param isAck True for ACK/Ok, false for NACK/NotOk.
+     * @param numRetx Retransmission counter.
+     * @return Populated DlHarqInfo.
+     */
+    static DlHarqInfo MakeDlFb(uint8_t pid, bool isAck, uint8_t numRetx = 0)
+    {
+        DlHarqInfo fb{};
+        fb.m_rnti = 1;
+        fb.m_harqProcessId = pid;
+        fb.m_bwpIndex = 0;
+        fb.m_harqStatus = isAck ? DlHarqInfo::ACK : DlHarqInfo::NACK;
+        fb.m_numRetx = numRetx;
+        return fb;
+    }
+
+    /**
+     * Build a UL HARQ feedback entry for RNTI 1.
+     *
+     * @param pid HARQ process ID.
+     * @param isAck True for Ok, false for NotOk.
+     * @param numRetx Retransmission counter.
+     * @return Populated UlHarqInfo.
+     */
+    static UlHarqInfo MakeUlFb(uint8_t pid, bool isAck, uint8_t numRetx = 0)
+    {
+        UlHarqInfo fb{};
+        fb.m_rnti = 1;
+        fb.m_harqProcessId = pid;
+        fb.m_bwpIndex = 1;
+        fb.m_receptionStatus = isAck ? UlHarqInfo::Ok : UlHarqInfo::NotOk;
+        fb.m_numRetx = numRetx;
+        return fb;
+    }
+
+    /**
+     * Compute the exact sets of expected feedback-enabled and feedback-disabled HARQ PIDs in
+     * [0, numHarq) for a given per-UE disabled bitmask.
+     *
+     * @param numHarq Configured HARQ process count.
+     * @param mask Per-UE disabled HARQ bitmask.
+     * @param outEnabled Output set of feedback-enabled PIDs.
+     * @param outDisabled Output set of feedback-disabled PIDs.
+     */
+    static void PartitionMaskPids(uint8_t numHarq,
+                                  uint32_t mask,
+                                  std::set<uint8_t>& outEnabled,
+                                  std::set<uint8_t>& outDisabled)
+    {
+        outEnabled.clear();
+        outDisabled.clear();
+        for (uint8_t p = 0; p < numHarq; ++p)
+        {
+            if ((p < 32) && (((mask >> p) & 1u) != 0u))
+            {
+                outDisabled.insert(p);
+            }
+            else
+            {
+                outEnabled.insert(p);
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1: Verify zero starvation across high-half, low-half, mid-range, single-bit,
+     * sparse, alternating, and out-of-range-high-bit partial masks for both 32-HARQ and 16-HARQ
+     * in DL and UL (BlindHarqRetxCount == 0).
+     *
+     * @param isDl True for DL scheduler, false for UL scheduler.
+     */
+    void RunZeroStarvationMaskSweep(bool isDl)
+    {
+        const std::string dir = isDl ? "DL" : "UL";
+        const std::vector<MaskSweepCase> cases = {
+            {"32-HARQ high-half 0xFFFF0000 (PIDs 0..15 enabled, 16..31 disabled)",
+             32,
+             0xFFFF0000u,
+             64},
+            {"32-HARQ low-half 0x0000FFFF (PIDs 0..15 disabled, 16..31 enabled)",
+             32,
+             0x0000FFFFu,
+             64},
+            {"32-HARQ upper-mid 0x00FF0000 (PIDs 16..23 disabled)", 32, 0x00FF0000u, 64},
+            {"32-HARQ lower-mid 0x0000FF00 (PIDs 8..15 disabled)", 32, 0x0000FF00u, 64},
+            {"32-HARQ single top bit (1<<31)", 32, (1u << 31), 64},
+            {"32-HARQ single bottom bit (1<<0)", 32, 1u, 64},
+            {"32-HARQ sparse (1<<17)|(1<<31)", 32, (1u << 17) | (1u << 31), 64},
+            {"32-HARQ alternating odd disabled 0xAAAAAAAA", 32, 0xAAAAAAAAu, 64},
+            {"32-HARQ alternating even disabled 0x55555555", 32, 0x55555555u, 64},
+            {"16-HARQ high-half 0xFF00 (PIDs 0..7 enabled, 8..15 disabled)", 16, 0xFF00u, 48},
+            {"16-HARQ low-half 0x00FF (PIDs 0..7 disabled, 8..15 enabled)", 16, 0x00FFu, 48},
+            {"16-HARQ mid-range 0x00F0 (PIDs 4..7 disabled)", 16, 0x00F0u, 48},
+            {"16-HARQ sparse (1<<3)|(1<<11)", 16, (1u << 3) | (1u << 11), 48},
+            {"16-HARQ out-of-range upper bits + bit 3 (0xFFFF0008)", 16, 0xFFFF0008u, 48},
+        };
+
+        for (const auto& tc : cases)
+        {
+            std::set<uint8_t> expectedEnabled;
+            std::set<uint8_t> expectedDisabled;
+            PartitionMaskPids(tc.numHarq, tc.mask, expectedEnabled, expectedDisabled);
+            const uint32_t numEnabled = static_cast<uint32_t>(expectedEnabled.size());
+
+            SlotAllocInfo lastAlloc(SfnSf{});
+            PartialHarqTestSchedSapUser schedUser(
+                isDl ? 0 : 1,
+                tc.numHarq,
+                [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                    lastAlloc = p.m_slotAllocInfo;
+                });
+            HdFddTestCschedSapUser cschedUser;
+            auto sched = CreateScheduler(&schedUser, &cschedUser, 0, false);
+            PartialHarqSchedCleanupGuard guard{sched};
+
+            if (isDl)
+            {
+                sched->SetUeDlHarqFeedbackDisabledMask(1, tc.mask);
+            }
+            else
+            {
+                sched->SetUeUlHarqFeedbackDisabledMask(1, tc.mask);
+            }
+
+            std::set<uint8_t> activeEnabledPids;
+            std::set<uint8_t> observedDisabledPids;
+            uint32_t enabledCount = 0;
+            uint32_t disabledCount = 0;
+            uint32_t prematureDisabledSlots = 0;
+            uint32_t maskViolations = 0;
+            uint32_t activeCollisions = 0;
+            uint32_t pidOutOfRange = 0;
+
+            SfnSf sfn(1, 0, 0, 0);
+            for (uint32_t slot = 0; slot < tc.numSlots; ++slot)
+            {
+                TriggerSlot(sched, isDl, sfn, true);
+                const VarTtiAllocInfo* alloc = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(alloc,
+                                      nullptr,
+                                      dir << " [" << tc.label << "] stalled at slot " << slot);
+                if (!alloc)
+                {
+                    return;
+                }
+                const auto& dci = alloc->m_dci;
+                NS_TEST_ASSERT_MSG_EQ(static_cast<uint32_t>(dci->m_ndi),
+                                      1u,
+                                      dir << " [" << tc.label << "] new TB must have NDI=1");
+
+                const uint8_t pid = dci->m_harqProcess;
+                if (pid >= tc.numHarq)
+                {
+                    ++pidOutOfRange;
+                }
+                const bool bitDisabled = (pid < 32) && (((tc.mask >> pid) & 1u) != 0u);
+                if (dci->m_harqFeedbackDisabled)
+                {
+                    if (slot < numEnabled)
+                    {
+                        ++prematureDisabledSlots;
+                    }
+                    if (!bitDisabled)
+                    {
+                        ++maskViolations;
+                    }
+                    if (activeEnabledPids.count(pid) > 0)
+                    {
+                        ++activeCollisions;
+                    }
+                    observedDisabledPids.insert(pid);
+                    ++disabledCount;
+                }
+                else
+                {
+                    if (bitDisabled)
+                    {
+                        ++maskViolations;
+                    }
+                    if (activeEnabledPids.count(pid) > 0)
+                    {
+                        ++activeCollisions;
+                    }
+                    activeEnabledPids.insert(pid);
+                    ++enabledCount;
+                }
+                sfn.Add(1);
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(pidOutOfRange,
+                                  0u,
+                                  dir << " [" << tc.label << "] HARQ PID out of range");
+            NS_TEST_EXPECT_MSG_EQ(maskViolations,
+                                  0u,
+                                  dir << " [" << tc.label
+                                      << "] DCI harqFeedbackDisabled must match UE mask");
+            NS_TEST_EXPECT_MSG_EQ(activeCollisions,
+                                  0u,
+                                  dir << " [" << tc.label
+                                      << "] DCI must never collide with an active enabled PID");
+            NS_TEST_EXPECT_MSG_EQ(
+                prematureDisabledSlots,
+                0u,
+                dir << " [" << tc.label
+                    << "] must allocate all idle feedback-enabled HARQ processes before falling "
+                       "back to disabled PIDs");
+            NS_TEST_EXPECT_MSG_EQ(enabledCount,
+                                  numEnabled,
+                                  dir << " [" << tc.label
+                                      << "] starved feedback-enabled HARQ processes (expected all "
+                                      << numEnabled << " enabled PIDs to be allocated)");
+            NS_TEST_EXPECT_MSG_EQ(
+                activeEnabledPids.size(),
+                expectedEnabled.size(),
+                dir << " [" << tc.label
+                    << "] every single feedback-enabled HARQ PID must be allocated");
+            NS_TEST_EXPECT_MSG_EQ(
+                (activeEnabledPids == expectedEnabled),
+                true,
+                dir << " [" << tc.label
+                    << "] allocated enabled PID set must exactly match unmasked PIDs");
+            NS_TEST_EXPECT_MSG_EQ(
+                disabledCount,
+                tc.numSlots - numEnabled,
+                dir << " [" << tc.label
+                    << "] remaining slots after enabled saturation must use disabled PIDs");
+            NS_TEST_EXPECT_MSG_EQ(
+                (observedDisabledPids == expectedDisabled),
+                true,
+                dir << " [" << tc.label
+                    << "] disabled overflow must rotate across all masked-disabled PIDs");
+        }
+    }
+
+    /**
+     * Sub-test 2: Verify SRB1 RRC signaling (LCID 1) receives HARQ feedback protection on an idle
+     * UE under partial masks, and verify that ACKing enabled PIDs after disabled-mode overflow
+     * immediately reclaims those exact freed enabled PIDs.
+     *
+     * @param isDl True for DL scheduler, false for UL scheduler.
+     */
+    void RunSrb1AndPostAckEnabledReclaim(bool isDl)
+    {
+        const std::string dir = isDl ? "DL" : "UL";
+        const std::vector<uint32_t> masks = {0xFFFF0000u, 0x0000FFFFu, 0x00FF0000u};
+        const uint8_t numHarq = 32;
+
+        for (uint32_t mask : masks)
+        {
+            std::set<uint8_t> expectedEnabled;
+            std::set<uint8_t> expectedDisabled;
+            PartitionMaskPids(numHarq, mask, expectedEnabled, expectedDisabled);
+            const uint32_t numEnabled = static_cast<uint32_t>(expectedEnabled.size());
+
+            // Part A: SRB1 (LCID 1 / LCG 1) on an idle UE must receive a feedback-enabled HARQ
+            // process and survive NACK retransmission + ACK release.
+            {
+                SlotAllocInfo lastAlloc(SfnSf{});
+                PartialHarqTestSchedSapUser schedUser(
+                    isDl ? 0 : 1,
+                    numHarq,
+                    [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                        lastAlloc = p.m_slotAllocInfo;
+                    });
+                HdFddTestCschedSapUser cschedUser;
+                auto sched = CreateScheduler(&schedUser, &cschedUser, 0, false);
+                PartialHarqSchedCleanupGuard guard{sched};
+
+                if (isDl)
+                {
+                    sched->SetUeDlHarqFeedbackDisabledMask(1, mask);
+                    EnqueueDlBuffer(sched, 1, 64);
+                }
+                else
+                {
+                    sched->SetUeUlHarqFeedbackDisabledMask(1, mask);
+                    ReportUlBsr(sched, 1, 10);
+                }
+
+                SfnSf sfn(1, 0, 0, 0);
+                TriggerSlot(sched, isDl, sfn, false);
+                const VarTtiAllocInfo* alloc = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(alloc,
+                                      nullptr,
+                                      dir << " SRB1 mask 0x" << std::hex << mask << std::dec
+                                          << " must schedule SRB1 TB");
+                if (!alloc)
+                {
+                    return;
+                }
+                const auto& dci = alloc->m_dci;
+                if (isDl)
+                {
+                    bool hasSrb1 = false;
+                    for (const auto& pdu : alloc->m_rlcPduInfo)
+                    {
+                        if (pdu.m_lcid == 1)
+                        {
+                            hasSrb1 = true;
+                            break;
+                        }
+                    }
+                    NS_TEST_EXPECT_MSG_EQ(hasSrb1,
+                                          true,
+                                          "DL SRB1 test allocation must carry LCID 1");
+                }
+                NS_TEST_EXPECT_MSG_EQ(
+                    dci->m_harqFeedbackDisabled,
+                    false,
+                    dir << " SRB1 RRC signaling must use a feedback-enabled HARQ process for "
+                           "mask 0x"
+                        << std::hex << mask << std::dec);
+                const uint8_t srbPid = dci->m_harqProcess;
+                NS_TEST_EXPECT_MSG_EQ(expectedEnabled.count(srbPid),
+                                      1u,
+                                      dir << " SRB1 PID must be feedback-enabled in mask");
+                sfn.Add(1);
+
+                if (!dci->m_harqFeedbackDisabled)
+                {
+                    // Deliver NACK -> must retransmit SRB1 on the exact same feedback-enabled PID.
+                    if (isDl)
+                    {
+                        TriggerSlot(sched, true, sfn, false, {MakeDlFb(srbPid, false, 0)}, {});
+                    }
+                    else
+                    {
+                        TriggerSlot(sched, false, sfn, false, {}, {MakeUlFb(srbPid, false, 0)});
+                    }
+                    const VarTtiAllocInfo* retxAlloc = FindDataVarTti(lastAlloc, isDl);
+                    NS_TEST_ASSERT_MSG_NE(retxAlloc,
+                                          nullptr,
+                                          dir << " SRB1 NACK must trigger HARQ retransmission");
+                    if (!retxAlloc)
+                    {
+                        return;
+                    }
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxAlloc->m_dci->m_ndi),
+                                          0u,
+                                          dir << " SRB1 retransmission must have NDI=0");
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxAlloc->m_dci->m_harqProcess),
+                                          static_cast<uint32_t>(srbPid),
+                                          dir << " SRB1 retransmission must preserve enabled PID");
+                    NS_TEST_EXPECT_MSG_EQ(retxAlloc->m_dci->m_harqFeedbackDisabled,
+                                          false,
+                                          dir << " SRB1 retransmission must keep feedback enabled");
+                    sfn.Add(1);
+
+                    // Deliver ACK -> clean release.
+                    if (isDl)
+                    {
+                        TriggerSlot(sched, true, sfn, false, {MakeDlFb(srbPid, true, 1)}, {});
+                    }
+                    else
+                    {
+                        TriggerSlot(sched, false, sfn, false, {}, {MakeUlFb(srbPid, true, 1)});
+                    }
+                }
+            }
+
+            // Part B: Saturate all enabled PIDs, overflow into disabled PIDs, then ACK 1 enabled
+            // PID and later 2 enabled PIDs simultaneously; verify immediate reclamation.
+            {
+                SlotAllocInfo lastAlloc(SfnSf{});
+                PartialHarqTestSchedSapUser schedUser(
+                    isDl ? 0 : 1,
+                    numHarq,
+                    [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                        lastAlloc = p.m_slotAllocInfo;
+                    });
+                HdFddTestCschedSapUser cschedUser;
+                auto sched = CreateScheduler(&schedUser, &cschedUser, 0, false);
+                PartialHarqSchedCleanupGuard guard{sched};
+
+                if (isDl)
+                {
+                    sched->SetUeDlHarqFeedbackDisabledMask(1, mask);
+                }
+                else
+                {
+                    sched->SetUeUlHarqFeedbackDisabledMask(1, mask);
+                }
+
+                std::vector<uint8_t> allocatedEnabled;
+                uint32_t prematureDisabled = 0;
+                SfnSf sfn(1, 0, 0, 0);
+                for (uint32_t slot = 0; slot < numEnabled; ++slot)
+                {
+                    TriggerSlot(sched, isDl, sfn, true);
+                    const VarTtiAllocInfo* alloc = FindDataVarTti(lastAlloc, isDl);
+                    NS_TEST_ASSERT_MSG_NE(alloc, nullptr, dir << " saturation phase stalled");
+                    if (!alloc)
+                    {
+                        return;
+                    }
+                    if (alloc->m_dci->m_harqFeedbackDisabled)
+                    {
+                        ++prematureDisabled;
+                    }
+                    else
+                    {
+                        allocatedEnabled.push_back(alloc->m_dci->m_harqProcess);
+                    }
+                    sfn.Add(1);
+                }
+                NS_TEST_EXPECT_MSG_EQ(
+                    prematureDisabled,
+                    0u,
+                    dir << " mask 0x" << std::hex << mask << std::dec
+                        << " must allocate all enabled PIDs before overflow (post-ACK reclaim)");
+                if (allocatedEnabled.size() != numEnabled)
+                {
+                    continue;
+                }
+
+                // Overflow into 8 feedback-disabled slots while all enabled PIDs remain in flight.
+                for (uint32_t slot = 0; slot < 8; ++slot)
+                {
+                    TriggerSlot(sched, isDl, sfn, true);
+                    const VarTtiAllocInfo* alloc = FindDataVarTti(lastAlloc, isDl);
+                    NS_TEST_ASSERT_MSG_NE(alloc, nullptr, dir << " overflow phase stalled");
+                    if (!alloc)
+                    {
+                        return;
+                    }
+                    NS_TEST_EXPECT_MSG_EQ(alloc->m_dci->m_harqFeedbackDisabled,
+                                          true,
+                                          dir << " overflow slot must use feedback-disabled PID");
+                    NS_TEST_EXPECT_MSG_EQ(expectedDisabled.count(alloc->m_dci->m_harqProcess),
+                                          1u,
+                                          dir << " overflow PID must be disabled in mask");
+                    sfn.Add(1);
+                }
+
+                // ACK a single enabled PID -> must be immediately reclaimed on the same trigger.
+                const uint8_t singleAckPid = allocatedEnabled.at(allocatedEnabled.size() / 2);
+                if (isDl)
+                {
+                    TriggerSlot(sched, true, sfn, true, {MakeDlFb(singleAckPid, true, 0)}, {});
+                }
+                else
+                {
+                    TriggerSlot(sched, false, sfn, true, {}, {MakeUlFb(singleAckPid, true, 0)});
+                }
+                const VarTtiAllocInfo* reclaim1 = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(reclaim1, nullptr, dir << " post-ACK slot must schedule");
+                if (!reclaim1)
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(reclaim1->m_dci->m_harqFeedbackDisabled,
+                                      false,
+                                      dir << " freed enabled PID must be reclaimed after ACK");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(reclaim1->m_dci->m_harqProcess),
+                                      static_cast<uint32_t>(singleAckPid),
+                                      dir << " sole freed enabled PID must be selected");
+                sfn.Add(1);
+
+                // All enabled PIDs are active again -> next slot must return to disabled overflow.
+                TriggerSlot(sched, isDl, sfn, true);
+                const VarTtiAllocInfo* reOverflow = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(reOverflow, nullptr, dir << " re-overflow slot stalled");
+                if (!reOverflow)
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(reOverflow->m_dci->m_harqFeedbackDisabled,
+                                      true,
+                                      dir << " full enabled pool must resume disabled overflow");
+                sfn.Add(1);
+
+                // ACK two enabled PIDs simultaneously -> next two slots must reclaim both.
+                const uint8_t pairPidA = allocatedEnabled.front();
+                const uint8_t pairPidB = allocatedEnabled.back();
+                const std::set<uint8_t> expectedReclaimed = {pairPidA, pairPidB};
+                std::set<uint8_t> actualReclaimed;
+
+                if (isDl)
+                {
+                    TriggerSlot(sched,
+                                true,
+                                sfn,
+                                true,
+                                {MakeDlFb(pairPidA, true, 0), MakeDlFb(pairPidB, true, 0)},
+                                {});
+                }
+                else
+                {
+                    TriggerSlot(sched,
+                                false,
+                                sfn,
+                                true,
+                                {},
+                                {MakeUlFb(pairPidA, true, 0), MakeUlFb(pairPidB, true, 0)});
+                }
+                const VarTtiAllocInfo* pairSlot1 = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(pairSlot1, nullptr, dir << " pair reclaim slot 1 stalled");
+                if (!pairSlot1)
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(pairSlot1->m_dci->m_harqFeedbackDisabled,
+                                      false,
+                                      dir << " pair reclaim slot 1 must use enabled PID");
+                actualReclaimed.insert(pairSlot1->m_dci->m_harqProcess);
+                sfn.Add(1);
+
+                TriggerSlot(sched, isDl, sfn, true);
+                const VarTtiAllocInfo* pairSlot2 = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(pairSlot2, nullptr, dir << " pair reclaim slot 2 stalled");
+                if (!pairSlot2)
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(pairSlot2->m_dci->m_harqFeedbackDisabled,
+                                      false,
+                                      dir << " pair reclaim slot 2 must use second enabled PID");
+                actualReclaimed.insert(pairSlot2->m_dci->m_harqProcess);
+                NS_TEST_EXPECT_MSG_EQ((actualReclaimed == expectedReclaimed),
+                                      true,
+                                      dir << " both simultaneously ACKed enabled PIDs must be "
+                                             "reclaimed");
+                sfn.Add(1);
+
+                TriggerSlot(sched, isDl, sfn, true);
+                const VarTtiAllocInfo* postPair = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(postPair, nullptr, dir << " post-pair overflow stalled");
+                if (!postPair)
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(postPair->m_dci->m_harqFeedbackDisabled,
+                                      true,
+                                      dir << " post-pair slot must return to disabled overflow");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 3: Verify partial HARQ feedback disabling with BlindHarqRetxCount > 0 still
+     * allocates all feedback-enabled HARQ processes first before scheduling blind retransmissions
+     * on disabled HARQ processes (DL and UL, 32-HARQ).
+     *
+     * @param isDl True for DL scheduler, false for UL scheduler.
+     */
+    void RunPartialMaskWithBlindHarqRetx(bool isDl)
+    {
+        const std::string dir = isDl ? "DL" : "UL";
+        const uint8_t numHarq = 32;
+        const uint8_t blindRetxCount = 2;
+        const std::vector<uint32_t> masks = {0xFFFF0000u, 0x0000FFFFu, 0x00FF0000u};
+
+        for (uint32_t mask : masks)
+        {
+            std::set<uint8_t> expectedEnabled;
+            std::set<uint8_t> expectedDisabled;
+            PartitionMaskPids(numHarq, mask, expectedEnabled, expectedDisabled);
+            const uint32_t numEnabled = static_cast<uint32_t>(expectedEnabled.size());
+
+            SlotAllocInfo lastAlloc(SfnSf{});
+            PartialHarqTestSchedSapUser schedUser(
+                isDl ? 0 : 1,
+                numHarq,
+                [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                    lastAlloc = p.m_slotAllocInfo;
+                });
+            HdFddTestCschedSapUser cschedUser;
+            auto sched = CreateScheduler(&schedUser, &cschedUser, blindRetxCount, false);
+            PartialHarqSchedCleanupGuard guard{sched};
+
+            if (isDl)
+            {
+                sched->SetUeDlHarqFeedbackDisabledMask(1, mask);
+            }
+            else
+            {
+                sched->SetUeUlHarqFeedbackDisabledMask(1, mask);
+            }
+
+            // Phase 1: All E feedback-enabled PIDs must be allocated first (no blind retx).
+            std::set<uint8_t> activeEnabledPids;
+            uint32_t prematureDisabled = 0;
+            SfnSf sfn(1, 0, 0, 0);
+            for (uint32_t slot = 0; slot < numEnabled; ++slot)
+            {
+                TriggerSlot(sched, isDl, sfn, true);
+                const VarTtiAllocInfo* alloc = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(alloc,
+                                      nullptr,
+                                      dir << " blind-retx partial mask stalled at slot " << slot);
+                if (!alloc)
+                {
+                    return;
+                }
+                const auto& dci = alloc->m_dci;
+                if (dci->m_harqFeedbackDisabled)
+                {
+                    ++prematureDisabled;
+                }
+                else
+                {
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dci->m_ndi),
+                                          1u,
+                                          dir << " enabled TB must be initial TX (NDI=1)");
+                    NS_TEST_EXPECT_MSG_EQ(expectedEnabled.count(dci->m_harqProcess),
+                                          1u,
+                                          dir << " enabled TB must use an unmasked PID");
+                    activeEnabledPids.insert(dci->m_harqProcess);
+                }
+                sfn.Add(1);
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                prematureDisabled,
+                0u,
+                dir << " BlindHarqRetxCount=2 partial mask 0x" << std::hex << mask << std::dec
+                    << " must allocate all enabled PIDs before disabled blind-retx PIDs");
+            NS_TEST_EXPECT_MSG_EQ((activeEnabledPids == expectedEnabled),
+                                  true,
+                                  dir << " BlindHarqRetxCount=2 must allocate all enabled PIDs");
+            if (activeEnabledPids != expectedEnabled)
+            {
+                continue;
+            }
+
+            // Phase 2: Overflow into a feedback-disabled PID executes 1 initial TX + 2 blind
+            // retransmissions on the same disabled PID, then releases it for a fresh disabled TB.
+            TriggerSlot(sched, isDl, sfn, true);
+            const VarTtiAllocInfo* disInit = FindDataVarTti(lastAlloc, isDl);
+            NS_TEST_ASSERT_MSG_NE(disInit, nullptr, dir << " disabled initial TX expected");
+            if (!disInit)
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(disInit->m_dci->m_harqFeedbackDisabled,
+                                  true,
+                                  dir << " post-saturation TB must have feedback disabled");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(disInit->m_dci->m_ndi),
+                                  1u,
+                                  dir << " disabled overflow TB must start with NDI=1");
+            const uint8_t disPid = disInit->m_dci->m_harqProcess;
+            NS_TEST_EXPECT_MSG_EQ(expectedDisabled.count(disPid),
+                                  1u,
+                                  dir << " disabled overflow PID must have mask bit 1");
+            NS_TEST_EXPECT_MSG_EQ(activeEnabledPids.count(disPid),
+                                  0u,
+                                  dir << " disabled blind-retx PID must not collide with active "
+                                         "enabled PIDs");
+            sfn.Add(1);
+
+            for (uint8_t retx = 1; retx <= blindRetxCount; ++retx)
+            {
+                TriggerSlot(sched, isDl, sfn, true);
+                const VarTtiAllocInfo* blindAlloc = FindDataVarTti(lastAlloc, isDl);
+                NS_TEST_ASSERT_MSG_NE(blindAlloc,
+                                      nullptr,
+                                      dir << " blind retx #" << static_cast<uint32_t>(retx)
+                                          << " expected");
+                if (!blindAlloc)
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(blindAlloc->m_dci->m_ndi),
+                                      0u,
+                                      dir << " blind retx must have NDI=0");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(blindAlloc->m_dci->m_harqProcess),
+                                      static_cast<uint32_t>(disPid),
+                                      dir << " blind retx must stay on same disabled PID");
+                NS_TEST_EXPECT_MSG_EQ(blindAlloc->m_dci->m_harqFeedbackDisabled,
+                                      true,
+                                      dir << " blind retx must keep harqFeedbackDisabled=true");
+                sfn.Add(1);
+            }
+
+            // Next slot after blindRetxCount completes must start a fresh disabled TB (NDI=1).
+            TriggerSlot(sched, isDl, sfn, true);
+            const VarTtiAllocInfo* nextDis = FindDataVarTti(lastAlloc, isDl);
+            NS_TEST_ASSERT_MSG_NE(nextDis, nullptr, dir << " post-blind-retx new TB expected");
+            if (!nextDis)
+            {
+                return;
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(nextDis->m_dci->m_ndi),
+                                  1u,
+                                  dir << " post-blind-retx TB must start a new TB (NDI=1)");
+            NS_TEST_EXPECT_MSG_EQ(nextDis->m_dci->m_harqFeedbackDisabled,
+                                  true,
+                                  dir << " post-blind-retx TB must remain feedback-disabled");
+            NS_TEST_EXPECT_MSG_EQ(expectedDisabled.count(nextDis->m_dci->m_harqProcess),
+                                  1u,
+                                  dir << " post-blind-retx PID must be disabled in mask");
+        }
+    }
+
+    /**
+     * Sub-test 4: Verify HD-FDD ComputeActiveUe() stays consistent with DoScheduleDlData() under
+     * partial DL HARQ disabled masks (both 0xFFFF0000 and 0x0000FFFF).
+     */
+    void RunHdFddPartialMaskConsistency()
+    {
+        const uint8_t numHarq = 32;
+        for (uint32_t mask : {0xFFFF0000u, 0x0000FFFFu})
+        {
+            // Case A: Non-conflicting HD-FDD slot (TA = 1 ms, K1 = 4 -> HARQ-ACK at n + 3 != n).
+            // Must allocate an idle feedback-enabled PID without starvation.
+            {
+                SlotAllocInfo lastAlloc(SfnSf{});
+                PartialHarqHdFddSchedSapUser schedUser(
+                    0,
+                    numHarq,
+                    MilliSeconds(1),
+                    4,
+                    [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                        lastAlloc = p.m_slotAllocInfo;
+                    });
+                HdFddTestCschedSapUser cschedUser;
+                auto sharedMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
+                auto sched = CreateScheduler(&schedUser, &cschedUser, 0, true, sharedMap);
+                PartialHarqSchedCleanupGuard guard{sched};
+
+                sched->SetUeDlHarqFeedbackDisabledMask(1, mask);
+                TriggerSlot(sched, true, SfnSf(1, 0, 0, 0), true);
+                const VarTtiAllocInfo* alloc = FindDataVarTti(lastAlloc, true);
+                NS_TEST_ASSERT_MSG_NE(alloc,
+                                      nullptr,
+                                      "Non-conflicting HD-FDD partial mask 0x"
+                                          << std::hex << mask << std::dec << " must schedule DL");
+                if (!alloc)
+                {
+                    return;
+                }
+                NS_TEST_EXPECT_MSG_EQ(
+                    alloc->m_dci->m_harqFeedbackDisabled,
+                    false,
+                    "Non-conflicting HD-FDD partial mask 0x"
+                        << std::hex << mask << std::dec
+                        << " must allocate an idle feedback-enabled DL HARQ process");
+                const uint8_t pid = alloc->m_dci->m_harqProcess;
+                NS_TEST_EXPECT_MSG_EQ(((mask >> pid) & 1u),
+                                      0u,
+                                      "Non-conflicting HD-FDD DL PID must be unmasked");
+            }
+
+            // Case B: Self-conflicting HD-FDD HARQ-ACK slot (TA = 4 ms, K1 = 4 -> HARQ-ACK at
+            // n + 4 - 4 == n overlaps PDSCH slot n). ComputeActiveUe() must never admit a
+            // feedback-enabled DL DCI whose PUCCH HARQ-ACK self-conflicts with its own PDSCH.
+            {
+                SlotAllocInfo lastAlloc(SfnSf{});
+                PartialHarqHdFddSchedSapUser schedUser(
+                    0,
+                    numHarq,
+                    MilliSeconds(4),
+                    4,
+                    [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                        lastAlloc = p.m_slotAllocInfo;
+                    });
+                HdFddTestCschedSapUser cschedUser;
+                auto sharedMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
+                auto sched = CreateScheduler(&schedUser, &cschedUser, 0, true, sharedMap);
+                PartialHarqSchedCleanupGuard guard{sched};
+
+                sched->SetUeDlHarqFeedbackDisabledMask(1, mask);
+                TriggerSlot(sched, true, SfnSf(1, 0, 0, 0), true);
+                const VarTtiAllocInfo* alloc = FindDataVarTti(lastAlloc, true);
+                if (alloc)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        alloc->m_dci->m_harqFeedbackDisabled,
+                        true,
+                        "Self-conflicting HD-FDD slot (TA==K1) with partial mask 0x"
+                            << std::hex << mask << std::dec
+                            << " must never emit a feedback-enabled DL DCI (ComputeActiveUe vs "
+                               "DoScheduleDlData mismatch)");
+                }
+            }
+        }
+    }
+
+    /**
+     * Sub-test 5: End-to-end Rel-17 32-HARQ MEO 8000 km FDD link with canonical partial mask
+     * 0xFFFF0000 (PIDs 0..15 feedback-enabled, PIDs 16..31 feedback-disabled). Verifies SRB1 RRC
+     * signaling gets HARQ feedback protection before data starts, all 16 enabled DL and UL HARQ
+     * processes are utilized under sustained load without starvation, and overflow to disabled
+     * PIDs proceeds without collision or invalid feedback.
+     */
+    void RunE2e32HarqPartialMaskHighHalf()
+    {
+        struct E2eAuditState
+        {
+            uint32_t mask{0xFFFF0000u};
+            Time dataStartTime{Seconds(0.4)};
+            std::set<uint8_t> inFlightEnabledDl;
+            std::set<uint8_t> observedDlEnabledPids;
+            std::set<uint8_t> observedUlEnabledPids;
+            uint32_t dlEnabledDcisPreData{0};
+            uint32_t dlDisabledDcisPreData{0};
+            uint32_t ulEnabledDcisPreData{0};
+            uint32_t ulDisabledDcisPreData{0};
+            uint32_t dlEnabledDcis{0};
+            uint32_t dlDisabledDcis{0};
+            uint32_t ulEnabledDcis{0};
+            uint32_t ulDisabledDcis{0};
+            uint32_t dlHarqFbCount{0};
+            uint32_t dlMaskViolations{0};
+            uint32_t ulMaskViolations{0};
+            uint32_t dlActiveCollisions{0};
+            uint32_t disabledPidFbViolations{0};
+        };
+
+        E2eAuditState audit;
+        HdFddSimDestroyGuard simGuard;
+
+        // MEO 8000 km (~53 ms RTT > 32 slots at 1 ms/slot) with Rel-17 32 HARQ processes.
+        auto s = BuildFddNtnLink(8000000.0, false, false, false, false, nullptr, 0.0, 32);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+
+        DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(0))
+            ->SetUeDlHarqFeedbackDisabledMask(1, audit.mask);
+        DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1))
+            ->SetUeUlHarqFeedbackDisabledMask(1, audit.mask);
+
+        gnbDev->GetPhy(0)->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](E2eAuditState* st,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg)
+                    {
+                        return;
+                    }
+                    const bool preData = Simulator::Now() < st->dataStartTime;
+                    if (msg->GetMessageType() == NrControlMessage::DL_DCI)
+                    {
+                        auto dciMsg =
+                            ConstCast<NrDlDciMessage>(DynamicCast<const NrDlDciMessage>(msg));
+                        auto dci = dciMsg ? dciMsg->GetDciInfoElement() : nullptr;
+                        if (!dci || dci->m_rnti != 1 || dci->m_type != DciInfoElementTdma::DATA)
+                        {
+                            return;
+                        }
+                        const uint8_t pid = dci->m_harqProcess;
+                        const bool bitDisabled = (pid < 32) && (((st->mask >> pid) & 1u) != 0u);
+                        if (dci->m_harqFeedbackDisabled)
+                        {
+                            ++st->dlDisabledDcis;
+                            if (preData)
+                            {
+                                ++st->dlDisabledDcisPreData;
+                            }
+                            if (!bitDisabled)
+                            {
+                                ++st->dlMaskViolations;
+                            }
+                            if (st->inFlightEnabledDl.count(pid) > 0)
+                            {
+                                ++st->dlActiveCollisions;
+                            }
+                        }
+                        else
+                        {
+                            ++st->dlEnabledDcis;
+                            if (preData)
+                            {
+                                ++st->dlEnabledDcisPreData;
+                            }
+                            st->observedDlEnabledPids.insert(pid);
+                            if (bitDisabled)
+                            {
+                                ++st->dlMaskViolations;
+                            }
+                            if (dci->m_ndi == 1)
+                            {
+                                st->inFlightEnabledDl.insert(pid);
+                            }
+                        }
+                    }
+                    else if (msg->GetMessageType() == NrControlMessage::UL_DCI)
+                    {
+                        auto dciMsg =
+                            ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+                        auto dci = dciMsg ? dciMsg->GetDciInfoElement() : nullptr;
+                        if (!dci || dci->m_rnti != 1 || dci->m_type != DciInfoElementTdma::DATA)
+                        {
+                            return;
+                        }
+                        const uint8_t pid = dci->m_harqProcess;
+                        const bool bitDisabled = (pid < 32) && (((st->mask >> pid) & 1u) != 0u);
+                        if (dci->m_harqFeedbackDisabled)
+                        {
+                            ++st->ulDisabledDcis;
+                            if (preData)
+                            {
+                                ++st->ulDisabledDcisPreData;
+                            }
+                            if (!bitDisabled)
+                            {
+                                ++st->ulMaskViolations;
+                            }
+                        }
+                        else
+                        {
+                            ++st->ulEnabledDcis;
+                            if (preData)
+                            {
+                                ++st->ulEnabledDcisPreData;
+                            }
+                            st->observedUlEnabledPids.insert(pid);
+                            if (bitDisabled)
+                            {
+                                ++st->ulMaskViolations;
+                            }
+                        }
+                    }
+                },
+                &audit));
+
+        gnbDev->GetMac(0)->TraceConnectWithoutContext(
+            "DlHarqFeedback",
+            MakeBoundCallback(
+                +[](E2eAuditState* st, const DlHarqInfo& fb) {
+                    if (fb.m_rnti != 1)
+                    {
+                        return;
+                    }
+                    ++st->dlHarqFbCount;
+                    const uint8_t pid = fb.m_harqProcessId;
+                    if (pid < 32 && (((st->mask >> pid) & 1u) != 0u))
+                    {
+                        ++st->disabledPidFbViolations;
+                    }
+                    if (fb.IsReceivedOk())
+                    {
+                        st->inFlightEnabledDl.erase(pid);
+                    }
+                },
+                &audit));
+
+        uint16_t dlPort = 8310;
+        uint16_t ulPort = 8311;
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSink.Install(s.ueNodes.Get(0));
+        auto ulSinkApps = ulSink.Install(s.remoteHost);
+        dlSinkApps.Start(Seconds(0.1));
+        dlSinkApps.Stop(Seconds(1.1));
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(1.1));
+
+        UdpClientHelper dlClient(s.ueIpIface.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(2000));
+        dlClient.SetAttribute("Interval", TimeValue(MicroSeconds(300)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(1400));
+        auto dlClientApps = dlClient.Install(s.remoteHost);
+        dlClientApps.Start(Seconds(0.4));
+        dlClientApps.Stop(Seconds(0.9));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(2000));
+        ulClient.SetAttribute("Interval", TimeValue(MicroSeconds(300)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(1400));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.4));
+        ulClientApps.Stop(Seconds(0.9));
+
+        Simulator::Stop(Seconds(1.1));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(ueDev->GetRrc()->GetRnti(),
+                              1u,
+                              "E2E 32-HARQ partial mask UE must attach with RNTI 1");
+        NS_TEST_EXPECT_MSG_GT(DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx(),
+                              0u,
+                              "E2E 32-HARQ partial mask link must deliver DL UDP traffic");
+        NS_TEST_EXPECT_MSG_GT(DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx(),
+                              0u,
+                              "E2E 32-HARQ partial mask link must deliver UL UDP traffic");
+        NS_TEST_EXPECT_MSG_GT(audit.dlEnabledDcisPreData,
+                              0u,
+                              "E2E 32-HARQ 0xFFFF0000 must send pre-data RRC/SRB1 DL on "
+                              "feedback-enabled HARQ processes");
+        NS_TEST_EXPECT_MSG_EQ(audit.dlDisabledDcisPreData,
+                              0u,
+                              "E2E 32-HARQ 0xFFFF0000 must not push sparse pre-data RRC/SRB1 DL "
+                              "onto feedback-disabled HARQ processes");
+        NS_TEST_EXPECT_MSG_GT(audit.ulEnabledDcisPreData,
+                              0u,
+                              "E2E 32-HARQ 0xFFFF0000 must send pre-data RRC/SRB1 UL on "
+                              "feedback-enabled HARQ processes");
+        NS_TEST_EXPECT_MSG_EQ(audit.ulDisabledDcisPreData,
+                              0u,
+                              "E2E 32-HARQ 0xFFFF0000 must not push sparse pre-data RRC/SRB1 UL "
+                              "onto feedback-disabled HARQ processes");
+        NS_TEST_EXPECT_MSG_EQ(audit.observedDlEnabledPids.size(),
+                              16u,
+                              "E2E 32-HARQ 0xFFFF0000 must utilize all 16 feedback-enabled DL "
+                              "HARQ processes (PIDs 0..15) without starvation");
+        NS_TEST_EXPECT_MSG_EQ(audit.observedUlEnabledPids.size(),
+                              16u,
+                              "E2E 32-HARQ 0xFFFF0000 must utilize all 16 feedback-enabled UL "
+                              "HARQ processes (PIDs 0..15) without starvation");
+        NS_TEST_EXPECT_MSG_GT(audit.dlDisabledDcis,
+                              0u,
+                              "E2E 32-HARQ 0xFFFF0000 must overflow to feedback-disabled DL PIDs");
+        NS_TEST_EXPECT_MSG_GT(audit.ulDisabledDcis,
+                              0u,
+                              "E2E 32-HARQ 0xFFFF0000 must overflow to feedback-disabled UL PIDs");
+        NS_TEST_EXPECT_MSG_GT(audit.dlHarqFbCount,
+                              0u,
+                              "E2E 32-HARQ 0xFFFF0000 must receive DL HARQ feedback for enabled "
+                              "PIDs");
+        NS_TEST_EXPECT_MSG_EQ(audit.dlMaskViolations,
+                              0u,
+                              "E2E 32-HARQ DL DCIs must strictly match mask 0xFFFF0000");
+        NS_TEST_EXPECT_MSG_EQ(audit.ulMaskViolations,
+                              0u,
+                              "E2E 32-HARQ UL DCIs must strictly match mask 0xFFFF0000");
+        NS_TEST_EXPECT_MSG_EQ(audit.dlActiveCollisions,
+                              0u,
+                              "E2E 32-HARQ disabled DL DCIs must never collide with in-flight "
+                              "enabled PIDs");
+        NS_TEST_EXPECT_MSG_EQ(audit.disabledPidFbViolations,
+                              0u,
+                              "UE must never send DL HARQ feedback for disabled PIDs 16..31");
+    }
+
+    void DoRun() override
+    {
+        for (bool isDl : {true, false})
+        {
+            RunZeroStarvationMaskSweep(isDl);
+            RunSrb1AndPostAckEnabledReclaim(isDl);
+            RunPartialMaskWithBlindHarqRetx(isDl);
+        }
+        RunHdFddPartialMaskConsistency();
+        RunE2e32HarqPartialMaskHighHalf();
     }
 };
 
@@ -21513,6 +22811,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrRlcAmStatusNackAndPollRetxBsrTestCase(), Duration::QUICK);
         AddTestCase(new NrRlcUmIdleToActiveBsrTimerAndDeadlockTestCase(), Duration::QUICK);
         AddTestCase(new NrPdcpZeroReorderingTimerTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnPartialHarqFeedbackEnabledStarvationTestCase(), Duration::QUICK);
     }
 };
 
