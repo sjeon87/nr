@@ -520,6 +520,8 @@ NrRlcUmTxPdcpDiscardTestCase::DoRun()
     // second SDU must be discarded and must NOT be added to the Tx buffer.
     Simulator::Schedule(MilliSeconds(20), [rlc]() { rlc->DoTransmitPdcpPdu(Create<Packet>(200)); });
 
+    // Bound the simulation because NrRlcUm arms m_bsrTimer while the Tx buffer is non-empty.
+    Simulator::Stop(MilliSeconds(25));
     Simulator::Run();
 
     NS_TEST_ASSERT_MSG_EQ(rlc->m_txBuffer.size(),
@@ -1030,6 +1032,8 @@ NrRlcUmTxDelayBudgetDiscardTestCase::DoRun()
     // so the second SDU must be discarded.
     Simulator::Schedule(MilliSeconds(20), [rlc]() { rlc->DoTransmitPdcpPdu(Create<Packet>(200)); });
 
+    // Bound the simulation because NrRlcUm arms m_bsrTimer while the Tx buffer is non-empty.
+    Simulator::Stop(MilliSeconds(25));
     Simulator::Run();
 
     NS_TEST_ASSERT_MSG_EQ(m_dropCount,
