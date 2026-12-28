@@ -120,7 +120,9 @@ NrRlc::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     delete (m_rlcSapProvider);
+    m_rlcSapProvider = nullptr;
     delete (m_macSapUser);
+    m_macSapUser = nullptr;
 }
 
 void

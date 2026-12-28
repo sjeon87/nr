@@ -27,6 +27,12 @@ namespace ns3
 {
 
 class NrGnbRrc;
+class NrGnbRrcProtocolIdeal;
+
+namespace nr
+{
+class NrGnbRrcProtocolReal;
+}
 
 /**
  * @ingroup nr
@@ -232,6 +238,26 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
      * @brief Cancel all pending DU -> CU AM TX delivery confirmation events.
      */
     void CancelPendingTxAckDeliveries();
+
+    /**
+     * @brief Check whether the bound CU NrPdcp entity is non-null and not yet disposed.
+     *
+     * @return True if @ref m_cuPdcp is alive with a valid NrRlcSapUser.
+     */
+    bool IsCuPdcpAlive() const;
+
+    /**
+     * @brief Check whether the bound DU NrRlc entity is non-null and not yet disposed.
+     *
+     * @return True if @ref m_duRlc is alive with a valid NrRlcSapProvider.
+     */
+    bool IsDuRlcAlive() const;
+
+    /**
+     * @brief Restore or clear SAP pointers on bound CU NrPdcp and DU NrRlc entities and release
+     *        bearer smart pointers.
+     */
+    void DetachFromBearer();
 
     void FlushCuPacingQueue();
     void SendDddsFeedback();
@@ -442,6 +468,19 @@ class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, publi
                              std::function<void(NrGnbRrcSapUser*)> fn);
 
     /**
+     * Check whether the installed gNB RRC protocol aggregate is still alive (not disposed).
+     *
+     * @return True if the aggregated RRC protocol entity still owns a live NrGnbRrcSapUser.
+     */
+    bool IsRrcAlive() const;
+
+    /**
+     * Restore original SAP pointers on the gNB RRC and its aggregated protocol entity (or clear
+     * them to nullptr if already disposed) and release held smart pointers.
+     */
+    void DetachFromRrc();
+
+    /**
      * Execute a scheduled F1-C UE CONTEXT RELEASE COMMAND (DU RemoveUe) for @p rnti.
      *
      * @param rnti Target UE C-RNTI.
@@ -449,6 +488,9 @@ class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, publi
      */
     void ExecuteRemoveUe(uint16_t rnti, uint64_t eventId);
 
+    Ptr<NrGnbRrc> m_rrc;                         ///< Installed gNB RRC entity
+    Ptr<nr::NrGnbRrcProtocolReal> m_realProto;   ///< Aggregated real gNB RRC protocol (if active)
+    Ptr<NrGnbRrcProtocolIdeal> m_idealProto;     ///< Aggregated ideal gNB RRC protocol (if active)
     NrGnbRrcSapProvider* m_realProvider{nullptr};
     NrGnbRrcSapUser* m_realUser{nullptr};
     DelayProviderCallback m_delayCb;
@@ -502,6 +544,30 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     std::vector<Ptr<NrNtnF1UProxy>> GetF1UProxies() const;
 
   private:
+    /**
+     * @brief Handle NrGnbRrc::NewUeContext so incoming HO/CHO target DRBs created during
+     *        DoRecvHandoverRequest() receive F1-U proxies immediately after preparation
+     *        (3GPP TS 38.401 Sec. 8.2.2).
+     *
+     * @param cellId Serving cell identifier.
+     * @param rnti Newly allocated UE C-RNTI.
+     */
+    void OnNewUeContext(uint16_t cellId, uint16_t rnti);
+
+    /**
+     * @brief Handle NrGnbRrc::RxRrcConnectionReconfigurationCompleted synchronously before
+     *        NrUeManager processes DrainPacketBuffer() or reconfiguration completion, ensuring
+     *        HO/CHO forwarded DL traffic traverses F1-U and released DRBs are pruned.
+     *
+     * @param rnti UE C-RNTI whose RRCReconfigurationComplete was received.
+     */
+    void OnRxRrcConnectionReconfigurationCompleted(uint16_t rnti);
+
+    /**
+     * @brief Execute the zero-delay post-HO-preparation AttachNewBearers() scan.
+     */
+    void OnHoPrepAttachBearers();
+
     /**
      * @brief Handle RRC bearer-availability traces (ConnectionEstablished,
      *        ConnectionReconfiguration, and HandoverEndOk) by attaching F1-U proxies to new
@@ -568,6 +634,7 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     Time m_dddsInterval{MilliSeconds(10)};   ///< DDDS reporting periodicity for F1-U proxies
     bool m_disposed{false};                  ///< True once DoDispose() or destructor ran
     bool m_tracesConnected{false};           ///< True while RRC trace callbacks are connected
+    EventId m_hoPrepAttachEvent;             ///< Coalesced 0 ns post-HO-preparation attach event
     uint64_t m_nextAttachEventId{0};         ///< Monotonic ID for deferred AttachNewBearers events
     std::map<uint64_t, EventId>
         m_pendingAttachEvents; ///< Pending deferred AttachNewBearers events

@@ -100,10 +100,43 @@ NrNtnF1UProxy::NrNtnF1UProxy() = default;
 
 NrNtnF1UProxy::~NrNtnF1UProxy()
 {
+    m_disposed = true;
     CancelPendingDddsEvents();
     CancelPendingDuDeliveries();
     CancelPendingCuDeliveries();
     CancelPendingTxAckDeliveries();
+    DetachFromBearer();
+}
+
+bool
+NrNtnF1UProxy::IsCuPdcpAlive() const
+{
+    return m_cuPdcp && m_cuPdcp->GetNrRlcSapUser() != nullptr;
+}
+
+bool
+NrNtnF1UProxy::IsDuRlcAlive() const
+{
+    return m_duRlc && m_duRlc->GetNrRlcSapProvider() != nullptr;
+}
+
+void
+NrNtnF1UProxy::DetachFromBearer()
+{
+    const bool cuPdcpAlive = IsCuPdcpAlive();
+    const bool duRlcAlive = IsDuRlcAlive();
+    if (m_cuPdcp)
+    {
+        m_cuPdcp->SetNrRlcSapProvider((cuPdcpAlive && duRlcAlive) ? m_realDuRlcProvider : nullptr);
+    }
+    if (m_duRlc)
+    {
+        m_duRlc->SetNrRlcSapUser((cuPdcpAlive && duRlcAlive) ? m_realCuPdcpUser : nullptr);
+    }
+    m_cuPdcp = nullptr;
+    m_duRlc = nullptr;
+    m_realDuRlcProvider = nullptr;
+    m_realCuPdcpUser = nullptr;
 }
 
 void
@@ -115,19 +148,7 @@ NrNtnF1UProxy::DoDispose()
     CancelPendingDuDeliveries();
     CancelPendingCuDeliveries();
     CancelPendingTxAckDeliveries();
-    const bool cuPdcpAlive = (m_cuPdcp && m_cuPdcp->GetNrRlcSapUser() != nullptr);
-    if (cuPdcpAlive)
-    {
-        m_cuPdcp->SetNrRlcSapProvider(m_realDuRlcProvider);
-    }
-    if (m_duRlc)
-    {
-        m_duRlc->SetNrRlcSapUser(cuPdcpAlive ? m_realCuPdcpUser : nullptr);
-    }
-    m_cuPdcp = nullptr;
-    m_duRlc = nullptr;
-    m_realDuRlcProvider = nullptr;
-    m_realCuPdcpUser = nullptr;
+    DetachFromBearer();
     m_cuPacingQueue.clear();
     m_cuQueuedBytes = 0;
     m_inFlightDlBytes = 0;
@@ -146,7 +167,7 @@ NrNtnF1UProxy::AttachToBearer(Ptr<NrPdcp> cuPdcp,
                               DelayProviderCallback delayCb)
 {
     NS_ABORT_MSG_IF(!cuPdcp || !duRlc, "NrNtnF1UProxy requires non-null NrPdcp and NrRlc");
-    if (m_disposed)
+    if (m_disposed || !cuPdcp->GetNrRlcSapUser() || !duRlc->GetNrRlcSapProvider())
     {
         return;
     }
@@ -204,7 +225,7 @@ NrNtnF1UProxy::GetCurrentOneWayDelay() const
 void
 NrNtnF1UProxy::TransmitPdcpPdu(TransmitPdcpPduParameters params)
 {
-    if (m_disposed || !params.pdcpPdu || !m_duRlc)
+    if (m_disposed || !params.pdcpPdu || !IsDuRlcAlive())
     {
         return;
     }
@@ -259,8 +280,7 @@ NrNtnF1UProxy::DeliverToDuRlc(TransmitPdcpPduParameters params,
                               uint64_t deliveryId)
 {
     m_pendingDuDeliveries.erase(deliveryId);
-    if (m_disposed || duBindingGeneration != m_duBindingGeneration || !m_duRlc ||
-        !m_duRlc->GetNrRlcSapProvider())
+    if (m_disposed || duBindingGeneration != m_duBindingGeneration || !IsDuRlcAlive())
     {
         return;
     }
@@ -275,7 +295,7 @@ NrNtnF1UProxy::DeliverToDuRlc(TransmitPdcpPduParameters params,
 void
 NrNtnF1UProxy::ReceivePdcpPdu(Ptr<Packet> p)
 {
-    if (m_disposed || !p || !m_realCuPdcpUser)
+    if (m_disposed || !p || !m_realCuPdcpUser || !IsCuPdcpAlive())
     {
         return;
     }
@@ -289,7 +309,7 @@ NrNtnF1UProxy::ReceivePdcpPdu(Ptr<Packet> p)
 void
 NrNtnF1UProxy::NotifyTxPduDelivered(Ptr<const Packet> pdcpPdu)
 {
-    if (m_disposed || !pdcpPdu || !m_realCuPdcpUser)
+    if (m_disposed || !pdcpPdu || !m_realCuPdcpUser || !IsCuPdcpAlive())
     {
         return;
     }
@@ -309,9 +329,9 @@ void
 NrNtnF1UProxy::DeliverToCuPdcp(Ptr<Packet> p, uint64_t deliveryId)
 {
     m_pendingCuDeliveries.erase(deliveryId);
-    if (!m_disposed && m_realCuPdcpUser)
+    if (!m_disposed && m_realCuPdcpUser && IsCuPdcpAlive())
     {
-        m_realCuPdcpUser->ReceivePdcpPdu(p);
+        m_cuPdcp->GetNrRlcSapUser()->ReceivePdcpPdu(p);
     }
 }
 
@@ -331,9 +351,9 @@ void
 NrNtnF1UProxy::DeliverTxPduDeliveredToCuPdcp(Ptr<const Packet> pdcpPdu, uint64_t deliveryId)
 {
     m_pendingTxAckDeliveries.erase(deliveryId);
-    if (!m_disposed && m_realCuPdcpUser && pdcpPdu)
+    if (!m_disposed && m_realCuPdcpUser && pdcpPdu && IsCuPdcpAlive())
     {
-        m_realCuPdcpUser->NotifyTxPduDelivered(pdcpPdu);
+        m_cuPdcp->GetNrRlcSapUser()->NotifyTxPduDelivered(pdcpPdu);
     }
 }
 
@@ -447,7 +467,7 @@ NrNtnF1UProxy::ScheduleNextDdds()
 void
 NrNtnF1UProxy::SendDddsFeedback()
 {
-    if (m_disposed || !m_enableDddsFlowControl)
+    if (m_disposed || !m_enableDddsFlowControl || !IsDuRlcAlive())
     {
         return;
     }
@@ -482,7 +502,7 @@ NrNtnF1UProxy::SendDddsFeedback()
 void
 NrNtnF1UProxy::FlushCuPacingQueue()
 {
-    if (m_disposed || !m_duRlc)
+    if (m_disposed || !IsDuRlcAlive())
     {
         return;
     }
@@ -519,7 +539,7 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
                               uint8_t lcid)
 {
     NS_ABORT_MSG_IF(!newDuRlc, "SwitchDuBearer requires non-null target satellite DU RLC");
-    if (m_disposed)
+    if (m_disposed || !newDuRlc->GetNrRlcSapProvider())
     {
         return;
     }
@@ -724,7 +744,43 @@ NrNtnF1CProxy::NrNtnF1CProxy() = default;
 
 NrNtnF1CProxy::~NrNtnF1CProxy()
 {
+    m_disposed = true;
     CancelAllPendingEvents();
+    DetachFromRrc();
+}
+
+bool
+NrNtnF1CProxy::IsRrcAlive() const
+{
+    return (m_realProto && m_realProto->GetNrGnbRrcSapUser() != nullptr) ||
+           (m_idealProto && m_idealProto->GetNrGnbRrcSapUser() != nullptr);
+}
+
+void
+NrNtnF1CProxy::DetachFromRrc()
+{
+    const bool realProtoAlive = (m_realProto && m_realProto->GetNrGnbRrcSapUser() != nullptr);
+    const bool idealProtoAlive = (m_idealProto && m_idealProto->GetNrGnbRrcSapUser() != nullptr);
+    const bool protoAlive = realProtoAlive || idealProtoAlive;
+
+    if (m_rrc && m_rrc->GetNrGnbRrcSapUser() == this)
+    {
+        m_rrc->SetNrGnbRrcSapUser(protoAlive ? m_realUser : nullptr);
+    }
+    if (m_realProto && m_realProto->GetNrGnbRrcSapProvider() == this)
+    {
+        m_realProto->SetNrGnbRrcSapProvider(realProtoAlive ? m_realProvider : nullptr);
+    }
+    if (m_idealProto && m_idealProto->GetNrGnbRrcSapProvider() == this)
+    {
+        m_idealProto->SetNrGnbRrcSapProvider(idealProtoAlive ? m_realProvider : nullptr);
+    }
+
+    m_rrc = nullptr;
+    m_realProto = nullptr;
+    m_idealProto = nullptr;
+    m_realProvider = nullptr;
+    m_realUser = nullptr;
 }
 
 void
@@ -732,8 +788,7 @@ NrNtnF1CProxy::DoDispose()
 {
     m_disposed = true;
     CancelAllPendingEvents();
-    m_realProvider = nullptr;
-    m_realUser = nullptr;
+    DetachFromRrc();
     Object::DoDispose();
 }
 
@@ -821,7 +876,7 @@ NrNtnF1CProxy::ScheduleUlTransfer(uint16_t rnti,
                                   bool requiresActiveContext,
                                   std::function<void(NrGnbRrcSapProvider*)> fn)
 {
-    if (m_disposed || !m_realProvider)
+    if (m_disposed || !m_realProvider || !IsRrcAlive())
     {
         return;
     }
@@ -869,7 +924,7 @@ NrNtnF1CProxy::ExecuteUlTransfer(uint16_t rnti,
             m_pendingUlEventsByRnti.erase(ulIt);
         }
     }
-    if (m_disposed || !m_realProvider)
+    if (m_disposed || !m_realProvider || !IsRrcAlive())
     {
         return;
     }
@@ -880,7 +935,7 @@ void
 NrNtnF1CProxy::ExecuteCellDlTransfer(uint64_t eventId, std::function<void(NrGnbRrcSapUser*)> fn)
 {
     m_pendingEvents.erase(eventId);
-    if (m_disposed || !m_realUser)
+    if (m_disposed || !m_realUser || !IsRrcAlive())
     {
         return;
     }
@@ -892,7 +947,7 @@ NrNtnF1CProxy::ScheduleUeDlTransfer(uint16_t rnti,
                                     bool isRelease,
                                     std::function<void(NrGnbRrcSapUser*)> fn)
 {
-    if (m_disposed || !m_realUser)
+    if (m_disposed || !m_realUser || !IsRrcAlive())
     {
         return;
     }
@@ -958,7 +1013,7 @@ NrNtnF1CProxy::ExecuteUeDlTransfer(uint16_t rnti,
             stateIt->second.pendingNonReleaseEventIds.erase(eventId);
         }
     }
-    if (m_disposed || !m_realUser)
+    if (m_disposed || !m_realUser || !IsRrcAlive())
     {
         return;
     }
@@ -976,7 +1031,7 @@ NrNtnF1CProxy::ExecuteRemoveUe(uint16_t rnti, uint64_t eventId)
         return;
     }
     m_ueDlState.erase(stateIt);
-    if (m_disposed || !m_realUser)
+    if (m_disposed || !m_realUser || !IsRrcAlive())
     {
         return;
     }
@@ -986,27 +1041,50 @@ NrNtnF1CProxy::ExecuteRemoveUe(uint16_t rnti, uint64_t eventId)
 bool
 NrNtnF1CProxy::Install(Ptr<NrGnbNetDevice> gnbDev, DelayProviderCallback delayCb)
 {
-    if (!gnbDev || !gnbDev->GetRrc())
+    if (m_disposed || !gnbDev || !gnbDev->GetRrc())
     {
         return false;
     }
+
+    if (m_rrc || m_realProto || m_idealProto)
+    {
+        CancelAllPendingEvents();
+        DetachFromRrc();
+    }
+
     if (!delayCb.IsNull())
     {
         m_delayCb = delayCb;
     }
 
     Ptr<NrGnbRrc> rrc = gnbDev->GetRrc();
-    m_realProvider = rrc->GetNrGnbRrcSapProvider();
-    m_realUser = rrc->GetNrGnbRrcSapUser();
+    NrGnbRrcSapProvider* realProvider = rrc->GetNrGnbRrcSapProvider();
+    NrGnbRrcSapUser* realUser = rrc->GetNrGnbRrcSapUser();
 
     if (auto realProto = rrc->GetObject<nr::NrGnbRrcProtocolReal>())
     {
+        if (realProto->GetNrGnbRrcSapUser() == nullptr)
+        {
+            return false;
+        }
+        m_rrc = rrc;
+        m_realProto = realProto;
+        m_realProvider = realProvider;
+        m_realUser = realUser;
         realProto->SetNrGnbRrcSapProvider(this);
         rrc->SetNrGnbRrcSapUser(this);
         return true;
     }
     if (auto idealProto = rrc->GetObject<NrGnbRrcProtocolIdeal>())
     {
+        if (idealProto->GetNrGnbRrcSapUser() == nullptr)
+        {
+            return false;
+        }
+        m_rrc = rrc;
+        m_idealProto = idealProto;
+        m_realProvider = realProvider;
+        m_realUser = realUser;
         idealProto->SetNrGnbRrcSapProvider(this);
         rrc->SetNrGnbRrcSapUser(this);
         return true;
@@ -1068,7 +1146,7 @@ void
 NrNtnF1CProxy::CompleteSetupUe(uint16_t rnti, CompleteSetupUeParameters params)
 {
     // Synchronous local setup callback (keeps SRB0/SRB1 pointers initialized immediately)
-    if (!m_disposed && m_realProvider)
+    if (!m_disposed && m_realProvider && IsRrcAlive())
     {
         m_realProvider->CompleteSetupUe(rnti, params);
     }
@@ -1147,7 +1225,7 @@ NrNtnF1CProxy::RecvIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId)
 void
 NrNtnF1CProxy::SetupUe(uint16_t rnti, SetupUeParameters params)
 {
-    if (m_disposed || !m_realUser)
+    if (m_disposed || !m_realUser || !IsRrcAlive())
     {
         return;
     }
@@ -1181,7 +1259,7 @@ NrNtnF1CProxy::SetupUe(uint16_t rnti, SetupUeParameters params)
 void
 NrNtnF1CProxy::RemoveUe(uint16_t rnti)
 {
-    if (m_disposed || !m_realUser)
+    if (m_disposed || !m_realUser || !IsRrcAlive())
     {
         return;
     }
@@ -1229,7 +1307,7 @@ NrNtnF1CProxy::RemoveUe(uint16_t rnti)
 void
 NrNtnF1CProxy::SendSystemInformation(uint16_t cellId, SystemInformation msg)
 {
-    if (m_disposed || !m_realUser)
+    if (m_disposed || !m_realUser || !IsRrcAlive())
     {
         return;
     }
@@ -1298,26 +1376,31 @@ NrNtnF1CProxy::SendRrcConnectionReject(uint16_t rnti, RrcConnectionReject msg)
 Ptr<Packet>
 NrNtnF1CProxy::EncodeHandoverPreparationInformation(HandoverPreparationInfo msg)
 {
-    return m_realUser ? m_realUser->EncodeHandoverPreparationInformation(msg) : nullptr;
+    return (!m_disposed && m_realUser && IsRrcAlive())
+               ? m_realUser->EncodeHandoverPreparationInformation(msg)
+               : nullptr;
 }
 
 NrRrcSap::HandoverPreparationInfo
 NrNtnF1CProxy::DecodeHandoverPreparationInformation(Ptr<Packet> p)
 {
-    return m_realUser ? m_realUser->DecodeHandoverPreparationInformation(p)
-                      : HandoverPreparationInfo{};
+    return (!m_disposed && m_realUser && IsRrcAlive())
+               ? m_realUser->DecodeHandoverPreparationInformation(p)
+               : HandoverPreparationInfo{};
 }
 
 Ptr<Packet>
 NrNtnF1CProxy::EncodeHandoverCommand(RrcConnectionReconfiguration msg)
 {
-    return m_realUser ? m_realUser->EncodeHandoverCommand(msg) : nullptr;
+    return (!m_disposed && m_realUser && IsRrcAlive()) ? m_realUser->EncodeHandoverCommand(msg)
+                                                       : nullptr;
 }
 
 NrRrcSap::RrcConnectionReconfiguration
 NrNtnF1CProxy::DecodeHandoverCommand(Ptr<Packet> p)
 {
-    return m_realUser ? m_realUser->DecodeHandoverCommand(p) : RrcConnectionReconfiguration{};
+    return (!m_disposed && m_realUser && IsRrcAlive()) ? m_realUser->DecodeHandoverCommand(p)
+                                                       : RrcConnectionReconfiguration{};
 }
 
 // =============================================================================
@@ -1400,11 +1483,17 @@ NrNtnF1SplitManager::DisconnectRrcTraces()
     if (m_tracesConnected && m_rrc)
     {
         m_rrc->TraceDisconnectWithoutContext(
+            "NewUeContext",
+            MakeCallback(&NrNtnF1SplitManager::OnNewUeContext, this));
+        m_rrc->TraceDisconnectWithoutContext(
             "ConnectionEstablished",
             MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
         m_rrc->TraceDisconnectWithoutContext(
             "ConnectionReconfiguration",
             MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
+        m_rrc->TraceDisconnectWithoutContext(
+            "RxRrcConnectionReconfigurationCompleted",
+            MakeCallback(&NrNtnF1SplitManager::OnRxRrcConnectionReconfigurationCompleted, this));
         m_rrc->TraceDisconnectWithoutContext(
             "HandoverEndOk",
             MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
@@ -1419,6 +1508,12 @@ NrNtnF1SplitManager::DisconnectRrcTraces()
 void
 NrNtnF1SplitManager::CancelPendingAttachEvents()
 {
+    if (m_hoPrepAttachEvent.IsPending())
+    {
+        Simulator::Cancel(m_hoPrepAttachEvent);
+    }
+    m_hoPrepAttachEvent = EventId();
+
     auto pending = std::move(m_pendingAttachEvents);
     m_pendingAttachEvents.clear();
     for (auto& [id, ev] : pending)
@@ -1487,7 +1582,8 @@ NrNtnF1SplitManager::Install(Ptr<NrGnbNetDevice> gnbDev, DelayProviderCallback d
         return false;
     }
 
-    if (m_gnbDev || m_rrc || m_f1cProxy || !m_f1uProxies.empty() || !m_pendingAttachEvents.empty())
+    if (m_gnbDev || m_rrc || m_f1cProxy || !m_f1uProxies.empty() || !m_pendingAttachEvents.empty() ||
+        m_hoPrepAttachEvent.IsPending())
     {
         Cleanup();
     }
@@ -1504,11 +1600,17 @@ NrNtnF1SplitManager::Install(Ptr<NrGnbNetDevice> gnbDev, DelayProviderCallback d
     const bool ok = m_f1cProxy->Install(gnbDev, m_delayCb);
 
     m_rrc->TraceConnectWithoutContext(
+        "NewUeContext",
+        MakeCallback(&NrNtnF1SplitManager::OnNewUeContext, this));
+    m_rrc->TraceConnectWithoutContext(
         "ConnectionEstablished",
         MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
     m_rrc->TraceConnectWithoutContext(
         "ConnectionReconfiguration",
         MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
+    m_rrc->TraceConnectWithoutContext(
+        "RxRrcConnectionReconfigurationCompleted",
+        MakeCallback(&NrNtnF1SplitManager::OnRxRrcConnectionReconfigurationCompleted, this));
     m_rrc->TraceConnectWithoutContext(
         "HandoverEndOk",
         MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
@@ -1553,6 +1655,46 @@ NrNtnF1SplitManager::SetDelayProvider(DelayProviderCallback delayCb)
             proxy->SetDelayProvider(delayCb);
         }
     }
+}
+
+void
+NrNtnF1SplitManager::OnNewUeContext(uint16_t /*cellId*/, uint16_t rnti)
+{
+    if (m_disposed || !m_rrc || rnti == 0 || !m_rrc->HasUeManager(rnti))
+    {
+        return;
+    }
+    Ptr<NrUeManager> ueMgr = m_rrc->GetUeManager(rnti);
+    if (!ueMgr || ueMgr->GetState() != NrUeManager::HANDOVER_JOINING)
+    {
+        return;
+    }
+    if (!m_hoPrepAttachEvent.IsPending())
+    {
+        m_hoPrepAttachEvent =
+            Simulator::Schedule(Seconds(0), &NrNtnF1SplitManager::OnHoPrepAttachBearers, this);
+    }
+}
+
+void
+NrNtnF1SplitManager::OnRxRrcConnectionReconfigurationCompleted(uint16_t /*rnti*/)
+{
+    if (m_disposed)
+    {
+        return;
+    }
+    AttachNewBearers();
+}
+
+void
+NrNtnF1SplitManager::OnHoPrepAttachBearers()
+{
+    m_hoPrepAttachEvent = EventId();
+    if (m_disposed)
+    {
+        return;
+    }
+    AttachNewBearers();
 }
 
 void
@@ -1602,7 +1744,9 @@ NrNtnF1SplitManager::AttachNewBearers()
         {
             const auto& drbMap = ueIt->second->GetDrbMap();
             auto drbIt = drbMap.find(drbId);
-            if (drbIt != drbMap.end() && drbIt->second &&
+            if (drbIt != drbMap.end() && drbIt->second && drbIt->second->m_pdcp &&
+                drbIt->second->m_rlc && drbIt->second->m_pdcp->GetNrRlcSapUser() != nullptr &&
+                drbIt->second->m_rlc->GetNrRlcSapProvider() != nullptr &&
                 it->second->MatchesBearer(drbIt->second->m_pdcp, drbIt->second->m_rlc))
             {
                 stillValid = true;
@@ -1634,7 +1778,9 @@ NrNtnF1SplitManager::AttachNewBearers()
         }
         for (const auto& [drbId, drbInfo] : ueMgr->GetDrbMap())
         {
-            if (!drbInfo || !drbInfo->m_pdcp || !drbInfo->m_rlc)
+            if (!drbInfo || !drbInfo->m_pdcp || !drbInfo->m_rlc ||
+                drbInfo->m_pdcp->GetNrRlcSapUser() == nullptr ||
+                drbInfo->m_rlc->GetNrRlcSapProvider() == nullptr)
             {
                 continue;
             }
