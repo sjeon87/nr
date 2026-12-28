@@ -2012,7 +2012,7 @@ NrMacSchedulerNs3::DoScheduleDlData(PointInFTPlane* spoint,
             ChangeDlBeam(spoint, symPerBeam.at(GetBeam(beam)));
             usedSym += allocSym;
             slotAlloc->m_numSymAlloc += allocSym;
-            NS_ASSERT_MSG(slotAlloc->m_numSymAlloc <= 14,
+            NS_ASSERT_MSG(slotAlloc->m_numSymAlloc <= m_macSchedSapUser->GetSymbolsPerSlot(),
                           "Invalid number of symbols: " << slotAlloc->m_numSymAlloc
                                                         << " symbols. ");
         }
@@ -2235,7 +2235,7 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
             ChangeUlBeam(spoint, symPerBeam.at(GetBeam(beam)));
             usedSym += allocSym;
             slotAlloc->m_numSymAlloc += allocSym;
-            NS_ASSERT_MSG(slotAlloc->m_numSymAlloc <= 14,
+            NS_ASSERT_MSG(slotAlloc->m_numSymAlloc <= m_macSchedSapUser->GetSymbolsPerSlot(),
                           "Invalid number of symbols: " << slotAlloc->m_numSymAlloc
                                                         << " symbols. ");
         }
@@ -2359,13 +2359,15 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
     }
     auto& ulAllocations = ulAllocationIt->second;
 
+    const uint32_t symbolsPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+
     // add slot for DL control, at symbol 0
     PrependCtrlSym(0,
                    m_dlCtrlSymbols,
                    DciInfoElementTdma::DL,
                    &dlSlot.m_slotAllocInfo.m_varTtiAllocInfo);
     dlSlot.m_slotAllocInfo.m_numSymAlloc += m_dlCtrlSymbols;
-    NS_ASSERT_MSG(dlSlot.m_slotAllocInfo.m_numSymAlloc <= 14,
+    NS_ASSERT_MSG(dlSlot.m_slotAllocInfo.m_numSymAlloc <= symbolsPerSlot,
                   "Invalid number of symbols: " << dlSlot.m_slotAllocInfo.m_numSymAlloc
                                                 << " symbols. ");
 
@@ -2373,13 +2375,17 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
     if (params.m_slotType == LteNrTddSlotType::S)
     {
         NS_LOG_INFO("S slot, adding UL CTRL");
-        AppendCtrlSym(static_cast<uint8_t>(m_macSchedSapUser->GetSymbolsPerSlot() - 1),
+        NS_ASSERT_MSG(symbolsPerSlot >= m_ulCtrlSymbols,
+                      "UL CTRL symbols (" << static_cast<uint32_t>(m_ulCtrlSymbols)
+                                          << ") exceed symbols per slot (" << symbolsPerSlot
+                                          << ")");
+        AppendCtrlSym(static_cast<uint8_t>(symbolsPerSlot - m_ulCtrlSymbols),
                       m_ulCtrlSymbols,
                       DciInfoElementTdma::UL,
                       &dlSlot.m_slotAllocInfo.m_varTtiAllocInfo);
         ulAllocations.m_totUlSym += m_ulCtrlSymbols;
         dlSlot.m_slotAllocInfo.m_numSymAlloc += m_ulCtrlSymbols;
-        NS_ASSERT_MSG(dlSlot.m_slotAllocInfo.m_numSymAlloc <= 14,
+        NS_ASSERT_MSG(dlSlot.m_slotAllocInfo.m_numSymAlloc <= symbolsPerSlot,
                       "Invalid number of symbols: " << dlSlot.m_slotAllocInfo.m_numSymAlloc
                                                     << " symbols. ");
     }
@@ -2504,7 +2510,7 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
         dlSlot.m_slotAllocInfo.m_varTtiAllocInfo,
         m_ueMap,
         GetDlBitmask(),
-        14);
+        static_cast<uint8_t>(symbolsPerSlot));
 #endif
 }
 
@@ -2555,13 +2561,18 @@ NrMacSchedulerNs3::ScheduleUl(const NrMacSchedSapProvider::SchedUlTriggerReqPara
     ulSlot.m_slotAllocInfo.m_sfnSf = params.m_snfSf;
     ulSlot.m_slotAllocInfo.m_type = SlotAllocInfo::UL;
 
-    // add slot for UL control, at last symbol, for slot type F and UL.
-    AppendCtrlSym(static_cast<uint8_t>(m_macSchedSapUser->GetSymbolsPerSlot() - 1),
+    const uint32_t symbolsPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    NS_ASSERT_MSG(symbolsPerSlot >= m_ulCtrlSymbols,
+                  "UL CTRL symbols (" << static_cast<uint32_t>(m_ulCtrlSymbols)
+                                      << ") exceed symbols per slot (" << symbolsPerSlot << ")");
+
+    // add slot for UL control, at the last m_ulCtrlSymbols symbols, for slot type F and UL.
+    AppendCtrlSym(static_cast<uint8_t>(symbolsPerSlot - m_ulCtrlSymbols),
                   m_ulCtrlSymbols,
                   DciInfoElementTdma::UL,
                   &ulSlot.m_slotAllocInfo.m_varTtiAllocInfo);
     ulSlot.m_slotAllocInfo.m_numSymAlloc += m_ulCtrlSymbols;
-    NS_ASSERT_MSG(ulSlot.m_slotAllocInfo.m_numSymAlloc <= 14,
+    NS_ASSERT_MSG(ulSlot.m_slotAllocInfo.m_numSymAlloc <= symbolsPerSlot,
                   "Invalid number of symbols: " << ulSlot.m_slotAllocInfo.m_numSymAlloc
                                                 << " symbols. ");
 
@@ -2617,7 +2628,7 @@ NrMacSchedulerNs3::ScheduleUl(const NrMacSchedSapProvider::SchedUlTriggerReqPara
         ulSlot.m_slotAllocInfo.m_varTtiAllocInfo,
         m_ueMap,
         GetUlBitmask(),
-        14);
+        static_cast<uint8_t>(symbolsPerSlot));
 #endif
 }
 
@@ -2666,11 +2677,17 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
 {
     NS_LOG_FUNCTION(this);
 
-    NS_ASSERT(allocInfo->m_varTtiAllocInfo.size() == 1); // Just the UL CTRL
+    NS_ASSERT(allocInfo->m_varTtiAllocInfo.size() == m_ulCtrlSymbols); // Just the UL CTRL
 
-    uint8_t dataSymPerSlot = m_macSchedSapUser->GetSymbolsPerSlot() - m_ulCtrlSymbols;
+    const uint32_t symbolsPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    NS_ASSERT_MSG(symbolsPerSlot >= m_ulCtrlSymbols,
+                  "UL CTRL symbols (" << static_cast<uint32_t>(m_ulCtrlSymbols)
+                                      << ") exceed symbols per slot (" << symbolsPerSlot << ")");
+    uint8_t dataSymPerSlot = static_cast<uint8_t>(symbolsPerSlot - m_ulCtrlSymbols);
     if (type == LteNrTddSlotType::F)
     { // if it's a type F, we have to consider DL CTRL symbols, otherwise, don't
+        NS_ASSERT_MSG(dataSymPerSlot >= m_dlCtrlSymbols,
+                      "CTRL symbols exceed symbols per slot (" << symbolsPerSlot << ")");
         dataSymPerSlot -= m_dlCtrlSymbols;
     }
 
@@ -2693,7 +2710,7 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
 
     // Start the assignation from the last available data symbol, and like a shrimp
     // go backward.
-    uint8_t lastSym = m_macSchedSapUser->GetSymbolsPerSlot() - m_ulCtrlSymbols;
+    uint8_t lastSym = static_cast<uint8_t>(symbolsPerSlot - m_ulCtrlSymbols);
     PointInFTPlane ulAssignationStartPoint(0, lastSym);
     uint8_t ulSymAvail = dataSymPerSlot;
 
@@ -2725,7 +2742,7 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
                                     << " symbols for UL MSG3");
         ulSymAvail -= usedMsg3;
         allocInfo->m_numSymAlloc += usedMsg3;
-        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= 14,
+        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= symbolsPerSlot,
                       "Invalid number of symbols: " << allocInfo->m_numSymAlloc << " symbols. ");
     }
 
@@ -2742,7 +2759,7 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
                                     << " symbols for UL MSG3 retx");
         ulSymAvail -= usedMsg3Retx;
         allocInfo->m_numSymAlloc += usedMsg3Retx;
-        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= 14,
+        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= symbolsPerSlot,
                       "Invalid number of symbols: " << allocInfo->m_numSymAlloc << " symbols. ");
     }
 
@@ -2837,8 +2854,7 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
         ulSymAvail -= usedUl;
     }
 
-    std::vector<uint32_t> symToAl;
-    symToAl.resize(15, 0);
+    std::vector<uint32_t> symToAl(symbolsPerSlot, 0);
 
     auto& totUlSym = m_ulAllocationMap.at(ulSfn.GetEncoding()).m_totUlSym;
     auto& allocations = m_ulAllocationMap.at(ulSfn.GetEncoding()).m_ulAllocations;
@@ -2849,6 +2865,10 @@ NrMacSchedulerNs3::DoScheduleUl(const std::vector<UlHarqInfo>& ulHarqFeedback,
             // Here we are assuming (with the assignment) that all the
             // allocations starting at a particular symbol will have the same
             // length.
+            NS_ASSERT_MSG(alloc.m_dci->m_symStart < symToAl.size(),
+                          "UL allocation symStart "
+                              << static_cast<uint32_t>(alloc.m_dci->m_symStart)
+                              << " exceeds symbols per slot " << symToAl.size());
             symToAl[alloc.m_dci->m_symStart] = alloc.m_dci->m_numSym;
             NS_LOG_INFO("UL Allocation. RNTI " << alloc.m_dci->m_rnti << ", symStart "
                                                << static_cast<uint32_t>(alloc.m_dci->m_symStart)
@@ -2967,7 +2987,7 @@ NrMacSchedulerNs3::DoScheduleSrs(PointInFTPlane* spoint, SlotAllocInfo* allocInf
         dci->m_rbgBitmask = GetUlBitmask();
 
         allocInfo->m_numSymAlloc += 1;
-        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= 14,
+        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= m_macSchedSapUser->GetSymbolsPerSlot(),
                       "Invalid number of symbols: " << dci->m_numSym << " symbols. ");
 
         allocInfo->m_varTtiAllocInfo.emplace_front(dci);
@@ -3097,7 +3117,15 @@ NrMacSchedulerNs3::DoScheduleDl(const std::vector<DlHarqInfo>& dlHarqFeedback,
     NS_LOG_FUNCTION(this);
     NS_ASSERT(activeDlUe != nullptr);
 
-    uint8_t dataSymPerSlot = m_macSchedSapUser->GetSymbolsPerSlot() - m_dlCtrlSymbols;
+    const uint32_t symbolsPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    NS_ASSERT_MSG(symbolsPerSlot >= m_dlCtrlSymbols,
+                  "DL CTRL symbols (" << static_cast<uint32_t>(m_dlCtrlSymbols)
+                                      << ") exceed symbols per slot (" << symbolsPerSlot << ")");
+    uint8_t dataSymPerSlot = static_cast<uint8_t>(symbolsPerSlot - m_dlCtrlSymbols);
+    NS_ASSERT_MSG(dataSymPerSlot >= ulAllocations.m_totUlSym,
+                  "UL allocations (" << static_cast<uint32_t>(ulAllocations.m_totUlSym)
+                                     << ") exceed available non-DL-CTRL symbols ("
+                                     << static_cast<uint32_t>(dataSymPerSlot) << ")");
 
     uint8_t dlSymAvail = dataSymPerSlot - ulAllocations.m_totUlSym;
     PointInFTPlane dlAssignationStartPoint(0, m_dlCtrlSymbols);
@@ -3134,7 +3162,7 @@ NrMacSchedulerNs3::DoScheduleDl(const std::vector<DlHarqInfo>& dlHarqFeedback,
         dlSymAvail -= usedHarq;
         dlAssignationStartPoint.m_sym += usedHarq;
         allocInfo->m_numSymAlloc += usedHarq;
-        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= 14,
+        NS_ASSERT_MSG(allocInfo->m_numSymAlloc <= symbolsPerSlot,
                       "Invalid number of symbols: " << allocInfo->m_numSymAlloc << " symbols. ");
     }
 
