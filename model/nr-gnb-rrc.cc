@@ -1909,8 +1909,9 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
         // The UE was already commanded to leave the source cell and the target gNB aborted
         // the handover (e.g. HandoverJoiningTimeout or max RACH failure) and deleted its own
         // UE context. Per 3GPP TS 38.300 Sec. 9.2.3.2 / TS 36.423 Sec. 8.2.1 the handover is
-        // over, so release the departed source UE context locally: no RRC message is sent
-        // over the air because the UE is no longer served by the source cell.
+        // over, so release the departed source UE context locally via RemoveUe(): no RRC
+        // message is sent over the air because the UE is no longer served by the source cell,
+        // and core-network bearers are not torn down.
         NS_LOG_INFO("target gNB sent HO preparation failure in HANDOVER_LEAVING, releasing "
                     "departed source UE context of RNTI "
                     << m_rnti);
@@ -1918,7 +1919,6 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
         Ptr<NrUeManager> self(this);
         const uint16_t rnti = m_rnti;
         Ptr<NrGnbRrc> rrc = m_rrc;
-        RecvIdealUeContextRemoveRequest(rnti);
         rrc->RemoveUe(rnti);
         break;
     }
