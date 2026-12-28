@@ -26,6 +26,8 @@
 namespace ns3
 {
 
+class NrGnbRrc;
+
 /**
  * @ingroup nr
  * @brief 3GPP TS 38.425 / Option 2 Regenerative Split F1-U Proxy (gNB-CU on ground <-> gNB-DU on
@@ -71,6 +73,15 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     void AttachToBearer(Ptr<NrPdcp> cuPdcp,
                         Ptr<NrRlc> duRlc,
                         DelayProviderCallback delayCb = DelayProviderCallback());
+
+    /**
+     * @brief Check whether this F1-U proxy is currently bound to the specified PDCP and RLC pair.
+     *
+     * @param cuPdcp Ground CU PDCP entity to match.
+     * @param duRlc Satellite DU RLC entity to match.
+     * @return True if both @p cuPdcp and @p duRlc match the currently attached bearer entities.
+     */
+    bool MatchesBearer(Ptr<NrPdcp> cuPdcp, Ptr<NrRlc> duRlc) const;
 
     /**
      * @brief Set fallback fixed one-way F1-U feeder delay when no callback is provided.
@@ -137,19 +148,18 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
      *
      * @param delay One-way F1-U propagation delay.
      * @param params RLC SAP transmission parameters.
-     * @param targetRlc Target satellite DU RLC entity.
      */
-    void ScheduleDeliverToDuRlc(Time delay, TransmitPdcpPduParameters params, Ptr<NrRlc> targetRlc);
+    void ScheduleDeliverToDuRlc(Time delay, TransmitPdcpPduParameters params);
 
     /**
      * @brief Deliver a scheduled DL PDCP PDU to the active satellite DU RLC.
      *
      * @param params RLC SAP transmission parameters.
-     * @param targetRlc Target satellite DU RLC entity bound when scheduled.
+     * @param duBindingGeneration DU binding generation active when the delivery was scheduled.
      * @param deliveryId Tracking identifier for this scheduled event.
      */
     void DeliverToDuRlc(TransmitPdcpPduParameters params,
-                        Ptr<NrRlc> targetRlc,
+                        uint64_t duBindingGeneration,
                         uint64_t deliveryId);
 
     /**
@@ -246,6 +256,7 @@ class NR_EXPORT NrNtnF1UProxy : public Object, public NrRlcSapProvider, public N
     std::deque<TransmitPdcpPduParameters> m_cuPacingQueue;
     EventId m_dddsEvent;
     bool m_disposed{false};                           ///< True once DoDispose() has executed
+    uint64_t m_duBindingGeneration{0};                ///< Generation counter for bound DU RLC
     uint64_t m_nextDeliveryId{0};                     ///< Monotonic ID for DL DU delivery events
     std::map<uint64_t, PendingDuDelivery>
         m_pendingDuDeliveries;                        ///< Pending DL DeliverToDuRlc events & PDUs
@@ -491,16 +502,77 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     std::vector<Ptr<NrNtnF1UProxy>> GetF1UProxies() const;
 
   private:
+    /**
+     * @brief Handle RRC bearer-availability traces (ConnectionEstablished,
+     *        ConnectionReconfiguration, and HandoverEndOk) by attaching F1-U proxies to new
+     *        DRBs immediately and scheduling a 5 ms follow-up scan.
+     *
+     * @param imsi UE International Mobile Subscriber Identity.
+     * @param cellId Serving cell identifier.
+     * @param rnti UE C-RNTI.
+     */
     void OnConnectionEstablished(uint64_t imsi, uint16_t cellId, uint16_t rnti);
 
-    Ptr<NrGnbNetDevice> m_gnbDev;
-    Ptr<NrNtnF1CProxy> m_f1cProxy;
-    DelayProviderCallback m_delayCb;
-    Time m_fixedDelay{MilliSeconds(4)};
-    uint32_t m_duDesiredBufferBytes{262144};
-    Time m_dddsInterval{MilliSeconds(10)};
+    /**
+     * @brief Handle NrGnbRrc::NotifyConnectionRelease by detaching and disposing all F1-U
+     *        proxies owned by the departing UE (3GPP TS 38.473 Sec. 8.3.3).
+     *
+     * @param imsi Departing UE International Mobile Subscriber Identity.
+     * @param cellId Serving cell identifier.
+     * @param rnti Departing UE C-RNTI.
+     */
+    void OnConnectionRelease(uint64_t imsi, uint16_t cellId, uint16_t rnti);
 
-    // Keyed by (rnti << 8) | drbId
+    /**
+     * @brief Schedule a tracked deferred AttachNewBearers() scan.
+     *
+     * @param delay Delay before running AttachNewBearers().
+     */
+    void ScheduleAttachNewBearers(Time delay);
+
+    /**
+     * @brief Execute a scheduled deferred AttachNewBearers() event if not disposed.
+     *
+     * @param eventId Tracking identifier of the scheduled attach event.
+     */
+    void OnScheduledAttachBearers(uint64_t eventId);
+
+    /**
+     * @brief Cancel all pending deferred AttachNewBearers() events.
+     */
+    void CancelPendingAttachEvents();
+
+    /**
+     * @brief Disconnect all raw-this RRC trace callbacks from the managed NrGnbRrc.
+     */
+    void DisconnectRrcTraces();
+
+    /**
+     * @brief Detach and dispose all F1-U proxies associated with @p rnti.
+     *
+     * @param rnti Target UE C-RNTI whose F1-U proxies are released.
+     */
+    void DetachBearersForUe(uint16_t rnti);
+
+    /**
+     * @brief Release all trace hooks, pending attach events, and owned F1-C/F1-U proxies.
+     */
+    void Cleanup();
+
+    Ptr<NrGnbNetDevice> m_gnbDev;            ///< Managed satellite gNB net device
+    Ptr<NrGnbRrc> m_rrc;                     ///< Managed gNB RRC with connected trace callbacks
+    Ptr<NrNtnF1CProxy> m_f1cProxy;           ///< Installed F1-C control-plane delay proxy
+    DelayProviderCallback m_delayCb;         ///< Optional dynamic one-way feeder delay provider
+    Time m_fixedDelay{MilliSeconds(4)};      ///< Fallback fixed one-way feeder delay
+    uint32_t m_duDesiredBufferBytes{262144}; ///< Desired DU RLC buffer budget for F1-U proxies
+    Time m_dddsInterval{MilliSeconds(10)};   ///< DDDS reporting periodicity for F1-U proxies
+    bool m_disposed{false};                  ///< True once DoDispose() or destructor ran
+    bool m_tracesConnected{false};           ///< True while RRC trace callbacks are connected
+    uint64_t m_nextAttachEventId{0};         ///< Monotonic ID for deferred AttachNewBearers events
+    std::map<uint64_t, EventId>
+        m_pendingAttachEvents; ///< Pending deferred AttachNewBearers events
+
+    /// Active F1-U proxies keyed by (static_cast<uint32_t>(rnti) << 8) | drbId
     std::map<uint32_t, Ptr<NrNtnF1UProxy>> m_f1uProxies;
 };
 

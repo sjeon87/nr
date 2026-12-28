@@ -110,17 +110,19 @@ void
 NrNtnF1UProxy::DoDispose()
 {
     m_disposed = true;
+    ++m_duBindingGeneration;
     CancelPendingDddsEvents();
     CancelPendingDuDeliveries();
     CancelPendingCuDeliveries();
     CancelPendingTxAckDeliveries();
+    const bool cuPdcpAlive = (m_cuPdcp && m_cuPdcp->GetNrRlcSapUser() != nullptr);
+    if (cuPdcpAlive)
+    {
+        m_cuPdcp->SetNrRlcSapProvider(m_realDuRlcProvider);
+    }
     if (m_duRlc)
     {
-        m_duRlc->SetNrRlcSapUser(nullptr);
-    }
-    if (m_cuPdcp)
-    {
-        m_cuPdcp->SetNrRlcSapProvider(nullptr);
+        m_duRlc->SetNrRlcSapUser(cuPdcpAlive ? m_realCuPdcpUser : nullptr);
     }
     m_cuPdcp = nullptr;
     m_duRlc = nullptr;
@@ -130,6 +132,12 @@ NrNtnF1UProxy::DoDispose()
     m_cuQueuedBytes = 0;
     m_inFlightDlBytes = 0;
     Object::DoDispose();
+}
+
+bool
+NrNtnF1UProxy::MatchesBearer(Ptr<NrPdcp> cuPdcp, Ptr<NrRlc> duRlc) const
+{
+    return (m_cuPdcp == cuPdcp) && (m_duRlc == duRlc);
 }
 
 void
@@ -150,6 +158,7 @@ NrNtnF1UProxy::AttachToBearer(Ptr<NrPdcp> cuPdcp,
     {
         m_cuPdcp->SetNrRlcSapProvider(nullptr);
     }
+    ++m_duBindingGeneration;
     m_cuPdcp = cuPdcp;
     m_duRlc = duRlc;
     if (!delayCb.IsNull())
@@ -221,7 +230,7 @@ NrNtnF1UProxy::TransmitPdcpPdu(TransmitPdcpPduParameters params)
     const Time d = GetCurrentOneWayDelay();
     m_stats.lastOneWayDelay = d;
     m_inFlightDlBytes += pktSize;
-    ScheduleDeliverToDuRlc(d, params, m_duRlc);
+    ScheduleDeliverToDuRlc(d, params);
 
     if (m_enableDddsFlowControl && !m_dddsEvent.IsPending() && m_dddsReportInterval > Time(0) &&
         m_inFlightDlBytes > m_pendingDddsCreditBytes)
@@ -231,27 +240,27 @@ NrNtnF1UProxy::TransmitPdcpPdu(TransmitPdcpPduParameters params)
 }
 
 void
-NrNtnF1UProxy::ScheduleDeliverToDuRlc(Time delay,
-                                      TransmitPdcpPduParameters params,
-                                      Ptr<NrRlc> targetRlc)
+NrNtnF1UProxy::ScheduleDeliverToDuRlc(Time delay, TransmitPdcpPduParameters params)
 {
     const uint64_t deliveryId = ++m_nextDeliveryId;
+    const uint64_t duBindingGeneration = m_duBindingGeneration;
     EventId ev = Simulator::Schedule(delay,
                                      &NrNtnF1UProxy::DeliverToDuRlc,
                                      this,
                                      params,
-                                     targetRlc,
+                                     duBindingGeneration,
                                      deliveryId);
     m_pendingDuDeliveries.emplace(deliveryId, PendingDuDelivery{ev, std::move(params)});
 }
 
 void
 NrNtnF1UProxy::DeliverToDuRlc(TransmitPdcpPduParameters params,
-                              Ptr<NrRlc> targetRlc,
+                              uint64_t duBindingGeneration,
                               uint64_t deliveryId)
 {
     m_pendingDuDeliveries.erase(deliveryId);
-    if (m_disposed || !targetRlc || targetRlc != m_duRlc || !targetRlc->GetNrRlcSapProvider())
+    if (m_disposed || duBindingGeneration != m_duBindingGeneration || !m_duRlc ||
+        !m_duRlc->GetNrRlcSapProvider())
     {
         return;
     }
@@ -260,7 +269,7 @@ NrNtnF1UProxy::DeliverToDuRlc(TransmitPdcpPduParameters params,
         const uint32_t sz = params.pdcpPdu->GetSize();
         m_inFlightDlBytes = (m_inFlightDlBytes > sz) ? (m_inFlightDlBytes - sz) : 0;
     }
-    targetRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(params);
+    m_duRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(params);
 }
 
 void
@@ -493,7 +502,7 @@ NrNtnF1UProxy::FlushCuPacingQueue()
         m_cuPacingQueue.pop_front();
         m_cuQueuedBytes = (m_cuQueuedBytes > sz) ? (m_cuQueuedBytes - sz) : 0;
         m_inFlightDlBytes += sz;
-        ScheduleDeliverToDuRlc(d, item, m_duRlc);
+        ScheduleDeliverToDuRlc(d, item);
     }
 
     if (m_enableDddsFlowControl && !m_dddsEvent.IsPending() && m_dddsReportInterval > Time(0) &&
@@ -519,6 +528,7 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
 
     // Cancel stale source-DU deliveries (salvaging in-flight CU -> DU PDCP PDUs) and DDDS
     // feedback events before detaching the previous DU RLC and binding the target DU.
+    ++m_duBindingGeneration;
     auto salvagedInFlight = CancelPendingDuDeliveries();
     CancelPendingDddsEvents();
 
@@ -1344,25 +1354,146 @@ NrNtnF1SplitManager::GetTypeId()
 
 NrNtnF1SplitManager::NrNtnF1SplitManager() = default;
 
-NrNtnF1SplitManager::~NrNtnF1SplitManager() = default;
+NrNtnF1SplitManager::~NrNtnF1SplitManager()
+{
+    m_disposed = true;
+    Cleanup();
+}
 
 void
 NrNtnF1SplitManager::DoDispose()
 {
-    m_gnbDev = nullptr;
-    m_f1cProxy = nullptr;
-    m_f1uProxies.clear();
+    m_disposed = true;
+    Cleanup();
     Object::DoDispose();
+}
+
+void
+NrNtnF1SplitManager::Cleanup()
+{
+    CancelPendingAttachEvents();
+    DisconnectRrcTraces();
+
+    auto proxies = std::move(m_f1uProxies);
+    m_f1uProxies.clear();
+    for (auto& [key, proxy] : proxies)
+    {
+        if (proxy)
+        {
+            proxy->Dispose();
+        }
+    }
+
+    Ptr<NrNtnF1CProxy> f1c = m_f1cProxy;
+    m_f1cProxy = nullptr;
+    if (f1c)
+    {
+        f1c->Dispose();
+    }
+
+    m_gnbDev = nullptr;
+}
+
+void
+NrNtnF1SplitManager::DisconnectRrcTraces()
+{
+    if (m_tracesConnected && m_rrc)
+    {
+        m_rrc->TraceDisconnectWithoutContext(
+            "ConnectionEstablished",
+            MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
+        m_rrc->TraceDisconnectWithoutContext(
+            "ConnectionReconfiguration",
+            MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
+        m_rrc->TraceDisconnectWithoutContext(
+            "HandoverEndOk",
+            MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
+        m_rrc->TraceDisconnectWithoutContext(
+            "NotifyConnectionRelease",
+            MakeCallback(&NrNtnF1SplitManager::OnConnectionRelease, this));
+    }
+    m_tracesConnected = false;
+    m_rrc = nullptr;
+}
+
+void
+NrNtnF1SplitManager::CancelPendingAttachEvents()
+{
+    auto pending = std::move(m_pendingAttachEvents);
+    m_pendingAttachEvents.clear();
+    for (auto& [id, ev] : pending)
+    {
+        if (ev.IsPending())
+        {
+            Simulator::Cancel(ev);
+        }
+    }
+}
+
+void
+NrNtnF1SplitManager::ScheduleAttachNewBearers(Time delay)
+{
+    if (m_disposed)
+    {
+        return;
+    }
+    const uint64_t eventId = ++m_nextAttachEventId;
+    EventId ev = Simulator::Schedule(delay,
+                                     &NrNtnF1SplitManager::OnScheduledAttachBearers,
+                                     this,
+                                     eventId);
+    m_pendingAttachEvents.emplace(eventId, ev);
+}
+
+void
+NrNtnF1SplitManager::OnScheduledAttachBearers(uint64_t eventId)
+{
+    m_pendingAttachEvents.erase(eventId);
+    if (m_disposed)
+    {
+        return;
+    }
+    AttachNewBearers();
+}
+
+void
+NrNtnF1SplitManager::DetachBearersForUe(uint16_t rnti)
+{
+    const uint32_t lowKey = static_cast<uint32_t>(rnti) << 8;
+    const uint32_t highKey = (static_cast<uint32_t>(rnti) + 1U) << 8;
+
+    std::vector<Ptr<NrNtnF1UProxy>> toDispose;
+    auto it = m_f1uProxies.lower_bound(lowKey);
+    while (it != m_f1uProxies.end() && it->first < highKey)
+    {
+        if (it->second)
+        {
+            toDispose.push_back(it->second);
+        }
+        it = m_f1uProxies.erase(it);
+    }
+
+    for (auto& proxy : toDispose)
+    {
+        proxy->Dispose();
+    }
 }
 
 bool
 NrNtnF1SplitManager::Install(Ptr<NrGnbNetDevice> gnbDev, DelayProviderCallback delayCb)
 {
-    if (!gnbDev || !gnbDev->GetRrc())
+    if (m_disposed || !gnbDev || !gnbDev->GetRrc())
     {
         return false;
     }
+
+    if (m_gnbDev || m_rrc || m_f1cProxy || !m_f1uProxies.empty() || !m_pendingAttachEvents.empty())
+    {
+        Cleanup();
+    }
+
     m_gnbDev = gnbDev;
+    m_rrc = gnbDev->GetRrc();
     if (!delayCb.IsNull())
     {
         m_delayCb = delayCb;
@@ -1372,12 +1503,21 @@ NrNtnF1SplitManager::Install(Ptr<NrGnbNetDevice> gnbDev, DelayProviderCallback d
     m_f1cProxy->SetFixedOneWayDelay(m_fixedDelay);
     const bool ok = m_f1cProxy->Install(gnbDev, m_delayCb);
 
-    gnbDev->GetRrc()->TraceConnectWithoutContext(
+    m_rrc->TraceConnectWithoutContext(
         "ConnectionEstablished",
         MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
-    gnbDev->GetRrc()->TraceConnectWithoutContext(
+    m_rrc->TraceConnectWithoutContext(
         "ConnectionReconfiguration",
         MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
+    m_rrc->TraceConnectWithoutContext(
+        "HandoverEndOk",
+        MakeCallback(&NrNtnF1SplitManager::OnConnectionEstablished, this));
+    m_rrc->TraceConnectWithoutContext(
+        "NotifyConnectionRelease",
+        MakeCallback(&NrNtnF1SplitManager::OnConnectionRelease, this));
+    m_tracesConnected = true;
+
+    AttachNewBearers();
     return ok;
 }
 
@@ -1391,7 +1531,10 @@ NrNtnF1SplitManager::SetFixedOneWayDelay(Time delay)
     }
     for (auto& [key, proxy] : m_f1uProxies)
     {
-        proxy->SetFixedOneWayDelay(delay);
+        if (proxy)
+        {
+            proxy->SetFixedOneWayDelay(delay);
+        }
     }
 }
 
@@ -1405,7 +1548,10 @@ NrNtnF1SplitManager::SetDelayProvider(DelayProviderCallback delayCb)
     }
     for (auto& [key, proxy] : m_f1uProxies)
     {
-        proxy->SetDelayProvider(delayCb);
+        if (proxy)
+        {
+            proxy->SetDelayProvider(delayCb);
+        }
     }
 }
 
@@ -1414,28 +1560,74 @@ NrNtnF1SplitManager::OnConnectionEstablished(uint64_t /*imsi*/,
                                              uint16_t /*cellId*/,
                                              uint16_t /*rnti*/)
 {
+    if (m_disposed)
+    {
+        return;
+    }
     // Attach F1-U proxies right after RRC finishes creating DRBs (schedule slightly after initial
-    // context setup completes as well)
+    // context setup completes as well).
     AttachNewBearers();
-    Simulator::Schedule(MilliSeconds(5), &NrNtnF1SplitManager::AttachNewBearers, this);
+    ScheduleAttachNewBearers(MilliSeconds(5));
+}
+
+void
+NrNtnF1SplitManager::OnConnectionRelease(uint64_t /*imsi*/, uint16_t /*cellId*/, uint16_t rnti)
+{
+    if (m_disposed)
+    {
+        return;
+    }
+    DetachBearersForUe(rnti);
 }
 
 void
 NrNtnF1SplitManager::AttachNewBearers()
 {
-    if (!m_gnbDev || !m_gnbDev->GetRrc())
+    if (m_disposed || !m_gnbDev || !m_gnbDev->GetRrc())
     {
         return;
     }
     Ptr<NrGnbRrc> rrc = m_gnbDev->GetRrc();
-    // Iterate possible active RNTIs via UeMap attribute lookup or safe HasUeManager scan
-    for (uint16_t rnti = 1; rnti <= 256; ++rnti)
+    const auto ueMap = rrc->GetUeMap();
+
+    // Prune stale proxies for released UEs, released DRBs, or recreated bearer instances.
+    std::vector<Ptr<NrNtnF1UProxy>> staleProxies;
+    for (auto it = m_f1uProxies.begin(); it != m_f1uProxies.end();)
     {
-        if (!rrc->HasUeManager(rnti))
+        const uint16_t rnti = static_cast<uint16_t>(it->first >> 8);
+        const uint8_t drbId = static_cast<uint8_t>(it->first & 0xFFU);
+        bool stillValid = false;
+        auto ueIt = ueMap.find(rnti);
+        if (ueIt != ueMap.end() && ueIt->second && it->second)
         {
-            continue;
+            const auto& drbMap = ueIt->second->GetDrbMap();
+            auto drbIt = drbMap.find(drbId);
+            if (drbIt != drbMap.end() && drbIt->second &&
+                it->second->MatchesBearer(drbIt->second->m_pdcp, drbIt->second->m_rlc))
+            {
+                stillValid = true;
+            }
         }
-        Ptr<NrUeManager> ueMgr = rrc->GetUeManager(rnti);
+        if (!stillValid)
+        {
+            if (it->second)
+            {
+                staleProxies.push_back(it->second);
+            }
+            it = m_f1uProxies.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    for (auto& proxy : staleProxies)
+    {
+        proxy->Dispose();
+    }
+
+    for (const auto& [rnti, ueMgr] : ueMap)
+    {
         if (!ueMgr)
         {
             continue;
