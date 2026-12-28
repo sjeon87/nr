@@ -1093,57 +1093,121 @@ NrUeMac::SendRetxData(uint32_t tbLimit, uint32_t activeLcsRetx)
         return;
     }
 
+    constexpr uint8_t signalingLcid = 1;
+
+    struct RetxCandidate
+    {
+        uint8_t lcid;
+        bool isSignaling;
+        uint8_t priority;
+        uint32_t retxQueueSize;
+    };
+
     // Snapshot LCIDs before invoking NotifyTxOpportunity() because callbacks may
     // re-entrantly mutate m_ulBsrReceived or m_lcInfoMap (e.g., RemoveLc() or Reset()),
     // invalidating std::unordered_map iterators.
-    std::vector<uint8_t> retxLcids;
-    retxLcids.reserve(activeLcsRetx);
+    std::vector<RetxCandidate> retxCandidates;
+    retxCandidates.reserve(activeLcsRetx);
     for (const auto& [lcid, bsr] : m_ulBsrReceived)
     {
         if (bsr.retxQueueSize > 0)
         {
-            retxLcids.push_back(lcid);
+            auto lcIt = m_lcInfoMap.find(lcid);
+            if (lcIt == m_lcInfoMap.end())
+            {
+                continue;
+            }
+            retxCandidates.push_back(RetxCandidate{lcid,
+                                                   lcid == signalingLcid,
+                                                   lcIt->second.lcConfig.priority,
+                                                   bsr.retxQueueSize});
         }
     }
 
-    // Share what is left of the TB equally among the LCs with a RETX queue.
-    uint32_t lcsLeft = static_cast<uint32_t>(retxLcids.size());
-    for (uint8_t lcid : retxLcids)
+    // Serve RETX LCs per 3GPP TS 38.321 Sec. 5.4.3.1.2: signaling (SRB1) and higher-priority
+    // LCs (lower priority value) first; order equal-priority LCs by ascending queue size so
+    // equal sharing fills the TB without waste.
+    std::sort(retxCandidates.begin(),
+              retxCandidates.end(),
+              [](const RetxCandidate& a, const RetxCandidate& b) {
+                  if (a.isSignaling != b.isSignaling)
+                  {
+                      return a.isSignaling;
+                  }
+                  if (a.priority != b.priority)
+                  {
+                      return a.priority < b.priority;
+                  }
+                  if (a.retxQueueSize != b.retxQueueSize)
+                  {
+                      return a.retxQueueSize < b.retxQueueSize;
+                  }
+                  return a.lcid < b.lcid;
+              });
+
+    for (std::size_t i = 0; i < retxCandidates.size(); ++i)
     {
         if (m_rnti == 0 || m_ulDciTotalUsed >= tbLimit)
         {
             break;
         }
-        auto bsrIt = m_ulBsrReceived.find(lcid);
-        auto lcIt = m_lcInfoMap.find(lcid);
+        const uint32_t remaining = tbLimit - m_ulDciTotalUsed;
+        if (remaining < MinDataSubPduBytes())
+        {
+            break;
+        }
+
+        const auto& cand = retxCandidates[i];
+        auto bsrIt = m_ulBsrReceived.find(cand.lcid);
+        auto lcIt = m_lcInfoMap.find(cand.lcid);
         if (bsrIt == m_ulBsrReceived.end() || lcIt == m_lcInfoMap.end() ||
             bsrIt->second.retxQueueSize == 0)
         {
-            --lcsLeft;
             continue;
         }
 
+        // Count remaining active LCs at the same priority level, capped by how many minimum
+        // data sub-PDUs fit in remaining TB room so small grants still serve top LCs.
+        uint32_t samePrioLeft = 0;
+        for (std::size_t j = i; j < retxCandidates.size(); ++j)
+        {
+            const auto& peer = retxCandidates[j];
+            if (peer.isSignaling != cand.isSignaling || peer.priority != cand.priority)
+            {
+                break;
+            }
+            auto peerBsrIt = m_ulBsrReceived.find(peer.lcid);
+            if (peerBsrIt != m_ulBsrReceived.end() &&
+                m_lcInfoMap.find(peer.lcid) != m_lcInfoMap.end() &&
+                peerBsrIt->second.retxQueueSize > 0)
+            {
+                ++samePrioLeft;
+            }
+        }
+        const uint32_t maxFittingLcs = remaining / MinDataSubPduBytes();
+        const uint32_t shareCount = std::min(samePrioLeft, maxFittingLcs);
+        const uint32_t room = remaining / shareCount;
+
         auto& bsr = bsrIt->second;
-        const uint32_t room = (tbLimit - m_ulDciTotalUsed) / lcsLeft--;
         // Allocate at least RLC_AM_MIN_TXOP_BYTES when room permits so small RETX
         // queues (< 7 B) are never starved (matches SendTxData() floor).
         const uint32_t bytes =
             TxOppFitting(std::max<uint32_t>(bsr.retxQueueSize, RLC_AM_MIN_TXOP_BYTES), room);
         if (bytes < RLC_AM_MIN_TXOP_BYTES)
         {
-            NS_LOG_DEBUG("Only " << room << " B left for the RETX of LCID " << +lcid);
+            NS_LOG_DEBUG("Only " << room << " B left for the RETX of LCID " << +cand.lcid);
             continue;
         }
 
         NrMacSapUser::TxOpportunityParameters txParams;
-        txParams.lcid = lcid;
+        txParams.lcid = cand.lcid;
         txParams.rnti = m_rnti;
         txParams.bytes = bytes;
         txParams.layer = 0;
         txParams.harqId = m_ulDci->m_harqProcess;
         txParams.componentCarrierId = GetBwpId();
 
-        NS_LOG_INFO("Notifying RLC of LCID " << +lcid << " of a TxOpp of " << bytes
+        NS_LOG_INFO("Notifying RLC of LCID " << +cand.lcid << " of a TxOpp of " << bytes
                                              << " B for a RETX PDU");
 
         // Update the cached BSR first: RLC may report its new buffer from within the TxOpportunity.
@@ -1308,9 +1372,11 @@ NrUeMac::SendNewData()
                                                                << " bytes.");
     }
 
+    // Per 3GPP TS 38.321 Sec. 5.4.3.1, admit RETX/TX whenever remaining TB room fits at
+    // least one minimum data sub-PDU; each phase serves as many LCs as fit in priority order.
     if (activeLcsRetx > 0)
     {
-        if (m_ulDciTotalUsed + activeLcsRetx * MinDataSubPduBytes() > tbLimit)
+        if (tbLimit - m_ulDciTotalUsed < MinDataSubPduBytes())
         {
             NS_LOG_DEBUG("The overhead for transmitting retx data is greater than the space for "
                          "transmitting it. Ignore the "
@@ -1339,7 +1405,7 @@ NrUeMac::SendNewData()
 
     if (activeLcsTx > 0)
     {
-        if (m_ulDciTotalUsed + activeLcsTx * MinDataSubPduBytes() > tbLimit)
+        if (tbLimit - m_ulDciTotalUsed < MinDataSubPduBytes())
         {
             NS_LOG_DEBUG("The overhead for transmitting new data is greater than the space for "
                          "transmitting it. Ignore the "
