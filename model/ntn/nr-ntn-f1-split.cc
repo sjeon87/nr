@@ -103,14 +103,25 @@ NrNtnF1UProxy::~NrNtnF1UProxy()
     CancelPendingDddsEvents();
     CancelPendingDuDeliveries();
     CancelPendingCuDeliveries();
+    CancelPendingTxAckDeliveries();
 }
 
 void
 NrNtnF1UProxy::DoDispose()
 {
+    m_disposed = true;
     CancelPendingDddsEvents();
     CancelPendingDuDeliveries();
     CancelPendingCuDeliveries();
+    CancelPendingTxAckDeliveries();
+    if (m_duRlc)
+    {
+        m_duRlc->SetNrRlcSapUser(nullptr);
+    }
+    if (m_cuPdcp)
+    {
+        m_cuPdcp->SetNrRlcSapProvider(nullptr);
+    }
     m_cuPdcp = nullptr;
     m_duRlc = nullptr;
     m_realDuRlcProvider = nullptr;
@@ -127,6 +138,18 @@ NrNtnF1UProxy::AttachToBearer(Ptr<NrPdcp> cuPdcp,
                               DelayProviderCallback delayCb)
 {
     NS_ABORT_MSG_IF(!cuPdcp || !duRlc, "NrNtnF1UProxy requires non-null NrPdcp and NrRlc");
+    if (m_disposed)
+    {
+        return;
+    }
+    if (m_duRlc && m_duRlc != duRlc)
+    {
+        m_duRlc->SetNrRlcSapUser(nullptr);
+    }
+    if (m_cuPdcp && m_cuPdcp != cuPdcp)
+    {
+        m_cuPdcp->SetNrRlcSapProvider(nullptr);
+    }
     m_cuPdcp = cuPdcp;
     m_duRlc = duRlc;
     if (!delayCb.IsNull())
@@ -172,7 +195,7 @@ NrNtnF1UProxy::GetCurrentOneWayDelay() const
 void
 NrNtnF1UProxy::TransmitPdcpPdu(TransmitPdcpPduParameters params)
 {
-    if (!params.pdcpPdu || !m_duRlc)
+    if (m_disposed || !params.pdcpPdu || !m_duRlc)
     {
         return;
     }
@@ -219,7 +242,7 @@ NrNtnF1UProxy::ScheduleDeliverToDuRlc(Time delay,
                                      params,
                                      targetRlc,
                                      deliveryId);
-    m_pendingDuDeliveries.emplace(deliveryId, ev);
+    m_pendingDuDeliveries.emplace(deliveryId, PendingDuDelivery{ev, std::move(params)});
 }
 
 void
@@ -228,7 +251,7 @@ NrNtnF1UProxy::DeliverToDuRlc(TransmitPdcpPduParameters params,
                               uint64_t deliveryId)
 {
     m_pendingDuDeliveries.erase(deliveryId);
-    if (!targetRlc || targetRlc != m_duRlc || !targetRlc->GetNrRlcSapProvider())
+    if (m_disposed || !targetRlc || targetRlc != m_duRlc || !targetRlc->GetNrRlcSapProvider())
     {
         return;
     }
@@ -243,7 +266,7 @@ NrNtnF1UProxy::DeliverToDuRlc(TransmitPdcpPduParameters params,
 void
 NrNtnF1UProxy::ReceivePdcpPdu(Ptr<Packet> p)
 {
-    if (!p || !m_realCuPdcpUser)
+    if (m_disposed || !p || !m_realCuPdcpUser)
     {
         return;
     }
@@ -252,6 +275,17 @@ NrNtnF1UProxy::ReceivePdcpPdu(Ptr<Packet> p)
     const Time d = GetCurrentOneWayDelay();
     m_stats.lastOneWayDelay = d;
     ScheduleDeliverToCuPdcp(d, p);
+}
+
+void
+NrNtnF1UProxy::NotifyTxPduDelivered(Ptr<const Packet> pdcpPdu)
+{
+    if (m_disposed || !pdcpPdu || !m_realCuPdcpUser)
+    {
+        return;
+    }
+    const Time d = GetCurrentOneWayDelay();
+    ScheduleDeliverTxPduDeliveredToCuPdcp(d, pdcpPdu->Copy());
 }
 
 void
@@ -266,9 +300,31 @@ void
 NrNtnF1UProxy::DeliverToCuPdcp(Ptr<Packet> p, uint64_t deliveryId)
 {
     m_pendingCuDeliveries.erase(deliveryId);
-    if (m_realCuPdcpUser)
+    if (!m_disposed && m_realCuPdcpUser)
     {
         m_realCuPdcpUser->ReceivePdcpPdu(p);
+    }
+}
+
+void
+NrNtnF1UProxy::ScheduleDeliverTxPduDeliveredToCuPdcp(Time delay, Ptr<const Packet> pdcpPdu)
+{
+    const uint64_t deliveryId = ++m_nextTxAckDeliveryId;
+    EventId ev = Simulator::Schedule(delay,
+                                     &NrNtnF1UProxy::DeliverTxPduDeliveredToCuPdcp,
+                                     this,
+                                     pdcpPdu,
+                                     deliveryId);
+    m_pendingTxAckDeliveries.emplace(deliveryId, ev);
+}
+
+void
+NrNtnF1UProxy::DeliverTxPduDeliveredToCuPdcp(Ptr<const Packet> pdcpPdu, uint64_t deliveryId)
+{
+    m_pendingTxAckDeliveries.erase(deliveryId);
+    if (!m_disposed && m_realCuPdcpUser && pdcpPdu)
+    {
+        m_realCuPdcpUser->NotifyTxPduDelivered(pdcpPdu);
     }
 }
 
@@ -289,6 +345,10 @@ void
 NrNtnF1UProxy::OnDddsFlushEvent(uint64_t flushId, uint32_t drainedBytes)
 {
     m_pendingFlushEvents.erase(flushId);
+    if (m_disposed)
+    {
+        return;
+    }
     m_pendingDddsCreditBytes = (m_pendingDddsCreditBytes > drainedBytes)
                                    ? (m_pendingDddsCreditBytes - drainedBytes)
                                    : 0;
@@ -297,18 +357,25 @@ NrNtnF1UProxy::OnDddsFlushEvent(uint64_t flushId, uint32_t drainedBytes)
     FlushCuPacingQueue();
 }
 
-void
+std::vector<NrRlcSapProvider::TransmitPdcpPduParameters>
 NrNtnF1UProxy::CancelPendingDuDeliveries()
 {
+    std::vector<TransmitPdcpPduParameters> salvaged;
     auto pending = std::move(m_pendingDuDeliveries);
     m_pendingDuDeliveries.clear();
-    for (auto& [id, ev] : pending)
+    salvaged.reserve(pending.size());
+    for (auto& [id, entry] : pending)
     {
-        if (ev.IsPending())
+        if (entry.event.IsPending())
         {
-            Simulator::Cancel(ev);
+            Simulator::Cancel(entry.event);
+            if (entry.params.pdcpPdu)
+            {
+                salvaged.push_back(std::move(entry.params));
+            }
         }
     }
+    return salvaged;
 }
 
 void
@@ -345,15 +412,33 @@ NrNtnF1UProxy::CancelPendingCuDeliveries()
 }
 
 void
+NrNtnF1UProxy::CancelPendingTxAckDeliveries()
+{
+    auto pending = std::move(m_pendingTxAckDeliveries);
+    m_pendingTxAckDeliveries.clear();
+    for (auto& [id, ev] : pending)
+    {
+        if (ev.IsPending())
+        {
+            Simulator::Cancel(ev);
+        }
+    }
+}
+
+void
 NrNtnF1UProxy::ScheduleNextDdds()
 {
+    if (m_disposed)
+    {
+        return;
+    }
     m_dddsEvent = Simulator::Schedule(m_dddsReportInterval, &NrNtnF1UProxy::SendDddsFeedback, this);
 }
 
 void
 NrNtnF1UProxy::SendDddsFeedback()
 {
-    if (!m_enableDddsFlowControl)
+    if (m_disposed || !m_enableDddsFlowControl)
     {
         return;
     }
@@ -388,7 +473,7 @@ NrNtnF1UProxy::SendDddsFeedback()
 void
 NrNtnF1UProxy::FlushCuPacingQueue()
 {
-    if (!m_duRlc)
+    if (m_disposed || !m_duRlc)
     {
         return;
     }
@@ -425,12 +510,22 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
                               uint8_t lcid)
 {
     NS_ABORT_MSG_IF(!newDuRlc, "SwitchDuBearer requires non-null target satellite DU RLC");
+    if (m_disposed)
+    {
+        return;
+    }
     NS_LOG_INFO("Intra-CU Inter-DU Handover at " << Simulator::Now()
                                                  << " preserving CU PDCP SNs");
 
-    // Cancel stale source-DU deliveries and DDDS feedback events before binding the target DU.
-    CancelPendingDuDeliveries();
+    // Cancel stale source-DU deliveries (salvaging in-flight CU -> DU PDCP PDUs) and DDDS
+    // feedback events before detaching the previous DU RLC and binding the target DU.
+    auto salvagedInFlight = CancelPendingDuDeliveries();
     CancelPendingDddsEvents();
+
+    if (m_duRlc && m_duRlc != newDuRlc)
+    {
+        m_duRlc->SetNrRlcSapUser(nullptr);
+    }
 
     m_duRlc = newDuRlc;
     m_realDuRlcProvider = m_duRlc->GetNrRlcSapProvider();
@@ -444,14 +539,16 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
     // Reset DU in-flight accounting for the fresh target DU buffer.
     m_inFlightDlBytes = 0;
 
-    // Retarget existing CU pacing queue entries and merge with buffered unacknowledged TX SDUs
-    // from CU NrPdcp without resetting PDCP SNs or duplicating queued entries.
+    // Retarget salvaged in-flight PDUs and existing CU pacing queue entries, then merge with
+    // buffered unacknowledged TX SDUs from CU NrPdcp without resetting PDCP SNs, duplicating
+    // queued entries, or forwarding stale SNs outside the half-modulus PDCP window.
     std::deque<TransmitPdcpPduParameters> existingQueue;
     existingQueue.swap(m_cuPacingQueue);
     m_cuQueuedBytes = 0;
 
     const uint8_t snFieldLength = m_cuPdcp ? m_cuPdcp->GetSnFieldLength() : 12U;
     const uint32_t snMod = (snFieldLength >= 18) ? 262144U : 4096U;
+    const uint32_t halfMod = snMod / 2U;
     const uint32_t txNextSn = m_cuPdcp ? m_cuPdcp->GetStatus().txSn : 0U;
 
     auto computeAge = [txNextSn, snMod](uint32_t sn) -> uint32_t {
@@ -469,6 +566,32 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
     std::vector<TransmitPdcpPduParameters> fallbackWithoutSn;
     std::set<uint32_t> queuedSns;
 
+    for (auto& salvaged : salvagedInFlight)
+    {
+        if (!salvaged.pdcpPdu)
+        {
+            continue;
+        }
+        salvaged.rnti = rnti;
+        salvaged.lcid = lcid;
+
+        uint32_t sn = 0;
+        if (m_cuPdcp && TryExtractPdcpSn(salvaged.pdcpPdu, snFieldLength, sn))
+        {
+            const uint32_t age = computeAge(sn);
+            if (age <= halfMod && queuedSns.insert(sn).second)
+            {
+                mergedWithSn.push_back(QueuedEntry{age, std::move(salvaged)});
+                ++m_stats.forwardedTxSduCount;
+            }
+        }
+        else
+        {
+            fallbackWithoutSn.push_back(std::move(salvaged));
+            ++m_stats.forwardedTxSduCount;
+        }
+    }
+
     for (auto& queued : existingQueue)
     {
         if (!queued.pdcpPdu)
@@ -481,14 +604,15 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
         uint32_t sn = 0;
         if (m_cuPdcp && TryExtractPdcpSn(queued.pdcpPdu, snFieldLength, sn))
         {
-            if (queuedSns.insert(sn).second)
+            const uint32_t age = computeAge(sn);
+            if (age <= halfMod && queuedSns.insert(sn).second)
             {
-                mergedWithSn.push_back(QueuedEntry{computeAge(sn), queued});
+                mergedWithSn.push_back(QueuedEntry{age, std::move(queued)});
             }
         }
         else
         {
-            fallbackWithoutSn.push_back(queued);
+            fallbackWithoutSn.push_back(std::move(queued));
         }
     }
 
@@ -501,16 +625,20 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
             {
                 continue;
             }
-            if (queuedSns.find(entry.sn) != queuedSns.end())
+            const uint32_t age = computeAge(entry.sn);
+            if (age > halfMod)
             {
                 continue;
             }
-            queuedSns.insert(entry.sn);
+            if (!queuedSns.insert(entry.sn).second)
+            {
+                continue;
+            }
             TransmitPdcpPduParameters fwdParams;
             fwdParams.pdcpPdu = entry.pdcpPdu;
             fwdParams.rnti = rnti;
             fwdParams.lcid = lcid;
-            mergedWithSn.push_back(QueuedEntry{computeAge(entry.sn), fwdParams});
+            mergedWithSn.push_back(QueuedEntry{age, std::move(fwdParams)});
             ++m_stats.forwardedTxSduCount;
         }
     }
