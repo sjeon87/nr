@@ -510,6 +510,14 @@ NrEpcGnbApplication::DoReleaseIndication(uint64_t imsi, uint16_t rnti, uint8_t q
     std::list<NrEpcS1apSapMme::ErabToBeReleasedIndication> erabToBeReleaseIndication;
     NrEpcS1apSapMme::ErabToBeReleasedIndication erab;
     erab.erabId = qfi;
+    // Stamp originating cell ID when this gNB holds an established S1 context for rnti
+    // (serving or stale post-HO source context) so MME validates the active S1-AP association
+    // per 3GPP TS 38.413 Sec. 8.2.4 / TS 36.413 Sec. 8.2.3.2. Leave 0 when no S1 context
+    // exists yet at this gNB (e.g., HANDOVER_JOINING target before Path Switch).
+    if (m_rqfiTeidMap.find(rnti) != m_rqfiTeidMap.end())
+    {
+        erab.cellId = m_cellId;
+    }
     erabToBeReleaseIndication.push_back(erab);
     // From 3GPP TS 23401-950 Section 5.4.4.2, gNB sends EPS bearer Identity in Bearer Release
     // Indication message to MME

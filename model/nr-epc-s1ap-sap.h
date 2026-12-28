@@ -58,7 +58,8 @@ class NR_EXPORT NrEpcS1apSapMme : public NrEpcS1apSap
      */
     struct NR_EXPORT ErabToBeReleasedIndication
     {
-        uint8_t erabId; ///< E-RAB ID
+        uint8_t erabId;     ///< E-RAB ID
+        uint16_t cellId{0}; ///< Originating gNB cell ID (0 if unspecified / pre-path-switch)
     };
 
     /**

@@ -383,15 +383,52 @@ NrEpcMmeApplication::DoErabReleaseIndication(
     auto it = m_ueInfoMap.find(imsi);
     NS_ASSERT_MSG(it != m_ueInfoMap.end(), "could not find any UE with IMSI " << imsi);
 
-    NrGtpcDeleteFlowCommandMessage msg;
+    Ptr<NrUeInfo> ueInfo = it->second;
+    NrEpcS1apSapGnb* servingGnbSap = nullptr;
+    if (auto servGnbIt = m_gnbInfoMap.find(ueInfo->cellId); servGnbIt != m_gnbInfoMap.end())
+    {
+        servingGnbSap = servGnbIt->second->s1apSapGnb;
+    }
+
     std::list<NrGtpcDeleteFlowCommandMessage::FlowContext> flowContexts;
     for (auto& erab : erabToBeReleaseIndication)
     {
+        // 3GPP TS 38.413 Sec. 8.2.4 / TS 36.413 Sec. 8.2.3.2: validate UE-associated S1-AP
+        // E-RAB Release Indication against the UE's active serving (gNB, gnbUeS1Id) association
+        // so stale post-handover or superseded source contexts cannot tear down active flows.
+        if (erab.cellId != 0)
+        {
+            bool sameGnb = (erab.cellId == ueInfo->cellId);
+            if (!sameGnb && servingGnbSap != nullptr)
+            {
+                if (auto origGnbIt = m_gnbInfoMap.find(erab.cellId);
+                    origGnbIt != m_gnbInfoMap.end())
+                {
+                    sameGnb = (origGnbIt->second->s1apSapGnb == servingGnbSap);
+                }
+            }
+            if (!sameGnb || gnbUeS1Id != ueInfo->gnbUeS1Id)
+            {
+                NS_LOG_INFO("Ignoring stale E-RAB Release Indication for IMSI "
+                            << imsi << " QFI " << static_cast<uint16_t>(erab.erabId)
+                            << " from cellId " << erab.cellId << " gnbUeS1Id " << gnbUeS1Id
+                            << " (active serving cellId " << ueInfo->cellId << " gnbUeS1Id "
+                            << ueInfo->gnbUeS1Id << ")");
+                continue;
+            }
+        }
         NS_LOG_DEBUG("erabId " << (uint16_t)erab.erabId);
         NrGtpcDeleteFlowCommandMessage::FlowContext flowContext;
         flowContext.m_qfi = erab.erabId;
         flowContexts.push_back(flowContext);
     }
+
+    if (flowContexts.empty())
+    {
+        return;
+    }
+
+    NrGtpcDeleteFlowCommandMessage msg;
     msg.SetFlowContexts(flowContexts);
     msg.SetTeid(imsi);
     msg.ComputeMessageLength();

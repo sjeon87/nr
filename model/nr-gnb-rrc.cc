@@ -4194,30 +4194,7 @@ NrGnbRrc::HandoverLeavingTimeout(uint16_t rnti)
         Ptr<NrUeManager> ueManager = GetUeManager(rnti);
         NrEpcX2Sap::HandoverCancelParams msg = ueManager->BuildHoCancelMsg();
         m_x2SapProvider->SendHandoverCancel(msg);
-        // If this gNB already holds another context for the same IMSI (e.g., the UE handed back
-        // here after a lost X2 UE CONTEXT RELEASE), only clean up this stale leaving context
-        // locally so S1-AP E-RAB Release Indication does not tear down the active UE's QoS flows.
-        const uint64_t imsi = ueManager->GetImsi();
-        bool supersededByNewerContext = false;
-        if (imsi != 0)
-        {
-            for (const auto& [otherRnti, otherMgr] : m_ueMap)
-            {
-                if (otherRnti != rnti && otherMgr && otherMgr->GetImsi() == imsi)
-                {
-                    supersededByNewerContext = true;
-                    break;
-                }
-            }
-        }
-        if (supersededByNewerContext)
-        {
-            RemoveUe(rnti);
-        }
-        else
-        {
-            ueManager->SendRrcConnectionRelease();
-        }
+        ueManager->SendRrcConnectionRelease();
     }
 }
 
