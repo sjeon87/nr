@@ -174,9 +174,9 @@ class NR_EXPORT NrGnbMac : public Object
     /**
      * @brief A Beam for a user has changed
      * @param beamId new beam ID
-     * @param rnti RNTI of the user
+     * @param rnti 16-bit C-RNTI of the user
      */
-    void BeamChangeReport(BeamId beamId, uint8_t rnti);
+    void BeamChangeReport(BeamId beamId, uint16_t rnti);
 
     /**
      * @brief Send a 3GPP MAC CE (LCID 61) 6-bit Timing Advance Command to a UE over DL CTRL.

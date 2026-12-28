@@ -13,6 +13,10 @@
 #include "ns3/nr-export.h"
 #include "ns3/packet-burst.h"
 
+#include <limits>
+#include <type_traits>
+#include <utility>
+
 namespace ns3
 {
 
@@ -89,12 +93,43 @@ class NR_EXPORT NrPhySapProvider
 
     /**
      * @brief Get the beam ID from the RNTI specified. Not in any standard.
-     * @param rnti RNTI of the user
+     * @param rnti 8-bit RNTI of the user (legacy virtual hook)
      * @return Beam ID of the user
      *
-     * The MAC asks for the BeamId of the specified used.
+     * Legacy 8-bit virtual hook retained for compatibility with existing
+     * NrPhySapProvider subclasses. Callers passing a 16-bit C-RNTI resolve to
+     * GetBeamId(uint16_t), which dispatches via DoGetBeamId(uint16_t) without
+     * truncating RNTIs >= 256.
      */
     virtual BeamId GetBeamId(uint8_t rnti) const = 0;
+
+    /**
+     * @brief Get the beam ID from a 16-bit C-RNTI without 8-bit truncation.
+     * @param rnti 16-bit RNTI of the user (3GPP TS 38.321 Table 7.1-1)
+     * @return Beam ID of the user, or BeamId(0, 0) if rnti is 0 or not found
+     */
+    BeamId GetBeamId(uint16_t rnti) const
+    {
+        return DoGetBeamId(rnti);
+    }
+
+    /**
+     * @brief Disambiguate other integral RNTI arguments (e.g., int literals) to 16-bit lookup.
+     * @tparam T Integral type other than bool, uint8_t, and uint16_t
+     * @param rnti Integral RNTI value
+     * @return Beam ID of the user, or BeamId(0, 0) if out of uint16_t range
+     */
+    template <typename T>
+        requires(std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, uint8_t> &&
+                 !std::is_same_v<T, uint16_t>)
+    BeamId GetBeamId(T rnti) const
+    {
+        if (!std::in_range<uint16_t>(rnti))
+        {
+            return BeamId(0, 0);
+        }
+        return DoGetBeamId(static_cast<uint16_t>(rnti));
+    }
 
     /**
      * @brief Retrieve the spectrum model used by the PHY layer.
@@ -234,6 +269,21 @@ class NR_EXPORT NrPhySapProvider
     virtual void RegisterToGnb(uint16_t cellId) = 0;
 
     virtual uint32_t GetArfcn() const = 0;
+
+  protected:
+    /**
+     * @brief Virtual hook for 16-bit C-RNTI beam lookup.
+     * @param rnti 16-bit RNTI of the user (3GPP TS 38.321 Table 7.1-1)
+     * @return Beam ID of the user, or BeamId(0, 0) if rnti is 0 or > 255 on legacy subclasses
+     */
+    virtual BeamId DoGetBeamId(uint16_t rnti) const
+    {
+        if (rnti == 0 || rnti > std::numeric_limits<uint8_t>::max())
+        {
+            return BeamId(0, 0);
+        }
+        return GetBeamId(static_cast<uint8_t>(rnti));
+    }
 };
 
 /**
@@ -319,9 +369,42 @@ class NR_EXPORT NrGnbPhySapUser
     /**
      * @brief Called by the PHY to notify MAC that beam has changed. Not in any standard
      * @param beamId the new beam ID
-     * @param rnti the RNTI of the user
+     * @param rnti 8-bit RNTI of the user (legacy virtual hook)
+     *
+     * Legacy 8-bit virtual hook retained for compatibility with existing
+     * NrGnbPhySapUser subclasses. Callers passing a 16-bit C-RNTI resolve to
+     * BeamChangeReport(BeamId, uint16_t), which dispatches via
+     * DoBeamChangeReport(BeamId, uint16_t) without truncating RNTIs >= 256.
      */
     virtual void BeamChangeReport(BeamId beamId, uint8_t rnti) = 0;
+
+    /**
+     * @brief Called by the PHY to notify MAC that a UE's beam has changed (16-bit C-RNTI).
+     * @param beamId the new beam ID
+     * @param rnti 16-bit C-RNTI of the user (3GPP TS 38.321 Table 7.1-1)
+     */
+    void BeamChangeReport(BeamId beamId, uint16_t rnti)
+    {
+        DoBeamChangeReport(beamId, rnti);
+    }
+
+    /**
+     * @brief Disambiguate other integral RNTI arguments (e.g., int literals) to 16-bit dispatch.
+     * @tparam T Integral type other than bool, uint8_t, and uint16_t
+     * @param beamId the new beam ID
+     * @param rnti Integral RNTI value
+     */
+    template <typename T>
+        requires(std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, uint8_t> &&
+                 !std::is_same_v<T, uint16_t>)
+    void BeamChangeReport(BeamId beamId, T rnti)
+    {
+        if (!std::in_range<uint16_t>(rnti))
+        {
+            return;
+        }
+        DoBeamChangeReport(beamId, static_cast<uint16_t>(rnti));
+    }
 
     /**
      * @brief PHY requests information from MAC.
@@ -348,6 +431,21 @@ class NR_EXPORT NrGnbPhySapUser
      * @return the DL CTRL symbols
      */
     virtual uint8_t GetDlCtrlSymbols() const = 0;
+
+  protected:
+    /**
+     * @brief Virtual hook for 16-bit C-RNTI beam change notifications.
+     * @param beamId the new beam ID
+     * @param rnti 16-bit C-RNTI of the user (3GPP TS 38.321 Table 7.1-1)
+     */
+    virtual void DoBeamChangeReport(BeamId beamId, uint16_t rnti)
+    {
+        if (rnti == 0 || rnti > std::numeric_limits<uint8_t>::max())
+        {
+            return;
+        }
+        BeamChangeReport(beamId, static_cast<uint8_t>(rnti));
+    }
 };
 
 /**

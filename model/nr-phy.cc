@@ -45,6 +45,7 @@ class NrMemberPhySapProvider : public NrPhySapProvider
 
     void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override;
 
+    using NrPhySapProvider::GetBeamId;
     BeamId GetBeamId(uint8_t rnti) const override;
 
     Ptr<const SpectrumModel> GetSpectrumModel() override;
@@ -82,6 +83,9 @@ class NrMemberPhySapProvider : public NrPhySapProvider
     void RegisterToGnb(uint16_t cellId) override;
 
     uint32_t GetArfcn() const override;
+
+  protected:
+    BeamId DoGetBeamId(uint16_t rnti) const override;
 
   private:
     NrPhy* m_phy;
@@ -123,6 +127,20 @@ NrMemberPhySapProvider::SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo)
 BeamId
 NrMemberPhySapProvider::GetBeamId(uint8_t rnti) const
 {
+    if (rnti == 0)
+    {
+        return BeamId(0, 0);
+    }
+    return m_phy->GetBeamId(static_cast<uint16_t>(rnti));
+}
+
+BeamId
+NrMemberPhySapProvider::DoGetBeamId(uint16_t rnti) const
+{
+    if (rnti == 0)
+    {
+        return BeamId(0, 0);
+    }
     return m_phy->GetBeamId(rnti);
 }
 
