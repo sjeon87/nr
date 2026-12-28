@@ -1125,7 +1125,10 @@ NrUeMac::SendRetxData(uint32_t tbLimit, uint32_t activeLcsRetx)
 
         auto& bsr = bsrIt->second;
         const uint32_t room = (tbLimit - m_ulDciTotalUsed) / lcsLeft--;
-        const uint32_t bytes = TxOppFitting(bsr.retxQueueSize, room);
+        // Allocate at least RLC_AM_MIN_TXOP_BYTES when room permits so small RETX
+        // queues (< 7 B) are never starved (matches SendTxData() floor).
+        const uint32_t bytes =
+            TxOppFitting(std::max<uint32_t>(bsr.retxQueueSize, RLC_AM_MIN_TXOP_BYTES), room);
         if (bytes < RLC_AM_MIN_TXOP_BYTES)
         {
             NS_LOG_DEBUG("Only " << room << " B left for the RETX of LCID " << +lcid);

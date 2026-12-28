@@ -60,6 +60,28 @@ MaxRlcPduSizeForMacRoom(uint32_t remainingMacBytes)
     }
     return std::min<uint32_t>(remainingMacBytes - 3U, MAX_MAC_SUBPDU_PAYLOAD_BYTES);
 }
+
+/**
+ * Compute the 3GPP TS 38.322 Sec. 5.5 header-inclusive RLC data volume in bytes
+ * for a queued retransmission entry.
+ *
+ * @param sduSize Total SDU payload size in bytes.
+ * @param retxOffset Next byte offset to retransmit (0 for unsegmented, > 0 when SO is required).
+ * @param is18BitSn True for 18-bit SN (4 B base / 6 B SO header), false for 12-bit SN (3 B / 5 B).
+ * @return Remaining payload plus RLC AM DATA PDU header bytes, or 0 if no bytes remain.
+ */
+constexpr uint32_t
+RetxPduBytesForEntry(uint32_t sduSize, uint32_t retxOffset, bool is18BitSn)
+{
+    if (sduSize <= retxOffset)
+    {
+        return 0U;
+    }
+    const uint32_t remLen = sduSize - retxOffset;
+    const uint32_t baseHdr = is18BitSn ? 4U : 3U;
+    const uint32_t hdrOverhead = baseHdr + ((retxOffset == 0U) ? 0U : 2U);
+    return remLen + hdrOverhead;
+}
 } // namespace
 
 TypeId
@@ -455,7 +477,8 @@ NrNtnRlcAm::SendBufferStatusReport()
                             ? 0
                             : static_cast<uint16_t>(
                                   (Simulator::Now() - m_txQueue.front().arrivalTime).GetMilliSeconds());
-    // Exclude unacked in-flight m_txedMap from retxQueueSize (no phantom BSR under long NTN RTT!)
+    // Exclude unacked in-flight m_txedMap from retxQueueSize (no phantom BSR under long NTN RTT),
+    // while including RLC AM header overhead for queued retransmissions (3GPP TS 38.322 Sec. 5.5).
     r.retxQueueSize = m_retxBytes;
     r.retxQueueHolDelay = 0;
     r.statusPduSize = (m_statusTriggered && !m_statusProhibitTimer.IsPending()) ? 32 : 0;
@@ -628,9 +651,10 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
             hdr.SetSegmentOffset(static_cast<uint16_t>(entry.retxOffset));
         }
 
+        const uint32_t oldRetxBytes = RetxPduBytesForEntry(totalLen, entry.retxOffset, is18);
         Ptr<Packet> seg = entry.sdu->CreateFragment(entry.retxOffset, segLen);
         entry.retxOffset += segLen;
-        m_retxBytes = (m_retxBytes >= segLen) ? (m_retxBytes - segLen) : 0;
+        m_retxBytes = (m_retxBytes >= oldRetxBytes) ? (m_retxBytes - oldRetxBytes) : 0;
 
         if (isLastSeg)
         {
@@ -647,6 +671,10 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
                     scheduleMaxRetxCallback = true;
                 }
             }
+        }
+        else
+        {
+            m_retxBytes += RetxPduBytesForEntry(totalLen, entry.retxOffset, is18);
         }
 
         // TS 38.322 Sec. 5.3.3.2 and 5.3.3.4: include a poll when buffers become empty,
@@ -845,6 +873,7 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
     }
 
     // Acknowledge all SNs in [m_txNextAck, ackSn) that are not NACKed
+    const bool is18 = (m_snFieldLength >= 18);
     bool erasedAny = false;
     std::vector<Ptr<Packet>> ackedSdus;
     uint32_t sn = oldTxNextAck;
@@ -858,15 +887,18 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
                 it->second.inRetxQueue = true;
                 it->second.retxOffset = 0;
                 m_retxSnQueue.push_back(sn);
-                m_retxBytes += it->second.sdu->GetSize();
+                const uint32_t sduSize = it->second.sdu ? it->second.sdu->GetSize() : 0U;
+                m_retxBytes += RetxPduBytesForEntry(sduSize, 0U, is18);
             }
         }
         else if (it != m_txedMap.end())
         {
             if (it->second.inRetxQueue)
             {
-                uint32_t rem = it->second.sdu->GetSize() - it->second.retxOffset;
-                m_retxBytes = (m_retxBytes >= rem) ? (m_retxBytes - rem) : 0;
+                const uint32_t sduSize = it->second.sdu ? it->second.sdu->GetSize() : 0U;
+                const uint32_t queuedBytes =
+                    RetxPduBytesForEntry(sduSize, it->second.retxOffset, is18);
+                m_retxBytes = (m_retxBytes >= queuedBytes) ? (m_retxBytes - queuedBytes) : 0;
             }
             if (it->second.sdu)
             {
@@ -1182,7 +1214,8 @@ NrNtnRlcAm::ExpirePollRetransmitTimer()
             it->second.inRetxQueue = true;
             it->second.retxOffset = 0;
             m_retxSnQueue.push_back(it->first);
-            m_retxBytes += it->second.sdu->GetSize();
+            const uint32_t sduSize = it->second.sdu ? it->second.sdu->GetSize() : 0U;
+            m_retxBytes += RetxPduBytesForEntry(sduSize, 0U, m_snFieldLength >= 18);
         }
     }
 
