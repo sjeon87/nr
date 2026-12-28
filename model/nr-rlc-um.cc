@@ -131,9 +131,13 @@ NrRlcUm::DoTransmitPdcpPdu(Ptr<Packet> p)
 
                 // The packet has been discarded, so do not store it in the Tx buffer.
                 // A Buffer Status Report is still issued below to reflect the current state.
-                // A running report timer is left alone: new data arriving is what triggers a
-                // buffer status report, never a reason to stop reporting.
+                // Leave a running report timer alone, or arm it if stopped while data remains
+                // buffered (3GPP TS 38.321, clauses 5.4.4 and 5.4.5).
                 DoTransmitBufferStatusReport();
+                if (!m_txBuffer.empty() && !m_bsrTimer.IsPending())
+                {
+                    RestartBsrTimer();
+                }
                 return;
             }
         }
@@ -159,11 +163,15 @@ NrRlcUm::DoTransmitPdcpPdu(Ptr<Packet> p)
     }
 
     /** Transmit Buffer Status Report */
-    // A running report timer is left alone: new data arriving is what triggers a buffer status
-    // report (3GPP TS 38.321, clause 5.4.5), never a reason to stop reporting. Cancelling it here
-    // used to strand the uplink, as the timer is only armed again by a transmission opportunity:
-    // once the uplink stalled, the last cancellation was final and the buffer status went stale.
+    // Leave a running report timer alone so new arrivals do not delay periodic reporting, and
+    // arm it on an idle-to-active transition so periodic BSRs re-trigger SR retries up to
+    // sr-TransMax if the initial SR, UL DCI, or bootstrap SHORT_BSR TB is lost (3GPP TS 38.321,
+    // clauses 5.4.4 and 5.4.5).
     DoTransmitBufferStatusReport();
+    if (!m_txBuffer.empty() && !m_bsrTimer.IsPending())
+    {
+        RestartBsrTimer();
+    }
 }
 
 /**
