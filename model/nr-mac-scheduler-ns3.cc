@@ -258,8 +258,8 @@ NrMacSchedulerNs3::GetTypeId()
                           MakeBooleanChecker())
             .AddAttribute("HarqTimeoutSlots",
                           "Maximum number of scheduling triggers to wait for HARQ feedback before "
-                          "expiring a process (0 = legacy behavior using NumHarqProcess; set >= "
-                          "RTT_slots + K1 + K_offset + margin for NTN).",
+                          "expiring a process (0 = NumHarqProcess + K0+K1 for DL or "
+                          "NumHarqProcess + K2 for UL, honoring CellSpecificKoffset).",
                           UintegerValue(0),
                           MakeUintegerAccessor(&NrMacSchedulerNs3::m_harqTimeoutSlots),
                           MakeUintegerChecker<uint32_t>())
@@ -1415,6 +1415,17 @@ NrMacSchedulerNs3::ProcessHARQFeedbacks(
         }
         NS_ABORT_IF(ueProcess.m_dciElement == nullptr);
 
+        if (harqFeedbackIt->m_tbGenId != 0 && ueProcess.m_tbGenId != 0 &&
+            harqFeedbackIt->m_tbGenId != ueProcess.m_tbGenId)
+        {
+            NS_LOG_INFO("Ignoring stale " << direction << " HARQ feedback for UE " << rnti
+                                          << " process " << static_cast<uint32_t>(harqId)
+                                          << " (feedback tbGenId=" << harqFeedbackIt->m_tbGenId
+                                          << " != active tbGenId=" << ueProcess.m_tbGenId << ")");
+            harqFeedbackIt = harqInfo->erase(harqFeedbackIt);
+            continue;
+        }
+
         const uint8_t maxReTx = ueProcess.m_dciElement->m_harqFeedbackDisabled
                                     ? m_blindHarqRetxCount
                                     : (m_enableHarqReTx ? m_maxHarqReTx : 0);
@@ -1467,17 +1478,35 @@ NrMacSchedulerNs3::ProcessHARQFeedbacks(
  * @brief Reset expired HARQ
  * @param rnti RNTI of the user
  * @param harq HARQ process list
+ * @param sfnSf Scheduled target slot used to query K0/K1 (DL) or K2 (UL) delay
+ * @param isDl True for DL HARQ processes, false for UL HARQ processes
  *
  * For each process, check its timer. If it is expired, reset the
- * process.
+ * process. When HarqTimeoutSlots is 0, the default timeout adds the
+ * direction-specific scheduling/feedback delay (GetDlK0Delay() + GetDlK1Delay()
+ * for DL, GetUlK2Delay() for UL) to GetNumHarqProcess() so NTN processes do not
+ * expire while feedback is still in flight across CellSpecificKoffset
+ * (3GPP TS 38.213 Sec. 4.1, TS 38.321 Sec. 5.3.2 and 5.4.2.1).
  *
  * @see NrMacHarqVector
  * @see HarqProcess
  */
 void
-NrMacSchedulerNs3::ResetExpiredHARQ(uint16_t rnti, NrMacHarqVector* harq)
+NrMacSchedulerNs3::ResetExpiredHARQ(uint16_t rnti,
+                                    NrMacHarqVector* harq,
+                                    const SfnSf& sfnSf,
+                                    bool isDl)
 {
     NS_LOG_FUNCTION(this << harq);
+
+    uint32_t maxHarqTimer = m_harqTimeoutSlots;
+    if (maxHarqTimer == 0)
+    {
+        const uint32_t kDelay =
+            isDl ? (m_macSchedSapUser->GetDlK0Delay(sfnSf) + m_macSchedSapUser->GetDlK1Delay(sfnSf))
+                 : m_macSchedSapUser->GetUlK2Delay(sfnSf);
+        maxHarqTimer = static_cast<uint32_t>(m_macSchedSapUser->GetNumHarqProcess()) + kDelay;
+    }
 
     for (auto harqIt = harq->Begin(); harqIt != harq->End(); ++harqIt)
     {
@@ -1492,8 +1521,6 @@ NrMacSchedulerNs3::ResetExpiredHARQ(uint16_t rnti, NrMacHarqVector* harq)
             continue;
         }
 
-        const uint32_t maxHarqTimer =
-            (m_harqTimeoutSlots > 0) ? m_harqTimeoutSlots : m_macSchedSapUser->GetNumHarqProcess();
         if (process.m_timer < maxHarqTimer)
         {
             ++process.m_timer;
@@ -1876,6 +1903,7 @@ NrMacSchedulerNs3::DoScheduleDlData(PointInFTPlane* spoint,
             HarqProcess harqProcess(true, HarqProcess::WAITING_FEEDBACK, 0, dci);
             harqProcess.m_txAttempts = 1;
             harqProcess.m_tbGenId = ++m_nextTbGenId;
+            dci->m_tbGenId = harqProcess.m_tbGenId;
             uint8_t id;
 
             if (!ue.first->m_dlHarq.CanInsert())
@@ -2139,6 +2167,7 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
             HarqProcess harqProcess(true, HarqProcess::WAITING_FEEDBACK, 0, dci);
             harqProcess.m_txAttempts = 1;
             harqProcess.m_tbGenId = ++m_nextTbGenId;
+            dci->m_tbGenId = harqProcess.m_tbGenId;
             uint8_t id;
             ue.first->m_ulHarq.Insert(&id,
                                       harqProcess,
@@ -2426,6 +2455,7 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
                             blindNack.m_rnti = alloc.m_dci->m_rnti;
                             blindNack.m_harqProcessId = alloc.m_dci->m_harqProcess;
                             blindNack.m_bwpIndex = GetBwpId();
+                            blindNack.m_tbGenId = hIt->second.m_tbGenId;
                             blindNack.m_harqStatus = DlHarqInfo::NACK;
                             blindNack.m_numRetx = alloc.m_dci->m_rv;
                             m_dlHarqToRetransmit.push_back(blindNack);
@@ -2561,6 +2591,7 @@ NrMacSchedulerNs3::ScheduleUl(const NrMacSchedSapProvider::SchedUlTriggerReqPara
                             blindNack.m_rnti = alloc.m_dci->m_rnti;
                             blindNack.m_harqProcessId = alloc.m_dci->m_harqProcess;
                             blindNack.m_bwpIndex = GetBwpId();
+                            blindNack.m_tbGenId = hIt->second.m_tbGenId;
                             blindNack.m_receptionStatus = UlHarqInfo::NotOk;
                             blindNack.m_numRetx = alloc.m_dci->m_rv;
                             m_ulHarqToRetransmit.push_back(blindNack);
@@ -3187,7 +3218,7 @@ NrMacSchedulerNs3::DoSchedDlTriggerReq(
     // reset expired HARQ
     for (const auto& itUe : m_ueMap)
     {
-        ResetExpiredHARQ(itUe.second->m_rnti, &itUe.second->m_dlHarq);
+        ResetExpiredHARQ(itUe.second->m_rnti, &itUe.second->m_dlHarq, params.m_snfSf, true);
     }
 
     // Merge not-retransmitted and received feedback
@@ -3231,6 +3262,16 @@ NrMacSchedulerNs3::DoSchedDlTriggerReq(
                 NS_LOG_INFO("Feedback for UE " << it->m_rnti << " process "
                                                << static_cast<uint32_t>(it->m_harqProcessId)
                                                << " ignored because process is INACTIVE");
+                it = dlHarqFeedback.erase(it); /* INC */
+            }
+            else if (it->m_tbGenId != 0 && process.m_tbGenId != 0 &&
+                     it->m_tbGenId != process.m_tbGenId)
+            {
+                NS_LOG_INFO("Feedback for UE " << it->m_rnti << " process "
+                                               << static_cast<uint32_t>(it->m_harqProcessId)
+                                               << " ignored because tbGenId=" << it->m_tbGenId
+                                               << " does not match active tbGenId="
+                                               << process.m_tbGenId);
                 it = dlHarqFeedback.erase(it); /* INC */
             }
             else
@@ -3290,7 +3331,7 @@ NrMacSchedulerNs3::DoSchedUlTriggerReq(
     // reset expired HARQ
     for (const auto& itUe : m_ueMap)
     {
-        ResetExpiredHARQ(itUe.second->m_rnti, &itUe.second->m_ulHarq);
+        ResetExpiredHARQ(itUe.second->m_rnti, &itUe.second->m_ulHarq, params.m_snfSf, false);
     }
 
     // Merge not-retransmitted and received feedback
@@ -3362,6 +3403,16 @@ NrMacSchedulerNs3::DoSchedUlTriggerReq(
                 NS_LOG_INFO("Feedback for UE " << it->m_rnti << " process "
                                                << static_cast<uint32_t>(it->m_harqProcessId)
                                                << " ignored because process is INACTIVE");
+                it = ulHarqFeedback.erase(it);
+            }
+            else if (it->m_tbGenId != 0 && process.m_tbGenId != 0 &&
+                     it->m_tbGenId != process.m_tbGenId)
+            {
+                NS_LOG_INFO("Feedback for UE " << it->m_rnti << " process "
+                                               << static_cast<uint32_t>(it->m_harqProcessId)
+                                               << " ignored because tbGenId=" << it->m_tbGenId
+                                               << " does not match active tbGenId="
+                                               << process.m_tbGenId);
                 it = ulHarqFeedback.erase(it);
             }
             else

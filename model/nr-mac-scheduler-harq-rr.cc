@@ -188,6 +188,7 @@ NrMacSchedulerHarqRr::ScheduleDlHarq(
             dci->m_harqFeedbackDisabled = reshapedDci.m_harqFeedbackDisabled;
             dci->m_hasNdiToggle = reshapedDci.m_hasNdiToggle;
             dci->m_ndiToggle = reshapedDci.m_ndiToggle;
+            dci->m_tbGenId = harqProcess.m_tbGenId;
             harqProcess.m_status = HarqProcess::WAITING_FEEDBACK;
             harqProcess.m_timer = 0;
             harqProcess.m_dciElement = dci;
@@ -619,6 +620,7 @@ NrMacSchedulerHarqRr::ScheduleUlHarq(
             dci->m_harqFeedbackDisabled = dciInfoReTx->m_harqFeedbackDisabled;
             dci->m_hasNdiToggle = dciInfoReTx->m_hasNdiToggle;
             dci->m_ndiToggle = dciInfoReTx->m_ndiToggle;
+            dci->m_tbGenId = harqProcess.m_tbGenId;
             harqProcess.m_dciElement = dci;
             harqProcess.m_txAttempts = nextAttempts;
             dciInfoReTx = harqProcess.m_dciElement;

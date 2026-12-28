@@ -434,6 +434,7 @@ class NR_EXPORT NrGnbMac : public Object
         // maintain list of LCs contained in this TB
         // used to signal HARQ failure to RLC handlers
         std::vector<uint8_t> m_lcidList;
+        uint64_t m_tbGenId{0}; ///< Monotonic TB generation ID of the buffered TB (0 = untagged)
     };
 
     typedef std::vector<NrDlHarqProcessInfo> NrDlHarqProcessesBuffer_t;

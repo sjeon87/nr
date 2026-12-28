@@ -2986,6 +2986,7 @@ NrSpectrumPhy::SendUlHarqFeedback(uint16_t rnti, TransportBlockInfo& tbInfo)
     harqUlInfo.m_rnti = rnti;
     harqUlInfo.m_tpc = 0;
     harqUlInfo.m_harqProcessId = tbInfo.m_expected.m_harqProcessId;
+    harqUlInfo.m_tbGenId = tbInfo.m_expected.m_tbGenId;
     harqUlInfo.m_numRetx = tbInfo.m_expected.m_rv;
     if (tbInfo.m_isCorrupted)
     {
@@ -3007,6 +3008,7 @@ NrSpectrumPhy::SendDlHarqFeedback(uint16_t rnti, TransportBlockInfo& tbInfo)
     DlHarqInfo harqDlInfo;
     harqDlInfo.m_rnti = rnti;
     harqDlInfo.m_harqProcessId = tbInfo.m_expected.m_harqProcessId;
+    harqDlInfo.m_tbGenId = tbInfo.m_expected.m_tbGenId;
     harqDlInfo.m_numRetx = tbInfo.m_expected.m_rv;
     harqDlInfo.m_bwpIndex = GetBwpId();
     harqDlInfo.m_sfn = tbInfo.m_expected.m_sfn;

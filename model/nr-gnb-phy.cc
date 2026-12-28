@@ -2097,7 +2097,8 @@ NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
                                   m_currentSlot,
                                   dci->m_harqFeedbackDisabled,
                                   dci->m_hasNdiToggle,
-                                  dci->m_ndiToggle});
+                                  dci->m_ndiToggle,
+                                  dci->m_tbGenId});
 
     bool found = false;
     for (auto& i : m_deviceMap)
