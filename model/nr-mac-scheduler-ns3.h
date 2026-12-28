@@ -947,7 +947,7 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
                              const std::vector<T>& inFeedbacks,
                              const std::string& mode) const;
 
-    void ResetExpiredHARQ(uint16_t rnti, NrMacHarqVector* harq);
+    void ResetExpiredHARQ(uint16_t rnti, NrMacHarqVector* harq, const SfnSf& sfnSf, bool isDl);
 
     template <typename T>
     void ProcessHARQFeedbacks(std::vector<T>* harqInfo,
@@ -1227,7 +1227,7 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     bool m_enableHarqReTx{true}; //!< Whether HARQ retransmissions are enabled
     uint8_t m_maxHarqReTx{3};    //!< Maximum number of HARQ retransmissions per TB
     uint32_t m_harqTimeoutSlots{
-        0}; //!< HARQ feedback timeout in scheduling triggers (0 = NumHarqProcess legacy default)
+        0}; //!< HARQ feedback timeout in scheduling triggers (0 = NumHarqProcess + K0+K1/K2)
     bool m_enableNtnInflightBsrAccounting{
         false}; //!< Subtract in-flight UL HARQ grants from stale BSR reports under long NTN RTT
     bool m_disableDlHarqFeedback{false}; //!< 3GPP Rel-17 downlinkHARQ-FeedbackDisabled-r17

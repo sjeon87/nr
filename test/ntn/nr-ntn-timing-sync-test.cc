@@ -23546,6 +23546,2509 @@ class NrNtnUeMacRachCounterResetAndHarqFlushTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Configurable NrMacSchedSapUser mock returning custom NTN K1/K2 delays and capturing
+ *        SlotAllocInfo per scheduler trigger for HARQ timeout verification.
+ */
+class HarqKoffsetSchedSapUser : public NrMacSchedSapUser
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param numHarqProcess Configured HARQ process count.
+     * @param dlK1Delay DL PDSCH-to-HARQ-ACK K1 delay in slots (N1 + CellSpecificKoffset).
+     * @param ulK2Delay UL DCI-to-PUSCH K2 delay in slots (N2 + CellSpecificKoffset).
+     * @param cb Callback invoked on each SchedConfigInd.
+     */
+    HarqKoffsetSchedSapUser(uint8_t numHarqProcess,
+                            uint32_t dlK1Delay,
+                            uint32_t ulK2Delay,
+                            std::function<void(const SchedConfigIndParameters&)> cb)
+        : m_numHarqProcess(numHarqProcess),
+          m_dlK1Delay(dlK1Delay),
+          m_ulK2Delay(ulK2Delay),
+          m_cb(std::move(cb))
+    {
+    }
+
+    void SchedConfigInd(const SchedConfigIndParameters& params) override
+    {
+        if (m_cb)
+        {
+            m_cb(params);
+        }
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() const override
+    {
+        return nullptr;
+    }
+
+    uint32_t GetNumRbPerRbg() const override
+    {
+        return 1;
+    }
+
+    uint8_t GetNumHarqProcess() const override
+    {
+        return m_numHarqProcess;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return 0;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    void BuildRarList([[maybe_unused]] SlotAllocInfo& allocInfo) override
+    {
+    }
+
+    uint32_t GetDlK1Delay([[maybe_unused]] const SfnSf& dlSfn) const override
+    {
+        return m_dlK1Delay;
+    }
+
+    uint32_t GetUlK2Delay([[maybe_unused]] const SfnSf& ulSfn) const override
+    {
+        return m_ulK2Delay;
+    }
+
+  private:
+    uint8_t m_numHarqProcess{16}; ///< Configured number of HARQ processes
+    uint32_t m_dlK1Delay{0};      ///< Reported DL K1 delay in slots
+    uint32_t m_ulK2Delay{0};      ///< Reported UL K2 delay in slots
+    std::function<void(const SchedConfigIndParameters&)> m_cb; ///< Allocation capture callback
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wrapping NrMacSchedulerNs3 (TDMA or OFDMA) with default
+ *        HarqTimeoutSlots == 0 and configurable NTN K1/K2 delays.
+ */
+struct HarqKoffsetSchedRig
+{
+    SlotAllocInfo lastAlloc{SfnSf(0, 0, 0, 0)}; ///< Latest SlotAllocInfo emitted by scheduler
+    UlHarqZeroSymCschedSapUser cschedUser;      ///< Minimal CSCHED SAP user mock
+    HarqKoffsetSchedSapUser schedUser;          ///< Configurable K1/K2 SCHED SAP user mock
+    Ptr<NrMacSchedulerNs3> sched;               ///< Scheduler instance under test
+    SfnSf nextSlot{0, 0, 1, 0};                 ///< Monotonic slot counter
+
+    /**
+     * Construct a TDMA or OFDMA RR scheduler leaving HarqTimeoutSlots at its default (0).
+     *
+     * @param isTdma True for NrMacSchedulerTdmaRR, false for NrMacSchedulerOfdmaRR.
+     * @param numHarqProcess Configured HARQ process count (16 or 32).
+     * @param dlK1Delay DL K1 delay in slots (N1 + CellSpecificKoffset).
+     * @param ulK2Delay UL K2 delay in slots (N2 + CellSpecificKoffset).
+     */
+    HarqKoffsetSchedRig(bool isTdma,
+                        uint8_t numHarqProcess,
+                        uint32_t dlK1Delay,
+                        uint32_t ulK2Delay)
+        : schedUser(numHarqProcess,
+                    dlK1Delay,
+                    ulK2Delay,
+                    [this](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                        lastAlloc = p.m_slotAllocInfo;
+                    })
+    {
+        Config::Reset();
+        if (isTdma)
+        {
+            sched = CreateObject<NrMacSchedulerTdmaRR>();
+        }
+        else
+        {
+            sched = CreateObject<NrMacSchedulerOfdmaRR>();
+        }
+
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(10));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(10));
+        sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+        sched->SetAttribute("MaxHarqReTx", UintegerValue(3));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+        sched->InstallDlAmc(CreateObject<NrAmc>());
+        sched->InstallUlAmc(CreateObject<NrAmc>());
+        sched->SetMacSchedSapUser(&schedUser);
+        sched->SetMacCschedSapUser(&cschedUser);
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cellCfg{};
+        cellCfg.m_dlBandwidth = 10;
+        cellCfg.m_ulBandwidth = 10;
+        sched->DoCschedCellConfigReq(cellCfg);
+
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = 1;
+        ueCfg.m_beamId = BeamId(0, 0);
+        sched->DoCschedUeConfigReq(ueCfg);
+
+        NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+        lcCfg.m_rnti = 1;
+        nr::LogicalChannelConfigListElement_s lc{};
+        lc.m_logicalChannelIdentity = 3;
+        lc.m_logicalChannelGroup = 1;
+        lc.m_direction = nr::LogicalChannelConfigListElement_s::DIR_BOTH;
+        lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QBT_NON_GBR;
+        lc.m_fiveQi = 9;
+        lcCfg.m_logicalChannelConfigList.push_back(lc);
+        sched->DoCschedLcConfigReq(lcCfg);
+    }
+
+    /**
+     * RAII teardown: detach SAP users, dispose scheduler, destroy simulator, reset Config.
+     */
+    ~HarqKoffsetSchedRig()
+    {
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    HarqKoffsetSchedRig(const HarqKoffsetSchedRig&) = delete;
+    HarqKoffsetSchedRig& operator=(const HarqKoffsetSchedRig&) = delete;
+
+    /**
+     * Report pending DL RLC buffer size for UE 1 on LCID 3.
+     *
+     * @param bytes Pending DL TX queue size in bytes.
+     */
+    void SetDlBuffer(uint32_t bytes)
+    {
+        NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+        buf.m_rnti = 1;
+        buf.m_logicalChannelIdentity = 3;
+        buf.m_rlcTransmissionQueueSize = bytes;
+        sched->DoSchedDlRlcBufferReq(buf);
+    }
+
+    /**
+     * Report a Short BSR level on LCG 1 for UE 1.
+     *
+     * @param bsrLevel 5-bit BSR index on LCG 1.
+     */
+    void SetUlBsr(uint8_t bsrLevel)
+    {
+        NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters req{};
+        MacCeElement bsr{};
+        bsr.m_rnti = 1;
+        bsr.m_macCeType = MacCeElement::BSR;
+        bsr.m_macCeValue.m_bufferStatus = {0, bsrLevel, 0, 0};
+        req.m_macCeList.push_back(bsr);
+        sched->DoSchedUlMacCtrlInfoReq(req);
+    }
+
+    /**
+     * Trigger one DL slot and advance nextSlot by 1.
+     *
+     * @param feedbacks DL HARQ feedback entries delivered on this slot.
+     */
+    void TriggerDl(const std::vector<DlHarqInfo>& feedbacks = {})
+    {
+        const SfnSf sfn = nextSlot;
+        nextSlot.Add(1);
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters req{};
+        req.m_snfSf = sfn;
+        req.m_slotType = LteNrTddSlotType::DL;
+        req.m_dlHarqInfoList = feedbacks;
+        sched->DoSchedDlTriggerReq(req);
+    }
+
+    /**
+     * Trigger one UL slot and advance nextSlot by 1.
+     *
+     * @param feedbacks UL HARQ feedback entries delivered on this slot.
+     */
+    void TriggerUl(const std::vector<UlHarqInfo>& feedbacks = {})
+    {
+        const SfnSf sfn = nextSlot;
+        nextSlot.Add(1);
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+        req.m_snfSf = sfn;
+        req.m_slotType = LteNrTddSlotType::UL;
+        req.m_ulHarqInfoList = feedbacks;
+        sched->DoSchedUlTriggerReq(req);
+    }
+
+    /**
+     * Collect all DATA DCIs matching direction @p format for UE 1 from lastAlloc.
+     *
+     * @param format DciInfoElementTdma::DL or DciInfoElementTdma::UL.
+     * @return Matching DATA DCI pointers.
+     */
+    std::vector<std::shared_ptr<DciInfoElementTdma>> FindDataDcis(
+        DciInfoElementTdma::DciFormat format) const
+    {
+        std::vector<std::shared_ptr<DciInfoElementTdma>> out;
+        for (const auto& alloc : lastAlloc.m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == format &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA && alloc.m_dci->m_rnti == 1)
+            {
+                out.push_back(alloc.m_dci);
+            }
+        }
+        return out;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrMacSapUser (RLC) responding to DL TX opportunities with deterministic
+ *        marker-filled MAC SDUs through NrGnbMac::DoTransmitPdu().
+ */
+class HarqAliasingSpyMacSapUser : public NrMacSapUser
+{
+  public:
+    NrMacSapProvider* macSapProvider{nullptr}; ///< Target NrGnbMac MAC SAP provider
+    uint8_t payloadMarker{0x11};               ///< Fill byte written into newly built RLC PDUs
+    uint32_t txOppCount{0};                    ///< Total NotifyTxOpportunity invocations
+
+    void NotifyTxOpportunity(TxOpportunityParameters params) override
+    {
+        ++txOppCount;
+        if (!macSapProvider || params.bytes == 0)
+        {
+            return;
+        }
+        std::vector<uint8_t> data(params.bytes, payloadMarker);
+        Ptr<Packet> pdu = Create<Packet>(data.data(), static_cast<uint32_t>(data.size()));
+        NrMacSapProvider::TransmitPduParameters txParams{};
+        txParams.pdu = pdu;
+        txParams.rnti = params.rnti;
+        txParams.lcid = params.lcid;
+        txParams.layer = params.layer;
+        txParams.harqProcessId = params.harqId;
+        txParams.componentCarrierId = params.componentCarrierId;
+        macSapProvider->TransmitPdu(txParams);
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+    void ReceivePdu([[maybe_unused]] ReceivePduParameters params) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Recorded DL MAC PDU emitted by NrGnbMac::DoTransmitPdu() or DL HARQ retransmission.
+ */
+struct HarqAliasingSentPdu
+{
+    SfnSf sfn{};             ///< Target slot passed to SendMacPdu
+    uint16_t rnti{0};        ///< Target UE RNTI
+    uint32_t payloadSize{0}; ///< Deserialized RLC SDU byte size after stripping NrMacHeaderVs
+    uint8_t firstByte{0};    ///< First payload byte marker (0 if empty)
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrPhySapProvider spy capturing DL SlotAllocInfo and transmitted DL MAC PDUs
+ *        (including retransmitted PacketBurst contents from NrGnbMac::DoSchedConfigIndication()).
+ */
+class HarqAliasingSpyDlPhySapProvider : public NrPhySapProvider
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param rbNum Number of RBs on the DL BWP.
+     */
+    explicit HarqAliasingSpyDlPhySapProvider(uint32_t rbNum)
+        : m_rbNum(rbNum),
+          m_currentBurst(CreateObject<PacketBurst>())
+    {
+    }
+
+    void SendMacPdu(const Ptr<Packet>& p,
+                    const SfnSf& sfn,
+                    [[maybe_unused]] uint8_t symStart,
+                    uint16_t rnti) override
+    {
+        if (!p)
+        {
+            return;
+        }
+        m_currentBurst->AddPacket(p->Copy());
+
+        Ptr<Packet> copy = p->Copy();
+        NrMacHeaderVs hdr;
+        copy->RemoveHeader(hdr);
+        uint8_t firstByte = 0;
+        if (copy->GetSize() > 0)
+        {
+            copy->CopyData(&firstByte, 1);
+        }
+        m_sentPdus.push_back(HarqAliasingSentPdu{sfn, rnti, copy->GetSize(), firstByte});
+    }
+
+    void SendControlMessage([[maybe_unused]] Ptr<NrControlMessage> msg) override
+    {
+    }
+
+    void SendRachPreamble([[maybe_unused]] uint8_t preambleId,
+                          [[maybe_unused]] uint8_t rnti) override
+    {
+    }
+
+    void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override
+    {
+        m_lastSlotAlloc = slotAllocInfo;
+        m_hasSlotAlloc = true;
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    BeamId GetBeamId([[maybe_unused]] uint8_t rnti) const override
+    {
+        return BeamId(0, 0);
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() override
+    {
+        return nullptr;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return 0;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    uint32_t GetRbNum() const override
+    {
+        return m_rbNum;
+    }
+
+    void RegisterToGnb([[maybe_unused]] uint16_t bwpId) override
+    {
+    }
+
+    uint32_t GetArfcn() const override
+    {
+        return 0;
+    }
+
+    /**
+     * Clear per-slot captured allocations, sent PDUs, and PacketBurst before stepping a slot.
+     */
+    void ClearSlotCaptures()
+    {
+        m_hasSlotAlloc = false;
+        m_lastSlotAlloc = SlotAllocInfo(SfnSf(0, 0, 0, 0));
+        m_sentPdus.clear();
+        m_currentBurst = CreateObject<PacketBurst>();
+    }
+
+    /**
+     * Retrieve the last captured SlotAllocInfo.
+     *
+     * @return Reference to the last SlotAllocInfo.
+     */
+    const SlotAllocInfo& GetLastSlotAlloc() const
+    {
+        return m_lastSlotAlloc;
+    }
+
+    /**
+     * Check whether SetSlotAllocInfo was invoked during the last slot step.
+     *
+     * @return True if an allocation was captured.
+     */
+    bool HasSlotAlloc() const
+    {
+        return m_hasSlotAlloc;
+    }
+
+    /**
+     * Retrieve all MAC PDUs emitted by NrGnbMac during the last slot step.
+     *
+     * @return Vector of recorded sent MAC PDUs.
+     */
+    const std::vector<HarqAliasingSentPdu>& GetSentPdus() const
+    {
+        return m_sentPdus;
+    }
+
+    /**
+     * Retrieve the PacketBurst built from all MAC PDUs sent during the last slot step.
+     *
+     * @return PacketBurst pointer.
+     */
+    Ptr<PacketBurst> GetCurrentBurst() const
+    {
+        return m_currentBurst;
+    }
+
+  private:
+    uint32_t m_rbNum{10};                             ///< BWP width in RBs
+    bool m_hasSlotAlloc{false};                       ///< True when slot allocation captured
+    SlotAllocInfo m_lastSlotAlloc{SfnSf(0, 0, 0, 0)}; ///< Latest captured SlotAllocInfo
+    std::vector<HarqAliasingSentPdu> m_sentPdus;      ///< MAC PDUs sent in the current slot
+    Ptr<PacketBurst> m_currentBurst;                  ///< PacketBurst of PDUs sent in current slot
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op NrUePhySapUser for standalone DL m_tbGenId propagation tests.
+ */
+class HarqAliasingNullUePhySapUser : public NrUePhySapUser
+{
+  public:
+    void ReceivePhyPdu([[maybe_unused]] Ptr<Packet> p) override
+    {
+    }
+
+    void ReceiveControlMessage([[maybe_unused]] Ptr<NrControlMessage> msg) override
+    {
+    }
+
+    void SlotIndication([[maybe_unused]] SfnSf s) override
+    {
+    }
+
+    uint8_t GetNumHarqProcess() const override
+    {
+        return 16;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op NrUeCphySapUser for standalone DL m_tbGenId propagation tests.
+ */
+class HarqAliasingNullUeCphySapUser : public NrUeCphySapUser
+{
+  public:
+    void RecvMasterInformationBlock([[maybe_unused]] uint16_t cellId,
+                                    [[maybe_unused]] uint32_t arfcn,
+                                    [[maybe_unused]] NrRrcSap::MasterInformationBlock mib) override
+    {
+    }
+
+    void RecvSystemInformationBlockType1(
+        [[maybe_unused]] uint16_t cellId,
+        [[maybe_unused]] uint32_t arfcn,
+        [[maybe_unused]] NrRrcSap::SystemInformationBlockType1 sib1) override
+    {
+    }
+
+    void ReportUeMeasurements([[maybe_unused]] UeMeasurementsParameters params) override
+    {
+    }
+
+    void NotifyOutOfSync() override
+    {
+    }
+
+    void NotifyInSync() override
+    {
+    }
+
+    void ResetSyncIndicationCounter() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Outcome returned by a single synchronous DL slot step in HarqDlGenIdE2eRig.
+ */
+struct HarqDlSlotStepResult
+{
+    std::shared_ptr<DciInfoElementTdma> dlDataDci; ///< Scheduled DL DATA DCI (or nullptr)
+    std::vector<HarqAliasingSentPdu> sentPdus;     ///< MAC PDUs emitted by NrGnbMac in this slot
+    std::vector<DlHarqInfo> emittedHarqs;          ///< DlHarqInfo emitted by UE NrSpectrumPhy
+    std::vector<uint8_t> decodedMarkers;           ///< First payload byte of decoded UE packets
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring real NrMacSchedulerNs3 (TDMA or OFDMA) + real NrGnbMac +
+ *        real NrUePhy + real NrSpectrumPhy to verify full DL m_tbGenId propagation
+ *        (Scheduler -> DCI -> ExpectedTb -> NrSpectrumPhy -> DlHarqInfo) and delayed-ACK/NACK
+ *        PID aliasing protection in NrGnbMac::DoDlHarqFeedback() and ProcessHARQFeedbacks().
+ */
+struct HarqDlGenIdE2eRig
+{
+    static constexpr uint16_t CELL_ID = 1;       ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 1;       ///< Connected UE RNTI
+    static constexpr uint8_t LCID = 3;           ///< Radio bearer LCID
+    static constexpr uint32_t NUM_RBS = 10;      ///< Exact DL BWP width in RBs (1 RB per RBG)
+    static constexpr uint8_t NUM_HARQ = 16;      ///< Configured DL HARQ process count
+    static constexpr double HIGH_SNR = 100.0;    ///< +20 dB linear SNR (deterministic ACK)
+    static constexpr double LOW_SNR = 1.0e-6;    ///< -60 dB linear SNR (deterministic NACK)
+
+    HarqAliasingSpyDlPhySapProvider dlPhyProvider{NUM_RBS}; ///< Spy gNB DL PHY SAP provider
+    InflightBsrStubCcmMacSapUser ccmUser;                   ///< Loopback CCM SAP user
+    UlHarqZeroSymStubGnbCmacSapUser cmacUser;               ///< Stub gNB CMAC SAP user
+    HarqAliasingSpyMacSapUser rlcUser;                      ///< Spy DL RLC producing marked PDUs
+    HarqAliasingNullUePhySapUser uePhySapUser;              ///< No-op UE PHY SAP user
+    HarqAliasingNullUeCphySapUser ueCphySapUser;            ///< No-op UE CPHY SAP user
+
+    Ptr<NrGnbMac> gnbMac;                     ///< Real NrGnbMac under test
+    Ptr<NrMacSchedulerNs3> sched;             ///< Real DL scheduler under test
+    Ptr<Node> txNode;                         ///< TX node holding gNB mobility
+    Ptr<Node> ueNode;                         ///< RX node holding UE mobility
+    Ptr<ConstantPositionMobilityModel> txMob; ///< Co-located gNB mobility (0 ns delay)
+    Ptr<ConstantPositionMobilityModel> rxMob; ///< Co-located UE mobility (0 ns delay)
+    Ptr<MultiModelSpectrumChannel> dlChan;    ///< DL spectrum channel
+    Ptr<NrGnbPhy> txStubPhy;                  ///< Minimal gNB PHY metadata carrier for txSpecPhy
+    Ptr<NrSpectrumPhy> txSpecPhy;             ///< gNB DL TX NrSpectrumPhy
+    Ptr<NrUeNetDevice> ueDev;                 ///< UE NetDevice required by NrUePhy::DlData
+    Ptr<BandwidthPartUe> bwpDl;               ///< UE DL BWP wrapper
+    Ptr<NrUePhy> ueDlPhy;                     ///< Real NrUePhy calling AddExpectedTb()
+    Ptr<NrSpectrumPhy> ueDlSpecPhy;           ///< Real UE NrSpectrumPhy calling SendDlHarqFeedback
+    Ptr<NrChunkProcessor> dataSinrProc;       ///< Data SINR chunk processor for ueDlSpecPhy
+
+    std::vector<DlHarqInfo> slotHarqs;  ///< DlHarqInfo captured during the current slot step
+    std::vector<uint8_t> slotDecoded;   ///< First payload byte of packets decoded in current slot
+    uint32_t nextSlotIdx{1};            ///< Next gNB/UE slot index to execute (>= 1)
+
+    /**
+     * Construct and wire the full DL MAC/Scheduler/UE-PHY/SpectrumPhy test rig.
+     *
+     * @param isTdma True for NrMacSchedulerTdmaRR, false for NrMacSchedulerOfdmaRR.
+     * @param harqTimeoutSlots Configured HarqTimeoutSlots value on the scheduler.
+     * @param fixedMcsDl True to fix DL MCS to StartingMcsDl = 4; false for CQI-driven MCS.
+     * @param enableOlla True to enable OLLA on the scheduler.
+     * @param ollaStepDb OLLA step size in dB.
+     * @param maxHarqReTx Maximum HARQ retransmissions per TB.
+     */
+    HarqDlGenIdE2eRig(bool isTdma,
+                      uint32_t harqTimeoutSlots = 4,
+                      bool fixedMcsDl = true,
+                      bool enableOlla = false,
+                      double ollaStepDb = 0.5,
+                      uint8_t maxHarqReTx = 3)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbMac = CreateObject<NrGnbMac>();
+        gnbMac->SetAttribute("NumHarqProcess", UintegerValue(NUM_HARQ));
+        gnbMac->SetNumRbPerRbg(1);
+
+        if (isTdma)
+        {
+            sched = CreateObject<NrMacSchedulerTdmaRR>();
+        }
+        else
+        {
+            sched = CreateObject<NrMacSchedulerOfdmaRR>();
+        }
+        sched->SetAttribute("FixedMcsDl", BooleanValue(fixedMcsDl));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(4));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(4));
+        sched->SetAttribute("MaxDlMcs", IntegerValue(28));
+        sched->SetAttribute("CqiTimerThreshold", TimeValue(Seconds(10)));
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(harqTimeoutSlots));
+        sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+        sched->SetAttribute("MaxHarqReTx", UintegerValue(maxHarqReTx));
+        sched->SetAttribute("EnableOlla", BooleanValue(enableOlla));
+        sched->SetAttribute("OllaStepSizeDb", DoubleValue(ollaStepDb));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+
+        Ptr<NrAmc> dlAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+        sched->InstallDlAmc(dlAmc);
+        sched->InstallUlAmc(CreateObject<NrAmc>());
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+
+        gnbMac->SetPhySapProvider(&dlPhyProvider);
+        gnbMac->SetNrCcmMacSapUser(&ccmUser);
+        gnbMac->SetGnbCmacSapUser(&cmacUser);
+        ccmUser.SetProvider(gnbMac->GetNrCcmMacSapProvider());
+        gnbMac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        gnbMac->SetNrMacCschedSapProvider(sched->GetMacCschedSapProvider());
+        sched->SetMacSchedSapUser(gnbMac->GetNrMacSchedSapUser());
+        sched->SetMacCschedSapUser(gnbMac->GetNrMacCschedSapUser());
+
+        gnbMac->GetGnbCmacSapProvider()->ConfigureMac(NUM_RBS, NUM_RBS);
+        gnbMac->GetGnbCmacSapProvider()->AddUe(UE_RNTI);
+
+        rlcUser.macSapProvider = gnbMac->GetMacSapProvider();
+        NrGnbCmacSapProvider::LcInfo lcInfo{};
+        lcInfo.rnti = UE_RNTI;
+        lcInfo.lcId = LCID;
+        lcInfo.lcGroup = 1;
+        lcInfo.fiveQi = 9;
+        lcInfo.resourceType = nr::LogicalChannelConfigListElement_s::QBT_NON_GBR;
+        gnbMac->GetGnbCmacSapProvider()->AddLc(lcInfo, &rlcUser);
+
+        txNode = CreateObject<Node>();
+        ueNode = CreateObject<Node>();
+        txMob = CreateObject<ConstantPositionMobilityModel>();
+        txMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        txNode->AggregateObject(txMob);
+        rxMob = CreateObject<ConstantPositionMobilityModel>();
+        rxMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(rxMob);
+
+        dlChan = CreateObject<MultiModelSpectrumChannel>();
+
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(ueNode);
+        ueDev->SetImsi(1);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+        ueDev->SetAttribute("NrUeComponentCarrierManager",
+                            PointerValue(CreateObject<BwpManagerUe>()));
+
+        ueDlSpecPhy = CreateObject<NrSpectrumPhy>();
+        ueDlPhy = CreateObject<NrUePhy>();
+
+        Ptr<NrAmc> ueAmc = CreateObject<NrAmc>();
+        ueAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+
+        ueDlSpecPhy->SetIsGnb(false);
+        ueDlSpecPhy->InstallPhy(ueDlPhy);
+        ueDlSpecPhy->SetDevice(ueDev);
+        ueDlSpecPhy->SetChannel(dlChan);
+        ueDlSpecPhy->SetMobility(rxMob);
+        ueDlSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        ueDlSpecPhy->SetRnti(UE_RNTI);
+        ueDlSpecPhy->SetDataErrorModelEnabled(true);
+        ueDlSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        ueDlSpecPhy->AssignStreams(1);
+
+        ueDlPhy->InstallSpectrumPhy(ueDlSpecPhy);
+        ueDlPhy->SetDevice(ueDev);
+        ueDlPhy->SetBwpId(0);
+        ueDlPhy->InstallCentralFrequency(2.185e9);
+        ueDlPhy->SetNumerology(0);
+        ueDlPhy->SetRbOverhead(0.0);
+        // 18 * 100 kHz / (12 * 15 kHz) == exact 10 RBs with RbOverhead == 0.0.
+        ueDlPhy->GetUeCphySapProvider()->SetDlBandwidth(18);
+        NS_ABORT_MSG_IF(ueDlPhy->GetRbNum() != NUM_RBS,
+                        "Expected exact 10 RBs in HarqDlGenIdE2eRig, got " << ueDlPhy->GetRbNum());
+        ueDlPhy->SetNumRbPerRbg(1);
+        ueDlPhy->SetTxPower(23.0);
+        ueDlPhy->SetPattern("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        ueDlPhy->SetDlCtrlSyms(1);
+        ueDlPhy->SetUlCtrlSyms(1);
+        ueDlPhy->SetDlAmc(ueAmc);
+        ueDlPhy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+        ueDlPhy->SetPhySapUser(&uePhySapUser);
+        ueDlPhy->SetUeCphySapUser(&ueCphySapUser);
+        ueDlPhy->RegisterToGnb(CELL_ID);
+        ueDlPhy->GetUeCphySapProvider()->ConfigureUplink(0, 18);
+        ueDlPhy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+
+        bwpDl = CreateObject<BandwidthPartUe>();
+        bwpDl->SetPhy(ueDlPhy);
+        bwpDl->SetMac(CreateObject<NrUeMac>());
+        ueDev->SetCcMap({{0, bwpDl}});
+
+        Ptr<const SpectrumModel> dlSm = ueDlPhy->GetSpectrumModel();
+        Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(dlSm);
+        *noisePsd = 1.0;
+        ueDlSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, ueDlSpecPhy));
+        ueDlSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+        dlChan->AddRx(ueDlSpecPhy);
+
+        ueDlSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](HarqDlGenIdE2eRig* rig, const Ptr<Packet>& pkt) {
+                if (!pkt)
+                {
+                    return;
+                }
+                Ptr<Packet> copy = pkt->Copy();
+                NrMacHeaderVs hdr;
+                copy->RemoveHeader(hdr);
+                uint8_t marker = 0;
+                if (copy->GetSize() > 0)
+                {
+                    copy->CopyData(&marker, 1);
+                }
+                rig->slotDecoded.push_back(marker);
+            },
+            this));
+        ueDlSpecPhy->SetPhyRxCtrlEndOkCallback(
+            [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                for (const auto& msg : msgs)
+                {
+                    ueDlPhy->PhyCtrlMessagesReceived(msg);
+                }
+            });
+        ueDlSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](HarqDlGenIdE2eRig* rig, const DlHarqInfo& info) {
+                rig->slotHarqs.push_back(info);
+            },
+            this));
+
+        txStubPhy = CreateObject<NrGnbPhy>();
+        txStubPhy->DoSetCellId(CELL_ID);
+        txStubPhy->SetBwpId(0);
+        txStubPhy->SetAttribute("Numerology", UintegerValue(0));
+
+        txSpecPhy = CreateObject<NrSpectrumPhy>();
+        txSpecPhy->SetIsGnb(true);
+        txSpecPhy->InstallPhy(txStubPhy);
+        txSpecPhy->SetMobility(txMob);
+        txSpecPhy->SetChannel(dlChan);
+        txSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+        ueDlPhy->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+        // Advance to 4 ns before slot 1 (999996 ns) so slot 0 completes cleanly.
+        Simulator::Stop(NanoSeconds(999996));
+        Simulator::Run();
+    }
+
+    /**
+     * RAII destructor: tears down Simulator and disposes all ns-3 objects before stack mocks
+     * go out of scope so assertion failures never SIGSEGV.
+     */
+    ~HarqDlGenIdE2eRig()
+    {
+        Simulator::Destroy();
+        ccmUser.SetProvider(nullptr);
+        rlcUser.macSapProvider = nullptr;
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (gnbMac)
+        {
+            gnbMac->SetNrMacSchedSapProvider(nullptr);
+            gnbMac->SetNrMacCschedSapProvider(nullptr);
+            gnbMac->SetPhySapProvider(nullptr);
+            gnbMac->SetNrCcmMacSapUser(nullptr);
+            gnbMac->SetGnbCmacSapUser(nullptr);
+            gnbMac->Dispose();
+            gnbMac = nullptr;
+        }
+        if (ueDlSpecPhy)
+        {
+            ueDlSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            ueDlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            ueDlSpecPhy->SetPhyDlHarqFeedbackCallback(
+                NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            ueDlSpecPhy->SetDevice(nullptr);
+            ueDlSpecPhy->Dispose();
+            ueDlSpecPhy = nullptr;
+        }
+        if (txSpecPhy)
+        {
+            txSpecPhy->Dispose();
+            txSpecPhy = nullptr;
+        }
+        if (txStubPhy)
+        {
+            txStubPhy->Dispose();
+            txStubPhy = nullptr;
+        }
+        if (ueDlPhy)
+        {
+            ueDlPhy->SetPhySapUser(nullptr);
+            ueDlPhy->SetUeCphySapUser(nullptr);
+            ueDlPhy->SetDevice(nullptr);
+            ueDlPhy->Dispose();
+            ueDlPhy = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        bwpDl = nullptr;
+        dataSinrProc = nullptr;
+        dlChan = nullptr;
+        txMob = nullptr;
+        rxMob = nullptr;
+        if (ueNode)
+        {
+            ueNode->Dispose();
+            ueNode = nullptr;
+        }
+        if (txNode)
+        {
+            txNode->Dispose();
+            txNode = nullptr;
+        }
+        Config::Reset();
+    }
+
+    HarqDlGenIdE2eRig(const HarqDlGenIdE2eRig&) = delete;
+    HarqDlGenIdE2eRig& operator=(const HarqDlGenIdE2eRig&) = delete;
+
+    /**
+     * Report a wideband DL CQI for UE_RNTI directly into NrGnbMac -> scheduler.
+     *
+     * @param wbCqi Wideband CQI index (1..15).
+     */
+    void ReportDlWbCqi(uint8_t wbCqi)
+    {
+        DlCqiInfo cqi{};
+        cqi.m_rnti = UE_RNTI;
+        cqi.m_ri = 1;
+        cqi.m_cqiType = DlCqiInfo::WB;
+        cqi.m_wbCqi = wbCqi;
+        Ptr<NrDlCqiMessage> msg = Create<NrDlCqiMessage>();
+        msg->SetDlCqi(cqi);
+        gnbMac->GetPhySapUser()->ReceiveControlMessage(msg);
+    }
+
+    /**
+     * Deliver one DlHarqInfo entry into NrGnbMac::DoReceiveControlMessage() -> DoDlHarqFeedback().
+     *
+     * @param fb DlHarqInfo to inject into NrGnbMac.
+     */
+    void DeliverDlHarqFeedback(const DlHarqInfo& fb)
+    {
+        Ptr<NrDlHarqFeedbackMessage> msg = Create<NrDlHarqFeedbackMessage>();
+        msg->SetDlHarqFeedback(fb);
+        gnbMac->GetPhySapUser()->ReceiveControlMessage(msg);
+    }
+
+    /**
+     * Execute one full DL slot synchronously: deliver any queued DL HARQ feedbacks to NrGnbMac,
+     * optionally enqueue DL RLC bytes, trigger NrGnbMac::DoSlotDlIndication(), optionally
+     * transmit the resulting DCI and MAC PDU PacketBurst over the air to NrUePhy/NrSpectrumPhy,
+     * and advance the simulator to the end of the slot.
+     *
+     * @param txSnrLinear Linear TX SNR (> 0 transmits scheduled DL DCI/burst over air; 0 skips air
+     *        TX).
+     * @param pendingDlBytes DL RLC TX queue size to report for LCID 3 before slot indication.
+     * @param payloadMarker Marker byte written into any newly generated RLC PDU.
+     * @param feedbacksToDeliver DL HARQ feedbacks delivered to NrGnbMac before slot indication.
+     * @return Captured DCI, sent PDUs, emitted UE DlHarqInfo, and decoded packet markers.
+     */
+    HarqDlSlotStepResult StepDlSlot(double txSnrLinear = 0.0,
+                                    uint32_t pendingDlBytes = 0,
+                                    uint8_t payloadMarker = 0x11,
+                                    const std::vector<DlHarqInfo>& feedbacksToDeliver = {})
+    {
+        HarqDlSlotStepResult res;
+        slotHarqs.clear();
+        slotDecoded.clear();
+        dlPhyProvider.ClearSlotCaptures();
+
+        for (const auto& fb : feedbacksToDeliver)
+        {
+            DeliverDlHarqFeedback(fb);
+        }
+
+        rlcUser.payloadMarker = payloadMarker;
+        NrMacSapProvider::BufferStatusReportParameters bsr{};
+        bsr.rnti = UE_RNTI;
+        bsr.lcid = LCID;
+        bsr.txQueueSize = pendingDlBytes;
+        gnbMac->GetMacSapProvider()->BufferStatusReport(bsr);
+
+        const uint32_t slotIdx = nextSlotIdx++;
+        SfnSf sfn(0, 0, 0, 0);
+        sfn.Add(slotIdx);
+
+        gnbMac->GetPhySapUser()->SetCurrentSfn(sfn);
+        gnbMac->GetPhySapUser()->SlotDlIndication(sfn, LteNrTddSlotType::DL);
+
+        if (dlPhyProvider.HasSlotAlloc())
+        {
+            for (const auto& elem : dlPhyProvider.GetLastSlotAlloc().m_varTtiAllocInfo)
+            {
+                if (elem.m_dci && elem.m_dci->m_format == DciInfoElementTdma::DL &&
+                    elem.m_dci->m_type == DciInfoElementTdma::DATA &&
+                    elem.m_dci->m_rnti == UE_RNTI)
+                {
+                    res.dlDataDci = elem.m_dci;
+                    break;
+                }
+            }
+        }
+        res.sentPdus = dlPhyProvider.GetSentPdus();
+
+        const Time slotPeriod = ueDlPhy->GetSlotPeriod();
+        const Time symPeriod = ueDlPhy->GetSymbolPeriod();
+        const Time slotStart = slotPeriod * slotIdx;
+        const Time now = Simulator::Now();
+
+        if (res.dlDataDci && txSnrLinear > 0.0 &&
+            dlPhyProvider.GetCurrentBurst()->GetNPackets() > 0)
+        {
+            Ptr<SpectrumValue> txPsd = Create<SpectrumValue>(ueDlPhy->GetSpectrumModel());
+            *txPsd = txSnrLinear;
+            txSpecPhy->SetTxPowerSpectralDensity(txPsd);
+
+            Ptr<NrDlDciMessage> dciMsg = Create<NrDlDciMessage>(res.dlDataDci);
+            dciMsg->SetKDelay(0);
+            dciMsg->SetK1Delay(4);
+            dciMsg->SetSourceBwpArfcn(0);
+
+            std::list<Ptr<NrControlMessage>> ctrlMsgs{dciMsg};
+            const Time ctrlStart = slotStart + NanoSeconds(1);
+            const Time ctrlDur = symPeriod - NanoSeconds(2);
+            Simulator::Schedule(ctrlStart - now,
+                                &NrSpectrumPhy::StartTxDlControlFrames,
+                                txSpecPhy,
+                                ctrlMsgs,
+                                ctrlDur);
+
+            const Time dataStart =
+                slotStart + symPeriod * res.dlDataDci->m_symStart + NanoSeconds(1);
+            const Time dataDur = symPeriod * res.dlDataDci->m_numSym - NanoSeconds(2);
+            std::list<Ptr<NrControlMessage>> emptyCtrl;
+            Simulator::Schedule(dataStart - now,
+                                &NrSpectrumPhy::StartTxDataFrames,
+                                txSpecPhy,
+                                dlPhyProvider.GetCurrentBurst(),
+                                emptyCtrl,
+                                res.dlDataDci,
+                                dataDur);
+        }
+
+        const Time slotStop = slotStart + slotPeriod - NanoSeconds(4);
+        Simulator::Stop(slotStop - now);
+        Simulator::Run();
+
+        res.emittedHarqs = slotHarqs;
+        res.decodedMarkers = slotDecoded;
+        return res;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII rig wiring real NrGnbPhy (configurable DL or UL FDD pattern and CellSpecificKoffset)
+ *        + real NrSpectrumPhy + real NrGnbMac + real NrMacSchedulerNs3 (TDMA or OFDMA) for both
+ *        K_offset default-timeout verification and UL m_tbGenId end-to-end propagation tests.
+ */
+struct HarqGnbPhyMacRig
+{
+    static constexpr uint16_t CELL_ID = 1;    ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 1;    ///< Registered UE C-RNTI
+    static constexpr uint8_t LCID = 3;        ///< Radio bearer LCID
+    static constexpr uint32_t NUM_RBS = 10;   ///< Exact BWP width in RBs (1 RB per RBG)
+    static constexpr double NOISE_PSD = 1.0;  ///< Unit noise PSD
+    static constexpr double HIGH_SNR = 100.0; ///< +20 dB linear SNR (deterministic ACK)
+    static constexpr double LOW_SNR = 1.0e-6; ///< -60 dB linear SNR (deterministic NACK)
+
+    InflightBsrStubCcmMacSapUser ccmUser;     ///< Loopback CCM SAP user
+    UlHarqZeroSymStubGnbCmacSapUser cmacUser; ///< Stub gNB CMAC SAP user
+    HarqAliasingSpyMacSapUser rlcUser;        ///< Spy DL RLC producing marked PDUs
+
+    NodeContainer gnbNodes;                    ///< Minimal node owning gNB mobility
+    Ptr<ConstantPositionMobilityModel> gnbMob; ///< gNB mobility
+    Ptr<ConstantPositionMobilityModel> ueMob;  ///< UE stub mobility
+    Ptr<MultiModelSpectrumChannel> channel;    ///< Spectrum channel
+    Ptr<NrAlwaysOnAccessManager> cam;          ///< Always-on channel access manager
+    Ptr<NrGnbPhy> gnbPhy;                      ///< Real NrGnbPhy under test
+    Ptr<NrSpectrumPhy> gnbSpecPhy;             ///< Real gNB NrSpectrumPhy under test
+    Ptr<NrSpectrumPhy> ueTxStubPhy;            ///< Minimal UE TX NrSpectrumPhy for UL bursts
+    Ptr<NrChunkProcessor> dataSinrProc;        ///< Data SINR chunk processor for gnbSpecPhy
+    Ptr<NrGnbMac> gnbMac;                      ///< Real NrGnbMac under test
+    Ptr<NrMacSchedulerNs3> sched;              ///< Real scheduler under test
+
+    std::vector<NrSchedulingCallbackInfo> dlSchedEvents; ///< Recorded DlScheduling trace records
+    std::vector<NrSchedulingCallbackInfo> ulSchedEvents; ///< Recorded UlScheduling trace records
+    std::vector<UlHarqInfo> capturedUlHarqs;             ///< UlHarqInfo emitted by gnbSpecPhy
+    uint32_t ulDecodedPkts{0};                           ///< Count of decoded UL packets
+    std::function<void(const NrSchedulingCallbackInfo&)> onUlSched; ///< Optional UL sched hook
+    std::function<void(const UlHarqInfo&)> onUlHarq;                ///< Optional UL HARQ hook
+
+    /**
+     * Construct a real NrGnbPhy + NrSpectrumPhy + NrGnbMac + NrMacSchedulerNs3 rig.
+     *
+     * @param isDlBwp True for all-DL pattern, false for all-UL pattern.
+     * @param isTdma True for NrMacSchedulerTdmaRR, false for NrMacSchedulerOfdmaRR.
+     * @param numHarqProcess Configured NumHarqProcess on NrGnbMac.
+     * @param kOffsetSlots Configured CellSpecificKoffset on NrGnbPhy (slots).
+     * @param harqTimeoutSlots Optional HarqTimeoutSlots override (std::nullopt leaves default 0).
+     */
+    HarqGnbPhyMacRig(bool isDlBwp,
+                     bool isTdma,
+                     uint8_t numHarqProcess,
+                     uint32_t kOffsetSlots,
+                     std::optional<uint32_t> harqTimeoutSlots = std::nullopt)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbNodes.Create(1);
+        gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        gnbNodes.Get(0)->AggregateObject(gnbMob);
+
+        ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        cam = CreateObject<NrAlwaysOnAccessManager>();
+
+        gnbPhy = CreateObject<NrGnbPhy>();
+        gnbPhy->DoSetCellId(CELL_ID);
+        gnbPhy->SetBwpId(0);
+        gnbPhy->InstallCentralFrequency(isDlBwp ? 2.185e9 : 1.995e9);
+        gnbPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbPhy->SetRbOverhead(0.0);
+        gnbPhy->SetTxPower(46.0);
+        gnbPhy->SetN0Delay(0);
+        gnbPhy->SetN1Delay(4);
+        gnbPhy->SetN2Delay(2);
+        gnbPhy->SetAttribute("Pattern",
+                             StringValue(isDlBwp ? "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"
+                                                 : "F|F|F|F|F|F|F|F|F|F|"));
+        gnbPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbPhy->SetCam(cam);
+
+        ueTxStubPhy = CreateObject<NrSpectrumPhy>();
+        ueTxStubPhy->SetIsGnb(false);
+        ueTxStubPhy->SetMobility(ueMob);
+        ueTxStubPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+        gnbSpecPhy = CreateObject<NrSpectrumPhy>();
+        gnbSpecPhy->SetIsGnb(true);
+        gnbSpecPhy->InstallPhy(gnbPhy);
+        gnbSpecPhy->SetDevice(nullptr);
+        gnbSpecPhy->SetMobility(gnbMob);
+        gnbSpecPhy->SetChannel(channel);
+        gnbSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        gnbSpecPhy->SetDataErrorModelEnabled(true);
+        gnbSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        gnbSpecPhy->AssignStreams(1);
+        cam->SetNrSpectrumPhy(gnbSpecPhy);
+
+        gnbPhy->InstallSpectrumPhy(gnbSpecPhy);
+        // 18 * 100 kHz / (12 * 15 kHz) == exact 10 RBs with RbOverhead == 0.0.
+        gnbPhy->GetGnbCphySapProvider()->SetBandwidth(18, 18);
+        NS_ABORT_MSG_IF(gnbPhy->GetRbNum() != NUM_RBS,
+                        "Expected exact 10 RBs in HarqGnbPhyMacRig, got " << gnbPhy->GetRbNum());
+        gnbPhy->GetGnbCphySapProvider()->AddUe(UE_RNTI);
+
+        Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(gnbPhy->GetSpectrumModel());
+        *noisePsd = NOISE_PSD;
+        gnbSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, gnbSpecPhy));
+        gnbSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        gnbSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](HarqGnbPhyMacRig* rig, const Ptr<Packet>&) { ++rig->ulDecodedPkts; },
+            this));
+        gnbSpecPhy->SetPhyUlHarqFeedbackCallback(MakeBoundCallback(
+            +[](HarqGnbPhyMacRig* rig, const UlHarqInfo& info) {
+                rig->capturedUlHarqs.push_back(info);
+                if (rig->onUlHarq)
+                {
+                    rig->onUlHarq(info);
+                }
+            },
+            this));
+
+        gnbMac = CreateObject<NrGnbMac>();
+        gnbMac->SetAttribute("NumHarqProcess", UintegerValue(numHarqProcess));
+        gnbMac->SetNumRbPerRbg(1);
+
+        if (isTdma)
+        {
+            sched = CreateObject<NrMacSchedulerTdmaRR>();
+        }
+        else
+        {
+            sched = CreateObject<NrMacSchedulerOfdmaRR>();
+        }
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(4));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(4));
+        sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+        sched->SetAttribute("MaxHarqReTx", UintegerValue(3));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+        if (harqTimeoutSlots.has_value())
+        {
+            sched->SetAttribute("HarqTimeoutSlots", UintegerValue(*harqTimeoutSlots));
+        }
+
+        Ptr<NrAmc> dlAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+        Ptr<NrAmc> ulAmc = CreateObject<NrAmc>();
+        ulAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+        sched->InstallDlAmc(dlAmc);
+        sched->InstallUlAmc(ulAmc);
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+
+        gnbPhy->SetPhySapUser(gnbMac->GetPhySapUser());
+        gnbMac->SetPhySapProvider(gnbPhy->GetPhySapProvider());
+        gnbMac->SetNrCcmMacSapUser(&ccmUser);
+        gnbMac->SetGnbCmacSapUser(&cmacUser);
+        ccmUser.SetProvider(gnbMac->GetNrCcmMacSapProvider());
+        gnbMac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        gnbMac->SetNrMacCschedSapProvider(sched->GetMacCschedSapProvider());
+        sched->SetMacSchedSapUser(gnbMac->GetNrMacSchedSapUser());
+        sched->SetMacCschedSapUser(gnbMac->GetNrMacCschedSapUser());
+
+        gnbMac->GetGnbCmacSapProvider()->ConfigureMac(18, 18);
+        gnbMac->GetGnbCmacSapProvider()->AddUe(UE_RNTI);
+
+        rlcUser.macSapProvider = gnbMac->GetMacSapProvider();
+        NrGnbCmacSapProvider::LcInfo lcInfo{};
+        lcInfo.rnti = UE_RNTI;
+        lcInfo.lcId = LCID;
+        lcInfo.lcGroup = 1;
+        lcInfo.fiveQi = 9;
+        lcInfo.resourceType = nr::LogicalChannelConfigListElement_s::QBT_NON_GBR;
+        gnbMac->GetGnbCmacSapProvider()->AddLc(lcInfo, &rlcUser);
+
+        gnbMac->TraceConnectWithoutContext(
+            "DlScheduling",
+            MakeBoundCallback(
+                +[](HarqGnbPhyMacRig* rig, NrSchedulingCallbackInfo info) {
+                    rig->dlSchedEvents.push_back(info);
+                },
+                this));
+        gnbMac->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeBoundCallback(
+                +[](HarqGnbPhyMacRig* rig, NrSchedulingCallbackInfo info) {
+                    rig->ulSchedEvents.push_back(info);
+                    if (rig->onUlSched)
+                    {
+                        rig->onUlSched(info);
+                    }
+                },
+                this));
+    }
+
+    /**
+     * RAII destructor: tears down Simulator and disposes all ns-3 objects before stack mocks
+     * go out of scope so assertion failures never SIGSEGV.
+     */
+    ~HarqGnbPhyMacRig()
+    {
+        Simulator::Destroy();
+        onUlSched = nullptr;
+        onUlHarq = nullptr;
+        ccmUser.SetProvider(nullptr);
+        rlcUser.macSapProvider = nullptr;
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (gnbMac)
+        {
+            gnbMac->SetNrMacSchedSapProvider(nullptr);
+            gnbMac->SetNrMacCschedSapProvider(nullptr);
+            gnbMac->SetPhySapProvider(nullptr);
+            gnbMac->SetNrCcmMacSapUser(nullptr);
+            gnbMac->SetGnbCmacSapUser(nullptr);
+            gnbMac->Dispose();
+            gnbMac = nullptr;
+        }
+        if (gnbSpecPhy)
+        {
+            gnbSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            gnbSpecPhy->SetPhyUlHarqFeedbackCallback(
+                NrSpectrumPhy::NrPhyUlHarqFeedbackCallback());
+            gnbSpecPhy->Dispose();
+            gnbSpecPhy = nullptr;
+        }
+        if (gnbPhy)
+        {
+            gnbPhy->SetPhySapUser(nullptr);
+            gnbPhy->Dispose();
+            gnbPhy = nullptr;
+        }
+        if (ueTxStubPhy)
+        {
+            ueTxStubPhy->Dispose();
+            ueTxStubPhy = nullptr;
+        }
+        if (cam)
+        {
+            cam->Dispose();
+            cam = nullptr;
+        }
+        dataSinrProc = nullptr;
+        channel = nullptr;
+        gnbMob = nullptr;
+        ueMob = nullptr;
+        Config::Reset();
+    }
+
+    HarqGnbPhyMacRig(const HarqGnbPhyMacRig&) = delete;
+    HarqGnbPhyMacRig& operator=(const HarqGnbPhyMacRig&) = delete;
+
+    /**
+     * Start the NrGnbPhy slot event loop at slot 0 (t = 0).
+     */
+    void StartSlotLoop()
+    {
+        gnbPhy->ScheduleStartEventLoop(gnbNodes.Get(0)->GetId(), 0, 0, 0);
+    }
+
+    /**
+     * Deliver a Short BSR MAC CE for UE_RNTI through NrGnbMac::DoReceivePhyPdu().
+     *
+     * @param lcg1Level 5-bit Short BSR level on LCG 1.
+     */
+    void DeliverShortBsr(uint8_t lcg1Level)
+    {
+        Ptr<Packet> pkt = Create<Packet>();
+        NrMacShortBsrCe bsrCe;
+        bsrCe.m_bufferSizeLevel_0 = 0;
+        bsrCe.m_bufferSizeLevel_1 = lcg1Level;
+        bsrCe.m_bufferSizeLevel_2 = 0;
+        bsrCe.m_bufferSizeLevel_3 = 0;
+        pkt->AddHeader(bsrCe);
+        NrRadioBearerTag tag(UE_RNTI, NrMacHeaderFsUl::SHORT_BSR, 0);
+        pkt->AddPacketTag(tag);
+        gnbMac->GetPhySapUser()->ReceivePhyPdu(pkt);
+    }
+
+    /**
+     * Report pending DL RLC buffer size for UE_RNTI on LCID 3.
+     *
+     * @param bytes Pending DL RLC TX queue size in bytes.
+     */
+    void ReportDlBuffer(uint32_t bytes)
+    {
+        NrMacSapProvider::BufferStatusReportParameters bsr{};
+        bsr.rnti = UE_RNTI;
+        bsr.lcid = LCID;
+        bsr.txQueueSize = bytes;
+        gnbMac->GetMacSapProvider()->BufferStatusReport(bsr);
+    }
+
+    /**
+     * Schedule an over-the-air UL data burst matching @p info into gnbSpecPhy->StartRx().
+     *
+     * @param info UlScheduling trace record describing the target slot and symbol span.
+     * @param linearSnr Linear SNR applied across all NUM_RBS RBs.
+     */
+    void ScheduleUlBurstForGrant(const NrSchedulingCallbackInfo& info, double linearSnr)
+    {
+        const SfnSf targetSfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, 0);
+        const Time slotStart = gnbPhy->GetSlotPeriod() * targetSfn.Normalize();
+        const Time symPeriod = gnbPhy->GetSymbolPeriod();
+        const Time rxStart = slotStart + symPeriod * info.m_symStart + NanoSeconds(1);
+        const Time rxDur = symPeriod * info.m_numSym - NanoSeconds(2);
+
+        Ptr<SpectrumValue> rxPsd = Create<SpectrumValue>(gnbPhy->GetSpectrumModel());
+        *rxPsd = linearSnr;
+
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(std::max<uint32_t>(16u, info.m_tbSize));
+        pkt->AddPacketTag(NrRadioBearerTag(UE_RNTI, LCID, 0));
+        pb->AddPacket(pkt);
+
+        Ptr<NrSpectrumSignalParametersDataFrame> params =
+            Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = rxDur;
+        params->psd = rxPsd;
+        params->txPhy = ueTxStubPhy;
+        params->cellId = CELL_ID;
+        params->rnti = UE_RNTI;
+        params->packetBurst = pb;
+
+        const Time delay = rxStart - Simulator::Now();
+        Simulator::Schedule(delay, &NrSpectrumPhy::StartRx, gnbSpecPhy, params);
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.213 Sec. 4.1 / TS 38.321 Sec. 5.3.2 & 5.4.2.1 HARQ expiration
+ *        timeout handling in NrMacSchedulerNs3::ResetExpiredHARQ() when HarqTimeoutSlots == 0
+ *        (default):
+ *        (1) DL HARQ processes must honor CellSpecificKoffset via GetDlK1Delay() so active NTN
+ *            processes do not prematurely expire after 16/32 slots while feedback is in flight at
+ *            K_offset + 5 slots (both TDMA and OFDMA, NumHarqProcess = 16 and 32).
+ *        (2) UL HARQ processes must honor CellSpecificKoffset via GetUlK2Delay() so active NTN
+ *            processes do not prematurely expire after 16/32 slots while feedback is in flight at
+ *            K_offset + 5 slots (both TDMA and OFDMA, NumHarqProcess = 16 and 32).
+ *        (3) Genuinely lost feedback still expires within a bounded slot window (both NTN and
+ *            terrestrial K_offset == 0).
+ *        (4) End-to-end real NrGnbPhy (CellSpecificKoffset = 40) -> NrGnbMac (NumHarqProcess = 16)
+ *            -> NrMacSchedulerNs3 (default HarqTimeoutSlots == 0) preserves active DL and UL HARQ
+ *            processes until realistic L1L2 + K1/K2 + 1 NTN feedback arrival slots.
+ *        (5) DL and UL end-to-end HarqProcess::m_tbGenId propagation (Scheduler -> DCI ->
+ *            ExpectedTb -> NrSpectrumPhy -> HarqInfo) and delayed-ACK/NACK PID aliasing
+ *            protection in NrGnbMac::DoDlHarqFeedback() and
+ *            NrMacSchedulerNs3::ProcessHARQFeedbacks()
+ *            (including retx m_tbGenId preservation, same-slot ordering, OLLA protection, and
+ *            legacy untagged m_tbGenId == 0 compatibility).
+ */
+class NrNtnSchedHarqTimeoutAndTbGenIdTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnSchedHarqTimeoutAndTbGenIdTestCase()
+        : TestCase("ResetExpiredHARQ K_offset timeout and m_tbGenId PID aliasing protection "
+                   "(3GPP TS 38.213 Sec. 4.1, TS 38.321 Sec. 5.3.2 and 5.4.2.1)")
+    {
+    }
+
+  private:
+    /**
+     * Sub-test 1A: DL scheduler SAP with default HarqTimeoutSlots == 0 across TDMA/OFDMA and
+     * NumHarqProcess = 16 (K_offset = 40, K1 = 44) and 32 (K_offset = 60, K1 = 64), plus
+     * terrestrial K_offset = 0 regression and bounded expiry on lost feedback.
+     */
+    void RunDlDefaultTimeoutHonorsKoffsetCheck()
+    {
+        struct CaseSpec
+        {
+            uint8_t numHarq;
+            uint32_t kOffset;
+            uint32_t k1Delay;
+            const char* label;
+        };
+        const std::vector<CaseSpec> cases = {
+            {16, 40, 44, "DL-16HARQ-Koffset40"},
+            {32, 60, 64, "DL-32HARQ-Koffset60"},
+        };
+
+        for (bool isTdma : {true, false})
+        {
+            const std::string schedTag = isTdma ? "TDMA/" : "OFDMA/";
+            for (const auto& c : cases)
+            {
+                const std::string tag = schedTag + c.label;
+                HarqKoffsetSchedRig rig(isTdma, c.numHarq, c.k1Delay, c.kOffset + 2);
+
+                UintegerValue defaultTo;
+                rig.sched->GetAttribute("HarqTimeoutSlots", defaultTo);
+                NS_TEST_ASSERT_MSG_EQ(defaultTo.Get(),
+                                      0u,
+                                      tag << ": default HarqTimeoutSlots must be 0");
+
+                // Slot 0: schedule initial DL TB on PID 0, then clear buffer.
+                rig.SetDlBuffer(400);
+                rig.TriggerDl();
+                auto initDcis = rig.FindDataDcis(DciInfoElementTdma::DL);
+                NS_TEST_ASSERT_MSG_EQ(initDcis.size(),
+                                      1u,
+                                      tag << ": initial DL DATA grant must be scheduled");
+                const uint8_t pid0 = initDcis.front()->m_harqProcess;
+                rig.SetDlBuffer(0);
+
+                // Advance K_offset + 4 empty DL slots (> NumHarqProcess), then deliver DL NACK on
+                // trigger K_offset + 5 (= K1 + 1).
+                const uint32_t feedbackDelay = c.kOffset + 5;
+                for (uint32_t s = 1; s < feedbackDelay; ++s)
+                {
+                    rig.TriggerDl();
+                }
+
+                DlHarqInfo nack1{};
+                nack1.m_rnti = 1;
+                nack1.m_harqProcessId = pid0;
+                nack1.m_bwpIndex = 0;
+                nack1.m_numRetx = 0;
+                nack1.m_harqStatus = DlHarqInfo::NACK;
+                rig.TriggerDl({nack1});
+
+                auto retx1Dcis = rig.FindDataDcis(DciInfoElementTdma::DL);
+                NS_TEST_EXPECT_MSG_EQ(
+                    retx1Dcis.size(),
+                    1u,
+                    tag << ": active DL HARQ process must NOT expire prematurely before K_offset+5 "
+                           "when default HarqTimeoutSlots==0");
+                if (!retx1Dcis.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+retx1Dcis.front()->m_ndi,
+                                          0u,
+                                          tag << ": DL retx #1 must have NDI == 0");
+                    NS_TEST_EXPECT_MSG_EQ(+retx1Dcis.front()->m_rv,
+                                          1u,
+                                          tag << ": DL retx #1 must have RV == 1");
+                    NS_TEST_EXPECT_MSG_EQ(+retx1Dcis.front()->m_harqProcess,
+                                          +pid0,
+                                          tag << ": DL retx #1 must preserve PID");
+
+                    // Timer must have reset on retx #1: a second NACK another K_offset + 5 slots
+                    // later must schedule RV == 2.
+                    for (uint32_t s = 1; s < feedbackDelay; ++s)
+                    {
+                        rig.TriggerDl();
+                    }
+                    DlHarqInfo nack2 = nack1;
+                    nack2.m_numRetx = 1;
+                    rig.TriggerDl({nack2});
+                    auto retx2Dcis = rig.FindDataDcis(DciInfoElementTdma::DL);
+                    NS_TEST_EXPECT_MSG_EQ(
+                        retx2Dcis.size(),
+                        1u,
+                        tag << ": DL HARQ retx #1 timer must reset and survive another K_offset+5");
+                    if (!retx2Dcis.empty())
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(+retx2Dcis.front()->m_rv,
+                                              2u,
+                                              tag << ": DL retx #2 must have RV == 2");
+                    }
+
+                    // ACK releases PID 0 cleanly.
+                    DlHarqInfo ack{};
+                    ack.m_rnti = 1;
+                    ack.m_harqProcessId = pid0;
+                    ack.m_bwpIndex = 0;
+                    ack.m_numRetx = 2;
+                    ack.m_harqStatus = DlHarqInfo::ACK;
+                    rig.TriggerDl({ack});
+                }
+
+                // Verify bounded expiry when feedback is genuinely lost (no permanent leak).
+                rig.SetDlBuffer(400);
+                rig.TriggerDl();
+                auto lostDcis = rig.FindDataDcis(DciInfoElementTdma::DL);
+                NS_TEST_ASSERT_MSG_EQ(lostDcis.size(),
+                                      1u,
+                                      tag << ": fresh DL TB for lost-feedback check expected");
+                const uint8_t lostPid = lostDcis.front()->m_harqProcess;
+                rig.SetDlBuffer(0);
+
+                const uint32_t maxBoundedWait = c.k1Delay + c.numHarq + 32;
+                for (uint32_t s = 0; s < maxBoundedWait; ++s)
+                {
+                    rig.TriggerDl();
+                }
+                DlHarqInfo lateNack{};
+                lateNack.m_rnti = 1;
+                lateNack.m_harqProcessId = lostPid;
+                lateNack.m_bwpIndex = 0;
+                lateNack.m_harqStatus = DlHarqInfo::NACK;
+                rig.TriggerDl({lateNack});
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.FindDataDcis(DciInfoElementTdma::DL).size(),
+                    0u,
+                    tag << ": genuinely lost DL HARQ feedback must eventually expire within "
+                           "K1 + NumHarqProcess + 32 triggers");
+            }
+        }
+
+        // Terrestrial regression (K_offset == 0, K1 == 4, NumHarqProcess == 16,
+        // HarqTimeoutSlots == 0): NACK at slot 5 triggers retx; lost feedback expires within
+        // NumHarqProcess + 20 triggers.
+        {
+            HarqKoffsetSchedRig rig(true, 16, 4, 2);
+            rig.SetDlBuffer(400);
+            rig.TriggerDl();
+            auto initDcis = rig.FindDataDcis(DciInfoElementTdma::DL);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, "Terrestrial DL initial grant expected");
+            const uint8_t pid0 = initDcis.front()->m_harqProcess;
+            rig.SetDlBuffer(0);
+
+            for (uint32_t s = 1; s < 5; ++s)
+            {
+                rig.TriggerDl();
+            }
+            DlHarqInfo nack{};
+            nack.m_rnti = 1;
+            nack.m_harqProcessId = pid0;
+            nack.m_bwpIndex = 0;
+            nack.m_harqStatus = DlHarqInfo::NACK;
+            rig.TriggerDl({nack});
+            NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(DciInfoElementTdma::DL).size(),
+                                  1u,
+                                  "Terrestrial DL NACK at slot 5 must trigger retx");
+
+            for (uint32_t s = 0; s < 16 + 20; ++s)
+            {
+                rig.TriggerDl();
+            }
+            rig.TriggerDl({nack});
+            NS_TEST_EXPECT_MSG_EQ(rig.FindDataDcis(DciInfoElementTdma::DL).size(),
+                                  0u,
+                                  "Terrestrial lost DL feedback must expire within 36 triggers");
+        }
+    }
+
+    /**
+     * Sub-test 1B: UL scheduler SAP with default HarqTimeoutSlots == 0 across TDMA/OFDMA and
+     * NumHarqProcess = 16 (K_offset = 40, K2 = 42) and 32 (K_offset = 60, K2 = 62), plus
+     * terrestrial K_offset = 0 regression and bounded expiry on lost feedback.
+     */
+    void RunUlDefaultTimeoutHonorsKoffsetCheck()
+    {
+        struct CaseSpec
+        {
+            uint8_t numHarq;
+            uint32_t kOffset;
+            uint32_t k2Delay;
+            const char* label;
+        };
+        const std::vector<CaseSpec> cases = {
+            {16, 40, 42, "UL-16HARQ-Koffset40"},
+            {32, 60, 62, "UL-32HARQ-Koffset60"},
+        };
+
+        for (bool isTdma : {true, false})
+        {
+            const std::string schedTag = isTdma ? "TDMA/" : "OFDMA/";
+            for (const auto& c : cases)
+            {
+                const std::string tag = schedTag + c.label;
+                HarqKoffsetSchedRig rig(isTdma, c.numHarq, c.kOffset + 4, c.k2Delay);
+
+                UintegerValue defaultTo;
+                rig.sched->GetAttribute("HarqTimeoutSlots", defaultTo);
+                NS_TEST_ASSERT_MSG_EQ(defaultTo.Get(),
+                                      0u,
+                                      tag << ": default HarqTimeoutSlots must be 0");
+
+                rig.SetUlBsr(15);
+                rig.TriggerUl();
+                auto initDcis = rig.FindDataDcis(DciInfoElementTdma::UL);
+                NS_TEST_ASSERT_MSG_EQ(initDcis.size(),
+                                      1u,
+                                      tag << ": initial UL DATA grant must be scheduled");
+                const uint8_t pid0 = initDcis.front()->m_harqProcess;
+                rig.SetUlBsr(0);
+
+                // Advance K_offset + 4 empty UL slots (> NumHarqProcess), then deliver UL NACK on
+                // trigger K_offset + 5 (= K2 + 3, matching L1L2(2) + K2 + 1).
+                const uint32_t feedbackDelay = c.kOffset + 5;
+                for (uint32_t s = 1; s < feedbackDelay; ++s)
+                {
+                    rig.TriggerUl();
+                }
+
+                UlHarqInfo nack1{};
+                nack1.m_rnti = 1;
+                nack1.m_harqProcessId = pid0;
+                nack1.m_bwpIndex = 0;
+                nack1.m_tpc = 0;
+                nack1.m_numRetx = 0;
+                nack1.m_receptionStatus = UlHarqInfo::NotOk;
+                rig.TriggerUl({nack1});
+
+                auto retx1Dcis = rig.FindDataDcis(DciInfoElementTdma::UL);
+                NS_TEST_EXPECT_MSG_EQ(
+                    retx1Dcis.size(),
+                    1u,
+                    tag << ": active UL HARQ process must NOT expire prematurely before K_offset+5 "
+                           "when default HarqTimeoutSlots==0");
+                if (!retx1Dcis.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+retx1Dcis.front()->m_ndi,
+                                          0u,
+                                          tag << ": UL retx #1 must have NDI == 0");
+                    NS_TEST_EXPECT_MSG_EQ(+retx1Dcis.front()->m_rv,
+                                          1u,
+                                          tag << ": UL retx #1 must have RV == 1");
+                    NS_TEST_EXPECT_MSG_EQ(+retx1Dcis.front()->m_harqProcess,
+                                          +pid0,
+                                          tag << ": UL retx #1 must preserve PID");
+
+                    for (uint32_t s = 1; s < feedbackDelay; ++s)
+                    {
+                        rig.TriggerUl();
+                    }
+                    UlHarqInfo nack2 = nack1;
+                    nack2.m_numRetx = 1;
+                    rig.TriggerUl({nack2});
+                    auto retx2Dcis = rig.FindDataDcis(DciInfoElementTdma::UL);
+                    NS_TEST_EXPECT_MSG_EQ(
+                        retx2Dcis.size(),
+                        1u,
+                        tag << ": UL HARQ retx #1 timer must reset and survive another K_offset+5");
+                    if (!retx2Dcis.empty())
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(+retx2Dcis.front()->m_rv,
+                                              2u,
+                                              tag << ": UL retx #2 must have RV == 2");
+                    }
+
+                    UlHarqInfo ack{};
+                    ack.m_rnti = 1;
+                    ack.m_harqProcessId = pid0;
+                    ack.m_bwpIndex = 0;
+                    ack.m_tpc = 0;
+                    ack.m_numRetx = 2;
+                    ack.m_receptionStatus = UlHarqInfo::Ok;
+                    rig.TriggerUl({ack});
+                }
+
+                // Verify bounded expiry when UL feedback is genuinely lost.
+                rig.SetUlBsr(15);
+                rig.TriggerUl();
+                auto lostDcis = rig.FindDataDcis(DciInfoElementTdma::UL);
+                NS_TEST_ASSERT_MSG_EQ(lostDcis.size(),
+                                      1u,
+                                      tag << ": fresh UL TB for lost-feedback check expected");
+                const uint8_t lostPid = lostDcis.front()->m_harqProcess;
+                rig.SetUlBsr(0);
+
+                const uint32_t maxBoundedWait = c.k2Delay + c.numHarq + 32;
+                for (uint32_t s = 0; s < maxBoundedWait; ++s)
+                {
+                    rig.TriggerUl();
+                }
+                UlHarqInfo lateNack{};
+                lateNack.m_rnti = 1;
+                lateNack.m_harqProcessId = lostPid;
+                lateNack.m_bwpIndex = 0;
+                lateNack.m_receptionStatus = UlHarqInfo::NotOk;
+                rig.TriggerUl({lateNack});
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.FindDataDcis(DciInfoElementTdma::UL).size(),
+                    0u,
+                    tag << ": genuinely lost UL HARQ feedback must eventually expire within "
+                           "K2 + NumHarqProcess + 32 triggers");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1C: Real NrGnbPhy (CellSpecificKoffset = 40, N1 = 4, N2 = 2, L1L2 = 2) ->
+     * NrGnbMac (NumHarqProcess = 16) -> NrMacSchedulerTdmaRR (default HarqTimeoutSlots == 0)
+     * in both DL and UL FDD BWPs.
+     */
+    void RunRealGnbPhyKoffsetDefaultTimeoutCheck()
+    {
+        constexpr uint32_t K_OFFSET = 40;
+        constexpr uint8_t NUM_HARQ = 16;
+
+        // Part 1C-DL: real DL NrGnbPhy -> NrGnbMac -> NrMacSchedulerTdmaRR with default
+        // HarqTimeoutSlots == 0.
+        {
+            HarqGnbPhyMacRig rig(true /* isDlBwp */,
+                                 true /* isTdma */,
+                                 NUM_HARQ,
+                                 K_OFFSET,
+                                 std::nullopt /* default HarqTimeoutSlots == 0 */);
+
+            UintegerValue defaultTo;
+            rig.sched->GetAttribute("HarqTimeoutSlots", defaultTo);
+            NS_TEST_ASSERT_MSG_EQ(defaultTo.Get(),
+                                  0u,
+                                  "1C-DL: default HarqTimeoutSlots must be 0");
+            NS_TEST_ASSERT_MSG_EQ(rig.gnbPhy->GetDlK1Delay(SfnSf(0, 0, 3, 0)),
+                                  4u + K_OFFSET,
+                                  "1C-DL: NrGnbPhy::GetDlK1Delay must equal N1(4) + K_offset(40)");
+
+            rig.StartSlotLoop();
+
+            // Enqueue DL data before slot 1; slot 1 schedules target DL slot 3 (L1L2 = 2).
+            Simulator::Schedule(MicroSeconds(500), [&]() { rig.ReportDlBuffer(200); });
+            Simulator::Schedule(MicroSeconds(1500), [&]() { rig.ReportDlBuffer(0); });
+
+            // DL feedback for target slot 3 arrives at slot 3 + K1(44) = slot 47 (t = 47.5 ms)
+            // and is processed by the scheduler on slot 48 (47 triggers after TX, >> 16).
+            Simulator::Schedule(MilliSeconds(47) + MicroSeconds(500), [&]() {
+                NS_TEST_ASSERT_MSG_EQ(rig.dlSchedEvents.size(),
+                                      1u,
+                                      "1C-DL: exactly 1 initial DL TX must have occurred");
+                if (rig.dlSchedEvents.empty())
+                {
+                    return;
+                }
+                DlHarqInfo nack{};
+                nack.m_rnti = HarqGnbPhyMacRig::UE_RNTI;
+                nack.m_harqProcessId = rig.dlSchedEvents.front().m_harqId;
+                nack.m_bwpIndex = 0;
+                nack.m_numRetx = 0;
+                nack.m_harqStatus = DlHarqInfo::NACK;
+                Ptr<NrDlHarqFeedbackMessage> msg = Create<NrDlHarqFeedbackMessage>();
+                msg->SetDlHarqFeedback(nack);
+                rig.gnbMac->GetPhySapUser()->ReceiveControlMessage(msg);
+            });
+
+            Simulator::Stop(MilliSeconds(55));
+            Simulator::Run();
+
+            bool sawDlRetx = false;
+            for (const auto& ev : rig.dlSchedEvents)
+            {
+                if (ev.m_ndi == 0 && ev.m_rv == 1)
+                {
+                    sawDlRetx = true;
+                    break;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                sawDlRetx,
+                true,
+                "1C-DL: real NrGnbPhy CellSpecificKoffset=40 with default HarqTimeoutSlots==0 "
+                "must preserve active DL HARQ process until K1+L1L2+1 feedback arrival");
+        }
+
+        // Part 1C-UL: real UL NrGnbPhy -> NrGnbMac -> NrMacSchedulerTdmaRR with default
+        // HarqTimeoutSlots == 0.
+        {
+            HarqGnbPhyMacRig rig(false /* isDlBwp */,
+                                 true /* isTdma */,
+                                 NUM_HARQ,
+                                 K_OFFSET,
+                                 std::nullopt /* default HarqTimeoutSlots == 0 */);
+
+            UintegerValue defaultTo;
+            rig.sched->GetAttribute("HarqTimeoutSlots", defaultTo);
+            NS_TEST_ASSERT_MSG_EQ(defaultTo.Get(),
+                                  0u,
+                                  "1C-UL: default HarqTimeoutSlots must be 0");
+            NS_TEST_ASSERT_MSG_EQ(rig.gnbPhy->GetUlK2Delay(SfnSf(0, 4, 5, 0)),
+                                  2u + K_OFFSET,
+                                  "1C-UL: NrGnbPhy::GetUlK2Delay must equal N2(2) + K_offset(40)");
+
+            // Inject a low-SNR UL burst on the initial grant so NrGnbPhy/NrSpectrumPhy generates
+            // the UL NACK at the exact real NTN PUSCH reception slot (slot 1 + L1L2(2) + K2(42) =
+            // slot 45), then forward it immediately through ReportUlHarqFeedback().
+            rig.onUlSched = [&rig](const NrSchedulingCallbackInfo& info) {
+                if (info.m_ndi == 1)
+                {
+                    rig.ScheduleUlBurstForGrant(info, HarqGnbPhyMacRig::LOW_SNR);
+                }
+            };
+            rig.onUlHarq = [&rig](const UlHarqInfo& info) {
+                rig.gnbPhy->ReportUlHarqFeedback(info);
+            };
+
+            rig.StartSlotLoop();
+
+            // Deliver Short BSR before slot 1 so slot 1 schedules UL TB for target slot 45.
+            Simulator::Schedule(MicroSeconds(500), [&]() { rig.DeliverShortBsr(10); });
+            Simulator::Schedule(MicroSeconds(1500), [&]() { rig.DeliverShortBsr(0); });
+
+            Simulator::Stop(MilliSeconds(55));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(
+                rig.capturedUlHarqs.size(),
+                1u,
+                "1C-UL: gnbSpecPhy must emit real UL HARQ NACK at target slot 45");
+
+            bool sawUlRetx = false;
+            for (const auto& ev : rig.ulSchedEvents)
+            {
+                if (ev.m_ndi == 0 && ev.m_rv == 1)
+                {
+                    sawUlRetx = true;
+                    break;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                sawUlRetx,
+                true,
+                "1C-UL: real NrGnbPhy CellSpecificKoffset=40 with default HarqTimeoutSlots==0 "
+                "must preserve active UL HARQ process until K2+L1L2+1 PUSCH NACK arrival");
+        }
+    }
+
+    /**
+     * Sub-test 2A: Full DL end-to-end m_tbGenId propagation and delayed-ACK PID aliasing across
+     * TDMA and OFDMA schedulers using real NrMacSchedulerNs3 + NrGnbMac + NrUePhy + NrSpectrumPhy.
+     */
+    void RunDlTbGenIdPropagationAndDelayedAckAliasingCheck()
+    {
+        for (bool isTdma : {true, false})
+        {
+            const std::string tag = isTdma ? "[2A-DL-TDMA] " : "[2A-DL-OFDMA] ";
+            HarqDlGenIdE2eRig rig(isTdma, 4 /* harqTimeoutSlots */);
+
+            // Step 1: Transmit DL TB #1 (marker 0x11) at high SNR -> capture real ACK #1 and hold
+            // it to simulate a delayed NTN ACK.
+            auto s1 = rig.StepDlSlot(HarqDlGenIdE2eRig::HIGH_SNR, 200, 0x11);
+            NS_TEST_ASSERT_MSG_NE(s1.dlDataDci,
+                                  nullptr,
+                                  tag << "TB #1 initial DL DCI must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(+s1.dlDataDci->m_ndi, 1u, tag << "TB #1 must be initial TX");
+            NS_TEST_ASSERT_MSG_EQ(s1.sentPdus.size(),
+                                  1u,
+                                  tag << "TB #1 must transmit 1 MAC PDU");
+            NS_TEST_ASSERT_MSG_EQ(+s1.sentPdus.front().firstByte,
+                                  0x11u,
+                                  tag << "TB #1 MAC PDU must carry marker 0x11");
+            NS_TEST_ASSERT_MSG_EQ(s1.emittedHarqs.size(),
+                                  1u,
+                                  tag << "UE NrSpectrumPhy must emit 1 DlHarqInfo for TB #1");
+            const uint8_t pid1 = s1.dlDataDci->m_harqProcess;
+            const DlHarqInfo delayedAck1 = s1.emittedHarqs.front();
+            NS_TEST_ASSERT_MSG_EQ(delayedAck1.m_harqStatus,
+                                  DlHarqInfo::ACK,
+                                  tag << "TB #1 high-SNR reception must produce ACK");
+            NS_TEST_ASSERT_MSG_EQ(+delayedAck1.m_harqProcessId,
+                                  +pid1,
+                                  tag << "TB #1 ACK PID mismatch");
+            NS_TEST_EXPECT_MSG_GT(
+                delayedAck1.m_tbGenId,
+                0u,
+                tag << "DlHarqInfo::m_tbGenId must be propagated non-zero through "
+                       "DCI -> ExpectedTb -> NrSpectrumPhy::SendDlHarqFeedback");
+
+            // Step 2: Advance 5 empty slots so TB #1 times out (HarqTimeoutSlots == 4) and PID
+            // pid1 becomes free.
+            for (uint32_t k = 0; k < 5; ++k)
+            {
+                rig.StepDlSlot(0.0, 0, 0x00);
+            }
+
+            // Step 3: Schedule DL TB #2 (marker 0x22) -> must reuse the same PID pid1.
+            // Transmit at low SNR so UE emits TB #2's real NACK #2.
+            auto s2 = rig.StepDlSlot(HarqDlGenIdE2eRig::LOW_SNR, 200, 0x22);
+            NS_TEST_ASSERT_MSG_NE(s2.dlDataDci,
+                                  nullptr,
+                                  tag << "TB #2 initial DL DCI must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(+s2.dlDataDci->m_ndi, 1u, tag << "TB #2 must be initial TX");
+            NS_TEST_ASSERT_MSG_EQ(+s2.dlDataDci->m_harqProcess,
+                                  +pid1,
+                                  tag << "TB #2 must reuse timed-out PID " << +pid1);
+            NS_TEST_ASSERT_MSG_EQ(s2.sentPdus.size(),
+                                  1u,
+                                  tag << "TB #2 must transmit 1 MAC PDU");
+            NS_TEST_ASSERT_MSG_EQ(+s2.sentPdus.front().firstByte,
+                                  0x22u,
+                                  tag << "TB #2 MAC PDU must carry marker 0x22");
+            NS_TEST_ASSERT_MSG_EQ(s2.emittedHarqs.size(),
+                                  1u,
+                                  tag << "UE NrSpectrumPhy must emit 1 DlHarqInfo for TB #2");
+            const DlHarqInfo realNack2 = s2.emittedHarqs.front();
+            NS_TEST_ASSERT_MSG_EQ(realNack2.m_harqStatus,
+                                  DlHarqInfo::NACK,
+                                  tag << "TB #2 low-SNR reception must produce NACK");
+            NS_TEST_EXPECT_MSG_GT(
+                realNack2.m_tbGenId,
+                delayedAck1.m_tbGenId,
+                tag << "Re-allocated TB #2 on same PID must carry strictly newer m_tbGenId");
+
+            // Step 4: Deliver TB #1's HELD delayed ACK while TB #2 is active on PID pid1.
+            // Neither NrGnbMac::DoDlHarqFeedback() nor ProcessHARQFeedbacks() may touch TB #2.
+            auto sAliased = rig.StepDlSlot(0.0, 0, 0x00, {delayedAck1});
+            NS_TEST_EXPECT_MSG_EQ(sAliased.dlDataDci,
+                                  nullptr,
+                                  tag << "Delayed ACK #1 must not schedule any DL DCI");
+
+            // Step 5: Deliver TB #2's REAL NACK -> scheduler must still hold active TB #2 in
+            // m_dlHarq AND NrGnbMac must still hold TB #2's 0x22 PacketBurst retx buffer!
+            auto sRetx = rig.StepDlSlot(HarqDlGenIdE2eRig::HIGH_SNR, 0, 0x00, {realNack2});
+            NS_TEST_EXPECT_MSG_NE(
+                sRetx.dlDataDci,
+                nullptr,
+                tag << "TB #2 must remain active in m_dlHarq after delayed ACK #1 and schedule "
+                       "retransmission on real NACK #2");
+            if (sRetx.dlDataDci)
+            {
+                NS_TEST_EXPECT_MSG_EQ(+sRetx.dlDataDci->m_ndi,
+                                      0u,
+                                      tag << "TB #2 retx DCI must have NDI == 0");
+                NS_TEST_EXPECT_MSG_EQ(+sRetx.dlDataDci->m_rv,
+                                      1u,
+                                      tag << "TB #2 retx DCI must have RV == 1");
+                NS_TEST_EXPECT_MSG_EQ(+sRetx.dlDataDci->m_harqProcess,
+                                      +pid1,
+                                      tag << "TB #2 retx DCI must target PID " << +pid1);
+                NS_TEST_EXPECT_MSG_EQ(
+                    sRetx.sentPdus.size(),
+                    1u,
+                    tag << "NrGnbMac::DoDlHarqFeedback() must NOT wipe TB #2's PacketBurst on "
+                           "delayed ACK #1; retx must emit TB #2's buffered MAC PDU");
+                if (!sRetx.sentPdus.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+sRetx.sentPdus.front().firstByte,
+                                          0x22u,
+                                          tag << "Retransmitted MAC PDU must carry TB #2 marker "
+                                                 "0x22 (not stale 0x11)");
+                }
+                NS_TEST_EXPECT_MSG_EQ(sRetx.decodedMarkers.size(),
+                                      1u,
+                                      tag << "UE must decode retransmitted TB #2 payload");
+                if (!sRetx.decodedMarkers.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+sRetx.decodedMarkers.front(),
+                                          0x22u,
+                                          tag << "Decoded UE payload must be TB #2 marker 0x22");
+                }
+                NS_TEST_EXPECT_MSG_EQ(
+                    sRetx.emittedHarqs.size(),
+                    1u,
+                    tag << "UE must emit ACK for TB #2 retransmission");
+                if (!sRetx.emittedHarqs.empty())
+                {
+                    const DlHarqInfo ack2Retx = sRetx.emittedHarqs.front();
+                    NS_TEST_EXPECT_MSG_EQ(ack2Retx.m_harqStatus,
+                                          DlHarqInfo::ACK,
+                                          tag << "TB #2 high-SNR retx must produce ACK");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        ack2Retx.m_tbGenId,
+                        realNack2.m_tbGenId,
+                        tag << "DL retx DCI must preserve TB #2's exact m_tbGenId across "
+                               "NrMacSchedulerHarqRr::ScheduleDlHarq and DciInfoElementTdma");
+
+                    // Step 6: Deliver TB #2's real ACK -> releases PID pid1 cleanly for TB #3.
+                    rig.StepDlSlot(0.0, 0, 0x00, {ack2Retx});
+                    auto s3 = rig.StepDlSlot(0.0, 200, 0x33);
+                    NS_TEST_EXPECT_MSG_NE(s3.dlDataDci,
+                                          nullptr,
+                                          tag << "TB #3 must be scheduled after TB #2 ACK");
+                    if (s3.dlDataDci)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(+s3.dlDataDci->m_ndi,
+                                              1u,
+                                              tag << "TB #3 must be fresh initial TX");
+                        NS_TEST_EXPECT_MSG_EQ(+s3.dlDataDci->m_harqProcess,
+                                              +pid1,
+                                              tag << "TB #2 real ACK must free PID " << +pid1
+                                                  << " for TB #3");
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2B: Full UL end-to-end m_tbGenId propagation and delayed-ACK PID aliasing across
+     * TDMA and OFDMA schedulers using real NrMacSchedulerNs3 + NrGnbMac + NrGnbPhy +
+     * NrSpectrumPhy.
+     */
+    void RunUlTbGenIdPropagationAndDelayedAckAliasingCheck()
+    {
+        for (bool isTdma : {true, false})
+        {
+            const std::string tag = isTdma ? "[2B-UL-TDMA] " : "[2B-UL-OFDMA] ";
+            // HarqTimeoutSlots = 5 with N2 = 2, L1L2 = 2: initial TX at slot 1 targets slot 5;
+            // TB #1 burst decodes at slot 5 (m_timer = 4); TB #1 expires at slot 7 (m_timer = 5).
+            HarqGnbPhyMacRig rig(false /* isDlBwp */,
+                                 isTdma,
+                                 16 /* numHarqProcess */,
+                                 0 /* kOffsetSlots */,
+                                 5u /* harqTimeoutSlots */);
+
+            uint32_t newTxSeen = 0;
+            uint8_t pid1 = 255;
+            uint8_t pid2 = 255;
+            bool sawRetxForTb2 = false;
+            std::optional<UlHarqInfo> heldAck1;
+            std::optional<UlHarqInfo> realNack2;
+            std::optional<UlHarqInfo> ack2Retx;
+
+            rig.onUlSched = [&](const NrSchedulingCallbackInfo& info) {
+                if (info.m_ndi == 1)
+                {
+                    ++newTxSeen;
+                    if (newTxSeen == 1)
+                    {
+                        pid1 = info.m_harqId;
+                        rig.ScheduleUlBurstForGrant(info, HarqGnbPhyMacRig::HIGH_SNR);
+                    }
+                    else if (newTxSeen == 2)
+                    {
+                        pid2 = info.m_harqId;
+                        rig.ScheduleUlBurstForGrant(info, HarqGnbPhyMacRig::LOW_SNR);
+                    }
+                }
+                else if (info.m_ndi == 0 && info.m_rv == 1 && info.m_harqId == pid2)
+                {
+                    sawRetxForTb2 = true;
+                    rig.ScheduleUlBurstForGrant(info, HarqGnbPhyMacRig::HIGH_SNR);
+                }
+            };
+
+            rig.onUlHarq = [&](const UlHarqInfo& info) {
+                if (!heldAck1.has_value())
+                {
+                    // Capture and HOLD TB #1's UL ACK (do not forward yet).
+                    heldAck1 = info;
+                }
+                else if (!realNack2.has_value())
+                {
+                    // TB #2's real UL NACK: forward immediately to NrGnbPhy -> NrGnbMac.
+                    realNack2 = info;
+                    rig.gnbPhy->ReportUlHarqFeedback(info);
+                }
+                else if (!ack2Retx.has_value())
+                {
+                    // TB #2's UL retx ACK: capture and forward to release PID.
+                    ack2Retx = info;
+                    rig.gnbPhy->ReportUlHarqFeedback(info);
+                }
+            };
+
+            rig.StartSlotLoop();
+
+            // Slot 1: schedule UL TB #1 (target slot 5), clear BSR immediately after.
+            Simulator::Schedule(MicroSeconds(500), [&]() { rig.DeliverShortBsr(10); });
+            Simulator::Schedule(MicroSeconds(1500), [&]() { rig.DeliverShortBsr(0); });
+
+            // Slot 7: TB #1 expires; before slot 8 deliver BSR for UL TB #2 (target slot 12).
+            Simulator::Schedule(MilliSeconds(7) + MicroSeconds(500),
+                                [&]() { rig.DeliverShortBsr(10); });
+            Simulator::Schedule(MilliSeconds(8) + MicroSeconds(500), [&]() {
+                rig.DeliverShortBsr(0);
+                // Inject TB #1's HELD delayed UL ACK while TB #2 is active on the reused PID!
+                if (heldAck1.has_value())
+                {
+                    rig.gnbPhy->ReportUlHarqFeedback(*heldAck1);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(22));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(newTxSeen,
+                                  2u,
+                                  tag << "Both UL TB #1 and UL TB #2 must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(+pid2,
+                                  +pid1,
+                                  tag << "UL TB #2 must reuse timed-out PID " << +pid1);
+            NS_TEST_ASSERT_MSG_EQ(heldAck1.has_value(),
+                                  true,
+                                  tag << "gnbSpecPhy must emit UL ACK for TB #1");
+            NS_TEST_ASSERT_MSG_EQ(realNack2.has_value(),
+                                  true,
+                                  tag << "gnbSpecPhy must emit UL NACK for TB #2");
+            if (heldAck1.has_value() && realNack2.has_value())
+            {
+                NS_TEST_ASSERT_MSG_EQ(heldAck1->m_receptionStatus,
+                                      UlHarqInfo::Ok,
+                                      tag << "TB #1 high-SNR UL reception must emit Ok");
+                NS_TEST_ASSERT_MSG_EQ(realNack2->m_receptionStatus,
+                                      UlHarqInfo::NotOk,
+                                      tag << "TB #2 low-SNR UL reception must emit NotOk");
+                NS_TEST_EXPECT_MSG_GT(
+                    heldAck1->m_tbGenId,
+                    0u,
+                    tag << "UlHarqInfo::m_tbGenId must be propagated non-zero through "
+                           "DCI -> NrGnbPhy::UlData -> ExpectedTb -> SendUlHarqFeedback");
+                NS_TEST_EXPECT_MSG_GT(
+                    realNack2->m_tbGenId,
+                    heldAck1->m_tbGenId,
+                    tag << "Re-allocated UL TB #2 on same PID must carry strictly newer m_tbGenId");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                sawRetxForTb2,
+                true,
+                tag << "Delayed UL ACK #1 must NOT erase active UL TB #2 from m_ulHarq; "
+                       "real UL NACK #2 must schedule RV == 1 retransmission");
+            if (sawRetxForTb2 && realNack2.has_value())
+            {
+                NS_TEST_EXPECT_MSG_EQ(ack2Retx.has_value(),
+                                      true,
+                                      tag << "gnbSpecPhy must emit UL ACK for TB #2 retx");
+                if (ack2Retx.has_value())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(ack2Retx->m_receptionStatus,
+                                          UlHarqInfo::Ok,
+                                          tag << "TB #2 high-SNR UL retx must emit Ok");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        ack2Retx->m_tbGenId,
+                        realNack2->m_tbGenId,
+                        tag << "UL retx DCI must preserve TB #2's exact m_tbGenId across "
+                               "NrMacSchedulerHarqRr::ScheduleUlHarq");
+                }
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2C: Verify (1) delayed stale NACK on reused PID triggers zero spurious retx in
+     * DL and UL, (2) same-slot [staleAck1, realNack2] and [realNack2, staleAck1] orderings
+     * preserve TB #2 without feedbacksDup poisoning or PacketBurst wiping, (3) stale NACKs do
+     * not corrupt OLLA MCS, and (4) legacy untagged m_tbGenId == 0 feedback stays compatible.
+     */
+    void RunStaleNackSameSlotOrderingOllaAndLegacyZeroCheck()
+    {
+        // Part 2C-1: Delayed stale DL NACK on reused PID must NOT trigger spurious retx.
+        {
+            HarqDlGenIdE2eRig rig(true /* isTdma */, 4 /* harqTimeoutSlots */);
+            auto s1 = rig.StepDlSlot(HarqDlGenIdE2eRig::LOW_SNR, 200, 0x11);
+            NS_TEST_ASSERT_MSG_NE(s1.dlDataDci, nullptr, "2C-1 DL: TB #1 expected");
+            NS_TEST_ASSERT_MSG_EQ(s1.emittedHarqs.size(), 1u, "2C-1 DL: TB #1 NACK expected");
+            const uint8_t pid = s1.dlDataDci->m_harqProcess;
+            const DlHarqInfo staleNack1 = s1.emittedHarqs.front();
+            NS_TEST_ASSERT_MSG_EQ(staleNack1.m_harqStatus,
+                                  DlHarqInfo::NACK,
+                                  "2C-1 DL: TB #1 low-SNR must produce NACK");
+            NS_TEST_EXPECT_MSG_GT(staleNack1.m_tbGenId,
+                                  0u,
+                                  "2C-1 DL: TB #1 NACK must carry non-zero m_tbGenId");
+
+            for (uint32_t k = 0; k < 5; ++k)
+            {
+                rig.StepDlSlot(0.0, 0, 0x00);
+            }
+
+            auto s2 = rig.StepDlSlot(HarqDlGenIdE2eRig::LOW_SNR, 200, 0x22);
+            NS_TEST_ASSERT_MSG_NE(s2.dlDataDci, nullptr, "2C-1 DL: TB #2 expected");
+            NS_TEST_ASSERT_MSG_EQ(+s2.dlDataDci->m_harqProcess,
+                                  +pid,
+                                  "2C-1 DL: PID reuse expected");
+            NS_TEST_ASSERT_MSG_EQ(s2.emittedHarqs.size(), 1u, "2C-1 DL: TB #2 NACK expected");
+            const DlHarqInfo realNack2 = s2.emittedHarqs.front();
+
+            // Inject delayed stale NACK #1 while TB #2 is active -> zero spurious retx!
+            auto sStale = rig.StepDlSlot(0.0, 0, 0x00, {staleNack1});
+            NS_TEST_EXPECT_MSG_EQ(
+                sStale.dlDataDci,
+                nullptr,
+                "2C-1 DL: delayed stale NACK #1 must NOT trigger spurious retx for TB #2");
+
+            // Deliver TB #2's real NACK -> must still schedule RV == 1 with marker 0x22.
+            auto sRetx = rig.StepDlSlot(0.0, 0, 0x00, {realNack2});
+            NS_TEST_EXPECT_MSG_NE(sRetx.dlDataDci,
+                                  nullptr,
+                                  "2C-1 DL: real NACK #2 must trigger TB #2 retx");
+            if (sRetx.dlDataDci)
+            {
+                NS_TEST_EXPECT_MSG_EQ(+sRetx.dlDataDci->m_rv,
+                                      1u,
+                                      "2C-1 DL: TB #2 first real retx must have RV == 1 (not 2)");
+                NS_TEST_EXPECT_MSG_EQ(sRetx.sentPdus.size(),
+                                      1u,
+                                      "2C-1 DL: TB #2 retx must emit 1 MAC PDU");
+                if (!sRetx.sentPdus.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+sRetx.sentPdus.front().firstByte,
+                                          0x22u,
+                                          "2C-1 DL: TB #2 retx payload must be 0x22");
+                }
+            }
+        }
+
+        // Part 2C-2: Same-slot [staleAck1, realNack2] and [realNack2, staleAck1] ordering on
+        // the same PID in DL (protects both DoDlHarqFeedback buffer and DoSchedDlTriggerReq
+        // feedbacksDup deduplication).
+        for (bool staleFirst : {true, false})
+        {
+            const std::string tag =
+                staleFirst ? "[2C-2-DL-StaleFirst] " : "[2C-2-DL-FreshFirst] ";
+            HarqDlGenIdE2eRig rig(true /* isTdma */, 4 /* harqTimeoutSlots */);
+
+            auto s1 = rig.StepDlSlot(HarqDlGenIdE2eRig::HIGH_SNR, 200, 0x11);
+            NS_TEST_ASSERT_MSG_NE(s1.dlDataDci, nullptr, tag << "TB #1 expected");
+            NS_TEST_ASSERT_MSG_EQ(s1.emittedHarqs.size(), 1u, tag << "TB #1 ACK expected");
+            const uint8_t pid = s1.dlDataDci->m_harqProcess;
+            const DlHarqInfo staleAck1 = s1.emittedHarqs.front();
+
+            for (uint32_t k = 0; k < 5; ++k)
+            {
+                rig.StepDlSlot(0.0, 0, 0x00);
+            }
+
+            auto s2 = rig.StepDlSlot(HarqDlGenIdE2eRig::LOW_SNR, 200, 0x22);
+            NS_TEST_ASSERT_MSG_NE(s2.dlDataDci, nullptr, tag << "TB #2 expected");
+            NS_TEST_ASSERT_MSG_EQ(+s2.dlDataDci->m_harqProcess, +pid, tag << "PID reuse expected");
+            NS_TEST_ASSERT_MSG_EQ(s2.emittedHarqs.size(), 1u, tag << "TB #2 NACK expected");
+            const DlHarqInfo realNack2 = s2.emittedHarqs.front();
+
+            const std::vector<DlHarqInfo> sameSlotBatch =
+                staleFirst ? std::vector<DlHarqInfo>{staleAck1, realNack2}
+                           : std::vector<DlHarqInfo>{realNack2, staleAck1};
+
+            auto sRetx = rig.StepDlSlot(0.0, 0, 0x00, sameSlotBatch);
+            NS_TEST_EXPECT_MSG_NE(
+                sRetx.dlDataDci,
+                nullptr,
+                tag << "Same-slot staleAck1 + realNack2 must NOT poison feedbacksDup or drop "
+                       "TB #2's real NACK");
+            if (sRetx.dlDataDci)
+            {
+                NS_TEST_EXPECT_MSG_EQ(+sRetx.dlDataDci->m_ndi, 0u, tag << "Retx NDI must be 0");
+                NS_TEST_EXPECT_MSG_EQ(+sRetx.dlDataDci->m_rv, 1u, tag << "Retx RV must be 1");
+                NS_TEST_EXPECT_MSG_EQ(
+                    sRetx.sentPdus.size(),
+                    1u,
+                    tag << "Same-slot staleAck1 must NOT wipe TB #2's PacketBurst");
+                if (!sRetx.sentPdus.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+sRetx.sentPdus.front().firstByte,
+                                          0x22u,
+                                          tag << "Retx payload marker must be 0x22");
+                }
+            }
+        }
+
+        // Part 2C-3: Same-slot [staleAck1, realNack2] and delayed stale NACK in UL.
+        {
+            HarqGnbPhyMacRig rig(false /* isDlBwp */,
+                                 true /* isTdma */,
+                                 16 /* numHarqProcess */,
+                                 0 /* kOffsetSlots */,
+                                 5u /* harqTimeoutSlots */);
+
+            uint32_t newTxSeen = 0;
+            uint8_t pid1 = 255;
+            uint32_t spuriousRetxCount = 0;
+            uint32_t realRetxRv1Count = 0;
+            bool realNackDelivered = false;
+            std::optional<UlHarqInfo> staleNack1;
+            std::optional<UlHarqInfo> realNack2;
+
+            rig.onUlSched = [&](const NrSchedulingCallbackInfo& info) {
+                if (info.m_ndi == 1)
+                {
+                    ++newTxSeen;
+                    if (newTxSeen == 1)
+                    {
+                        pid1 = info.m_harqId;
+                        rig.ScheduleUlBurstForGrant(info, HarqGnbPhyMacRig::LOW_SNR);
+                    }
+                    else if (newTxSeen == 2)
+                    {
+                        rig.ScheduleUlBurstForGrant(info, HarqGnbPhyMacRig::LOW_SNR);
+                    }
+                }
+                else if (info.m_ndi == 0)
+                {
+                    if (!realNackDelivered)
+                    {
+                        ++spuriousRetxCount;
+                    }
+                    else if (info.m_rv == 1 && info.m_harqId == pid1)
+                    {
+                        ++realRetxRv1Count;
+                    }
+                }
+            };
+
+            rig.onUlHarq = [&](const UlHarqInfo& info) {
+                if (!staleNack1.has_value())
+                {
+                    staleNack1 = info;
+                }
+                else if (!realNack2.has_value())
+                {
+                    realNack2 = info;
+                    realNackDelivered = true;
+                    // Deliver same-slot [staleAck1, realNack2] whenever distinct non-zero
+                    // m_tbGenId tags are present (avoids unfixed NS_FATAL_ERROR crash in
+                    // ProcessHARQFeedbacks while locking same-slot UL stale filtering in Green).
+                    if (staleNack1->m_tbGenId != 0 && realNack2->m_tbGenId != 0 &&
+                        staleNack1->m_tbGenId != realNack2->m_tbGenId)
+                    {
+                        UlHarqInfo staleAck1 = *staleNack1;
+                        staleAck1.m_receptionStatus = UlHarqInfo::Ok;
+                        rig.gnbPhy->ReportUlHarqFeedback(staleAck1);
+                    }
+                    rig.gnbPhy->ReportUlHarqFeedback(*realNack2);
+                }
+            };
+
+            rig.StartSlotLoop();
+
+            Simulator::Schedule(MicroSeconds(500), [&]() { rig.DeliverShortBsr(10); });
+            Simulator::Schedule(MicroSeconds(1500), [&]() { rig.DeliverShortBsr(0); });
+            Simulator::Schedule(MilliSeconds(7) + MicroSeconds(500),
+                                [&]() { rig.DeliverShortBsr(10); });
+            Simulator::Schedule(MilliSeconds(8) + MicroSeconds(500), [&]() {
+                rig.DeliverShortBsr(0);
+                // Inject delayed stale UL NACK #1 while TB #2 is active on pid1.
+                if (staleNack1.has_value())
+                {
+                    rig.gnbPhy->ReportUlHarqFeedback(*staleNack1);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(18));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                spuriousRetxCount,
+                0u,
+                "2C-3 UL: delayed stale UL NACK #1 must NOT trigger spurious retx for TB #2");
+            NS_TEST_EXPECT_MSG_EQ(
+                realRetxRv1Count,
+                1u,
+                "2C-3 UL: same-slot [staleAck1, realNack2] must discard staleAck1 and trigger "
+                "RV == 1 retx for active UL TB #2");
+        }
+
+        // Part 2C-4: Stale NACKs on reused PID must NOT corrupt OLLA MCS when EnableOlla == true.
+        {
+            HarqDlGenIdE2eRig rig(true /* isTdma */,
+                                  4 /* harqTimeoutSlots */,
+                                  false /* fixedMcsDl */,
+                                  true /* enableOlla */,
+                                  2.0 /* ollaStepDb */,
+                                  10 /* maxHarqReTx */);
+
+            rig.ReportDlWbCqi(8);
+            auto s1 = rig.StepDlSlot(HarqDlGenIdE2eRig::LOW_SNR, 200, 0x11);
+            NS_TEST_ASSERT_MSG_NE(s1.dlDataDci, nullptr, "2C-4 OLLA: TB #1 expected");
+            NS_TEST_ASSERT_MSG_EQ(s1.emittedHarqs.size(), 1u, "2C-4 OLLA: TB #1 NACK expected");
+            const uint8_t baselineMcs = s1.dlDataDci->m_mcs;
+            const DlHarqInfo staleNack1 = s1.emittedHarqs.front();
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(+baselineMcs,
+                                        10u,
+                                        "2C-4 OLLA: baseline MCS at CQI 8 must be >= 10");
+
+            for (uint32_t k = 0; k < 5; ++k)
+            {
+                rig.StepDlSlot(0.0, 0, 0x00);
+            }
+
+            rig.ReportDlWbCqi(8);
+            auto s2 = rig.StepDlSlot(0.0, 200, 0x22);
+            NS_TEST_ASSERT_MSG_NE(s2.dlDataDci, nullptr, "2C-4 OLLA: TB #2 expected");
+            rig.sched->SetAttribute("HarqTimeoutSlots", UintegerValue(100));
+
+            // Inject TB #1's stale NACK across 10 slots while TB #2 is active.
+            for (uint32_t k = 0; k < 10; ++k)
+            {
+                rig.StepDlSlot(0.0, 0, 0x00, {staleNack1});
+            }
+
+            // Re-report identical CQI 8 and schedule TB #3: MCS must remain at baselineMcs.
+            rig.ReportDlWbCqi(8);
+            auto s3 = rig.StepDlSlot(0.0, 200, 0x33);
+            NS_TEST_ASSERT_MSG_NE(s3.dlDataDci, nullptr, "2C-4 OLLA: TB #3 expected");
+            NS_TEST_EXPECT_MSG_EQ(
+                +s3.dlDataDci->m_mcs,
+                +baselineMcs,
+                "2C-4 OLLA: stale NACKs for prior TB #1 must NOT corrupt OLLA offset or degrade "
+                "DL MCS");
+        }
+
+        // Part 2C-5: Legacy untagged m_tbGenId == 0 compatibility in both DL (NrGnbMac +
+        // scheduler) and UL (scheduler).
+        {
+            HarqDlGenIdE2eRig rig(true /* isTdma */, 20 /* harqTimeoutSlots */);
+            auto s1 = rig.StepDlSlot(0.0, 200, 0x44);
+            NS_TEST_ASSERT_MSG_NE(s1.dlDataDci, nullptr, "2C-5 DL: initial TB expected");
+            const uint8_t pid = s1.dlDataDci->m_harqProcess;
+
+            DlHarqInfo legacyNack{};
+            legacyNack.m_rnti = HarqDlGenIdE2eRig::UE_RNTI;
+            legacyNack.m_harqProcessId = pid;
+            legacyNack.m_bwpIndex = 0;
+            legacyNack.m_tbGenId = 0;
+            legacyNack.m_harqStatus = DlHarqInfo::NACK;
+            auto sRetx = rig.StepDlSlot(0.0, 0, 0x00, {legacyNack});
+            NS_TEST_EXPECT_MSG_NE(sRetx.dlDataDci,
+                                  nullptr,
+                                  "2C-5 DL: legacy m_tbGenId == 0 NACK must trigger retx");
+            if (sRetx.dlDataDci)
+            {
+                NS_TEST_EXPECT_MSG_EQ(+sRetx.dlDataDci->m_rv, 1u, "2C-5 DL: retx RV must be 1");
+                NS_TEST_EXPECT_MSG_EQ(sRetx.sentPdus.size(),
+                                      1u,
+                                      "2C-5 DL: legacy NACK retx must emit buffered MAC PDU");
+                if (!sRetx.sentPdus.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+sRetx.sentPdus.front().firstByte,
+                                          0x44u,
+                                          "2C-5 DL: legacy retx payload must be 0x44");
+                }
+            }
+
+            DlHarqInfo legacyAck = legacyNack;
+            legacyAck.m_harqStatus = DlHarqInfo::ACK;
+            rig.StepDlSlot(0.0, 0, 0x00, {legacyAck});
+            auto sNext = rig.StepDlSlot(0.0, 200, 0x55);
+            NS_TEST_EXPECT_MSG_NE(sNext.dlDataDci,
+                                  nullptr,
+                                  "2C-5 DL: legacy m_tbGenId == 0 ACK must free PID");
+            if (sNext.dlDataDci)
+            {
+                NS_TEST_EXPECT_MSG_EQ(+sNext.dlDataDci->m_harqProcess,
+                                      +pid,
+                                      "2C-5 DL: next TB must reuse PID freed by legacy ACK");
+            }
+        }
+        {
+            HarqKoffsetSchedRig rig(true /* isTdma */, 16, 4, 2);
+            rig.SetUlBsr(15);
+            rig.TriggerUl();
+            auto initDcis = rig.FindDataDcis(DciInfoElementTdma::UL);
+            NS_TEST_ASSERT_MSG_EQ(initDcis.size(), 1u, "2C-5 UL: initial TB expected");
+            const uint8_t pid = initDcis.front()->m_harqProcess;
+            rig.SetUlBsr(0);
+
+            UlHarqInfo legacyNack{};
+            legacyNack.m_rnti = 1;
+            legacyNack.m_harqProcessId = pid;
+            legacyNack.m_bwpIndex = 0;
+            legacyNack.m_tbGenId = 0;
+            legacyNack.m_receptionStatus = UlHarqInfo::NotOk;
+            rig.TriggerUl({legacyNack});
+            auto retxDcis = rig.FindDataDcis(DciInfoElementTdma::UL);
+            NS_TEST_EXPECT_MSG_EQ(retxDcis.size(),
+                                  1u,
+                                  "2C-5 UL: legacy m_tbGenId == 0 NACK must trigger retx");
+
+            UlHarqInfo legacyAck = legacyNack;
+            legacyAck.m_receptionStatus = UlHarqInfo::Ok;
+            rig.TriggerUl({legacyAck});
+            rig.SetUlBsr(15);
+            rig.TriggerUl();
+            auto nextDcis = rig.FindDataDcis(DciInfoElementTdma::UL);
+            NS_TEST_EXPECT_MSG_EQ(nextDcis.size(),
+                                  1u,
+                                  "2C-5 UL: legacy m_tbGenId == 0 ACK must free PID");
+            if (!nextDcis.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(+nextDcis.front()->m_harqProcess,
+                                      +pid,
+                                      "2C-5 UL: next TB must reuse PID freed by legacy ACK");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunDlDefaultTimeoutHonorsKoffsetCheck();
+        RunUlDefaultTimeoutHonorsKoffsetCheck();
+        RunRealGnbPhyKoffsetDefaultTimeoutCheck();
+        RunDlTbGenIdPropagationAndDelayedAckAliasingCheck();
+        RunUlTbGenIdPropagationAndDelayedAckAliasingCheck();
+        RunStaleNackSameSlotOrderingOllaAndLegacyZeroCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -23635,6 +26138,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnSpectrumPhyStartRxUlCtrlDeferralTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSchedUlHarqZeroSymAvailTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeMacRachCounterResetAndHarqFlushTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSchedHarqTimeoutAndTbGenIdTestCase(), Duration::QUICK);
     }
 };
 

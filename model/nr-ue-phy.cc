@@ -1562,7 +1562,8 @@ NrUePhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
                                   m_currentSlot,
                                   dci->m_harqFeedbackDisabled,
                                   dci->m_hasNdiToggle,
-                                  dci->m_ndiToggle});
+                                  dci->m_ndiToggle,
+                                  dci->m_tbGenId});
     m_reportDlTbSize(m_netDevice->GetObject<NrUeNetDevice>()->GetImsi(), dci->m_tbSize);
     NS_LOG_INFO("UE" << m_rnti << " RXing DL DATA frame for symbols " << +dci->m_symStart << "-"
                      << +(dci->m_symStart + dci->m_numSym - 1) << " num of rbg assigned: "

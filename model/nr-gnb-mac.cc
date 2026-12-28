@@ -1263,11 +1263,21 @@ NrGnbMac::DoDlHarqFeedback(const DlHarqInfo& params)
     auto it = m_miDlHarqProcessesPackets.find(params.m_rnti);
     NS_ASSERT(it != m_miDlHarqProcessesPackets.end());
 
+    auto& harqProc = (*it).second.at(params.m_harqProcessId);
+    if (params.m_tbGenId != 0 && harqProc.m_tbGenId != 0 && params.m_tbGenId != harqProc.m_tbGenId)
+    {
+        NS_LOG_INFO("Ignoring stale DL HARQ feedback for UE RNTI "
+                    << params.m_rnti << " HARQ Process ID "
+                    << static_cast<uint16_t>(params.m_harqProcessId) << " (feedback tbGenId="
+                    << params.m_tbGenId << " != active tbGenId=" << harqProc.m_tbGenId << ")");
+        return;
+    }
+
     if (params.m_harqStatus == DlHarqInfo::ACK)
     {
         // discard buffer
         Ptr<PacketBurst> emptyBuf = CreateObject<PacketBurst>();
-        (*it).second.at(params.m_harqProcessId).m_pktBurst = emptyBuf;
+        harqProc.m_pktBurst = emptyBuf;
         NS_LOG_DEBUG(this << " HARQ-ACK UE RNTI" << params.m_rnti << " HARQ Process ID "
                           << (uint16_t)params.m_harqProcessId);
     }
@@ -1500,6 +1510,7 @@ NrGnbMac::DoSchedConfigIndication(NrMacSchedSapUser::SchedConfigIndParameters in
                 Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
                 harqIt->second.at(harqId).m_pktBurst = pb;
                 harqIt->second.at(harqId).m_lcidList.clear();
+                harqIt->second.at(harqId).m_tbGenId = dciElem->m_tbGenId;
 
                 auto pduMapIt = mapRet.first;
                 // for each LC j
@@ -1524,21 +1535,6 @@ NrGnbMac::DoSchedConfigIndication(NrMacSchedSapUser::SchedConfigIndParameters in
                 }
 
                 m_macPduMap.erase(pduMapIt); // delete map entry
-
-                NrSchedulingCallbackInfo traceInfo;
-                traceInfo.m_frameNum = ind.m_sfnSf.GetFrame();
-                traceInfo.m_subframeNum = ind.m_sfnSf.GetSubframe();
-                traceInfo.m_slotNum = ind.m_sfnSf.GetSlot();
-                traceInfo.m_symStart = dciElem->m_symStart;
-                traceInfo.m_numSym = dciElem->m_numSym;
-                traceInfo.m_tbSize = dciElem->m_tbSize;
-                traceInfo.m_mcs = dciElem->m_mcs;
-                traceInfo.m_rnti = dciElem->m_rnti;
-                traceInfo.m_bwpId = GetBwpId();
-                traceInfo.m_ndi = dciElem->m_ndi;
-                traceInfo.m_rv = dciElem->m_rv;
-                traceInfo.m_harqId = dciElem->m_harqProcess;
-                m_dlScheduling(traceInfo);
             }
             else
             {
@@ -1558,6 +1554,21 @@ NrGnbMac::DoSchedConfigIndication(NrMacSchedSapUser::SchedConfigIndParameters in
                     }
                 }
             }
+
+            NrSchedulingCallbackInfo traceInfo;
+            traceInfo.m_frameNum = ind.m_sfnSf.GetFrame();
+            traceInfo.m_subframeNum = ind.m_sfnSf.GetSubframe();
+            traceInfo.m_slotNum = ind.m_sfnSf.GetSlot();
+            traceInfo.m_symStart = dciElem->m_symStart;
+            traceInfo.m_numSym = dciElem->m_numSym;
+            traceInfo.m_tbSize = dciElem->m_tbSize;
+            traceInfo.m_mcs = dciElem->m_mcs;
+            traceInfo.m_rnti = dciElem->m_rnti;
+            traceInfo.m_bwpId = GetBwpId();
+            traceInfo.m_ndi = dciElem->m_ndi;
+            traceInfo.m_rv = dciElem->m_rv;
+            traceInfo.m_harqId = dciElem->m_harqProcess;
+            m_dlScheduling(traceInfo);
         }
         else if (varTtiAllocInfo.m_dci->m_type != DciInfoElementTdma::CTRL &&
                  varTtiAllocInfo.m_dci->m_type != DciInfoElementTdma::SRS &&

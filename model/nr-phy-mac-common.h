@@ -222,7 +222,8 @@ struct NR_EXPORT DciInfoElementTdma
           m_tpc(o.m_tpc),
           m_harqFeedbackDisabled(o.m_harqFeedbackDisabled),
           m_hasNdiToggle(o.m_hasNdiToggle),
-          m_ndiToggle(o.m_ndiToggle)
+          m_ndiToggle(o.m_ndiToggle),
+          m_tbGenId(o.m_tbGenId)
     {
     }
 
@@ -254,7 +255,8 @@ struct NR_EXPORT DciInfoElementTdma
           m_tpc(o.m_tpc),
           m_harqFeedbackDisabled(o.m_harqFeedbackDisabled),
           m_hasNdiToggle(o.m_hasNdiToggle),
-          m_ndiToggle(o.m_ndiToggle)
+          m_ndiToggle(o.m_ndiToggle),
+          m_tbGenId(o.m_tbGenId)
     {
     }
 
@@ -280,7 +282,8 @@ struct NR_EXPORT DciInfoElementTdma
           m_tpc(o.m_tpc),
           m_harqFeedbackDisabled(o.m_harqFeedbackDisabled),
           m_hasNdiToggle(o.m_hasNdiToggle),
-          m_ndiToggle(o.m_ndiToggle)
+          m_ndiToggle(o.m_ndiToggle),
+          m_tbGenId(o.m_tbGenId)
     {
     }
 
@@ -302,6 +305,7 @@ struct NR_EXPORT DciInfoElementTdma
     bool m_harqFeedbackDisabled{false}; //!< 3GPP Rel-17 NTN HARQ feedback disabled flag
     bool m_hasNdiToggle{false};         ///< True when m_ndiToggle carries 3GPP 1-bit toggling NDI
     uint8_t m_ndiToggle{0}; ///< Per-PID 1-bit toggling NDI (TS 38.321 Sec. 5.3.2.2/5.4.2.2)
+    uint64_t m_tbGenId{0};  ///< Monotonic TB generation ID (0 = untagged/legacy)
 };
 
 /**
@@ -588,7 +592,8 @@ struct NR_EXPORT ExpectedTb
                const SfnSf& sfn,
                bool harqFeedbackDisabled = false,
                bool hasNdiToggle = false,
-               uint8_t ndiToggle = 0)
+               uint8_t ndiToggle = 0,
+               uint64_t tbGenId = 0)
         : m_ndi(ndi),
           m_tbSize(tbSize),
           m_mcs(mcs),
@@ -603,7 +608,8 @@ struct NR_EXPORT ExpectedTb
           m_sfn(sfn),
           m_harqFeedbackDisabled(harqFeedbackDisabled),
           m_hasNdiToggle(hasNdiToggle),
-          m_ndiToggle(ndiToggle)
+          m_ndiToggle(ndiToggle),
+          m_tbGenId(tbGenId)
     {
     }
 
@@ -625,6 +631,7 @@ struct NR_EXPORT ExpectedTb
     bool m_harqFeedbackDisabled{false}; //!< 3GPP Rel-17 NTN HARQ feedback disabled flag
     bool m_hasNdiToggle{false};         ///< True when m_ndiToggle carries 3GPP 1-bit toggling NDI
     uint8_t m_ndiToggle{0}; ///< Per-PID 1-bit toggling NDI (TS 38.321 Sec. 5.3.2.2/5.4.2.2)
+    uint64_t m_tbGenId{0};  ///< Monotonic TB generation ID (0 = untagged/legacy)
 };
 
 struct NR_EXPORT TransportBlockInfo
