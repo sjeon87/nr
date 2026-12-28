@@ -2,6 +2,7 @@
 
 #include "ns3/applications-module.h"
 #include "ns3/bandwidth-part-ue.h"
+#include "ns3/beam-manager.h"
 #include "ns3/boolean.h"
 #include "ns3/bwp-manager-gnb.h"
 #include "ns3/bwp-manager-ue.h"
@@ -12,6 +13,8 @@
 #include "ns3/default-simulator-impl.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
+#include "ns3/ideal-beamforming-algorithm.h"
+#include "ns3/ideal-beamforming-helper.h"
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
@@ -32,6 +35,7 @@
 #include "ns3/nr-mac-header-vs.h"
 #include "ns3/nr-mac-scheduler-harq-rr.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
+#include "ns3/nr-mac-scheduler-ofdma-pf.h"
 #include "ns3/nr-mac-scheduler-ofdma-rr.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-mac-short-bsr-ce.h"
@@ -26049,6 +26053,1843 @@ class NrNtnSchedHarqTimeoutAndTbGenIdTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief RAII guard cleaning up ns-3 Simulator and Config state before stack collectors unwind.
+ */
+struct FddUlBeamCleanupGuard
+{
+    /**
+     * Destroy simulator events/objects and reset global Config defaults.
+     */
+    ~FddUlBeamCleanupGuard()
+    {
+        Simulator::Destroy();
+        Config::Reset();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Check whether two UL DCIs overlap in at least one OFDM symbol.
+ *
+ * @param a First DCI.
+ * @param b Second DCI.
+ * @return True if [a.symStart, a.symStart + a.numSym) and [b.symStart, b.symStart + b.numSym)
+ *         share at least one OFDM symbol.
+ */
+bool
+UlDciSymbolsOverlap(const DciInfoElementTdma& a, const DciInfoElementTdma& b)
+{
+    return (a.m_symStart < (b.m_symStart + b.m_numSym)) &&
+           (b.m_symStart < (a.m_symStart + a.m_numSym));
+}
+
+/**
+ * @ingroup tests
+ * @brief Ordered SAP event recorded between NrGnbMac and the MAC scheduler during a slot.
+ */
+struct FddUlBeamSapEvent
+{
+    /**
+     * Kind of SAP call observed by the spy scheduler providers.
+     */
+    enum class Kind
+    {
+        UE_CONFIG,
+        UL_TRIGGER
+    };
+
+    Kind kind{Kind::UE_CONFIG};                           ///< Event kind
+    uint16_t rnti{0};                                     ///< UE RNTI (for UE_CONFIG)
+    BeamId beamId{0, 0};                                  ///< Reported BeamId (for UE_CONFIG)
+    SfnSf sfnSf{0, 0, 0, 0};                              ///< Target slot (for UL_TRIGGER)
+    LteNrTddSlotType slotType{LteNrTddSlotType::UL};      ///< Slot type (for UL_TRIGGER)
+};
+
+/**
+ * @ingroup tests
+ * @brief Dynamic NrPhySapProvider stub whose GetBeamId(rnti) reflects mutable per-UE beams
+ *        (returning BeamId(0, 0) for UEs without an assigned RNTI-to-beam mapping, mirroring
+ *        NrGnbPhy::GetBeamId() before RAR binds NrUePhy::m_rnti).
+ */
+class FddUlBeamDynamicPhySapProvider : public NrPhySapProvider
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param rbNum Number of RBs on the FDD UL BWP.
+     * @param bwpId BWP index (defaults to 1 for paired FDD UL BWP).
+     */
+    explicit FddUlBeamDynamicPhySapProvider(uint32_t rbNum = 48, uint16_t bwpId = 1)
+        : m_rbNum(rbNum),
+          m_bwpId(bwpId)
+    {
+    }
+
+    void SendMacPdu([[maybe_unused]] const Ptr<Packet>& p,
+                    [[maybe_unused]] const SfnSf& sfn,
+                    [[maybe_unused]] uint8_t symStart,
+                    [[maybe_unused]] uint16_t rnti) override
+    {
+    }
+
+    void SendControlMessage([[maybe_unused]] Ptr<NrControlMessage> msg) override
+    {
+    }
+
+    void SendRachPreamble([[maybe_unused]] uint8_t preambleId,
+                          [[maybe_unused]] uint8_t rnti) override
+    {
+    }
+
+    void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override
+    {
+        m_lastSlotAlloc = slotAllocInfo;
+        m_hasSlotAlloc = true;
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    BeamId GetBeamId(uint8_t rnti) const override
+    {
+        auto it = m_ueBeams.find(static_cast<uint16_t>(rnti));
+        if (it != m_ueBeams.end())
+        {
+            return it->second;
+        }
+        return BeamId(0, 0);
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() override
+    {
+        return nullptr;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return m_bwpId;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    uint32_t GetRbNum() const override
+    {
+        return m_rbNum;
+    }
+
+    void RegisterToGnb([[maybe_unused]] uint16_t bwpId) override
+    {
+    }
+
+    uint32_t GetArfcn() const override
+    {
+        return 1;
+    }
+
+    /**
+     * Set or update the PHY-side BeamId reported for a UE RNTI.
+     *
+     * @param rnti UE RNTI.
+     * @param beamId Current directional BeamId in PHY BeamManager.
+     */
+    void SetUeBeam(uint16_t rnti, BeamId beamId)
+    {
+        m_ueBeams[rnti] = beamId;
+    }
+
+    /**
+     * Clear any stored BeamId for an RNTI so GetBeamId() falls back to BeamId(0, 0).
+     *
+     * @param rnti UE RNTI.
+     */
+    void ClearUeBeam(uint16_t rnti)
+    {
+        m_ueBeams.erase(rnti);
+    }
+
+    /**
+     * Reset the captured SlotAllocInfo prior to stepping a slot.
+     */
+    void ClearLastSlotAlloc()
+    {
+        m_hasSlotAlloc = false;
+        m_lastSlotAlloc = SlotAllocInfo(SfnSf(0, 0, 0, 0));
+    }
+
+    /**
+     * Check whether SetSlotAllocInfo was invoked on the last slot step.
+     *
+     * @return True if a SlotAllocInfo was captured.
+     */
+    bool HasSlotAlloc() const
+    {
+        return m_hasSlotAlloc;
+    }
+
+    /**
+     * Retrieve the last captured SlotAllocInfo.
+     *
+     * @return Reference to the last SlotAllocInfo.
+     */
+    const SlotAllocInfo& GetLastSlotAlloc() const
+    {
+        return m_lastSlotAlloc;
+    }
+
+  private:
+    uint32_t m_rbNum{48};                           ///< Number of RBs on UL BWP
+    uint16_t m_bwpId{1};                            ///< FDD UL BWP ID
+    std::map<uint16_t, BeamId> m_ueBeams;           ///< Per-RNTI dynamic PHY BeamId map
+    SlotAllocInfo m_lastSlotAlloc{SfnSf(0, 0, 0, 0)}; ///< Most recent UL SlotAllocInfo
+    bool m_hasSlotAlloc{false};                     ///< True if m_lastSlotAlloc was populated
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrMacCschedSapProvider recording every CschedUeConfigReq into an ordered event log.
+ */
+class FddUlBeamSpyCschedSapProvider : public NrMacCschedSapProvider
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param log Shared ordered SAP event log.
+     */
+    explicit FddUlBeamSpyCschedSapProvider(std::vector<FddUlBeamSapEvent>* log)
+        : m_log(log)
+    {
+    }
+
+    void CschedCellConfigReq([[maybe_unused]] const CschedCellConfigReqParameters& params) override
+    {
+    }
+
+    void CschedUeConfigReq(const CschedUeConfigReqParameters& params) override
+    {
+        if (m_log)
+        {
+            FddUlBeamSapEvent ev;
+            ev.kind = FddUlBeamSapEvent::Kind::UE_CONFIG;
+            ev.rnti = params.m_rnti;
+            ev.beamId = params.m_beamId;
+            m_log->push_back(ev);
+        }
+    }
+
+    void CschedLcConfigReq([[maybe_unused]] const CschedLcConfigReqParameters& params) override
+    {
+    }
+
+    void CschedLcReleaseReq([[maybe_unused]] const CschedLcReleaseReqParameters& params) override
+    {
+    }
+
+    void CschedUeReleaseReq([[maybe_unused]] const CschedUeReleaseReqParameters& params) override
+    {
+    }
+
+  private:
+    std::vector<FddUlBeamSapEvent>* m_log{nullptr}; ///< Shared ordered event log
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrMacSchedSapProvider recording every SchedUlTriggerReq into an ordered event log.
+ */
+class FddUlBeamSpySchedSapProvider : public NrMacSchedSapProvider
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param log Shared ordered SAP event log.
+     */
+    explicit FddUlBeamSpySchedSapProvider(std::vector<FddUlBeamSapEvent>* log)
+        : m_log(log)
+    {
+    }
+
+    void SchedDlRlcBufferReq([[maybe_unused]] const SchedDlRlcBufferReqParameters& params) override
+    {
+    }
+
+    void SchedDlCqiInfoReq([[maybe_unused]] const SchedDlCqiInfoReqParameters& params) override
+    {
+    }
+
+    void SchedDlTriggerReq([[maybe_unused]] const SchedDlTriggerReqParameters& params) override
+    {
+    }
+
+    void SchedUlCqiInfoReq([[maybe_unused]] const SchedUlCqiInfoReqParameters& params) override
+    {
+    }
+
+    void SchedUlTriggerReq(const SchedUlTriggerReqParameters& params) override
+    {
+        if (m_log)
+        {
+            FddUlBeamSapEvent ev;
+            ev.kind = FddUlBeamSapEvent::Kind::UL_TRIGGER;
+            ev.sfnSf = params.m_snfSf;
+            ev.slotType = params.m_slotType;
+            m_log->push_back(ev);
+        }
+    }
+
+    void SchedUlSrInfoReq([[maybe_unused]] const SchedUlSrInfoReqParameters& params) override
+    {
+    }
+
+    void SchedUlMacCtrlInfoReq(
+        [[maybe_unused]] const SchedUlMacCtrlInfoReqParameters& params) override
+    {
+    }
+
+    void SchedSetMcs([[maybe_unused]] uint32_t mcs) override
+    {
+    }
+
+    void SchedDlRachInfoReq([[maybe_unused]] const SchedDlRachInfoReqParameters& params) override
+    {
+    }
+
+    uint8_t GetDlCtrlSyms() const override
+    {
+        return 1;
+    }
+
+    uint8_t GetUlCtrlSyms() const override
+    {
+        return 1;
+    }
+
+    bool IsHarqReTxEnable() const override
+    {
+        return true;
+    }
+
+    bool IsMaxSrsReached() const override
+    {
+        return false;
+    }
+
+  private:
+    std::vector<FddUlBeamSapEvent>* m_log{nullptr}; ///< Shared ordered event log
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrCcmMacSapUser forwarding received UL BSRs and SRs back to NrGnbMac.
+ */
+class FddUlBeamCcmMacSapUser : public NrCcmMacSapUser
+{
+  public:
+    /**
+     * Bind the target NrCcmMacSapProvider exposed by NrGnbMac.
+     *
+     * @param provider Target CCM MAC SAP provider.
+     */
+    void SetProvider(NrCcmMacSapProvider* provider)
+    {
+        m_provider = provider;
+    }
+
+    void UlReceiveMacCe(nr::MacCeListElement_s bsr, [[maybe_unused]] uint8_t bwpId) override
+    {
+        if (m_provider)
+        {
+            m_provider->ReportMacCeToScheduler(bsr);
+        }
+    }
+
+    void UlReceiveSr(uint16_t rnti, [[maybe_unused]] uint8_t bwpId) override
+    {
+        if (m_provider)
+        {
+            m_provider->ReportSrToScheduler(rnti);
+        }
+    }
+
+    void NotifyPrbOccupancy([[maybe_unused]] double prbOccupancy,
+                            [[maybe_unused]] uint8_t bwpId) override
+    {
+    }
+
+    void NotifyTxOpportunity([[maybe_unused]] TxOpportunityParameters params) override
+    {
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+    void ReceivePdu([[maybe_unused]] ReceivePduParameters params) override
+    {
+    }
+
+  private:
+    NrCcmMacSapProvider* m_provider{nullptr}; ///< Target NrGnbMac CCM SAP provider
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrGnbCmacSapUser stub for standalone NrGnbMac unit wiring.
+ */
+class FddUlBeamGnbCmacSapUser : public NrGnbCmacSapUser
+{
+  public:
+    uint16_t AllocateTemporaryCellRnti() override
+    {
+        return ++m_nextRnti;
+    }
+
+    void NotifyLcConfigResult([[maybe_unused]] uint16_t rnti,
+                              [[maybe_unused]] uint8_t lcid,
+                              [[maybe_unused]] bool success) override
+    {
+    }
+
+    void RrcConfigurationUpdateInd([[maybe_unused]] UeConfig params) override
+    {
+    }
+
+    bool IsRandomAccessCompleted([[maybe_unused]] uint16_t rnti) override
+    {
+        return true;
+    }
+
+  private:
+    uint16_t m_nextRnti{100}; ///< Next temporary RNTI to allocate
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring a real NrGnbMac to spy CSCHED/SCHED SAP providers and a dynamic
+ *        PHY SAP provider to audit exact DoSlotUlIndication() beam-refresh ordering.
+ */
+struct FddUlBeamSpyRig
+{
+    std::vector<FddUlBeamSapEvent> events;     ///< Ordered CSCHED/SCHED SAP event log
+    FddUlBeamDynamicPhySapProvider phy{48, 1}; ///< Dynamic FDD UL PHY SAP provider
+    FddUlBeamSpyCschedSapProvider csched{&events}; ///< Spy CSCHED SAP provider
+    FddUlBeamSpySchedSapProvider sched{&events};   ///< Spy SCHED SAP provider
+    FddUlBeamCcmMacSapUser ccmUser;                ///< Forwarding CCM SAP user
+    FddUlBeamGnbCmacSapUser cmacUser;              ///< Stub CMAC SAP user
+    Ptr<NrGnbMac> mac;                             ///< Real NrGnbMac under test
+    SfnSf nextSlot{0, 0, 0, 0};                    ///< Next UL slot to step
+
+    /**
+     * Construct and wire NrGnbMac on an FDD UL BWP (48 RBs, 12 RBGs).
+     */
+    FddUlBeamSpyRig()
+    {
+        Config::Reset();
+        mac = CreateObject<NrGnbMac>();
+        mac->SetAttribute("NumHarqProcess", UintegerValue(16));
+        mac->SetNumRbPerRbg(4);
+        mac->SetPhySapProvider(&phy);
+        mac->SetNrCcmMacSapUser(&ccmUser);
+        mac->SetGnbCmacSapUser(&cmacUser);
+        ccmUser.SetProvider(mac->GetNrCcmMacSapProvider());
+        mac->SetNrMacCschedSapProvider(&csched);
+        mac->SetNrMacSchedSapProvider(&sched);
+        mac->GetGnbCmacSapProvider()->ConfigureMac(48, 48);
+    }
+
+    /**
+     * Detach all SAP pointers, dispose NrGnbMac, destroy simulator state, and reset Config.
+     */
+    ~FddUlBeamSpyRig()
+    {
+        ccmUser.SetProvider(nullptr);
+        if (mac)
+        {
+            mac->SetNrMacCschedSapProvider(nullptr);
+            mac->SetNrMacSchedSapProvider(nullptr);
+            mac->SetPhySapProvider(nullptr);
+            mac->SetNrCcmMacSapUser(nullptr);
+            mac->SetGnbCmacSapUser(nullptr);
+            mac->Dispose();
+            mac = nullptr;
+        }
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    /**
+     * Step one UL slot through NrGnbMac::DoSlotUlIndication() without calling DoSlotDlIndication().
+     *
+     * @param slotType Slot type passed to SlotUlIndication (UL for FDD UL-only, F for flexible).
+     */
+    void StepUlSlot(LteNrTddSlotType slotType = LteNrTddSlotType::UL)
+    {
+        const SfnSf slot = nextSlot;
+        nextSlot.Add(1);
+        mac->GetPhySapUser()->SetCurrentSfn(slot);
+        mac->GetPhySapUser()->SlotUlIndication(slot, slotType);
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring a real NrGnbMac to a real OFDMA NrMacSchedulerNs3 subclass on an
+ *        FDD UL-only BWP (SlotDlIndication is never called).
+ */
+struct FddUlBeamSchedulerRig
+{
+    static constexpr uint32_t NUM_RBS = 48;    ///< 48 RBs -> 12 RBGs (4 RBs/RBG)
+    static constexpr uint32_t NUM_RB_RBG = 4;  ///< RBs per RBG
+
+    FddUlBeamDynamicPhySapProvider phy{NUM_RBS, 1}; ///< Dynamic FDD UL PHY SAP provider
+    FddUlBeamCcmMacSapUser ccmUser;                 ///< BSR/SR forwarding CCM SAP user
+    FddUlBeamGnbCmacSapUser cmacUser;               ///< Stub CMAC SAP user
+    Ptr<NrGnbMac> mac;                              ///< Real NrGnbMac under test
+    Ptr<NrMacSchedulerNs3> sched;                   ///< Real OFDMA scheduler under test
+    SfnSf nextSlot{0, 0, 0, 0};                     ///< Next UL slot to step
+
+    /**
+     * Construct and wire real NrGnbMac + real OFDMA scheduler.
+     *
+     * @param schedulerTypeId TypeId of OFDMA scheduler (e.g., NrMacSchedulerOfdmaRR/PF).
+     * @param symPerBeamType SymPerBeamType attribute string (e.g., "LOAD_BASED" or "ROUND_ROBIN").
+     */
+    FddUlBeamSchedulerRig(TypeId schedulerTypeId,
+                          const std::string& symPerBeamType = "LOAD_BASED")
+    {
+        Config::Reset();
+        mac = CreateObject<NrGnbMac>();
+        mac->SetAttribute("NumHarqProcess", UintegerValue(16));
+        mac->SetNumRbPerRbg(NUM_RB_RBG);
+
+        ObjectFactory schedFactory;
+        schedFactory.SetTypeId(schedulerTypeId);
+        sched = schedFactory.Create<NrMacSchedulerNs3>();
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(10));
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(10));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+        sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+        sched->SetAttribute("MaxHarqReTx", UintegerValue(3));
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(64));
+        sched->SetAttribute("SymPerBeamType", StringValue(symPerBeamType));
+        sched->InstallDlAmc(CreateObject<NrAmc>());
+        sched->InstallUlAmc(CreateObject<NrAmc>());
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+
+        mac->SetPhySapProvider(&phy);
+        mac->SetNrCcmMacSapUser(&ccmUser);
+        mac->SetGnbCmacSapUser(&cmacUser);
+        ccmUser.SetProvider(mac->GetNrCcmMacSapProvider());
+        mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        mac->SetNrMacCschedSapProvider(sched->GetMacCschedSapProvider());
+        sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+        sched->SetMacCschedSapUser(mac->GetNrMacCschedSapUser());
+
+        mac->GetGnbCmacSapProvider()->ConfigureMac(NUM_RBS, NUM_RBS);
+    }
+
+    /**
+     * Detach all SAP pointers, dispose scheduler and MAC, destroy simulator, and reset Config.
+     */
+    ~FddUlBeamSchedulerRig()
+    {
+        ccmUser.SetProvider(nullptr);
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (mac)
+        {
+            mac->SetNrMacSchedSapProvider(nullptr);
+            mac->SetNrMacCschedSapProvider(nullptr);
+            mac->SetPhySapProvider(nullptr);
+            mac->SetNrCcmMacSapUser(nullptr);
+            mac->SetGnbCmacSapUser(nullptr);
+            mac->Dispose();
+            mac = nullptr;
+        }
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    /**
+     * Register a UE and a bidirectional logical channel (LCID 3, LCG 1) via NrGnbMac CMAC SAP.
+     *
+     * @param rnti UE RNTI.
+     */
+    void AddUeWithLc(uint16_t rnti)
+    {
+        mac->GetGnbCmacSapProvider()->AddUe(rnti);
+        NrGnbCmacSapProvider::LcInfo lcInfo{};
+        lcInfo.rnti = rnti;
+        lcInfo.lcId = 3;
+        lcInfo.lcGroup = 1;
+        lcInfo.fiveQi = 9;
+        lcInfo.resourceType = nr::LogicalChannelConfigListElement_s::QBT_NON_GBR;
+        mac->GetGnbCmacSapProvider()->AddLc(lcInfo, nullptr);
+    }
+
+    /**
+     * Deliver a real Short BSR MAC CE packet for rnti through NrGnbMac::DoReceivePhyPdu().
+     *
+     * @param rnti UE RNTI.
+     * @param lcg1Level 5-bit Short BSR buffer level on LCG 1.
+     */
+    void DeliverShortBsr(uint16_t rnti, uint8_t lcg1Level)
+    {
+        Ptr<Packet> pkt = Create<Packet>();
+        NrMacShortBsrCe bsrCe;
+        bsrCe.m_bufferSizeLevel_0 = 0;
+        bsrCe.m_bufferSizeLevel_1 = lcg1Level;
+        bsrCe.m_bufferSizeLevel_2 = 0;
+        bsrCe.m_bufferSizeLevel_3 = 0;
+        pkt->AddHeader(bsrCe);
+        NrRadioBearerTag tag(rnti, NrMacHeaderFsUl::SHORT_BSR, 0);
+        pkt->AddPacketTag(tag);
+        mac->GetPhySapUser()->ReceivePhyPdu(pkt);
+    }
+
+    /**
+     * Deliver a UL HARQ feedback indication for rnti through NrGnbMac::DoUlHarqFeedback().
+     *
+     * @param rnti UE RNTI.
+     * @param pid HARQ process ID.
+     * @param ok True for ACK (Ok), false for NACK (NotOk).
+     * @param numRetx Previous retransmission count.
+     */
+    void DeliverUlHarqFeedback(uint16_t rnti, uint8_t pid, bool ok, uint8_t numRetx = 0)
+    {
+        UlHarqInfo info{};
+        info.m_rnti = rnti;
+        info.m_harqProcessId = pid;
+        info.m_bwpIndex = 1;
+        info.m_tpc = 0;
+        info.m_numRetx = numRetx;
+        info.m_receptionStatus = ok ? UlHarqInfo::Ok : UlHarqInfo::NotOk;
+        mac->GetPhySapUser()->UlHarqFeedback(info);
+    }
+
+    /**
+     * Step one UL slot through NrGnbMac::DoSlotUlIndication() (never calling DoSlotDlIndication).
+     *
+     * @param slotType Slot type (UL for FDD UL-only BWP, F for flexible slot).
+     */
+    void StepUlSlot(LteNrTddSlotType slotType = LteNrTddSlotType::UL)
+    {
+        const SfnSf slot = nextSlot;
+        nextSlot.Add(1);
+        phy.ClearLastSlotAlloc();
+        mac->GetPhySapUser()->SetCurrentSfn(slot);
+        mac->GetPhySapUser()->SlotUlIndication(slot, slotType);
+    }
+
+    /**
+     * Collect all UL DATA DCIs emitted on the last UL slot step, keyed by RNTI.
+     *
+     * @return Map from RNTI to UL DATA DCI pointer.
+     */
+    std::map<uint16_t, std::shared_ptr<DciInfoElementTdma>> FindUlDataDcis() const
+    {
+        std::map<uint16_t, std::shared_ptr<DciInfoElementTdma>> result;
+        if (!phy.HasSlotAlloc())
+        {
+            return result;
+        }
+        for (const auto& varTti : phy.GetLastSlotAlloc().m_varTtiAllocInfo)
+        {
+            if (varTti.m_dci && varTti.m_dci->m_format == DciInfoElementTdma::UL &&
+                varTti.m_dci->m_type == DciInfoElementTdma::DATA)
+            {
+                result[varTti.m_dci->m_rnti] = varTti.m_dci;
+            }
+        }
+        return result;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.214 Sec. 6.1 analog-beamforming UL scheduling on FDD UL-only BWPs
+ *        where NrGnbMac::DoSlotDlIndication() never runs:
+ *        (1) Direct NrGnbMac SAP contract: DoSlotUlIndication() refreshes every attached UE's
+ *            m_beamId via CschedUeConfigReq strictly before SchedUlTriggerReq (covering post-RAR
+ *            BeamId(0,0) unfreezing, dynamic mobility beam updates across UL and F slots,
+ *            removed-UE non-resurrection, and empty-cell safety).
+ *        (2) Real NrGnbMac + NrMacSchedulerOfdmaRR and NrMacSchedulerOfdmaPF: distinct-beam UEs
+ *            are separated onto disjoint OFDM symbols (both after DoAddUe BeamId(0,0) freeze and
+ *            after dynamic beam splits), while same-beam UEs retain OFDMA frequency multiplexing.
+ *        (3) Real NrGnbMac + NrMacSchedulerHarqRR::ScheduleUlHarq() and
+ *            ScheduleUlDataInRetxSpans(): beam divergence before UL HARQ NACKs prevents cross-beam
+ *            co-scheduling in both full-slot and sub-slot RetxSpans and in RetxSpan data sharing.
+ *        (4) Full-stack FDD 600 km LEO NTN 2-UE E2E (real NrGnbPhy, NrGnbMac, UniformPlanarArray,
+ *            CellScanBeamforming, NrMacSchedulerOfdmaRR): eliminates cross-beam UL OFDM symbol
+ *            collisions and prevents single-chain analog RX UL SINR collapse.
+ *        (5) Full-stack FDD dynamic mobility beam split E2E: periodic IdealBeamformingHelper beam
+ *            update on an FDD UL-only BWP propagates immediately into UL OFDMA scheduling with
+ *            zero cross-beam symbol collisions and symmetric high UL RX SINR.
+ */
+class NrNtnGnbMacFddUlBeamRefreshTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnGnbMacFddUlBeamRefreshTestCase()
+        : TestCase("FDD UL BWP NrGnbMac::DoSlotUlIndication beam refresh and analog-beamforming "
+                   "collision prevention")
+    {
+    }
+
+  private:
+    /**
+     * Verify that the spy event log contains exactly one UL_TRIGGER and that for each expected
+     * RNTI, CschedUeConfigReq updated m_beamId to the expected BeamId strictly before UL_TRIGGER.
+     *
+     * @param events Ordered SAP events from a single DoSlotUlIndication() call.
+     * @param expectedBeams Expected (RNTI -> BeamId) map for attached UEs.
+     * @param forbiddenRntis Released RNTIs that must NOT receive CschedUeConfigReq.
+     * @param label Diagnostic prefix for assertion messages.
+     */
+    void VerifySapRefreshBeforeTrigger(const std::vector<FddUlBeamSapEvent>& events,
+                                       const std::map<uint16_t, BeamId>& expectedBeams,
+                                       const std::set<uint16_t>& forbiddenRntis,
+                                       const std::string& label)
+    {
+        std::size_t triggerCount = 0;
+        std::size_t triggerIndex = events.size();
+        for (std::size_t i = 0; i < events.size(); ++i)
+        {
+            if (events[i].kind == FddUlBeamSapEvent::Kind::UL_TRIGGER)
+            {
+                ++triggerCount;
+                triggerIndex = i;
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(triggerCount,
+                              1u,
+                              label << ": DoSlotUlIndication() must invoke SchedUlTriggerReq once");
+
+        std::map<uint16_t, BeamId> lastBeamBeforeTrigger;
+        for (std::size_t i = 0; i < events.size(); ++i)
+        {
+            const auto& ev = events[i];
+            if (ev.kind != FddUlBeamSapEvent::Kind::UE_CONFIG)
+            {
+                continue;
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                forbiddenRntis.count(ev.rnti),
+                0u,
+                label << ": removed RNTI " << ev.rnti
+                      << " must NOT receive CschedUeConfigReq during DoSlotUlIndication()");
+            if (i < triggerIndex)
+            {
+                lastBeamBeforeTrigger[ev.rnti] = ev.beamId;
+            }
+        }
+
+        for (const auto& [rnti, expectedBeam] : expectedBeams)
+        {
+            auto it = lastBeamBeforeTrigger.find(rnti);
+            const bool found = (it != lastBeamBeforeTrigger.end());
+            NS_TEST_EXPECT_MSG_EQ(
+                found,
+                true,
+                label << ": RNTI " << rnti
+                      << " must be refreshed via CschedUeConfigReq before SchedUlTriggerReq");
+            if (found)
+            {
+                NS_TEST_EXPECT_MSG_EQ(it->second,
+                                      expectedBeam,
+                                      label << ": RNTI " << rnti
+                                            << " refreshed BeamId must match PHY GetBeamId()");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 1: Direct NrGnbMac SAP ordering and hygiene contract on DoSlotUlIndication().
+     */
+    void RunDirectSapBeamRefreshContractCheck()
+    {
+        FddUlBeamSpyRig rig;
+
+        // 1a: Attach two UEs while PHY still returns BeamId(0, 0) (before RAR binds RNTI).
+        rig.mac->GetGnbCmacSapProvider()->AddUe(1);
+        rig.mac->GetGnbCmacSapProvider()->AddUe(2);
+        NS_TEST_ASSERT_MSG_EQ(rig.events.size(),
+                              2u,
+                              "Part 1a: AddUe for 2 UEs must issue 2 initial CschedUeConfigReq");
+        NS_TEST_ASSERT_MSG_EQ(rig.events[0].beamId,
+                              BeamId(0, 0),
+                              "Part 1a: pre-RAR AddUe(1) starts frozen on BeamId(0, 0)");
+        NS_TEST_ASSERT_MSG_EQ(rig.events[1].beamId,
+                              BeamId(0, 0),
+                              "Part 1a: pre-RAR AddUe(2) starts frozen on BeamId(0, 0)");
+
+        // Post-RAR: PHY now maps each RNTI to its distinct directional beam.
+        rig.events.clear();
+        const BeamId ue1BeamA(1, 90.0);
+        const BeamId ue2BeamA(3, 120.0);
+        rig.phy.SetUeBeam(1, ue1BeamA);
+        rig.phy.SetUeBeam(2, ue2BeamA);
+        rig.StepUlSlot(LteNrTddSlotType::UL);
+        VerifySapRefreshBeforeTrigger(rig.events,
+                                      {{1, ue1BeamA}, {2, ue2BeamA}},
+                                      {},
+                                      "Part 1a (post-RAR UL slot)");
+
+        // 1b: Subsequent mobility / satellite beam update on UL and F slot types.
+        rig.events.clear();
+        const BeamId ue1BeamB(2, 60.0);
+        const BeamId ue2BeamB(4, 150.0);
+        rig.phy.SetUeBeam(1, ue1BeamB);
+        rig.phy.SetUeBeam(2, ue2BeamB);
+        rig.StepUlSlot(LteNrTddSlotType::UL);
+        VerifySapRefreshBeforeTrigger(rig.events,
+                                      {{1, ue1BeamB}, {2, ue2BeamB}},
+                                      {},
+                                      "Part 1b (mobility UL slot)");
+
+        rig.events.clear();
+        const BeamId ue1BeamC(0, 75.0);
+        const BeamId ue2BeamC(5, 135.0);
+        rig.phy.SetUeBeam(1, ue1BeamC);
+        rig.phy.SetUeBeam(2, ue2BeamC);
+        rig.StepUlSlot(LteNrTddSlotType::F);
+        VerifySapRefreshBeforeTrigger(rig.events,
+                                      {{1, ue1BeamC}, {2, ue2BeamC}},
+                                      {},
+                                      "Part 1b (mobility F slot)");
+
+        // 1c: Released UE must NOT receive CschedUeConfigReq (avoid resurrecting zombie UE).
+        rig.mac->GetGnbCmacSapProvider()->RemoveUe(2);
+        rig.events.clear();
+        const BeamId ue1BeamD(6, 105.0);
+        rig.phy.SetUeBeam(1, ue1BeamD);
+        rig.phy.SetUeBeam(2, BeamId(7, 165.0));
+        rig.StepUlSlot(LteNrTddSlotType::UL);
+        VerifySapRefreshBeforeTrigger(rig.events,
+                                      {{1, ue1BeamD}},
+                                      {2},
+                                      "Part 1c (after RemoveUe(2))");
+
+        // 1d: Empty cell (all UEs released) must trigger UL scheduling cleanly with 0 UE configs.
+        rig.mac->GetGnbCmacSapProvider()->RemoveUe(1);
+        rig.events.clear();
+        rig.StepUlSlot(LteNrTddSlotType::UL);
+        VerifySapRefreshBeforeTrigger(rig.events, {}, {1, 2}, "Part 1d (empty cell)");
+    }
+
+    /**
+     * Sub-test 2: Real NrGnbMac + OFDMA schedulers (RR and PF) on an FDD UL-only BWP.
+     * Verifies post-RAR unfreezing from BeamId(0, 0), beam merge/split dynamics, and 3-UE
+     * mixed same-beam / distinct-beam symbol separation.
+     */
+    void RunOfdmaUlBeamSeparationAndDynamicUpdateCheck()
+    {
+        const std::vector<std::pair<std::string, TypeId>> schedulers = {
+            {"OfdmaRR", NrMacSchedulerOfdmaRR::GetTypeId()},
+            {"OfdmaPF", NrMacSchedulerOfdmaPF::GetTypeId()},
+        };
+
+        for (const auto& [schedName, schedTid] : schedulers)
+        {
+            FddUlBeamSchedulerRig rig(schedTid, "LOAD_BASED");
+
+            // 2a: Add UE 1 and UE 2 while PHY still reports BeamId(0, 0) (pre-RAR attach).
+            rig.AddUeWithLc(1);
+            rig.AddUeWithLc(2);
+
+            // Post-RAR: PHY now assigns distinct beams to UE 1 and UE 2.
+            rig.phy.SetUeBeam(1, BeamId(1, 90.0));
+            rig.phy.SetUeBeam(2, BeamId(2, 120.0));
+            rig.DeliverShortBsr(1, 30);
+            rig.DeliverShortBsr(2, 30);
+            rig.StepUlSlot(LteNrTddSlotType::UL);
+
+            const auto dcisA = rig.FindUlDataDcis();
+            NS_TEST_EXPECT_MSG_EQ(dcisA.count(1),
+                                  1u,
+                                  "Part 2a (" << schedName << "): UE 1 must receive UL grant");
+            NS_TEST_EXPECT_MSG_EQ(dcisA.count(2),
+                                  1u,
+                                  "Part 2a (" << schedName << "): UE 2 must receive UL grant");
+            if (dcisA.count(1) && dcisA.count(2))
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    UlDciSymbolsOverlap(*dcisA.at(1), *dcisA.at(2)),
+                    false,
+                    "Part 2a (" << schedName
+                                << "): distinct-beam UEs frozen on BeamId(0,0) at DoAddUe must NOT "
+                                   "co-schedule in overlapping OFDM symbols (UE1=["
+                                << +dcisA.at(1)->m_symStart << ","
+                                << +(dcisA.at(1)->m_symStart + dcisA.at(1)->m_numSym) << "), UE2=["
+                                << +dcisA.at(2)->m_symStart << ","
+                                << +(dcisA.at(2)->m_symStart + dcisA.at(2)->m_numSym) << "))");
+            }
+            if (dcisA.count(1))
+            {
+                rig.DeliverUlHarqFeedback(1, dcisA.at(1)->m_harqProcess, true);
+            }
+            if (dcisA.count(2))
+            {
+                rig.DeliverUlHarqFeedback(2, dcisA.at(2)->m_harqProcess, true);
+            }
+
+            // 2b: Beam merge (UE 2 moves into UE 1's beam) -> OFDMA frequency multiplexing resumes.
+            rig.phy.SetUeBeam(1, BeamId(1, 90.0));
+            rig.phy.SetUeBeam(2, BeamId(1, 90.0));
+            rig.DeliverShortBsr(1, 30);
+            rig.DeliverShortBsr(2, 30);
+            rig.StepUlSlot(LteNrTddSlotType::UL);
+
+            const auto dcisB = rig.FindUlDataDcis();
+            NS_TEST_EXPECT_MSG_EQ(dcisB.count(1),
+                                  1u,
+                                  "Part 2b (" << schedName << "): UE 1 must receive UL grant");
+            NS_TEST_EXPECT_MSG_EQ(dcisB.count(2),
+                                  1u,
+                                  "Part 2b (" << schedName << "): UE 2 must receive UL grant");
+            if (dcisB.count(1) && dcisB.count(2))
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    UlDciSymbolsOverlap(*dcisB.at(1), *dcisB.at(2)),
+                    true,
+                    "Part 2b (" << schedName
+                                << "): same-beam UEs must remain OFDMA co-scheduled in shared "
+                                   "symbols");
+            }
+            if (dcisB.count(1))
+            {
+                rig.DeliverUlHarqFeedback(1, dcisB.at(1)->m_harqProcess, true);
+            }
+            if (dcisB.count(2))
+            {
+                rig.DeliverUlHarqFeedback(2, dcisB.at(2)->m_harqProcess, true);
+            }
+
+            // 2c: Beam split via UE/satellite mobility -> immediate OFDM symbol separation.
+            rig.phy.SetUeBeam(1, BeamId(1, 90.0));
+            rig.phy.SetUeBeam(2, BeamId(3, 135.0));
+            rig.DeliverShortBsr(1, 30);
+            rig.DeliverShortBsr(2, 30);
+            rig.StepUlSlot(LteNrTddSlotType::UL);
+
+            const auto dcisC = rig.FindUlDataDcis();
+            NS_TEST_EXPECT_MSG_EQ(dcisC.count(1),
+                                  1u,
+                                  "Part 2c (" << schedName << "): UE 1 must receive UL grant");
+            NS_TEST_EXPECT_MSG_EQ(dcisC.count(2),
+                                  1u,
+                                  "Part 2c (" << schedName << "): UE 2 must receive UL grant");
+            if (dcisC.count(1) && dcisC.count(2))
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    UlDciSymbolsOverlap(*dcisC.at(1), *dcisC.at(2)),
+                    false,
+                    "Part 2c (" << schedName
+                                << "): UEs that diverged to distinct beams must NOT share OFDM "
+                                   "symbols");
+            }
+            if (dcisC.count(1))
+            {
+                rig.DeliverUlHarqFeedback(1, dcisC.at(1)->m_harqProcess, true);
+            }
+            if (dcisC.count(2))
+            {
+                rig.DeliverUlHarqFeedback(2, dcisC.at(2)->m_harqProcess, true);
+            }
+
+            // 2d: 3-UE mixed cluster in a fresh rig (equal initial PF metrics): UE 1 & UE 2 on
+            // Beam(1, 90.0), UE 3 attached at Beam(0, 0) then updated to distinct Beam(4, 60.0).
+            {
+                FddUlBeamSchedulerRig rig3(schedTid, "LOAD_BASED");
+                rig3.AddUeWithLc(1);
+                rig3.AddUeWithLc(2);
+                rig3.AddUeWithLc(3);
+                rig3.phy.SetUeBeam(1, BeamId(1, 90.0));
+                rig3.phy.SetUeBeam(2, BeamId(1, 90.0));
+                rig3.phy.SetUeBeam(3, BeamId(4, 60.0));
+                rig3.DeliverShortBsr(1, 30);
+                rig3.DeliverShortBsr(2, 30);
+                rig3.DeliverShortBsr(3, 30);
+                rig3.StepUlSlot(LteNrTddSlotType::UL);
+
+                const auto dcisD = rig3.FindUlDataDcis();
+                NS_TEST_EXPECT_MSG_EQ(dcisD.count(1),
+                                      1u,
+                                      "Part 2d (" << schedName << "): UE 1 must receive UL grant");
+                NS_TEST_EXPECT_MSG_EQ(dcisD.count(2),
+                                      1u,
+                                      "Part 2d (" << schedName << "): UE 2 must receive UL grant");
+                NS_TEST_EXPECT_MSG_EQ(dcisD.count(3),
+                                      1u,
+                                      "Part 2d (" << schedName << "): UE 3 must receive UL grant");
+                if (dcisD.count(1) && dcisD.count(2))
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        UlDciSymbolsOverlap(*dcisD.at(1), *dcisD.at(2)),
+                        true,
+                        "Part 2d (" << schedName
+                                    << "): same-beam UE 1 and UE 2 must share symbols");
+                }
+                if (dcisD.count(1) && dcisD.count(3))
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        UlDciSymbolsOverlap(*dcisD.at(1), *dcisD.at(3)),
+                        false,
+                        "Part 2d (" << schedName
+                                    << "): distinct-beam UE 3 must NOT overlap OFDM symbols with "
+                                       "UE 1");
+                }
+                if (dcisD.count(2) && dcisD.count(3))
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        UlDciSymbolsOverlap(*dcisD.at(2), *dcisD.at(3)),
+                        false,
+                        "Part 2d (" << schedName
+                                    << "): distinct-beam UE 3 must NOT overlap OFDM symbols with "
+                                       "UE 2");
+                }
+            }
+        }
+    }
+
+    /**
+     * Sub-test 3: Real NrGnbMac + NrMacSchedulerOfdmaRR UL HARQ retransmission and RetxSpan
+     * sharing beam separation on an FDD UL-only BWP.
+     */
+    void RunUlHarqRetxAndRetxSpanSharingBeamCollisionCheck()
+    {
+        // Part 3A: Full-slot (13-sym) initial co-scheduled TBs on shared beam -> beam divergence
+        // before UL HARQ NACKs -> ScheduleUlHarq() must NOT pack distinct beams into one RetxSpan.
+        {
+            FddUlBeamSchedulerRig rig(NrMacSchedulerOfdmaRR::GetTypeId(), "LOAD_BASED");
+            rig.phy.SetUeBeam(1, BeamId(1, 90.0));
+            rig.phy.SetUeBeam(2, BeamId(1, 90.0));
+            rig.AddUeWithLc(1);
+            rig.AddUeWithLc(2);
+
+            rig.DeliverShortBsr(1, 30);
+            rig.DeliverShortBsr(2, 30);
+            rig.StepUlSlot(LteNrTddSlotType::UL);
+            const auto initDcis = rig.FindUlDataDcis();
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(1), 1u, "Part 3A: UE 1 initial UL grant");
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(2), 1u, "Part 3A: UE 2 initial UL grant");
+            if (initDcis.count(1) && initDcis.count(2))
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    initDcis.at(1)->m_numSym,
+                    13u,
+                    "Part 3A: initial co-scheduled UL grant spans all 13 data syms");
+                NS_TEST_EXPECT_MSG_EQ(
+                    initDcis.at(2)->m_numSym,
+                    13u,
+                    "Part 3A: initial co-scheduled UL grant spans all 13 data syms");
+
+                // Beam divergence before UL HARQ NACKs arrive.
+                rig.phy.SetUeBeam(2, BeamId(2, 120.0));
+                rig.DeliverUlHarqFeedback(1, initDcis.at(1)->m_harqProcess, false, 0);
+                rig.DeliverUlHarqFeedback(2, initDcis.at(2)->m_harqProcess, false, 0);
+
+                std::set<uint16_t> retxRntis;
+                for (int step = 0; step < 2; ++step)
+                {
+                    rig.StepUlSlot(LteNrTddSlotType::UL);
+                    const auto retxDcis = rig.FindUlDataDcis();
+                    if (retxDcis.count(1) && retxDcis.count(2))
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(
+                            UlDciSymbolsOverlap(*retxDcis.at(1), *retxDcis.at(2)),
+                            false,
+                            "Part 3A: ScheduleUlHarq() must NOT co-schedule distinct-beam UE 1 "
+                            "and UE 2 UL HARQ retxs in overlapping OFDM symbols on step "
+                                << step);
+                    }
+                    for (const auto& [rnti, dci] : retxDcis)
+                    {
+                        if (dci->m_rv > 0)
+                        {
+                            retxRntis.insert(rnti);
+                        }
+                    }
+                }
+                NS_TEST_EXPECT_MSG_EQ(
+                    retxRntis.count(1),
+                    1u,
+                    "Part 3A: UE 1 must complete its UL HARQ retx across slots 1-2");
+                NS_TEST_EXPECT_MSG_EQ(
+                    retxRntis.count(2),
+                    1u,
+                    "Part 3A: UE 2 must complete its UL HARQ retx across slots 1-2");
+            }
+        }
+
+        // Part 3B: Sub-slot (<= 5-sym via 3-beam ROUND_ROBIN) initial co-scheduled TBs for UE 1
+        // and UE 2 -> beam divergence before NACK -> ScheduleUlHarq() places BOTH retxs in the
+        // SAME UL slot on STRICTLY DISJOINT RetxSpans (no overlapping OFDM symbols).
+        {
+            FddUlBeamSchedulerRig rig(NrMacSchedulerOfdmaRR::GetTypeId(), "ROUND_ROBIN");
+            rig.phy.SetUeBeam(1, BeamId(1, 90.0));
+            rig.phy.SetUeBeam(2, BeamId(1, 90.0));
+            rig.phy.SetUeBeam(3, BeamId(3, 60.0));
+            rig.phy.SetUeBeam(4, BeamId(4, 150.0));
+            rig.AddUeWithLc(1);
+            rig.AddUeWithLc(2);
+            rig.AddUeWithLc(3);
+            rig.AddUeWithLc(4);
+
+            rig.DeliverShortBsr(1, 30);
+            rig.DeliverShortBsr(2, 30);
+            rig.DeliverShortBsr(3, 30);
+            rig.DeliverShortBsr(4, 30);
+            rig.StepUlSlot(LteNrTddSlotType::UL);
+            const auto initDcis = rig.FindUlDataDcis();
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(1), 1u, "Part 3B: UE 1 initial UL grant");
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(2), 1u, "Part 3B: UE 2 initial UL grant");
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(3), 1u, "Part 3B: UE 3 initial UL grant");
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(4), 1u, "Part 3B: UE 4 initial UL grant");
+            if (initDcis.count(1) && initDcis.count(2) && initDcis.count(3) && initDcis.count(4))
+            {
+                NS_TEST_EXPECT_MSG_EQ(initDcis.at(1)->m_symStart,
+                                      initDcis.at(2)->m_symStart,
+                                      "Part 3B: initial same-beam UE 1 and UE 2 share symStart");
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    static_cast<uint32_t>(initDcis.at(1)->m_numSym),
+                    5u,
+                    "Part 3B: 3-beam ROUND_ROBIN allocates <= 5 symbols per beam so 2 retx spans "
+                    "fit");
+
+                // Diverge UE 2 to a distinct beam; NACK UE 1 & UE 2, ACK UE 3 & UE 4.
+                rig.phy.SetUeBeam(2, BeamId(2, 120.0));
+                rig.DeliverUlHarqFeedback(1, initDcis.at(1)->m_harqProcess, false, 0);
+                rig.DeliverUlHarqFeedback(2, initDcis.at(2)->m_harqProcess, false, 0);
+                rig.DeliverUlHarqFeedback(3, initDcis.at(3)->m_harqProcess, true, 0);
+                rig.DeliverUlHarqFeedback(4, initDcis.at(4)->m_harqProcess, true, 0);
+
+                rig.StepUlSlot(LteNrTddSlotType::UL);
+                const auto retxDcis = rig.FindUlDataDcis();
+                NS_TEST_EXPECT_MSG_EQ(
+                    retxDcis.count(1),
+                    1u,
+                    "Part 3B: UE 1 sub-slot UL HARQ retx must be scheduled in slot 1");
+                NS_TEST_EXPECT_MSG_EQ(
+                    retxDcis.count(2),
+                    1u,
+                    "Part 3B: UE 2 sub-slot UL HARQ retx must be scheduled in slot 1");
+                if (retxDcis.count(1) && retxDcis.count(2))
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+retxDcis.at(1)->m_rv,
+                                          1u,
+                                          "Part 3B: UE 1 DCI must be HARQ retx");
+                    NS_TEST_EXPECT_MSG_EQ(+retxDcis.at(2)->m_rv,
+                                          1u,
+                                          "Part 3B: UE 2 DCI must be HARQ retx");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        UlDciSymbolsOverlap(*retxDcis.at(1), *retxDcis.at(2)),
+                        false,
+                        "Part 3B: ScheduleUlHarq() must place distinct-beam UE 1 and UE 2 retxs "
+                        "in separate non-overlapping RetxSpans (UE1=["
+                            << +retxDcis.at(1)->m_symStart << ","
+                            << +(retxDcis.at(1)->m_symStart + retxDcis.at(1)->m_numSym)
+                            << "), UE2=[" << +retxDcis.at(2)->m_symStart << ","
+                            << +(retxDcis.at(2)->m_symStart + retxDcis.at(2)->m_numSym) << "))");
+                }
+            }
+        }
+
+        // Part 3C: ScheduleUlDataInRetxSpans() must NOT pack new UL data from a distinct-beam UE
+        // into free RBGs of another UE's UL HARQ RetxSpan.
+        {
+            FddUlBeamSchedulerRig rig(NrMacSchedulerOfdmaRR::GetTypeId(), "LOAD_BASED");
+            rig.phy.SetUeBeam(1, BeamId(1, 90.0));
+            rig.phy.SetUeBeam(2, BeamId(1, 90.0));
+            rig.AddUeWithLc(1);
+            rig.AddUeWithLc(2);
+
+            rig.DeliverShortBsr(1, 30);
+            rig.DeliverShortBsr(2, 30);
+            rig.StepUlSlot(LteNrTddSlotType::UL);
+            const auto initDcis = rig.FindUlDataDcis();
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(1), 1u, "Part 3C: UE 1 initial UL grant");
+            NS_TEST_EXPECT_MSG_EQ(initDcis.count(2), 1u, "Part 3C: UE 2 initial UL grant");
+
+            if (initDcis.count(1) && initDcis.count(2))
+            {
+                // Diverge UE 2 to a distinct beam; NACK UE 1 (occupies half the RBGs across
+                // [0,13)), ACK UE 2 and give UE 2 fresh UL data demand.
+                rig.phy.SetUeBeam(2, BeamId(2, 120.0));
+                rig.DeliverUlHarqFeedback(1, initDcis.at(1)->m_harqProcess, false, 0);
+                rig.DeliverUlHarqFeedback(2, initDcis.at(2)->m_harqProcess, true, 0);
+                rig.DeliverShortBsr(2, 30);
+
+                rig.StepUlSlot(LteNrTddSlotType::UL);
+                const auto slot1Dcis = rig.FindUlDataDcis();
+                NS_TEST_EXPECT_MSG_EQ(slot1Dcis.count(1),
+                                      1u,
+                                      "Part 3C: UE 1 UL HARQ retx must be scheduled in slot 1");
+                if (slot1Dcis.count(1))
+                {
+                    NS_TEST_EXPECT_MSG_EQ(+slot1Dcis.at(1)->m_rv,
+                                          1u,
+                                          "Part 3C: UE 1 slot 1 grant must be HARQ retx");
+                    if (slot1Dcis.count(2))
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(
+                            UlDciSymbolsOverlap(*slot1Dcis.at(1), *slot1Dcis.at(2)),
+                            false,
+                            "Part 3C: ScheduleUlDataInRetxSpans() must NOT co-schedule "
+                            "distinct-beam UE 2 new UL data inside UE 1's HARQ RetxSpan");
+                    }
+
+                    // On the next slot, UE 2's new UL data must be scheduled cleanly.
+                    rig.DeliverUlHarqFeedback(1, slot1Dcis.at(1)->m_harqProcess, true, 1);
+                    rig.StepUlSlot(LteNrTddSlotType::UL);
+                    const auto slot2Dcis = rig.FindUlDataDcis();
+                    NS_TEST_EXPECT_MSG_EQ(slot2Dcis.count(2),
+                                          1u,
+                                          "Part 3C: deferred distinct-beam UE 2 must receive its "
+                                          "UL data grant on slot 2");
+                }
+            }
+        }
+    }
+
+    /**
+     * Collector for full-stack FDD UL OFDMA scheduling and RX SINR telemetry.
+     */
+    struct FddUlE2eTelemetry
+    {
+        /**
+         * Recorded UL scheduling grant within a single UL slot.
+         */
+        struct SlotGrant
+        {
+            uint16_t rnti{0};    ///< Scheduled UE RNTI
+            uint8_t symStart{0}; ///< Starting OFDM symbol
+            uint8_t numSym{0};   ///< Number of OFDM symbols
+        };
+
+        /**
+         * Per-UE UL reception summary from NrSpectrumPhy RxPacketTraceGnb.
+         */
+        struct UeRxStats
+        {
+            uint32_t tbCount{0};     ///< Total received UL data TBs
+            uint32_t corruptCount{0}; ///< Corrupted UL TBs
+            double sinrDbSum{0.0};   ///< Sum of linear->dB TB average SINR
+        };
+
+        Time windowStart{Seconds(0)};               ///< Start time of measurement window
+        Ptr<NrGnbPhy> gnbUlPhy;                     ///< FDD UL gNB PHY for live BeamId lookup
+        std::map<uint64_t, std::vector<SlotGrant>> grantsBySlot; ///< Grants keyed by slot index
+        std::map<uint16_t, uint32_t> grantCountByRnti;           ///< Total grants per RNTI
+        std::map<uint16_t, UeRxStats> rxStatsByRnti;             ///< UL RX SINR/BLER per RNTI
+        uint32_t crossBeamOverlaps{0}; ///< Overlapping OFDM symbols across distinct PHY beams
+        uint32_t sharedMultiUeSlots{0}; ///< Slots carrying grants for >= 2 distinct RNTIs
+
+        /**
+         * Record one UL scheduling callback from NrGnbMac UlScheduling trace.
+         *
+         * @param info Scheduling callback payload.
+         */
+        void OnUlScheduling(NrSchedulingCallbackInfo info)
+        {
+            if (Simulator::Now() < windowStart || info.m_rnti == 0)
+            {
+                return;
+            }
+            const SfnSf sfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, 0);
+            const uint64_t key = sfn.Normalize();
+            auto& slotVec = grantsBySlot[key];
+            const BeamId newBeam = gnbUlPhy ? gnbUlPhy->GetBeamId(info.m_rnti) : BeamId(0, 0);
+            for (const auto& prev : slotVec)
+            {
+                if (prev.rnti == info.m_rnti)
+                {
+                    continue;
+                }
+                const bool overlap = (info.m_symStart < (prev.symStart + prev.numSym)) &&
+                                     (prev.symStart < (info.m_symStart + info.m_numSym));
+                if (overlap && gnbUlPhy)
+                {
+                    const BeamId prevBeam = gnbUlPhy->GetBeamId(prev.rnti);
+                    if (prevBeam != newBeam)
+                    {
+                        ++crossBeamOverlaps;
+                    }
+                }
+            }
+            slotVec.push_back(SlotGrant{info.m_rnti, info.m_symStart, info.m_numSym});
+            ++grantCountByRnti[info.m_rnti];
+        }
+
+        /**
+         * Record one received UL TB from NrSpectrumPhy RxPacketTraceGnb.
+         *
+         * @param params Received TB trace parameters.
+         */
+        void OnGnbUlRxPacket(RxPacketTraceParams params)
+        {
+            if (Simulator::Now() < windowStart || params.m_rnti == 0)
+            {
+                return;
+            }
+            auto& st = rxStatsByRnti[params.m_rnti];
+            ++st.tbCount;
+            if (params.m_corrupt)
+            {
+                ++st.corruptCount;
+            }
+            const double sinrLin = std::max(params.m_sinr, 1e-12);
+            st.sinrDbSum += 10.0 * std::log10(sinrLin);
+        }
+
+        /**
+         * Finalize shared multi-UE slot count after simulation completion.
+         */
+        void Finalize()
+        {
+            sharedMultiUeSlots = 0;
+            for (const auto& [slotKey, grants] : grantsBySlot)
+            {
+                std::set<uint16_t> rntis;
+                for (const auto& g : grants)
+                {
+                    rntis.insert(g.rnti);
+                }
+                if (rntis.size() >= 2)
+                {
+                    ++sharedMultiUeSlots;
+                }
+            }
+        }
+    };
+
+    /**
+     * Sub-test 4A: Full-stack 600 km LEO NTN FDD 2-UE UL OFDMA scenario with UniformPlanarArray
+     * and CellScanBeamforming (standalone NR, no aerospace dependency).
+     * Verifies that post-RACH attach does not leave UL scheduler UEs frozen on BeamId(0, 0),
+     * preventing cross-beam OFDM symbol collisions and single-chain analog RX UL SINR collapse.
+     */
+    void RunEndToEndFddNtnAnalogBeamformingUlCheck()
+    {
+        FddUlE2eTelemetry telemetry;
+        FddUlBeamCleanupGuard cleanup;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        // Place 2 ground UEs symmetrically at +/- 3.5 deg longitude (~66 deg azimuth separation
+        // in the satellite's nadir-facing UniformPlanarArray frame).
+        NodeContainer ueNodes;
+        ueNodes.Create(2);
+        const std::array<double, 2> ueLons = {-3.5, 3.5};
+        for (uint32_t i = 0; i < 2; ++i)
+        {
+            Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+            ueMob->SetGeographicPosition(Vector(0.0, ueLons[i], 0.0));
+            ueNodes.Get(i)->AggregateObject(ueMob);
+        }
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        const Time maxRtt =
+            delayModel->GetDelay(satMob, ueNodes.Get(0)->GetObject<MobilityModel>()) * 2;
+        const Time slotPeriod = MilliSeconds(1);
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Config::SetDefault("ns3::ThreeGppChannelModel::LosRayOnly", BooleanValue(true));
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(CellScanBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerOfdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(12));
+        nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(16));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffsetSlots + 32));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots", BooleanValue(false));
+
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(maxRtt + MilliSeconds(20)));
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(200000));
+
+        // 2x8 nadir-facing UniformPlanarArray (BearingAngle = pi points along -X toward Earth)
+        // provides sharp azimuth beam separation between the two +/- 3.5 deg ground UEs.
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(false));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(8));
+        nrHelper->SetGnbAntennaAttribute("BearingAngle", DoubleValue(M_PI));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(false));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(25.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                 TimeValue(MicroSeconds(50)));
+
+        for (uint32_t i = 0; i < 2; ++i)
+        {
+            Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(i), 0);
+            Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(i), 1);
+            ueDlPhy->SetTxPower(23.0);
+            ueUlPhy->SetTxPower(23.0);
+
+            Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+            ta->SetUeMobility(ueNodes.Get(i)->GetObject<MobilityModel>());
+            ta->SetSatelliteMobility(satMob);
+            ta->SetPropagationDelayModel(delayModel);
+            ueDlPhy->SetNtnTimingAdvance(ta);
+            ueUlPhy->SetNtnTimingAdvance(ta);
+        }
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+        nrHelper->AttachToGnb(ueDevs.Get(1), gnbDevs.Get(0));
+
+        const Time appStart = MilliSeconds(140);
+        const Time simStop = MilliSeconds(380);
+        telemetry.windowStart = appStart;
+        telemetry.gnbUlPhy = gnbUlPhy;
+
+        Ptr<NrGnbMac> gnbUlMac = NrHelper::GetGnbMac(gnbDevs.Get(0), 1);
+        gnbUlMac->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeCallback(&FddUlE2eTelemetry::OnUlScheduling, &telemetry));
+        gnbUlPhy->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceGnb",
+            MakeCallback(&FddUlE2eTelemetry::OnGnbUlRxPacket, &telemetry));
+
+        constexpr uint32_t numPackets = 60;
+        constexpr uint32_t pktSize = 1200;
+        ApplicationContainer serverApps;
+        ApplicationContainer clientApps;
+        for (uint32_t i = 0; i < 2; ++i)
+        {
+            const uint16_t ulPort = 5100 + i;
+            PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            serverApps.Add(ulSink.Install(remoteHost));
+
+            UdpClientHelper ulClient(remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+            ulClient.SetAttribute("PacketSize", UintegerValue(pktSize));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+            clientApps.Add(ulClient.Install(ueNodes.Get(i)));
+        }
+        serverApps.Start(appStart - MilliSeconds(40));
+        clientApps.Start(appStart);
+        serverApps.Stop(simStop);
+        clientApps.Stop(simStop - MilliSeconds(40));
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+        telemetry.Finalize();
+
+        const uint16_t rnti1 = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc()->GetRnti();
+        const uint16_t rnti2 = DynamicCast<NrUeNetDevice>(ueDevs.Get(1))->GetRrc()->GetRnti();
+        NS_TEST_ASSERT_MSG_NE(rnti1, 0u, "Part 4A (NTN FDD): UE 1 must attach");
+        NS_TEST_ASSERT_MSG_NE(rnti2, 0u, "Part 4A (NTN FDD): UE 2 must attach");
+        NS_TEST_ASSERT_MSG_NE(rnti1, rnti2, "Part 4A (NTN FDD): UEs must hold distinct RNTIs");
+
+        const BeamId beam1 = gnbUlPhy->GetBeamId(rnti1);
+        const BeamId beam2 = gnbUlPhy->GetBeamId(rnti2);
+        NS_TEST_ASSERT_MSG_NE(beam1,
+                              BeamId::GetEmptyBeamId(),
+                              "Part 4A (NTN FDD): UE 1 must have a valid directional UL beam");
+        NS_TEST_ASSERT_MSG_NE(beam2,
+                              BeamId::GetEmptyBeamId(),
+                              "Part 4A (NTN FDD): UE 2 must have a valid directional UL beam");
+        NS_TEST_ASSERT_MSG_NE(beam1,
+                              beam2,
+                              "Part 4A (NTN FDD): +/-3.5 deg UEs must occupy distinct UL beams");
+
+        NS_TEST_EXPECT_MSG_GT(telemetry.grantCountByRnti[rnti1],
+                              10u,
+                              "Part 4A (NTN FDD): UE 1 must receive active UL grants");
+        NS_TEST_EXPECT_MSG_GT(telemetry.grantCountByRnti[rnti2],
+                              10u,
+                              "Part 4A (NTN FDD): UE 2 must receive active UL grants");
+        NS_TEST_EXPECT_MSG_GT(telemetry.sharedMultiUeSlots,
+                              5u,
+                              "Part 4A (NTN FDD): both UEs must be active in shared UL slots");
+        NS_TEST_EXPECT_MSG_EQ(
+            telemetry.crossBeamOverlaps,
+            0u,
+            "Part 4A (NTN FDD): FDD UL-only BWP must NEVER co-schedule distinct-beam UEs in "
+            "overlapping OFDM symbols (beam1="
+                << beam1 << ", beam2=" << beam2 << ")");
+
+        const auto& rx1 = telemetry.rxStatsByRnti[rnti1];
+        const auto& rx2 = telemetry.rxStatsByRnti[rnti2];
+        NS_TEST_EXPECT_MSG_GT(rx1.tbCount, 5u, "Part 4A (NTN FDD): UE 1 must have UL RX TBs");
+        NS_TEST_EXPECT_MSG_GT(rx2.tbCount, 5u, "Part 4A (NTN FDD): UE 2 must have UL RX TBs");
+        const double meanSinrDb1 =
+            (rx1.tbCount > 0) ? (rx1.sinrDbSum / static_cast<double>(rx1.tbCount)) : -999.0;
+        const double meanSinrDb2 =
+            (rx2.tbCount > 0) ? (rx2.sinrDbSum / static_cast<double>(rx2.tbCount)) : -999.0;
+        if (rx1.tbCount > 0 && rx2.tbCount > 0)
+        {
+            NS_TEST_EXPECT_MSG_LT(
+                std::abs(meanSinrDb1 - meanSinrDb2),
+                6.0,
+                "Part 4A (NTN FDD): symmetric distinct-beam UEs must have symmetric on-beam UL "
+                "SINR (no single-chain analog RX steering collapse; UE1="
+                    << meanSinrDb1 << " dB, UE2=" << meanSinrDb2 << " dB)");
+            NS_TEST_EXPECT_MSG_GT(
+                std::min(meanSinrDb1, meanSinrDb2),
+                20.0,
+                "Part 4A (NTN FDD): both UEs must maintain high on-beam UL SINR (UE1="
+                    << meanSinrDb1 << " dB, UE2=" << meanSinrDb2 << " dB)");
+        }
+
+        const uint64_t rxBytes1 = DynamicCast<PacketSink>(serverApps.Get(0))->GetTotalRx();
+        const uint64_t rxBytes2 = DynamicCast<PacketSink>(serverApps.Get(1))->GetTotalRx();
+        const uint64_t minExpectedBytes = static_cast<uint64_t>(numPackets) * pktSize * 8 / 10;
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            rxBytes1,
+            minExpectedBytes,
+            "Part 4A (NTN FDD): UE 1 must deliver >= 80% UL UDP bytes without beam-collision "
+            "collapse (got "
+                << rxBytes1 << " B, meanSinr=" << meanSinrDb1 << " dB)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            rxBytes2,
+            minExpectedBytes,
+            "Part 4A (NTN FDD): UE 2 must deliver >= 80% UL UDP bytes without beam-collision "
+            "collapse (got "
+                << rxBytes2 << " B, meanSinr=" << meanSinrDb2 << " dB)");
+    }
+
+    /**
+     * Sub-test 4B: Full-stack FDD UL-only BWP dynamic mobility beam split with periodic
+     * IdealBeamformingHelper (CellScanBeamforming). Both UEs attach on the same initial beam,
+     * then UE 2 moves to a distinct azimuth sector mid-simulation; verifies DoSlotUlIndication()
+     * propagates the new PHY beam immediately into UL OFDMA scheduling with zero cross-beam
+     * symbol collisions and symmetric on-beam UL SINR.
+     */
+    void RunEndToEndFddMobilityBeamSplitUlCheck()
+    {
+        FddUlE2eTelemetry telemetry;
+        FddUlBeamCleanupGuard cleanup;
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        Config::SetDefault("ns3::ThreeGppChannelModel::UpdatePeriod", TimeValue(MilliSeconds(10)));
+
+        NodeContainer gnbNodes;
+        gnbNodes.Create(1);
+        Ptr<ConstantPositionMobilityModel> gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+        gnbNodes.Get(0)->AggregateObject(gnbMob);
+
+        // Start both UEs in the same -45 deg azimuth sector so they share an initial beam.
+        NodeContainer ueNodes;
+        ueNodes.Create(2);
+        Ptr<ConstantPositionMobilityModel> ue1Mob = CreateObject<ConstantPositionMobilityModel>();
+        ue1Mob->SetPosition(Vector(100.0, -100.0, 1.5));
+        ueNodes.Get(0)->AggregateObject(ue1Mob);
+
+        Ptr<ConstantPositionMobilityModel> ue2Mob = CreateObject<ConstantPositionMobilityModel>();
+        ue2Mob->SetPosition(Vector(105.0, -105.0, 1.5));
+        ueNodes.Get(1)->AggregateObject(ue2Mob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("UMi", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(CellScanBeamforming::GetTypeId()));
+        bfHelper->SetAttribute("BeamformingPeriodicity", TimeValue(MilliSeconds(40)));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerOfdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(12));
+        nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(16));
+        nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(200000));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(false));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(8));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(0.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(false));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(0.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(gnbNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetTxPower(30.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+
+        for (uint32_t i = 0; i < 2; ++i)
+        {
+            NrHelper::GetUePhy(ueDevs.Get(i), 0)->SetTxPower(0.0);
+            NrHelper::GetUePhy(ueDevs.Get(i), 1)->SetTxPower(0.0);
+        }
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+        nrHelper->AttachToGnb(ueDevs.Get(1), gnbDevs.Get(0));
+
+        // Snapshot initial post-attach UL beams before UE 2 moves, then relocate UE 2 to +45 deg
+        // azimuth at t = 90 ms so the t = 120 ms periodic beamforming scan separates their beams.
+        BeamId initialBeam1(0, 0);
+        BeamId initialBeam2(0, 0);
+        Simulator::Schedule(MilliSeconds(70), [&]() {
+            const uint16_t r1 = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc()->GetRnti();
+            const uint16_t r2 = DynamicCast<NrUeNetDevice>(ueDevs.Get(1))->GetRrc()->GetRnti();
+            initialBeam1 = gnbUlPhy->GetBeamId(r1);
+            initialBeam2 = gnbUlPhy->GetBeamId(r2);
+        });
+        Simulator::Schedule(MilliSeconds(90),
+                            &MobilityModel::SetPosition,
+                            ue2Mob,
+                            Vector(100.0, 100.0, 1.5));
+
+        const Time appStart = MilliSeconds(150);
+        const Time simStop = MilliSeconds(350);
+        telemetry.windowStart = appStart;
+        telemetry.gnbUlPhy = gnbUlPhy;
+
+        Ptr<NrGnbMac> gnbUlMac = NrHelper::GetGnbMac(gnbDevs.Get(0), 1);
+        gnbUlMac->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeCallback(&FddUlE2eTelemetry::OnUlScheduling, &telemetry));
+        gnbUlPhy->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceGnb",
+            MakeCallback(&FddUlE2eTelemetry::OnGnbUlRxPacket, &telemetry));
+
+        constexpr uint32_t numPackets = 60;
+        constexpr uint32_t pktSize = 1200;
+        ApplicationContainer serverApps;
+        ApplicationContainer clientApps;
+        for (uint32_t i = 0; i < 2; ++i)
+        {
+            const uint16_t ulPort = 5200 + i;
+            PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            serverApps.Add(ulSink.Install(remoteHost));
+
+            UdpClientHelper ulClient(remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+            ulClient.SetAttribute("PacketSize", UintegerValue(pktSize));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+            clientApps.Add(ulClient.Install(ueNodes.Get(i)));
+        }
+        serverApps.Start(appStart - MilliSeconds(20));
+        clientApps.Start(appStart);
+        serverApps.Stop(simStop);
+        clientApps.Stop(simStop - MilliSeconds(20));
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+        telemetry.Finalize();
+
+        const uint16_t rnti1 = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc()->GetRnti();
+        const uint16_t rnti2 = DynamicCast<NrUeNetDevice>(ueDevs.Get(1))->GetRrc()->GetRnti();
+        NS_TEST_ASSERT_MSG_NE(rnti1, 0u, "Part 4B (Mobility): UE 1 must attach");
+        NS_TEST_ASSERT_MSG_NE(rnti2, 0u, "Part 4B (Mobility): UE 2 must attach");
+        NS_TEST_ASSERT_MSG_EQ(initialBeam1,
+                              initialBeam2,
+                              "Part 4B (Mobility): co-located UEs must start on the same UL beam");
+
+        const BeamId movedBeam1 = gnbUlPhy->GetBeamId(rnti1);
+        const BeamId movedBeam2 = gnbUlPhy->GetBeamId(rnti2);
+        NS_TEST_ASSERT_MSG_NE(movedBeam1,
+                              movedBeam2,
+                              "Part 4B (Mobility): periodic beamforming must assign distinct UL "
+                              "beams after UE 2 relocates to +45 deg");
+
+        NS_TEST_EXPECT_MSG_GT(telemetry.grantCountByRnti[rnti1],
+                              10u,
+                              "Part 4B (Mobility): UE 1 must receive active UL grants");
+        NS_TEST_EXPECT_MSG_GT(telemetry.grantCountByRnti[rnti2],
+                              10u,
+                              "Part 4B (Mobility): UE 2 must receive active UL grants");
+        NS_TEST_EXPECT_MSG_GT(telemetry.sharedMultiUeSlots,
+                              5u,
+                              "Part 4B (Mobility): both UEs must be active in shared UL slots");
+        NS_TEST_EXPECT_MSG_EQ(
+            telemetry.crossBeamOverlaps,
+            0u,
+            "Part 4B (Mobility): FDD UL-only BWP must NEVER co-schedule UEs in overlapping OFDM "
+            "symbols after mobility splits their UL beams (beam1="
+                << movedBeam1 << ", beam2=" << movedBeam2 << ")");
+
+        const auto& rx1 = telemetry.rxStatsByRnti[rnti1];
+        const auto& rx2 = telemetry.rxStatsByRnti[rnti2];
+        NS_TEST_EXPECT_MSG_GT(rx1.tbCount, 5u, "Part 4B (Mobility): UE 1 must have UL RX TBs");
+        NS_TEST_EXPECT_MSG_GT(rx2.tbCount, 5u, "Part 4B (Mobility): UE 2 must have UL RX TBs");
+        const double meanSinrDb1 =
+            (rx1.tbCount > 0) ? (rx1.sinrDbSum / static_cast<double>(rx1.tbCount)) : -999.0;
+        const double meanSinrDb2 =
+            (rx2.tbCount > 0) ? (rx2.sinrDbSum / static_cast<double>(rx2.tbCount)) : -999.0;
+        if (rx1.tbCount > 0 && rx2.tbCount > 0)
+        {
+            NS_TEST_EXPECT_MSG_LT(
+                std::abs(meanSinrDb1 - meanSinrDb2),
+                6.0,
+                "Part 4B (Mobility): symmetric distinct-beam UEs must have symmetric on-beam UL "
+                "SINR (UE1="
+                    << meanSinrDb1 << " dB, UE2=" << meanSinrDb2 << " dB)");
+            NS_TEST_EXPECT_MSG_GT(
+                std::min(meanSinrDb1, meanSinrDb2),
+                18.0,
+                "Part 4B (Mobility): both UEs must maintain high on-beam UL SINR (UE1="
+                    << meanSinrDb1 << " dB, UE2=" << meanSinrDb2 << " dB)");
+        }
+
+        const uint64_t rxBytes1 = DynamicCast<PacketSink>(serverApps.Get(0))->GetTotalRx();
+        const uint64_t rxBytes2 = DynamicCast<PacketSink>(serverApps.Get(1))->GetTotalRx();
+        const uint64_t minExpectedBytes = static_cast<uint64_t>(numPackets) * pktSize * 8 / 10;
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            rxBytes1,
+            minExpectedBytes,
+            "Part 4B (Mobility): UE 1 must deliver >= 80% UL UDP bytes after beam split (got "
+                << rxBytes1 << " B, meanSinr=" << meanSinrDb1 << " dB)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            rxBytes2,
+            minExpectedBytes,
+            "Part 4B (Mobility): UE 2 must deliver >= 80% UL UDP bytes after beam split (got "
+                << rxBytes2 << " B, meanSinr=" << meanSinrDb2 << " dB)");
+    }
+
+    void DoRun() override
+    {
+        RunDirectSapBeamRefreshContractCheck();
+        RunOfdmaUlBeamSeparationAndDynamicUpdateCheck();
+        RunUlHarqRetxAndRetxSpanSharingBeamCollisionCheck();
+        RunEndToEndFddNtnAnalogBeamformingUlCheck();
+        RunEndToEndFddMobilityBeamSplitUlCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -26139,6 +27980,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnSchedUlHarqZeroSymAvailTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeMacRachCounterResetAndHarqFlushTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSchedHarqTimeoutAndTbGenIdTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnGnbMacFddUlBeamRefreshTestCase(), Duration::QUICK);
     }
 };
 
