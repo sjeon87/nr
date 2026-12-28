@@ -1728,7 +1728,9 @@ NrMacSchedulerNs3::ComputeActiveUe(ActiveUeMap* activeUe,
             {
                 if (isDl)
                 {
-                    const uint8_t nextHarqId = harqV.FirstAvailableId();
+                    const uint8_t nextHarqId =
+                        harqV.FirstAvailableId(ue->m_dlHarqFeedbackDisabledMask,
+                                               m_disableDlHarqFeedback);
                     const bool harqFbDisabled =
                         m_disableDlHarqFeedback ||
                         (nextHarqId < 32 &&
@@ -1879,7 +1881,10 @@ NrMacSchedulerNs3::DoScheduleDlData(PointInFTPlane* spoint,
                 NS_FATAL_ERROR("UE " << ue.first->m_rnti << " does not have DL HARQ space");
             }
 
-            ue.first->m_dlHarq.Insert(&id, harqProcess);
+            ue.first->m_dlHarq.Insert(&id,
+                                      harqProcess,
+                                      ue.first->m_dlHarqFeedbackDisabledMask,
+                                      m_disableDlHarqFeedback);
             ue.first->m_dlHarq.Get(id).m_dciElement->m_harqProcess = id;
 
             // distribute tbsize among the LCs of the UE
@@ -2131,7 +2136,10 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
             harqProcess.m_txAttempts = 1;
             harqProcess.m_tbGenId = ++m_nextTbGenId;
             uint8_t id;
-            ue.first->m_ulHarq.Insert(&id, harqProcess);
+            ue.first->m_ulHarq.Insert(&id,
+                                      harqProcess,
+                                      ue.first->m_ulHarqFeedbackDisabledMask,
+                                      m_disableUlHarqFeedback);
 
             ue.first->m_ulHarq.Get(id).m_dciElement->m_harqProcess = id;
 
