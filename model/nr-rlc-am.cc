@@ -1166,6 +1166,7 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         }
 
         bool incrementVtA = true;
+        bool vtAAdvanced = false;
         std::vector<Ptr<Packet>> ackedSdus;
 
         for (sn = m_vtA; sn < ackSn && sn < m_vtS; sn++)
@@ -1277,6 +1278,7 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             if (incrementVtA)
             {
                 m_vtA++;
+                vtAAdvanced = true;
                 m_vtMs = m_vtA + m_windowSize;
                 NS_LOG_INFO("New VT(A) = " << m_vtA);
                 m_vtA.SetModulusBase(m_vtA);
@@ -1287,6 +1289,18 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             }
 
         } // loop over SN : VT(A) <= SN < ACK SN
+
+        // 3GPP TS 38.322 Sec. 5.3.2 & 5.5 / TS 38.321 Sec. 5.4.5:
+        // Report pending retransmission volume (or queued TX volume unblocked by
+        // advancing VT(A)) to MAC and re-arm m_bsrTimer so SRB1 and AM DRBs do not
+        // deadlock after m_pollRetransmitTimer is cancelled or if an UL BSR TB is
+        // lost or an UL grant is smaller than the retx PDU.
+        if (m_retxBufferSize > 0 || (vtAAdvanced && m_txonBufferSize > 0))
+        {
+            DoTransmitBufferStatusReport();
+            m_bsrTimer.Cancel();
+            m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+        }
 
         if (m_rlcSapUser != nullptr)
         {
@@ -1543,7 +1557,10 @@ NrRlcAm::DoTransmitBufferStatusReport()
         NS_LOG_INFO("Send BufferStatusReport: " << r.txQueueSize << ", " << r.txQueueHolDelay
                                                 << ", " << r.retxQueueSize << ", "
                                                 << r.retxQueueHolDelay << ", " << r.statusPduSize);
-        m_macSapProvider->BufferStatusReport(r);
+        if (m_macSapProvider != nullptr)
+        {
+            m_macSapProvider->BufferStatusReport(r);
+        }
     }
     else
     {
@@ -1643,6 +1660,12 @@ NrRlcAm::ExpirePollRetransmitTimer()
     }
 
     DoTransmitBufferStatusReport();
+    if (m_txonBufferSize + m_retxBufferSize > 0 ||
+        (m_statusPduRequested && !m_statusProhibitTimer.IsPending()))
+    {
+        m_bsrTimer.Cancel();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+    }
 }
 
 void

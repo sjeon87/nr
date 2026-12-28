@@ -17680,6 +17680,1503 @@ class NrNtnRlcAmUlRetxBsrAndMacDeadlockTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Timestamped NrRlcAm BufferStatusReport snapshot for STATUS NACK and poll-retx tests.
+ */
+struct RlcAmBsrRecord
+{
+    Time time{Seconds(0)};       ///< Simulation timestamp when BufferStatusReport was called
+    uint8_t lcid{0};             ///< Logical channel ID
+    uint32_t txQueueSize{0};     ///< New TX queue size in bytes
+    uint32_t retxQueueSize{0};   ///< Retransmission queue size in bytes
+    uint32_t statusPduSize{0};   ///< Pending STATUS PDU size in bytes
+};
+
+/**
+ * @ingroup tests
+ * @brief Captured NrRlcAm PDU metadata (DATA or STATUS) emitted via NrMacSapProvider.
+ */
+struct RlcAmPduRecord
+{
+    Time time{Seconds(0)};   ///< Simulation timestamp of TransmitPdu
+    bool isData{false};      ///< True for AMD DATA PDU, false for STATUS control PDU
+    uint16_t sn{0};          ///< AMD DATA PDU sequence number
+    bool poll{false};        ///< AMD DATA PDU polling bit
+    uint32_t pduBytes{0};    ///< Serialized RLC PDU size in bytes
+    uint16_t ackSn{0};       ///< STATUS PDU ACK_SN
+    std::vector<int> nacks;  ///< STATUS PDU NACK_SN entries
+};
+
+/**
+ * @ingroup tests
+ * @brief MAC SAP spy for NrRlcAm recording timestamped BSRs and PDUs, with optional forwarding
+ *        to real NrUeMac or BSR-driven peer scheduling.
+ */
+class RlcAmSpyMacProvider : public NrMacSapProvider
+{
+  public:
+    /**
+     * Record NrRlcAm PDU metadata and forward to real MAC or peer RLC entity.
+     *
+     * @param params MAC transmit parameters from NrRlcAm.
+     */
+    void TransmitPdu(TransmitPduParameters params) override
+    {
+        RlcAmPduRecord rec;
+        rec.time = Simulator::Now();
+        rec.pduBytes = params.pdu->GetSize();
+
+        Ptr<Packet> inspect = params.pdu->Copy();
+        NrRlcAmHeader hdr;
+        inspect->RemoveHeader(hdr);
+        rec.isData = hdr.IsDataPdu();
+        if (rec.isData)
+        {
+            rec.sn = hdr.GetSequenceNumber().GetValue();
+            rec.poll = (hdr.GetPollingBit() == NrRlcAmHeader::STATUS_REPORT_IS_REQUESTED);
+            txDatas.push_back(rec);
+        }
+        else
+        {
+            rec.ackSn = hdr.GetAckSn().GetValue();
+            int nackSn = hdr.PopNack();
+            while (nackSn >= 0)
+            {
+                rec.nacks.push_back(nackSn);
+                nackSn = hdr.PopNack();
+            }
+            txStatuses.push_back(rec);
+        }
+
+        if (forward != nullptr)
+        {
+            forward->TransmitPdu(params);
+            return;
+        }
+
+        if (peer == nullptr)
+        {
+            return;
+        }
+
+        if (rec.isData && dropOnceDataSns.count(rec.sn) > 0)
+        {
+            dropOnceDataSns.erase(rec.sn);
+            return;
+        }
+
+        NrMacSapUser::ReceivePduParameters rx{};
+        rx.p = params.pdu->Copy();
+        rx.rnti = params.rnti;
+        rx.lcid = params.lcid;
+        if (delay > Seconds(0))
+        {
+            Simulator::Schedule(delay, &NrMacSapUser::ReceivePdu, peer, rx);
+        }
+        else
+        {
+            peer->ReceivePdu(rx);
+        }
+    }
+
+    /**
+     * Record NrRlcAm BSR parameters and optionally forward to real MAC or schedule a single
+     * BSR-driven TxOpportunity.
+     *
+     * @param params Buffer status report parameters from NrRlcAm.
+     */
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        RlcAmBsrRecord rec;
+        rec.time = Simulator::Now();
+        rec.lcid = params.lcid;
+        rec.txQueueSize = params.txQueueSize;
+        rec.retxQueueSize = params.retxQueueSize;
+        rec.statusPduSize = params.statusPduSize;
+        bsrLog.push_back(rec);
+        lastBsr = params;
+
+        if (forward != nullptr)
+        {
+            forward->BufferStatusReport(params);
+            return;
+        }
+
+        if (bsrDrivenRlc != nullptr &&
+            (params.txQueueSize > 0 || params.retxQueueSize > 0 || params.statusPduSize > 0) &&
+            !pendingGrant.IsPending())
+        {
+            NrMacSapUser::TxOpportunityParameters opp{};
+            opp.bytes = grantBytes;
+            opp.rnti = params.rnti;
+            opp.lcid = params.lcid;
+            pendingGrant = Simulator::Schedule(grantDelay,
+                                               &NrMacSapUser::NotifyTxOpportunity,
+                                               bsrDrivenRlc,
+                                               opp);
+        }
+    }
+
+    /**
+     * Cancel any pending BSR-driven grant event before object disposal.
+     */
+    void CancelPending()
+    {
+        pendingGrant.Cancel();
+    }
+
+    NrMacSapProvider* forward{nullptr};     ///< Optional real NrUeMac SAP provider
+    NrMacSapUser* peer{nullptr};            ///< Optional peer RLC MAC SAP user
+    NrMacSapUser* bsrDrivenRlc{nullptr};    ///< Optional local RLC granted strictly on BSR
+    Time delay{Seconds(0)};                 ///< One-way propagation delay to peer RLC
+    Time grantDelay{MilliSeconds(1)};       ///< Delay from BSR to BSR-driven TxOpportunity
+    uint32_t grantBytes{100};               ///< Bytes granted per BSR-driven TxOpportunity
+    std::set<uint16_t> dropOnceDataSns;     ///< Data SNs dropped once on first TX
+    EventId pendingGrant;                   ///< Pending BSR-driven grant event
+    BufferStatusReportParameters lastBsr{}; ///< Most recent BSR parameters
+    std::vector<RlcAmBsrRecord> bsrLog;     ///< Full timestamped BSR history
+    std::vector<RlcAmPduRecord> txDatas;    ///< Captured AMD DATA PDUs
+    std::vector<RlcAmPduRecord> txStatuses; ///< Captured STATUS control PDUs
+};
+
+/**
+ * @ingroup tests
+ * @brief UE PHY spy extending UlRetxCapturePhySapProvider with deterministic UL BSR TB loss
+ *        and SR interception for NrRlcAm deadlock recovery tests.
+ */
+class RlcAmUlPhyDropSpy : public UlRetxCapturePhySapProvider
+{
+  public:
+    /**
+     * Optionally drop an entire UL TB (including SHORT_BSR CE) before delegating to base spy.
+     *
+     * @param p Transmitted UL MAC sub-PDU.
+     * @param sfn Slot frame/subframe/slot identifier.
+     * @param symStart Starting OFDM symbol.
+     * @param rnti UE RNTI.
+     */
+    void SendMacPdu(const Ptr<Packet>& p,
+                    const SfnSf& sfn,
+                    uint8_t symStart,
+                    uint16_t rnti) override
+    {
+        if (dropEntireUlTb)
+        {
+            totalMacBytes += p->GetSize();
+            NrRadioBearerTag tag;
+            if (p->PeekPacketTag(tag) && tag.GetLcid() == NrMacHeaderFsUl::SHORT_BSR)
+            {
+                ++droppedBsrTbCount;
+                sawShortBsr = true;
+            }
+            return;
+        }
+        UlRetxCapturePhySapProvider::SendMacPdu(p, sfn, symStart, rnti);
+    }
+
+    /**
+     * Optionally intercept SR control messages without forwarding to gNB scheduler so the test
+     * can inject a deterministic bootstrap BSR-only UL grant.
+     *
+     * @param msg Control message transmitted by UE MAC.
+     */
+    void SendControlMessage(Ptr<NrControlMessage> msg) override
+    {
+        if (interceptSr && msg && msg->GetMessageType() == NrControlMessage::SR)
+        {
+            ++srCount;
+            return;
+        }
+        UlRetxCapturePhySapProvider::SendControlMessage(msg);
+    }
+
+    bool dropEntireUlTb{false};     ///< Drop both SHORT_BSR and DATA sub-PDUs when true
+    bool interceptSr{false};        ///< Record SR without forwarding to scheduler when true
+    uint32_t droppedBsrTbCount{0};  ///< Count of dropped SHORT_BSR TBs
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrRlcAm does not deadlock SRB1 (LCID 1) or standard AM DRBs (LCID 3) when a
+ *        STATUS PDU NACK covers POLL_SN or when t-PollRetransmit expires with a lost UL BSR TB
+ *        or undersized grant (3GPP TS 38.322 Sec. 5.3.2, 5.5; TS 38.321 Sec. 5.4.5).
+ */
+class NrRlcAmStatusNackAndPollRetxBsrTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrRlcAmStatusNackAndPollRetxBsrTestCase()
+        : TestCase("NrRlcAm STATUS NACK covering POLL_SN and ExpirePollRetransmitTimer BSR and "
+                   "m_bsrTimer re-arming regression (TS 38.322 Sec. 5.3.2, 5.5; TS 38.321 "
+                   "Sec. 5.4.5)")
+    {
+    }
+
+  private:
+    /**
+     * Create a packet filled uniformly with @p marker for byte-level integrity checks.
+     *
+     * @param size SDU payload size in bytes.
+     * @param marker Uniform fill byte value.
+     * @return Newly created packet.
+     */
+    static Ptr<Packet> MakeUniformPacket(uint32_t size, uint8_t marker)
+    {
+        std::vector<uint8_t> buf(size, marker);
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * Build a serialized NrRlcAm STATUS PDU carrying @p ackSn and @p nacks.
+     *
+     * @param ackSn STATUS PDU ACK_SN.
+     * @param nacks List of NACKed sequence numbers.
+     * @return Serialized STATUS PDU packet with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeRlcAmStatusPdu(uint16_t ackSn, const std::vector<int>& nacks)
+    {
+        NrRlcAmHeader hdr;
+        hdr.SetControlPdu(NrRlcAmHeader::STATUS_PDU);
+        hdr.SetAckSn(nr::SequenceNumber10(ackSn));
+        for (int n : nacks)
+        {
+            hdr.PushNack(n);
+        }
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(hdr);
+        NrRlcTag tag(Simulator::Now());
+        pkt->AddByteTag(tag, 1, hdr.GetSerializedSize());
+        return pkt;
+    }
+
+    /**
+     * Build a new-TX UL DCI message for RNTI 1 with transport block size @p tbSize.
+     *
+     * @param tbSize Transport block size in bytes.
+     * @param harqId HARQ process ID.
+     * @return Newly constructed NrUlDciMessage.
+     */
+    static Ptr<NrUlDciMessage> MakeUlDci(uint32_t tbSize, uint8_t harqId)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(1,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        10,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        1);
+        dci->m_harqProcess = harqId;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(0);
+        return msg;
+    }
+
+    /**
+     * Build a logical channel configuration for SRB1 (LCID 1) or standard AM DRB (LCID 3).
+     *
+     * @param lcid Logical channel ID (1 for SRB1, 3 for AM DRB).
+     * @param lcg Logical channel group (0 for SRB1, 1 for AM DRB).
+     * @return Logical channel configuration.
+     */
+    static NrUeCmacSapProvider::LogicalChannelConfig MakeLcConfig(uint8_t lcid, uint8_t lcg)
+    {
+        NrUeCmacSapProvider::LogicalChannelConfig lc{};
+        lc.priority = (lcid == 1) ? 1 : 2;
+        lc.fiveQi = (lcid == 1) ? NrQosFlow::GBR_CONV_VOICE : NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+        lc.prioritizedBitRateKbps = (lcid == 1) ? 65535 : 1000;
+        lc.bucketSizeDurationMs = (lcid == 1) ? 65535 : 100;
+        lc.logicalChannelGroup = lcg;
+        return lc;
+    }
+
+    /**
+     * Configure a real NrMacSchedulerTdmaRR for single-UE closed-loop UL tests.
+     *
+     * @param scheduler Target TDMA RR scheduler.
+     * @param schedUser SCHED SAP user collecting UL DCIs.
+     * @param cschedUser CSCHED SAP user.
+     * @param lcid Logical channel ID to configure.
+     * @param lcg Logical channel group for @p lcid.
+     */
+    static void ConfigureUlScheduler(Ptr<NrMacSchedulerTdmaRR> scheduler,
+                                     UlRetxDciCollectorSchedSapUser* schedUser,
+                                     UlRetxNullCschedSapUser* cschedUser,
+                                     uint8_t lcid,
+                                     uint8_t lcg)
+    {
+        scheduler->SetAttribute("FixedMcsUl", BooleanValue(true));
+        scheduler->SetAttribute("StartingMcsUl", UintegerValue(14));
+        scheduler->InstallDlAmc(CreateObject<NrAmc>());
+        scheduler->InstallUlAmc(CreateObject<NrAmc>());
+        scheduler->SetMacSchedSapUser(schedUser);
+        scheduler->SetMacCschedSapUser(cschedUser);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cell{};
+        cell.m_dlBandwidth = 25;
+        cell.m_ulBandwidth = 25;
+        scheduler->GetMacCschedSapProvider()->CschedCellConfigReq(cell);
+
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = 1;
+        ueCfg.m_beamId = BeamId(0, 0);
+        scheduler->GetMacCschedSapProvider()->CschedUeConfigReq(ueCfg);
+        scheduler->SetDlCtrlSyms(1);
+        scheduler->SetUlCtrlSyms(1);
+
+        NrMacCschedSapProvider::CschedLcConfigReqParameters lcReq{};
+        lcReq.m_rnti = 1;
+        nr::LogicalChannelConfigListElement_s lcElem{};
+        lcElem.m_logicalChannelIdentity = lcid;
+        lcElem.m_logicalChannelGroup = lcg;
+        lcElem.m_direction = nr::LogicalChannelConfigListElement_s::DIR_BOTH;
+        lcElem.m_fiveQi =
+            (lcid == 1) ? NrQosFlow::GBR_CONV_VOICE : NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+        lcReq.m_logicalChannelConfigList.push_back(lcElem);
+        scheduler->GetMacCschedSapProvider()->CschedLcConfigReq(lcReq);
+    }
+
+    /**
+     * Subtest 1: Verify NrRlcAm::DoReceivePdu() emits an immediate BSR and re-arms m_bsrTimer
+     * when a STATUS PDU NACKs SN=0 while covering POLL_SN (SN=1) after m_bsrTimer has already
+     * stopped under NTN timer ratios (BufferStatusReportTimer=20 ms, PollRetransmitTimer=300 ms,
+     * ReorderingTimer=150 ms).
+     *
+     * @param lcid Logical channel ID (1 for SRB1, 3 for standard AM DRB).
+     */
+    void RunStatusNackImmediateAndPeriodicBsr(uint8_t lcid)
+    {
+        Config::Reset();
+        const std::string tag =
+            std::string("[StatusNackBsr LCID=") + std::to_string(lcid) + "] ";
+        const uint32_t sduBytes = 40;
+        const uint32_t expectedPduBytes = sduBytes + 4; // 4 B NrRlcAm fixed header
+
+        RlcAmSpyMacProvider txMac;
+        RlcAmSpyMacProvider rxMac;
+        UlRetxSduVerifier txUser;
+        UlRetxSduVerifier rxUser;
+
+        Ptr<NrRlcAm> txRlc = CreateObject<NrRlcAm>();
+        Ptr<NrRlcAm> rxRlc = CreateObject<NrRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            txMac.CancelPending();
+            rxMac.CancelPending();
+            txMac.peer = nullptr;
+            rxMac.peer = nullptr;
+            for (Ptr<NrRlcAm>* ptr : {&txRlc, &rxRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            Simulator::Destroy();
+        });
+
+        txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(300)));
+        txRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        txRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(20)));
+        txRlc->SetAttribute("TxOpportunityForRetxAlwaysBigEnough", BooleanValue(false));
+
+        rxRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        rxRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(300)));
+        rxRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        rxRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(20)));
+
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(lcid);
+        rxRlc->SetRnti(1);
+        rxRlc->SetLcId(lcid);
+
+        txMac.peer = rxRlc->GetNrMacSapUser();
+        txMac.dropOnceDataSns = {0};
+        txRlc->SetNrMacSapProvider(&txMac);
+        rxRlc->SetNrMacSapProvider(&rxMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+        rxRlc->SetNrRlcSapUser(&rxUser);
+
+        std::size_t bsrCountAtT25 = 0;
+        std::size_t bsrCountBeforeStatus = 0;
+        std::size_t bsrCountImmediatelyAfterStatus = 0;
+        std::size_t bsrCountBeforeRetxGrant = 0;
+        std::size_t bsrCountAfterFinalAck = 0;
+        std::size_t txDataCountAfterFinalAck = 0;
+
+        // t = 1 ms: transmit SN=0 (dropped) and SN=1 (received, sets POLL_SN=1, arms 300 ms
+        // m_pollRetransmitTimer and 20 ms m_bsrTimer). Buffers are now empty.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            NrMacSapUser::TxOpportunityParameters opp{100, 0, 0, 0, 1, lcid};
+            txRlc->DoTransmitPdcpPdu(MakeUniformPacket(sduBytes, 0xA1));
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+            txRlc->DoTransmitPdcpPdu(MakeUniformPacket(sduBytes, 0xB2));
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // Verify m_bsrTimer stopped at t = 21 ms while TX/RETX buffers were empty.
+        Simulator::Schedule(MilliSeconds(25), [&]() { bsrCountAtT25 = txMac.bsrLog.size(); });
+
+        // t = 50 ms: STATUS(ACK_SN=2, NACK={0}) covers POLL_SN=1 (cancels m_pollRetransmitTimer)
+        // and moves SN=0 into m_retxBuffer. Must emit BSR immediately and re-arm m_bsrTimer.
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            bsrCountBeforeStatus = txMac.bsrLog.size();
+            txRlc->GetNrMacSapUser()->ReceivePdu({MakeRlcAmStatusPdu(2, {0}), 1, lcid});
+            bsrCountImmediatelyAfterStatus = txMac.bsrLog.size();
+        });
+
+        // Hold grants across 3 BufferStatusReportTimer periods (70, 90, 110 ms), then grant retx.
+        Simulator::Schedule(MilliSeconds(120), [&]() {
+            bsrCountBeforeRetxGrant = txMac.bsrLog.size();
+            NrMacSapUser::TxOpportunityParameters opp{100, 0, 1, 0, 1, lcid};
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        // t = 125 ms: final STATUS(ACK_SN=2, NACK={}) positively ACKs SN=0.
+        Simulator::Schedule(MilliSeconds(125), [&]() {
+            txRlc->GetNrMacSapUser()->ReceivePdu({MakeRlcAmStatusPdu(2, {}), 1, lcid});
+            bsrCountAfterFinalAck = txMac.bsrLog.size();
+            txDataCountAfterFinalAck = txMac.txDatas.size();
+        });
+
+        Simulator::Stop(MilliSeconds(500));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(bsrCountBeforeStatus,
+                              bsrCountAtT25,
+                              tag << "Precondition: m_bsrTimer must have stopped while empty "
+                                     "between t=25 ms and t=50 ms");
+        NS_TEST_EXPECT_MSG_GT(bsrCountImmediatelyAfterStatus,
+                              bsrCountBeforeStatus,
+                              tag << "DoReceivePdu() must immediately call "
+                                     "DoTransmitBufferStatusReport() when STATUS NACK moves SN=0 "
+                                     "into m_retxBuffer");
+        if (bsrCountImmediatelyAfterStatus > bsrCountBeforeStatus)
+        {
+            const RlcAmBsrRecord& imm = txMac.bsrLog[bsrCountBeforeStatus];
+            NS_TEST_EXPECT_MSG_EQ(imm.time,
+                                  MilliSeconds(50),
+                                  tag << "Immediate retx BSR must fire upon STATUS receipt");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(imm.lcid),
+                                  static_cast<uint32_t>(lcid),
+                                  tag << "Immediate retx BSR LCID must match");
+            NS_TEST_EXPECT_MSG_EQ(imm.retxQueueSize,
+                                  expectedPduBytes,
+                                  tag << "Immediate retx BSR must report full 44 B SN=0 PDU size");
+            NS_TEST_EXPECT_MSG_EQ(imm.txQueueSize,
+                                  0u,
+                                  tag << "Immediate retx BSR txQueueSize must be 0");
+        }
+
+        uint32_t periodicRetxBsrs = 0;
+        for (std::size_t i = bsrCountImmediatelyAfterStatus; i < bsrCountBeforeRetxGrant; ++i)
+        {
+            const RlcAmBsrRecord& rec = txMac.bsrLog[i];
+            if (rec.time > MilliSeconds(50) && rec.time < MilliSeconds(120) &&
+                rec.retxQueueSize == expectedPduBytes)
+            {
+                ++periodicRetxBsrs;
+            }
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            periodicRetxBsrs,
+            3u,
+            tag << "DoReceivePdu() must re-arm m_bsrTimer so periodic BSRs fire at 70, 90, 110 ms "
+                   "while SN=0 remains in m_retxBuffer");
+
+        NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                              2u,
+                              tag << "Peer RX must deliver both SDUs in order after SN=0 retx");
+        if (rxUser.rxSizes.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[0], sduBytes, tag << "SDU 0 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[0]),
+                                  0xA1u,
+                                  tag << "SDU 0 marker");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[0], true, tag << "SDU 0 integrity");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[1], sduBytes, tag << "SDU 1 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[1]),
+                                  0xB2u,
+                                  tag << "SDU 1 marker");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[1], true, tag << "SDU 1 integrity");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(txMac.bsrLog.size(),
+                              bsrCountAfterFinalAck,
+                              tag << "No further BSRs may fire after final ACK empties all "
+                                     "buffers");
+        NS_TEST_EXPECT_MSG_EQ(txMac.txDatas.size(),
+                              txDataCountAfterFinalAck,
+                              tag << "No spurious retransmissions may occur after final ACK");
+    }
+
+    /**
+     * Subtest 2: Two-peer NTN BSR-driven closed loop (50 ms one-way delay / 100 ms RTT,
+     * BufferStatusReportTimer=20 ms, ReorderingTimer=150 ms, PollRetransmitTimer=300 ms).
+     * Grants are issued strictly in response to BSRs on both peers. When SN=0 is lost and SN=1
+     * (POLL_SN=1) triggers RX t-Reordering expiry, RX sends STATUS(ACK_SN=2, NACK={0}) which
+     * arrives before t-PollRetransmit and cancels it; TX must emit a BSR and recover SN=0
+     * instead of permanently deadlocking with zero running timers on either side.
+     *
+     * @param lcid Logical channel ID (1 for SRB1, 3 for standard AM DRB).
+     */
+    void RunTwoPeerNtnBsrDrivenDeadlockRecovery(uint8_t lcid)
+    {
+        Config::Reset();
+        const std::string tag =
+            std::string("[TwoPeerNtnDeadlock LCID=") + std::to_string(lcid) + "] ";
+        const uint32_t sduBytes = 40;
+        const uint32_t expectedPduBytes = sduBytes + 4;
+
+        RlcAmSpyMacProvider txMac;
+        RlcAmSpyMacProvider rxMac;
+        UlRetxSduVerifier txUser;
+        UlRetxSduVerifier rxUser;
+
+        Ptr<NrRlcAm> txRlc = CreateObject<NrRlcAm>();
+        Ptr<NrRlcAm> rxRlc = CreateObject<NrRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            txMac.CancelPending();
+            rxMac.CancelPending();
+            txMac.peer = nullptr;
+            rxMac.peer = nullptr;
+            txMac.bsrDrivenRlc = nullptr;
+            rxMac.bsrDrivenRlc = nullptr;
+            for (Ptr<NrRlcAm>* ptr : {&txRlc, &rxRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            Simulator::Destroy();
+        });
+
+        txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(300)));
+        txRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        txRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(20)));
+        txRlc->SetAttribute("TxOpportunityForRetxAlwaysBigEnough", BooleanValue(false));
+
+        rxRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        rxRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(300)));
+        rxRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        rxRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(20)));
+        rxRlc->SetAttribute("TxOpportunityForRetxAlwaysBigEnough", BooleanValue(false));
+
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(lcid);
+        rxRlc->SetRnti(1);
+        rxRlc->SetLcId(lcid);
+
+        txMac.peer = rxRlc->GetNrMacSapUser();
+        rxMac.peer = txRlc->GetNrMacSapUser();
+        txMac.bsrDrivenRlc = txRlc->GetNrMacSapUser();
+        rxMac.bsrDrivenRlc = rxRlc->GetNrMacSapUser();
+        txMac.delay = MilliSeconds(50);
+        rxMac.delay = MilliSeconds(50);
+        txMac.grantDelay = MilliSeconds(1);
+        rxMac.grantDelay = MilliSeconds(1);
+        txMac.grantBytes = 100;
+        rxMac.grantBytes = 32;
+        txMac.dropOnceDataSns = {0};
+
+        txRlc->SetNrMacSapProvider(&txMac);
+        rxRlc->SetNrMacSapProvider(&rxMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+        rxRlc->SetNrRlcSapUser(&rxUser);
+
+        // Separate arrival times so SN=0 (dropped) and SN=1 (received, POLL_SN=1) are distinct
+        // AMD PDUs, and TX's m_bsrTimer stops at t = 23 ms while TX/RETX buffers are empty.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            txRlc->DoTransmitPdcpPdu(MakeUniformPacket(sduBytes, 0xC1));
+        });
+        Simulator::Schedule(MilliSeconds(3), [&]() {
+            txRlc->DoTransmitPdcpPdu(MakeUniformPacket(sduBytes, 0xD2));
+        });
+
+        Simulator::Stop(MilliSeconds(1000));
+        Simulator::Run();
+
+        bool rxSentNack0CoveringPollSn1 = false;
+        for (const auto& st : rxMac.txStatuses)
+        {
+            if (st.ackSn == 2u && st.nacks.size() == 1u && st.nacks[0] == 0)
+            {
+                rxSentNack0CoveringPollSn1 = true;
+                break;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            rxSentNack0CoveringPollSn1,
+            true,
+            tag << "Precondition: RX t-Reordering expiry must emit STATUS(ACK_SN=2, NACK={0}) "
+                   "covering POLL_SN=1");
+
+        bool txEmittedRetxBsrAfterStatus = false;
+        for (const auto& bsr : txMac.bsrLog)
+        {
+            if (bsr.time >= MilliSeconds(250) && bsr.retxQueueSize == expectedPduBytes)
+            {
+                txEmittedRetxBsrAfterStatus = true;
+                break;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(txEmittedRetxBsrAfterStatus,
+                              true,
+                              tag << "TX must emit retx BSR on STATUS NACK covering POLL_SN "
+                                     "instead of permanently deadlocking");
+
+        uint32_t sn0RetxBefore400Ms = 0;
+        for (const auto& d : txMac.txDatas)
+        {
+            if (d.sn == 0 && d.time >= MilliSeconds(250) && d.time < MilliSeconds(400))
+            {
+                ++sn0RetxBefore400Ms;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(sn0RetxBefore400Ms,
+                              1u,
+                              tag << "TX must retransmit SN=0 promptly after STATUS NACK arrives");
+
+        NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes.size(),
+                              2u,
+                              tag << "RX must deliver both SDUs without permanent NTN deadlock");
+        if (rxUser.rxSizes.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[0], sduBytes, tag << "SDU 0 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[0]),
+                                  0xC1u,
+                                  tag << "SDU 0 marker");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[0], true, tag << "SDU 0 integrity");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxSizes[1], sduBytes, tag << "SDU 1 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rxUser.rxMarkers[1]),
+                                  0xD2u,
+                                  tag << "SDU 1 marker");
+            NS_TEST_EXPECT_MSG_EQ(rxUser.rxUniform[1], true, tag << "SDU 1 integrity");
+        }
+
+        uint32_t lateBsrs = 0;
+        for (const auto& bsr : txMac.bsrLog)
+        {
+            if (bsr.time >= MilliSeconds(450))
+            {
+                ++lateBsrs;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(lateBsrs,
+                              0u,
+                              tag << "TX must return cleanly to idle after final STATUS ACK");
+    }
+
+    /**
+     * Subtest 3: Verify NrRlcAm::ExpirePollRetransmitTimer() not only sends an immediate BSR
+     * but also re-arms m_bsrTimer so periodic BSRs continue while m_retxBufferSize > 0.
+     *
+     * @param lcid Logical channel ID (1 for SRB1, 3 for standard AM DRB).
+     */
+    void RunExpirePollRetransmitTimerReArmsBsrTimer(uint8_t lcid)
+    {
+        Config::Reset();
+        const std::string tag =
+            std::string("[ExpirePollRetxBsrTimer LCID=") + std::to_string(lcid) + "] ";
+        const uint32_t sduBytes = 40;
+        const uint32_t expectedPduBytes = sduBytes + 4;
+
+        RlcAmSpyMacProvider txMac;
+        UlRetxSduVerifier txUser;
+        Ptr<NrRlcAm> txRlc = CreateObject<NrRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            txMac.CancelPending();
+            if (txRlc)
+            {
+                txRlc->SetNrMacSapProvider(nullptr);
+                txRlc->SetNrRlcSapUser(nullptr);
+                txRlc->Dispose();
+                txRlc = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        txRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        txRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(200)));
+        txRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(100)));
+        txRlc->SetAttribute("TxOpportunityForRetxAlwaysBigEnough", BooleanValue(false));
+        txRlc->SetRnti(1);
+        txRlc->SetLcId(lcid);
+        txRlc->SetNrMacSapProvider(&txMac);
+        txRlc->SetNrRlcSapUser(&txUser);
+
+        std::size_t bsrCountAtT25 = 0;
+        std::size_t bsrCountAtT195 = 0;
+        std::size_t bsrCountAtT205 = 0;
+        std::size_t bsrCountBeforeGrant = 0;
+        std::size_t bsrCountAfterAck = 0;
+
+        // t = 1 ms: transmit SN=0 (44 B, P=1 -> m_pollRetransmitTimer at t=201 ms, m_bsrTimer at
+        // t=21 ms). m_bsrTimer stops at t=21 ms while TX/RETX buffers are empty.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            txRlc->DoTransmitPdcpPdu(MakeUniformPacket(sduBytes, 0x5A));
+            NrMacSapUser::TxOpportunityParameters opp{100, 0, 0, 0, 1, lcid};
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        Simulator::Schedule(MilliSeconds(25), [&]() { bsrCountAtT25 = txMac.bsrLog.size(); });
+        Simulator::Schedule(MilliSeconds(195), [&]() { bsrCountAtT195 = txMac.bsrLog.size(); });
+        Simulator::Schedule(MilliSeconds(205), [&]() { bsrCountAtT205 = txMac.bsrLog.size(); });
+
+        // Hold grants across 3 BSR timer periods after t=201 ms (221, 241, 261 ms), then grant.
+        Simulator::Schedule(MilliSeconds(270), [&]() {
+            bsrCountBeforeGrant = txMac.bsrLog.size();
+            NrMacSapUser::TxOpportunityParameters opp{100, 0, 1, 0, 1, lcid};
+            txRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+        });
+
+        Simulator::Schedule(MilliSeconds(275), [&]() {
+            txRlc->GetNrMacSapUser()->ReceivePdu({MakeRlcAmStatusPdu(1, {}), 1, lcid});
+            bsrCountAfterAck = txMac.bsrLog.size();
+        });
+
+        Simulator::Stop(MilliSeconds(550));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(bsrCountAtT195,
+                              bsrCountAtT25,
+                              tag << "Precondition: m_bsrTimer must stop while buffers are empty");
+        NS_TEST_EXPECT_MSG_EQ(bsrCountAtT205,
+                              bsrCountAtT195 + 1u,
+                              tag << "ExpirePollRetransmitTimer() must emit an immediate BSR at "
+                                     "t=201 ms");
+        if (bsrCountAtT205 > bsrCountAtT195)
+        {
+            const RlcAmBsrRecord& imm = txMac.bsrLog[bsrCountAtT195];
+            NS_TEST_EXPECT_MSG_EQ(imm.time,
+                                  MilliSeconds(201),
+                                  tag << "Immediate BSR must fire when PollRetransmitTimer "
+                                         "expires");
+            NS_TEST_EXPECT_MSG_EQ(imm.retxQueueSize,
+                                  expectedPduBytes,
+                                  tag << "Immediate BSR must advertise 44 B SN=0 in retxBuffer");
+        }
+
+        uint32_t periodicFollowUpBsrs = 0;
+        for (std::size_t i = bsrCountAtT205; i < bsrCountBeforeGrant; ++i)
+        {
+            const RlcAmBsrRecord& rec = txMac.bsrLog[i];
+            if (rec.time > MilliSeconds(201) && rec.time < MilliSeconds(270) &&
+                rec.retxQueueSize == expectedPduBytes)
+            {
+                ++periodicFollowUpBsrs;
+            }
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            periodicFollowUpBsrs,
+            3u,
+            tag << "ExpirePollRetransmitTimer() must re-arm m_bsrTimer so periodic BSRs fire at "
+                   "221, 241, 261 ms while m_retxBufferSize > 0");
+        NS_TEST_EXPECT_MSG_EQ(txMac.txDatas.size(),
+                              2u,
+                              tag << "Initial TX + single retx must occur");
+        NS_TEST_EXPECT_MSG_EQ(txMac.bsrLog.size(),
+                              bsrCountAfterAck,
+                              tag << "No further BSRs may fire after final STATUS ACK");
+    }
+
+    /**
+     * Subtest 4A: Closed-loop real NrMacSchedulerTdmaRR <-> NrUeMac <-> NrRlcAm UL recovery on
+     * STATUS PDU NACK covering POLL_SN, both cleanly and when the first UL SHORT_BSR TB after
+     * STATUS NACK is dropped on the air (requiring re-armed m_bsrTimer to re-trigger SR).
+     *
+     * @param lcid Logical channel ID (1 for SRB1, 3 for standard AM DRB).
+     * @param lcg Logical channel group (0 for SRB1, 1 for AM DRB).
+     * @param dropFirstBsrTb If true, drop the first bootstrap UL SHORT_BSR TB after STATUS NACK.
+     */
+    void RunRealUeMacStatusNackClosedLoopRecovery(uint8_t lcid, uint8_t lcg, bool dropFirstBsrTb)
+    {
+        Config::Reset();
+        const std::string tag = std::string("[RealUeMacStatusNack LCID=") + std::to_string(lcid) +
+                                (dropFirstBsrTb ? " LostBsrTB] " : " Clean] ");
+        const uint32_t sduBytes = 40;
+
+        UlRetxNullCschedSapUser cschedUser;
+        UlRetxDciCollectorSchedSapUser schedUser;
+        RlcAmUlPhyDropSpy uePhy;
+        RlcAmSpyMacProvider spyMac;
+        RlcAmSpyMacProvider gnbMockMac;
+        UlRetxSduVerifier gnbUser;
+
+        Ptr<NrMacSchedulerTdmaRR> scheduler = CreateObject<NrMacSchedulerTdmaRR>();
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrRlcAm> ueRlc = CreateObject<NrRlcAm>();
+        Ptr<NrRlcAm> gnbRlc = CreateObject<NrRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            spyMac.CancelPending();
+            gnbMockMac.CancelPending();
+            uePhy.gnbRlcPeer = nullptr;
+            uePhy.scheduler = nullptr;
+            spyMac.forward = nullptr;
+            for (Ptr<NrRlcAm>* ptr : {&ueRlc, &gnbRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ConfigureUlScheduler(scheduler, &schedUser, &cschedUser, lcid, lcg);
+
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(0)));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        ueRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        ueRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(300)));
+        ueRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        ueRlc->SetAttribute("TxOpportunityForRetxAlwaysBigEnough", BooleanValue(false));
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(lcid);
+
+        gnbRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        gnbRlc->SetRnti(1);
+        gnbRlc->SetLcId(lcid);
+
+        spyMac.forward = ueMac->GetUeMacSapProvider();
+        ueRlc->SetNrMacSapProvider(&spyMac);
+        gnbRlc->SetNrMacSapProvider(&gnbMockMac);
+        gnbRlc->SetNrRlcSapUser(&gnbUser);
+        uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+        uePhy.scheduler = scheduler;
+        ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                             MakeLcConfig(lcid, lcg),
+                                             ueRlc->GetNrMacSapUser());
+
+        uint32_t srCountBeforeStatus = 0;
+        std::size_t bsrCountQuietStart = 0;
+        std::size_t bsrCountBeforeStatus = 0;
+        bool droppedSn0 = false;
+        auto stepRealSlot = [&]() {
+            uePhy.ResetSlotCapture();
+            uePhy.currentSlot.Add(1);
+            ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+            schedUser.ulDcis.clear();
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+            req.m_snfSf = uePhy.currentSlot;
+            req.m_slotType = LteNrTddSlotType::UL;
+            scheduler->GetMacSchedSapProvider()->SchedUlTriggerReq(req);
+            if (!schedUser.ulDcis.empty())
+            {
+                Ptr<NrUlDciMessage> dciMsg = Create<NrUlDciMessage>(schedUser.ulDcis.front());
+                dciMsg->SetKDelay(0);
+                // Drop only the first transmitted AMD PDU (SN=0); deliver all remaining segments
+                // and SDU 1 PDUs so gNB waits strictly for SN=0 retransmission.
+                if (!droppedSn0 && !spyMac.txDatas.empty())
+                {
+                    droppedSn0 = true;
+                    uePhy.dropAllData = false;
+                }
+                ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+                if (!droppedSn0 && !spyMac.txDatas.empty())
+                {
+                    droppedSn0 = true;
+                    uePhy.dropAllData = false;
+                }
+            }
+        };
+
+        // Phase 1: transmit SDU 0 (SN=0 dropped on air) at t=1 ms and drain all remaining
+        // segments (LCID=3 splits a 40 B SDU into 40 B + 7 B + 5 B across BSR timer refreshes
+        // because NrUeMac::SendTxData does not add the 4 B SRB1 header cushion for DRBs).
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            uePhy.dropAllData = true;
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(sduBytes, 0x11),
+                                                           1,
+                                                           lcid});
+        });
+        for (uint32_t tMs = 2; tMs <= 48; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), stepRealSlot);
+        }
+
+        Simulator::Schedule(MilliSeconds(49), [&]() {
+            uePhy.dropAllData = false;
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(sduBytes, 0x22),
+                                                           1,
+                                                           lcid});
+        });
+        for (uint32_t tMs = 50; tMs <= 96; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), stepRealSlot);
+        }
+
+        // Verify quiet window (t=120..145 ms): m_txonBufferSize == 0 and m_bsrTimer has stopped.
+        Simulator::Schedule(MilliSeconds(120), [&]() { bsrCountQuietStart = spyMac.bsrLog.size(); });
+
+        // t = 150 ms (< PollRetransmitTimer=300 ms after last TX <= 96 ms): deliver
+        // STATUS(ACK_SN=lastSn+1, NACK={0}) covering POLL_SN=lastSn (cancels poll timer).
+        Simulator::Schedule(MilliSeconds(150), [&]() {
+            bsrCountBeforeStatus = spyMac.bsrLog.size();
+            srCountBeforeStatus = uePhy.srCount;
+            if (dropFirstBsrTb)
+            {
+                uePhy.interceptSr = true;
+            }
+            const uint16_t ackSn =
+                spyMac.txDatas.empty() ? 2u : static_cast<uint16_t>(spyMac.txDatas.back().sn + 1u);
+            ueRlc->GetNrMacSapUser()->ReceivePdu({MakeRlcAmStatusPdu(ackSn, {0}), 1, lcid});
+        });
+
+        if (dropFirstBsrTb)
+        {
+            // t = 151 ms: let NrUeMac emit SR #1 (intercepted so we can feed a bootstrap BSR-only
+            // UL grant whose SHORT_BSR TB is lost on the air at t = 152 ms).
+            Simulator::Schedule(MilliSeconds(151), [&]() {
+                uePhy.ResetSlotCapture();
+                uePhy.currentSlot.Add(1);
+                ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+            });
+            Simulator::Schedule(MilliSeconds(152), [&]() {
+                if (uePhy.srCount > srCountBeforeStatus)
+                {
+                    uePhy.ResetSlotCapture();
+                    uePhy.currentSlot.Add(1);
+                    ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+                    uePhy.dropEntireUlTb = true;
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(8, 7));
+                    uePhy.dropEntireUlTb = false;
+                }
+                uePhy.interceptSr = false;
+            });
+        }
+
+        // Step closed-loop real scheduler + UE MAC up to t = 240 ms (well before poll timer
+        // expiry at >= 350 ms).
+        const uint32_t loopStartMs = dropFirstBsrTb ? 153u : 151u;
+        for (uint32_t tMs = loopStartMs; tMs <= 240; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), stepRealSlot);
+        }
+
+        Simulator::Stop(MilliSeconds(250));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(droppedSn0,
+                              true,
+                              tag << "Precondition: SN=0 must be dropped on initial TX");
+        NS_TEST_EXPECT_MSG_EQ(bsrCountBeforeStatus,
+                              bsrCountQuietStart,
+                              tag << "Precondition: m_bsrTimer must have stopped while empty "
+                                     "before STATUS NACK arrives");
+        if (dropFirstBsrTb)
+        {
+            NS_TEST_EXPECT_MSG_EQ(uePhy.droppedBsrTbCount,
+                                  1u,
+                                  tag << "Initial UL SHORT_BSR TB after STATUS NACK must be sent "
+                                         "and dropped");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(uePhy.srCount,
+                                        srCountBeforeStatus + 2u,
+                                        tag << "Re-armed m_bsrTimer must re-trigger SR after lost "
+                                               "UL BSR TB");
+        }
+        NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes.size(),
+                              2u,
+                              tag << "Closed-loop real scheduler + NrUeMac + NrRlcAm must recover "
+                                     "SN=0 and deliver both SDUs before PollRetransmitTimer");
+        if (gnbUser.rxSizes.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[0], sduBytes, tag << "SDU 0 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[0]),
+                                  0x11u,
+                                  tag << "SDU 0 marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[0], true, tag << "SDU 0 integrity");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[1], sduBytes, tag << "SDU 1 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[1]),
+                                  0x22u,
+                                  tag << "SDU 1 marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[1], true, tag << "SDU 1 integrity");
+        }
+    }
+
+    /**
+     * Subtest 4B: Closed-loop real NrMacSchedulerTdmaRR <-> NrUeMac <-> NrRlcAm UL recovery when
+     * ExpirePollRetransmitTimer() fires and its single bootstrap UL BSR TB is lost on the air.
+     * Without re-arming m_bsrTimer, NrUeMac remains stuck in SR ACTIVE and permanently deadlocks.
+     *
+     * @param lcid Logical channel ID (1 for SRB1, 3 for standard AM DRB).
+     * @param lcg Logical channel group (0 for SRB1, 1 for AM DRB).
+     */
+    void RunRealUeMacExpirePollRetxLostBsrTbRecovery(uint8_t lcid, uint8_t lcg)
+    {
+        Config::Reset();
+        const std::string tag =
+            std::string("[RealUeMacPollRetxLostBsrTb LCID=") + std::to_string(lcid) + "] ";
+        const uint32_t sduBytes = 40;
+
+        UlRetxNullCschedSapUser cschedUser;
+        UlRetxDciCollectorSchedSapUser schedUser;
+        RlcAmUlPhyDropSpy uePhy;
+        RlcAmSpyMacProvider spyMac;
+        RlcAmSpyMacProvider gnbMockMac;
+        UlRetxSduVerifier gnbUser;
+
+        Ptr<NrMacSchedulerTdmaRR> scheduler = CreateObject<NrMacSchedulerTdmaRR>();
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrRlcAm> ueRlc = CreateObject<NrRlcAm>();
+        Ptr<NrRlcAm> gnbRlc = CreateObject<NrRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            spyMac.CancelPending();
+            gnbMockMac.CancelPending();
+            uePhy.gnbRlcPeer = nullptr;
+            uePhy.scheduler = nullptr;
+            spyMac.forward = nullptr;
+            for (Ptr<NrRlcAm>* ptr : {&ueRlc, &gnbRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ConfigureUlScheduler(scheduler, &schedUser, &cschedUser, lcid, lcg);
+
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(0)));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        ueRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        ueRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(200)));
+        ueRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(100)));
+        ueRlc->SetAttribute("TxOpportunityForRetxAlwaysBigEnough", BooleanValue(false));
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(lcid);
+
+        gnbRlc->SetRnti(1);
+        gnbRlc->SetLcId(lcid);
+
+        spyMac.forward = ueMac->GetUeMacSapProvider();
+        ueRlc->SetNrMacSapProvider(&spyMac);
+        gnbRlc->SetNrMacSapProvider(&gnbMockMac);
+        gnbRlc->SetNrRlcSapUser(&gnbUser);
+        uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+        uePhy.scheduler = scheduler;
+        ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                             MakeLcConfig(lcid, lcg),
+                                             ueRlc->GetNrMacSapUser());
+
+        uint32_t srCountBeforeExpiry = 0;
+        std::size_t bsrCountQuietStart = 0;
+        std::size_t bsrCountQuietEnd = 0;
+        auto stepRealSlot = [&]() {
+            uePhy.ResetSlotCapture();
+            uePhy.currentSlot.Add(1);
+            ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+            schedUser.ulDcis.clear();
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+            req.m_snfSf = uePhy.currentSlot;
+            req.m_slotType = LteNrTddSlotType::UL;
+            scheduler->GetMacSchedSapProvider()->SchedUlTriggerReq(req);
+            if (!schedUser.ulDcis.empty())
+            {
+                Ptr<NrUlDciMessage> dciMsg = Create<NrUlDciMessage>(schedUser.ulDcis.front());
+                dciMsg->SetKDelay(0);
+                ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+            }
+        };
+
+        // Phase 1: transmit SDU 0 (all initial AMD PDUs dropped on air) and step through
+        // t = 50 ms so LCID=3 finishes draining its 40->4->1->0 B remainder and m_bsrTimer stops.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            uePhy.dropAllData = true;
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(sduBytes, 0x6E),
+                                                           1,
+                                                           lcid});
+        });
+        for (uint32_t tMs = 2; tMs <= 50; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), stepRealSlot);
+        }
+
+        // Verify quiet window (t=75..120 ms): m_bsrTimer must have stopped while buffers empty.
+        Simulator::Schedule(MilliSeconds(75), [&]() { bsrCountQuietStart = spyMac.bsrLog.size(); });
+        Simulator::Schedule(MilliSeconds(120), [&]() { bsrCountQuietEnd = spyMac.bsrLog.size(); });
+
+        // Before PollRetransmitTimer expires (~202 ms for LCID=1, ~242 ms for LCID=3), arm SR
+        // interception so the single bootstrap UL BSR TB after ExpirePollRetransmitTimer() is
+        // dropped on the air.
+        Simulator::Schedule(MilliSeconds(195), [&]() {
+            uePhy.dropAllData = false;
+            uePhy.interceptSr = true;
+            srCountBeforeExpiry = uePhy.srCount;
+        });
+
+        bool droppedBootstrap = false;
+        for (uint32_t tMs = 200; tMs <= 260; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), [&]() {
+                uePhy.ResetSlotCapture();
+                uePhy.currentSlot.Add(1);
+                ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+                if (!droppedBootstrap && uePhy.srCount > srCountBeforeExpiry)
+                {
+                    droppedBootstrap = true;
+                    uePhy.dropEntireUlTb = true;
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(8, 9));
+                    uePhy.dropEntireUlTb = false;
+                    uePhy.interceptSr = false;
+                }
+                else if (!uePhy.interceptSr)
+                {
+                    schedUser.ulDcis.clear();
+                    NrMacSchedSapProvider::SchedUlTriggerReqParameters req{};
+                    req.m_snfSf = uePhy.currentSlot;
+                    req.m_slotType = LteNrTddSlotType::UL;
+                    scheduler->GetMacSchedSapProvider()->SchedUlTriggerReq(req);
+                    if (!schedUser.ulDcis.empty())
+                    {
+                        Ptr<NrUlDciMessage> dciMsg =
+                            Create<NrUlDciMessage>(schedUser.ulDcis.front());
+                        dciMsg->SetKDelay(0);
+                        ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+                    }
+                }
+            });
+        }
+
+        for (uint32_t tMs = 261; tMs <= 360; ++tMs)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), stepRealSlot);
+        }
+
+        Simulator::Stop(MilliSeconds(370));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(bsrCountQuietEnd,
+                              bsrCountQuietStart,
+                              tag << "Precondition: m_bsrTimer must stop while buffers are empty "
+                                     "before PollRetransmitTimer expires");
+        NS_TEST_EXPECT_MSG_EQ(uePhy.droppedBsrTbCount,
+                              1u,
+                              tag << "Precondition: initial UL BSR TB after "
+                                     "ExpirePollRetransmitTimer() must be dropped once");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(uePhy.srCount,
+                                    srCountBeforeExpiry + 2u,
+                                    tag << "Re-armed m_bsrTimer must re-trigger SR in NrUeMac "
+                                           "after lost UL BSR TB");
+        NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes.size(),
+                              1u,
+                              tag << "gNB must receive retransmitted SDU 0 after m_bsrTimer "
+                                     "recovers from lost UL BSR TB");
+        if (gnbUser.rxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[0], sduBytes, tag << "SDU size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[0]),
+                                  0x6Eu,
+                                  tag << "SDU marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[0], true, tag << "SDU integrity");
+        }
+    }
+
+    /**
+     * Subtest 4C: Real NrUeMac + NrRlcAm recovery when an undersized UL grant (tbSize=29 ->
+     * 22 B RLC TxOpp < 40/44 B SN=0 retx PDU) arrives after either ExpirePollRetransmitTimer()
+     * or STATUS NACK covering POLL_SN. NrUeMac decrements its cached retxQueueSize while NrRlcAm
+     * skips the oversized SN=0 PDU; only a re-armed m_bsrTimer restores retxQueueSize so a
+     * subsequent sufficient grant (tbSize=100) can transmit SN=0 instead of deadlocking.
+     *
+     * @param lcid Logical channel ID (1 for SRB1, 3 for standard AM DRB).
+     * @param lcg Logical channel group (0 for SRB1, 1 for AM DRB).
+     * @param viaPollTimer True to trigger retx via ExpirePollRetransmitTimer(), false via STATUS
+     *        PDU NACK covering POLL_SN.
+     */
+    void RunRealUeMacSmallGrantDeadlockRecovery(uint8_t lcid, uint8_t lcg, bool viaPollTimer)
+    {
+        Config::Reset();
+        const std::string tag = std::string("[RealUeMacSmallGrant LCID=") + std::to_string(lcid) +
+                                (viaPollTimer ? " PollTimer] " : " StatusNack] ");
+        const uint32_t sduBytes = 40;
+
+        RlcAmUlPhyDropSpy uePhy;
+        RlcAmSpyMacProvider spyMac;
+        RlcAmSpyMacProvider gnbMockMac;
+        UlRetxSduVerifier gnbUser;
+
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrRlcAm> ueRlc = CreateObject<NrRlcAm>();
+        Ptr<NrRlcAm> gnbRlc = CreateObject<NrRlcAm>();
+
+        ScopedCleanupGuard cleanup([&]() {
+            spyMac.CancelPending();
+            gnbMockMac.CancelPending();
+            uePhy.gnbRlcPeer = nullptr;
+            spyMac.forward = nullptr;
+            for (Ptr<NrRlcAm>* ptr : {&ueRlc, &gnbRlc})
+            {
+                if (*ptr)
+                {
+                    (*ptr)->SetNrMacSapProvider(nullptr);
+                    (*ptr)->SetNrRlcSapUser(nullptr);
+                    (*ptr)->Dispose();
+                    *ptr = nullptr;
+                }
+            }
+            if (ueMac)
+            {
+                ueMac->Dispose();
+                ueMac = nullptr;
+            }
+            Simulator::Destroy();
+        });
+
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+        ueRlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+        ueRlc->SetAttribute("PollRetransmitTimer",
+                            TimeValue(viaPollTimer ? MilliSeconds(200) : MilliSeconds(300)));
+        ueRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        ueRlc->SetAttribute("TxOpportunityForRetxAlwaysBigEnough", BooleanValue(false));
+        ueRlc->SetRnti(1);
+        ueRlc->SetLcId(lcid);
+
+        gnbRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(150)));
+        gnbRlc->SetRnti(1);
+        gnbRlc->SetLcId(lcid);
+
+        spyMac.forward = ueMac->GetUeMacSapProvider();
+        ueRlc->SetNrMacSapProvider(&spyMac);
+        gnbRlc->SetNrMacSapProvider(&gnbMockMac);
+        gnbRlc->SetNrRlcSapUser(&gnbUser);
+        uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+        ueMac->GetUeCmacSapProvider()->AddLc(lcid,
+                                             MakeLcConfig(lcid, lcg),
+                                             ueRlc->GetNrMacSapUser());
+
+        uint8_t nextHarqId = 0;
+        auto sendDirectGrant = [&](uint32_t tbSize) {
+            uePhy.ResetSlotCapture();
+            uePhy.currentSlot.Add(1);
+            ueMac->GetPhySapUser()->SlotIndication(uePhy.currentSlot);
+            ueMac->GetPhySapUser()->ReceiveControlMessage(
+                MakeUlDci(tbSize, static_cast<uint8_t>(nextHarqId++ % 16)));
+        };
+
+        // Phase 1: transmit SDU 0 (SN=0 dropped; for LCID=3 also drain 4 B and 1 B tail segments
+        // at t=22 ms and t=42 ms so m_txonBufferSize reaches 0 cleanly). For STATUS NACK path,
+        // also transmit SDU 1 (received by gNB) so POLL_SN is past SN=0.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            uePhy.dropAllData = true;
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(sduBytes, 0x3A),
+                                                           1,
+                                                           lcid});
+            sendDirectGrant(100);
+            if (lcid == 1)
+            {
+                uePhy.dropAllData = false;
+                if (!viaPollTimer)
+                {
+                    ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(sduBytes,
+                                                                                     0x4B),
+                                                                   1,
+                                                                   lcid});
+                    sendDirectGrant(100);
+                }
+            }
+        });
+
+        if (lcid != 1)
+        {
+            // Drain LCID=3 SDU 0 tail segments (SN=1: 7 B, SN=2: 5 B). Drop them on poll-timer
+            // path (so all 3 segments enter retxBuffer), deliver them on STATUS NACK path.
+            Simulator::Schedule(MilliSeconds(22), [&]() {
+                uePhy.dropAllData = viaPollTimer;
+                sendDirectGrant(100);
+            });
+            Simulator::Schedule(MilliSeconds(42), [&]() {
+                uePhy.dropAllData = viaPollTimer;
+                sendDirectGrant(100);
+                uePhy.dropAllData = false;
+            });
+            if (!viaPollTimer)
+            {
+                Simulator::Schedule(MilliSeconds(43), [&]() {
+                    uePhy.dropAllData = false;
+                    ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(sduBytes,
+                                                                                     0x4B),
+                                                                   1,
+                                                                   lcid});
+                    sendDirectGrant(100);
+                });
+                Simulator::Schedule(MilliSeconds(64), [&]() { sendDirectGrant(100); });
+                Simulator::Schedule(MilliSeconds(84), [&]() { sendDirectGrant(100); });
+            }
+        }
+
+        // Verify quiet window so m_bsrTimer has stopped while TX/RETX buffers are empty.
+        std::size_t bsrCountQuietStart = 0;
+        std::size_t bsrCountQuietEnd = 0;
+        const uint32_t quietStartMs = (lcid == 1) ? 25u : (viaPollTimer ? 65u : 108u);
+        const uint32_t quietEndMs = quietStartMs + 25u;
+        Simulator::Schedule(MilliSeconds(quietStartMs),
+                            [&]() { bsrCountQuietStart = spyMac.bsrLog.size(); });
+        Simulator::Schedule(MilliSeconds(quietEndMs),
+                            [&]() { bsrCountQuietEnd = spyMac.bsrLog.size(); });
+
+        const uint32_t statusMs = (lcid == 1) ? 55u : 140u;
+        const uint32_t smallGrantMs =
+            viaPollTimer ? ((lcid == 1) ? 202u : 244u) : (statusMs + 1u);
+        const uint32_t largeGrantMs =
+            viaPollTimer ? ((lcid == 1) ? 230u : 272u) : (statusMs + 30u);
+        const uint32_t stopMs = largeGrantMs + 30u;
+
+        if (!viaPollTimer)
+        {
+            Simulator::Schedule(MilliSeconds(statusMs), [&]() {
+                const uint16_t ackSn = spyMac.txDatas.empty()
+                                           ? 2u
+                                           : static_cast<uint16_t>(spyMac.txDatas.back().sn + 1u);
+                ueRlc->GetNrMacSapUser()->ReceivePdu({MakeRlcAmStatusPdu(ackSn, {0}), 1, lcid});
+            });
+        }
+
+        // Undersized grant(s) (tbSize=29 -> 22 B RLC TxOpp < 40/44 B SN=0 retx PDU).
+        // On LCID=3 + PollTimer, SN=1 (7 B) and SN=2 (5 B) drain on the first two 29 B grants
+        // (leaving NrUeMac cached retxQueueSize=8 B < 40 B), and the third 29 B grant drops SN=0
+        // and drains cached retxQueueSize to 0 B.
+        uint32_t dataSubPdusOnSmallGrant = 0;
+        if (lcid != 1 && viaPollTimer)
+        {
+            Simulator::Schedule(MilliSeconds(smallGrantMs), [&]() { sendDirectGrant(29); });
+            Simulator::Schedule(MilliSeconds(smallGrantMs + 1), [&]() { sendDirectGrant(29); });
+            Simulator::Schedule(MilliSeconds(smallGrantMs + 2), [&]() {
+                sendDirectGrant(29);
+                dataSubPdusOnSmallGrant = uePhy.dataSubPduCount;
+            });
+        }
+        else
+        {
+            Simulator::Schedule(MilliSeconds(smallGrantMs), [&]() {
+                sendDirectGrant(29);
+                dataSubPdusOnSmallGrant = uePhy.dataSubPduCount;
+            });
+        }
+
+        // After BufferStatusReportTimer (20 ms) fires and restores NrUeMac's cached
+        // retxQueueSize, deliver a sufficient grant (tbSize=100) and a follow-up grant.
+        Simulator::Schedule(MilliSeconds(largeGrantMs), [&]() { sendDirectGrant(100); });
+        Simulator::Schedule(MilliSeconds(largeGrantMs + 10), [&]() { sendDirectGrant(100); });
+
+        Simulator::Stop(MilliSeconds(stopMs));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(bsrCountQuietEnd,
+                              bsrCountQuietStart,
+                              tag << "Precondition: m_bsrTimer must stop while buffers are empty "
+                                     "before retransmission trigger");
+        NS_TEST_EXPECT_MSG_EQ(dataSubPdusOnSmallGrant,
+                              0u,
+                              tag << "Precondition: undersized 29 B TB (22 B TxOpp) must not fit "
+                                     "40/44 B SN=0 retx PDU");
+        const uint32_t expectedSdus = viaPollTimer ? 1u : 2u;
+        NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes.size(),
+                              expectedSdus,
+                              tag << "Re-armed m_bsrTimer must refresh NrUeMac cached "
+                                     "retxQueueSize after undersized grant so subsequent 100 B "
+                                     "grant completes retransmission without deadlock");
+        if (gnbUser.rxSizes.size() == expectedSdus)
+        {
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[0], sduBytes, tag << "SDU 0 size");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[0]),
+                                  0x3Au,
+                                  tag << "SDU 0 marker");
+            NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[0], true, tag << "SDU 0 integrity");
+            if (!viaPollTimer)
+            {
+                NS_TEST_EXPECT_MSG_EQ(gnbUser.rxSizes[1], sduBytes, tag << "SDU 1 size");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(gnbUser.rxMarkers[1]),
+                                      0x4Bu,
+                                      tag << "SDU 1 marker");
+                NS_TEST_EXPECT_MSG_EQ(gnbUser.rxUniform[1], true, tag << "SDU 1 integrity");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunStatusNackImmediateAndPeriodicBsr(1);
+        RunStatusNackImmediateAndPeriodicBsr(3);
+
+        RunTwoPeerNtnBsrDrivenDeadlockRecovery(1);
+        RunTwoPeerNtnBsrDrivenDeadlockRecovery(3);
+
+        RunExpirePollRetransmitTimerReArmsBsrTimer(1);
+        RunExpirePollRetransmitTimerReArmsBsrTimer(3);
+
+        RunRealUeMacStatusNackClosedLoopRecovery(1, 0, false);
+        RunRealUeMacStatusNackClosedLoopRecovery(3, 1, false);
+        RunRealUeMacStatusNackClosedLoopRecovery(1, 0, true);
+        RunRealUeMacStatusNackClosedLoopRecovery(3, 1, true);
+
+        RunRealUeMacExpirePollRetxLostBsrTbRecovery(1, 0);
+        RunRealUeMacExpirePollRetxLostBsrTbRecovery(3, 1);
+
+        RunRealUeMacSmallGrantDeadlockRecovery(1, 0, true);
+        RunRealUeMacSmallGrantDeadlockRecovery(3, 1, true);
+        RunRealUeMacSmallGrantDeadlockRecovery(1, 0, false);
+        RunRealUeMacSmallGrantDeadlockRecovery(3, 1, false);
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -17703,6 +19200,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnTransparentDlCtrlAndUlSrsCascadeTestCase(), Duration::QUICK);
         AddTestCase(new NrHarqPhyNdiToggleAndLifecycleFlushTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmUlRetxBsrAndMacDeadlockTestCase(), Duration::QUICK);
+        AddTestCase(new NrRlcAmStatusNackAndPollRetxBsrTestCase(), Duration::QUICK);
     }
 };
 
