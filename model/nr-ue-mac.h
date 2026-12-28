@@ -520,7 +520,7 @@ class NR_EXPORT NrUeMac : public Object
     std::unordered_map<uint8_t, LcInfo> m_lcInfoMap;       //!< Map of logical channel ID to LcInfo
     uint16_t m_rnti{std::numeric_limits<uint16_t>::max()}; //!< RNTI assigned by the RRC
 
-    bool m_waitingForRaResponse{true}; //!< Indicates if we are waiting for a RA response
+    bool m_waitingForRaResponse{false}; //!< Indicates if we are waiting for a RA response
     bool m_useRealisticRachContention{
         false};                        //!< If true, keep random contention preamble in [0, N-1]
     static uint8_t g_raPreambleId;     //!< Preamble ID, fixed, the UEs will not have any collision

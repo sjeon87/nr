@@ -808,7 +808,7 @@ NrUeMac::DoSlotIndication(const SfnSf& sfn)
 
             if (m_rachConfigured)
             {
-                RandomlySelectAndSendRaPreamble();
+                DoStartContentionBasedRandomAccessProcedure();
             }
             else
             {
@@ -1611,6 +1611,7 @@ NrUeMac::RaResponseTimeout(bool contention)
         m_preambleTransmissionCounter == std::numeric_limits<uint8_t>::max())
     {
         NS_LOG_INFO("RAR timeout, preambleTransMax reached => giving up");
+        m_preambleTransmissionCounter = 0;
         m_cmacSapUser->NotifyRandomAccessFailed();
     }
     else
@@ -1685,6 +1686,7 @@ NrUeMac::SendRaPreamble(bool contention)
     m_startWaitingForRaResponseEvent.Cancel();
     m_noRaResponseReceivedEvent.Cancel();
     m_raContentionResolutionEvent.Cancel();
+    m_waitingForRaResponse = false;
     m_phySapProvider->SendRachPreamble(m_raPreambleId, m_raRnti);
     NS_LOG_INFO(" Sent preamble id " << +m_raPreambleId
                                      << " at: " << Simulator::Now().As(Time::MS));
