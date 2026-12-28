@@ -989,6 +989,20 @@ NrGnbMac::DoSlotUlIndication(const SfnSf& sfnSf, LteNrTddSlotType type)
         m_ulHarqInfoReceived.clear();
     }
 
+    // Refresh each attached UE's beam before UL scheduling; on FDD UL-only BWPs,
+    // DoSlotDlIndication() does not run to update m_beamId after RAR or mobility.
+    if (m_phySapProvider && m_macCschedSapProvider)
+    {
+        for (const auto& ue : m_rlcAttached)
+        {
+            NrMacCschedSapProvider::CschedUeConfigReqParameters params{};
+            params.m_rnti = ue.first;
+            params.m_beamId = m_phySapProvider->GetBeamId(ue.first);
+            params.m_transmissionMode = 0;
+            m_macCschedSapProvider->CschedUeConfigReq(params);
+        }
+    }
+
     m_macSchedSapProvider->SchedUlTriggerReq(ulParams);
 }
 
