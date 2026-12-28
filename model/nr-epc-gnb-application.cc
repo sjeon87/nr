@@ -265,6 +265,35 @@ NrEpcGnbApplication::DoUeContextRelease(uint16_t rnti)
     }
     // downlink TEIDs differing from the uplink ones
     std::erase_if(m_teidRqfiMap, [rnti](const auto& entry) { return entry.second.m_rnti == rnti; });
+    // The UE-associated logical S1 connection of this RNTI ends with the UE context, so a
+    // delayed S1-AP message of that association can no longer be mapped to it. Only the
+    // entries still bound to this RNTI are erased: after an intra-gNB handover the IMSI
+    // already refers to the new RNTI.
+    std::erase_if(m_imsiRntiMap, [rnti](const auto& entry) { return entry.second == rnti; });
+}
+
+bool
+NrEpcGnbApplication::LookupUeAssociation(uint64_t mmeUeS1Id,
+                                         uint64_t gnbUeS1Id,
+                                         uint16_t& rnti) const
+{
+    const uint64_t imsi = mmeUeS1Id;
+    auto imsiIt = m_imsiRntiMap.find(imsi);
+    if (imsiIt == m_imsiRntiMap.end())
+    {
+        NS_LOG_WARN("No UE-associated S1 connection for MME UE S1AP ID "
+                    << mmeUeS1Id << " (gNB UE S1AP ID " << gnbUeS1Id << ") at cell " << m_cellId);
+        return false;
+    }
+    if (imsiIt->second != gnbUeS1Id)
+    {
+        NS_LOG_WARN("gNB UE S1AP ID " << gnbUeS1Id << " of MME UE S1AP ID " << mmeUeS1Id
+                                      << " does not match the current association (RNTI "
+                                      << imsiIt->second << ") at cell " << m_cellId);
+        return false;
+    }
+    rnti = imsiIt->second;
+    return true;
 }
 
 void
@@ -273,12 +302,17 @@ NrEpcGnbApplication::DoInitialContextSetupRequest(
     uint16_t gnbUeS1Id,
     std::list<NrEpcS1apSapGnb::ErabToBeSetupItem> erabToBeSetupList)
 {
-    NS_LOG_FUNCTION(this);
+    NS_LOG_FUNCTION(this << mmeUeS1Id << gnbUeS1Id);
 
-    uint64_t imsi = mmeUeS1Id;
-    auto imsiIt = m_imsiRntiMap.find(imsi);
-    NS_ASSERT_MSG(imsiIt != m_imsiRntiMap.end(), "unknown IMSI");
-    uint16_t rnti = imsiIt->second;
+    // TS 38.413 Sec. 8.3.1 / TS 36.413 Sec. 8.3.1: the request applies to the UE-associated
+    // logical connection identified by the AP ID pair, which may have been released or
+    // re-established while the message was in flight
+    uint16_t rnti = 0;
+    if (!LookupUeAssociation(mmeUeS1Id, gnbUeS1Id, rnti))
+    {
+        NS_LOG_WARN("Discarding stale INITIAL CONTEXT SETUP REQUEST");
+        return;
+    }
 
     for (auto erabIt = erabToBeSetupList.begin(); erabIt != erabToBeSetupList.end(); ++erabIt)
     {
@@ -323,12 +357,15 @@ NrEpcGnbApplication::DoPathSwitchRequestAcknowledge(
     uint16_t gci,
     std::list<NrEpcS1apSapGnb::ErabSwitchedInUplinkItem> erabToBeSwitchedInUplinkList)
 {
-    NS_LOG_FUNCTION(this);
+    NS_LOG_FUNCTION(this << gnbUeS1Id << mmeUeS1Id << gci);
 
-    uint64_t imsi = mmeUeS1Id;
-    auto imsiIt = m_imsiRntiMap.find(imsi);
-    NS_ASSERT_MSG(imsiIt != m_imsiRntiMap.end(), "unknown IMSI");
-    uint16_t rnti = imsiIt->second;
+    // TS 38.413 Sec. 8.4.4: the UE may have left the target cell during the round trip
+    uint16_t rnti = 0;
+    if (!LookupUeAssociation(mmeUeS1Id, gnbUeS1Id, rnti))
+    {
+        NS_LOG_WARN("Discarding stale PATH SWITCH REQUEST ACKNOWLEDGE");
+        return;
+    }
     NrEpcGnbS1SapUser::PathSwitchRequestAcknowledgeParameters params;
     params.rnti = rnti;
     m_s1SapUser->PathSwitchRequestAcknowledge(params);

@@ -243,6 +243,19 @@ class NR_EXPORT NrEpcGnbApplication : public Application
     void DoUeContextReleaseCommand(uint64_t mmeUeS1Id, uint16_t gnbUeS1Id);
 
     /**
+     * Resolve the UE-associated logical S1 connection addressed by an S1-AP message
+     * (TS 36.413 Sec. 8.3.1, TS 38.413 Sec. 8.3.1 and 8.4.4). The message is only valid if
+     * the gNB still holds a context for the MME UE S1AP ID and its current gNB UE S1AP ID
+     * matches the one carried by the message.
+     *
+     * @param mmeUeS1Id the MME UE S1 ID (the IMSI)
+     * @param gnbUeS1Id the gNB UE S1 ID (the RNTI) carried by the message
+     * @param rnti output RNTI of the matching association
+     * @return true if the message belongs to a current association, false if it is stale
+     */
+    bool LookupUeAssociation(uint64_t mmeUeS1Id, uint64_t gnbUeS1Id, uint16_t& rnti) const;
+
+    /**
      * @brief This function accepts bearer id corresponding to a particular UE and schedules
      * indication of bearer release towards MME
      * @param imsi maps to mmeUeS1Id
@@ -394,8 +407,8 @@ class NR_EXPORT NrEpcGnbApplication : public Application
     NrEpcS1apSapGnb* m_s1apSapGnb;
 
     /**
-     * UE context info
-     *
+     * UE context info: IMSI to the RNTI (gNB UE S1AP ID) of the current UE-associated
+     * logical S1 connection. Cleared by DoUeContextRelease().
      */
     std::map<uint64_t, uint16_t> m_imsiRntiMap;
 
