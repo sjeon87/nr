@@ -1899,17 +1899,29 @@ NrUeManager::RecvHandoverPreparationFailure(uint16_t cellId, bool isChoPrep)
         m_handoverPreparationTimeout.Cancel();
         SwitchToState(CONNECTED_NORMALLY);
         break;
-    case HANDOVER_LEAVING: // case added to tackle HO leaving timer expiration
+    case HANDOVER_LEAVING: {
         if (cellId != m_targetCellId)
         {
             NS_LOG_INFO("ignoring stale HO preparation failure from cell "
                         << cellId << " while leaving for cell " << m_targetCellId);
             break;
         }
-        NS_LOG_INFO("target gNB sent HO preparation failure, aborting HO");
+        // The UE was already commanded to leave the source cell and the target gNB aborted
+        // the handover (e.g. HandoverJoiningTimeout or max RACH failure) and deleted its own
+        // UE context. Per 3GPP TS 38.300 Sec. 9.2.3.2 / TS 36.423 Sec. 8.2.1 the handover is
+        // over, so release the departed source UE context locally via RemoveUe(): no RRC
+        // message is sent over the air because the UE is no longer served by the source cell,
+        // and core-network bearers are not torn down.
+        NS_LOG_INFO("target gNB sent HO preparation failure in HANDOVER_LEAVING, releasing "
+                    "departed source UE context of RNTI "
+                    << m_rnti);
         m_handoverLeavingTimeout.Cancel();
-        // SendRrcConnectionRelease(); // todo: not sure if we should remove or keep this
+        Ptr<NrUeManager> self(this);
+        const uint16_t rnti = m_rnti;
+        Ptr<NrGnbRrc> rrc = m_rrc;
+        rrc->RemoveUe(rnti);
         break;
+    }
 
     case CONNECTED_NORMALLY:
     case CONNECTION_RECONFIGURATION:
@@ -4757,6 +4769,12 @@ NrGnbRrc::DoRecvHandoverPreparationFailure(NrEpcX2SapUser::HandoverPreparationFa
     {
         Ptr<NrUeManager> ueManager = GetUeManager(rnti);
         ueManager->RecvHandoverPreparationFailure(params.targetCellId, false);
+        // The source UE context released on a failure received in HANDOVER_LEAVING concludes
+        // the handover, so the RNTI it names may be handed out again.
+        if (!HasUeManager(rnti) && !HasPendingChoPrepForRnti(rnti))
+        {
+            ReleaseRntiReservation(rnti);
+        }
     }
     else if (rnti != 0 && !HasPendingChoPrepForRnti(rnti))
     {
