@@ -29,6 +29,7 @@
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
 #include "ns3/nr-interference.h"
+#include "ns3/nr-mac-header-vs.h"
 #include "ns3/nr-mac-scheduler-harq-rr.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-ofdma-rr.h"
@@ -21908,6 +21909,1643 @@ class NrNtnSchedUlHarqZeroSymAvailTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Captured RACH preamble transmission event emitted by NrUeMac.
+ */
+struct RachLifecyclePreambleTx
+{
+    Time time{Seconds(0)}; ///< Simulation timestamp of SendRachPreamble()
+    uint8_t preambleId{0}; ///< Transmitted RACH preamble ID
+    uint8_t raRnti{0};     ///< Transmitted RA-RNTI
+};
+
+/**
+ * @ingroup tests
+ * @brief Captured non-BSR UL MAC sub-PDU emitted by NrUeMac.
+ */
+struct RachLifecycleMacPduTx
+{
+    Time time{Seconds(0)};   ///< Simulation timestamp of SendMacPdu()
+    uint16_t dciRnti{0};     ///< RNTI passed to SendMacPdu()
+    uint16_t tagRnti{0};     ///< RNTI carried by NrRadioBearerTag
+    uint8_t lcid{0};         ///< Logical channel ID carried by NrRadioBearerTag
+    uint32_t payloadSize{0}; ///< Deserialized MAC SDU payload size in bytes
+    uint8_t firstByte{0};    ///< First payload byte marker (0 if empty)
+};
+
+/**
+ * @ingroup tests
+ * @brief Captured RaResponseTimeout trace record emitted by NrUeMac.
+ */
+struct RachLifecycleTimeoutRecord
+{
+    Time time{Seconds(0)}; ///< Simulation timestamp of RaResponseTimeout trace
+    bool contention{true}; ///< True for contention-based RA, false for CFRA
+    uint8_t counter{0};    ///< Observed m_preambleTransmissionCounter value
+    uint8_t maxLimit{0};   ///< Observed preambleTransMax + 1 threshold
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal UE PHY SAP provider spy capturing RACH preambles, SRs, and UL MAC sub-PDUs with
+ *        configurable NTN ra-ResponseWindow offset and slot period.
+ */
+class RachLifecycleMockPhySapProvider : public NrPhySapProvider
+{
+  public:
+    /**
+     * Record a transmitted MAC sub-PDU, separating SHORT_BSR CEs from data/Msg3 sub-PDUs.
+     *
+     * @param p Transmitted MAC sub-PDU packet.
+     * @param sfn Target transmission slot.
+     * @param symStart Starting OFDM symbol.
+     * @param rnti RNTI passed by MAC to PHY.
+     */
+    void SendMacPdu(const Ptr<Packet>& p,
+                    const SfnSf& sfn,
+                    uint8_t symStart,
+                    uint16_t rnti) override
+    {
+        (void)sfn;
+        (void)symStart;
+        NrRadioBearerTag tag;
+        if (!p || !p->PeekPacketTag(tag))
+        {
+            return;
+        }
+        if (tag.GetLcid() == NrMacHeaderFsUl::SHORT_BSR)
+        {
+            ++shortBsrCount;
+            return;
+        }
+        Ptr<Packet> copy = p->Copy();
+        NrMacHeaderVs hdr;
+        copy->RemoveHeader(hdr);
+        uint8_t firstByte = 0;
+        if (copy->GetSize() > 0)
+        {
+            copy->CopyData(&firstByte, 1);
+        }
+        dataPdus.push_back(RachLifecycleMacPduTx{Simulator::Now(),
+                                                 rnti,
+                                                 tag.GetRnti(),
+                                                 tag.GetLcid(),
+                                                 copy->GetSize(),
+                                                 firstByte});
+    }
+
+    /**
+     * Record transmitted control messages (SRs and RACH preambles).
+     *
+     * @param msg Control message transmitted by UE MAC.
+     */
+    void SendControlMessage(Ptr<NrControlMessage> msg) override
+    {
+        if (msg && msg->GetMessageType() == NrControlMessage::SR)
+        {
+            ++srCount;
+        }
+    }
+
+    /**
+     * Record a RACH preamble transmission and invoke the optional test hook.
+     *
+     * @param preambleId Selected RACH preamble index.
+     * @param raRnti RA-RNTI for this preamble occasion.
+     */
+    void SendRachPreamble(uint8_t preambleId, uint8_t raRnti) override
+    {
+        preambles.push_back(RachLifecyclePreambleTx{Simulator::Now(), preambleId, raRnti});
+        if (onPreambleTx)
+        {
+            onPreambleTx(preambleId, raRnti);
+        }
+    }
+
+    void SetSlotAllocInfo(const SlotAllocInfo&) override
+    {
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+        ++notifyConnectionSuccessfulCount;
+    }
+
+    BeamId GetBeamId(uint8_t) const override
+    {
+        return BeamId(0, 0);
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() override
+    {
+        return nullptr;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return bwpId;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return cellId;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return slotPeriod;
+    }
+
+    Time GetNtnRaWindowOffset() const override
+    {
+        return ntnRaWindowOffset;
+    }
+
+    uint32_t GetRbNum() const override
+    {
+        return 50;
+    }
+
+    void RegisterToGnb(uint16_t newCellId) override
+    {
+        cellId = newCellId;
+    }
+
+    uint32_t GetArfcn() const override
+    {
+        return 100;
+    }
+
+    Time ntnRaWindowOffset{MilliSeconds(0)};               ///< NTN RTT/TA ra-ResponseWindow offset
+    Time slotPeriod{MilliSeconds(1)};                      ///< Slot duration
+    uint16_t cellId{1};                                    ///< Serving cell ID
+    uint16_t bwpId{0};                                     ///< BWP ID
+    uint32_t srCount{0};                                   ///< Total SR messages sent
+    uint32_t shortBsrCount{0};                             ///< Total SHORT_BSR CEs sent
+    uint32_t notifyConnectionSuccessfulCount{0};           ///< Connection-successful notifications
+    std::vector<RachLifecyclePreambleTx> preambles;        ///< Recorded RACH preambles
+    std::vector<RachLifecycleMacPduTx> dataPdus;           ///< Recorded non-BSR MAC sub-PDUs
+    std::function<void(uint8_t, uint8_t)> onPreambleTx{};  ///< Optional callback on preamble TX
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrUeCmacSapUser spy recording T-C-RNTI assignments and RA outcomes.
+ */
+class RachLifecycleMockCmacSapUser : public NrUeCmacSapUser
+{
+  public:
+    /**
+     * Record a temporary C-RNTI assignment from NrUeMac::RecvRaResponse().
+     *
+     * @param rnti Assigned T-C-RNTI.
+     */
+    void SetTemporaryCellRnti(uint16_t rnti) override
+    {
+        tempRntis.emplace_back(Simulator::Now(), rnti);
+    }
+
+    /**
+     * Record a Random Access success notification.
+     */
+    void NotifyRandomAccessSuccessful() override
+    {
+        raSuccessTimes.push_back(Simulator::Now());
+    }
+
+    /**
+     * Record a Random Access failure notification.
+     */
+    void NotifyRandomAccessFailed() override
+    {
+        raFailTimes.push_back(Simulator::Now());
+    }
+
+    std::vector<std::pair<Time, uint16_t>> tempRntis; ///< Timestamped T-C-RNTI notifications
+    std::vector<Time> raSuccessTimes;                 ///< Timestamps of RA success callbacks
+    std::vector<Time> raFailTimes;                    ///< Timestamps of RA failure callbacks
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrMacSapUser stub that emits deterministic marker-filled PDUs on TxOpportunity.
+ */
+class RachLifecycleMockMacSapUser : public NrMacSapUser
+{
+  public:
+    /**
+     * Respond to a MAC transmission opportunity by sending a marker-filled PDU.
+     *
+     * @param params Transmission opportunity parameters from NrUeMac.
+     */
+    void NotifyTxOpportunity(TxOpportunityParameters params) override
+    {
+        ++txOppCount;
+        if (!autoTransmit || macSapProvider == nullptr || payloadBytes == 0)
+        {
+            return;
+        }
+        const uint32_t sendBytes = std::min(payloadBytes, params.bytes);
+        std::vector<uint8_t> buf(sendBytes, payloadMarker);
+        NrMacSapProvider::TransmitPduParameters tx{};
+        tx.pdu = Create<Packet>(buf.data(), static_cast<uint32_t>(buf.size()));
+        tx.rnti = params.rnti;
+        tx.lcid = params.lcid;
+        tx.layer = params.layer;
+        tx.harqProcessId = params.harqId;
+        tx.componentCarrierId = params.componentCarrierId;
+        macSapProvider->TransmitPdu(tx);
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+    /**
+     * Record received DL MAC SDUs (e.g., Msg4 delivery on LC0).
+     *
+     * @param params Received PDU parameters from NrUeMac.
+     */
+    void ReceivePdu(ReceivePduParameters params) override
+    {
+        (void)params;
+        ++rxPduCount;
+    }
+
+    NrMacSapProvider* macSapProvider{nullptr}; ///< Target UE MAC SAP provider
+    uint8_t payloadMarker{0x33};               ///< Uniform fill byte for transmitted PDUs
+    uint32_t payloadBytes{12};                 ///< Payload size in bytes to transmit
+    bool autoTransmit{true};                   ///< Transmit immediately on NotifyTxOpportunity
+    uint32_t txOppCount{0};                    ///< Total NotifyTxOpportunity invocations
+    uint32_t rxPduCount{0};                    ///< Total ReceivePdu invocations
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII cleanup guard that destroys the simulator and disposes NrUeMac before stack mocks
+ *        go out of scope so early assertion failures exit cleanly without dangling pointers.
+ */
+struct RachLifecycleCleanupGuard
+{
+    Ptr<NrUeMac>& macRef; ///< Reference to NrUeMac instance to dispose
+
+    ~RachLifecycleCleanupGuard()
+    {
+        Simulator::Destroy();
+        if (macRef)
+        {
+            macRef->SetPhySapProvider(nullptr);
+            macRef->SetUeCmacSapUser(nullptr);
+            macRef->Dispose();
+            macRef = nullptr;
+        }
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrUeMac RACH preamble transmission counter reset/bounds, complete DoReset() timer
+ *        cancellation, and UL HARQ buffer flushing across DoReset() and RecvRaResponse()
+ *        (3GPP TS 38.321 Sec. 5.1.1, Sec. 5.1.4, Sec. 5.1.5, Sec. 5.12).
+ *
+ * Covers all three audit root causes:
+ *  (1) Counter reset in DoStartContentionBasedRandomAccessProcedure(), RecvRaResponse() / Msg4
+ *      completion, and DoReset(), plus >= threshold comparison in RaResponseTimeout() so prior
+ *      failed RA or shrinking preambleTransMax never wraps uint8_t through 255 runaway attempts.
+ *  (2) DoReset() cancels both m_raContentionResolutionEvent and the tracked
+ *      StartWaitingForRaResponse timer (and clears m_waitingForRaResponse), preventing spurious
+ *      post-reset timeouts, preambles, or premature RAR acceptance in GEO NTN (~540 ms offset).
+ *  (3) Both DoReset() and RecvRaResponse() flush m_miUlHarqProcessesPacket so new-cell Msg3 HARQ
+ *      process 0 is never contaminated with stale pre-HO/RLF or prior-attempt packets.
+ */
+class NrNtnUeMacRachCounterResetAndHarqFlushTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnUeMacRachCounterResetAndHarqFlushTestCase()
+        : TestCase("NrUeMac RACH counter wraparound prevention, DoReset timer cancellation, and "
+                   "UL HARQ buffer flush on DoReset and RecvRaResponse (TS 38.321 Sec. 5.1.1, "
+                   "5.1.4, 5.12)")
+    {
+    }
+
+  private:
+    /**
+     * Build a RACH configuration struct with deterministic parameters.
+     *
+     * @param preambleTransMax Maximum preamble transmissions before RA failure.
+     * @param raResponseWindowSize ra-ResponseWindow duration in slots.
+     * @param numberOfRaPreambles Number of contention-based preambles.
+     * @return Populated RachConfig struct.
+     */
+    static NrUeCmacSapProvider::RachConfig MakeRachConfig(uint8_t preambleTransMax,
+                                                          uint8_t raResponseWindowSize = 10,
+                                                          uint8_t numberOfRaPreambles = 52)
+    {
+        NrUeCmacSapProvider::RachConfig rc{};
+        rc.numberOfRaPreambles = numberOfRaPreambles;
+        rc.preambleTransMax = preambleTransMax;
+        rc.raResponseWindowSize = raResponseWindowSize;
+        rc.connEstFailCount = 1;
+        return rc;
+    }
+
+    /**
+     * Build a logical channel configuration struct.
+     *
+     * @param priority Logical channel priority (lower value = higher priority).
+     * @param lcg Logical channel group index (0..3).
+     * @return Populated LogicalChannelConfig struct.
+     */
+    static NrUeCmacSapProvider::LogicalChannelConfig MakeLcConfig(uint8_t priority, uint8_t lcg)
+    {
+        NrUeCmacSapProvider::LogicalChannelConfig cfg{};
+        cfg.priority = priority;
+        cfg.fiveQi = NrQosFlow::NGBR_LOW_LAT_EMBB;
+        cfg.prioritizedBitRateKbps = 0;
+        cfg.bucketSizeDurationMs = 0;
+        cfg.logicalChannelGroup = lcg;
+        return cfg;
+    }
+
+    /**
+     * Build a BSR parameters struct with pending TX bytes for a logical channel.
+     *
+     * @param rnti UE RNTI.
+     * @param lcid Logical channel ID.
+     * @param txBytes Pending TX queue bytes.
+     * @return Populated BufferStatusReportParameters struct.
+     */
+    static NrMacSapProvider::BufferStatusReportParameters MakeTxBsr(uint16_t rnti,
+                                                                    uint8_t lcid,
+                                                                    uint32_t txBytes)
+    {
+        NrMacSapProvider::BufferStatusReportParameters bsr{};
+        bsr.rnti = rnti;
+        bsr.lcid = lcid;
+        bsr.txQueueSize = txBytes;
+        bsr.txQueueHolDelay = 0;
+        bsr.retxQueueSize = 0;
+        bsr.retxQueueHolDelay = 0;
+        bsr.statusPduSize = 0;
+        bsr.expBsrTimer = false;
+        return bsr;
+    }
+
+    /**
+     * Build an NrRarMessage carrying a single RAR matching @p preambleId.
+     *
+     * @param preambleId Matching RA preamble ID.
+     * @param tcRnti Temporary C-RNTI assigned in the RAR UL Msg3 grant.
+     * @param tbSize Msg3 UL grant TB size in bytes.
+     * @param harqPid UL HARQ process ID for Msg3 (0 per TS 38.321).
+     * @return Constructed NrRarMessage control message.
+     */
+    static Ptr<NrRarMessage> MakeRarMessage(uint8_t preambleId,
+                                            uint16_t tcRnti,
+                                            uint32_t tbSize = 64,
+                                            uint8_t harqPid = 0)
+    {
+        Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+        rarMsg->SetRaRnti(1);
+        NrRarMessage::Rar rar{};
+        rar.rapId = preambleId;
+        rar.rarPayload.raPreambleId = preambleId;
+        rar.rarPayload.k2Delay = 4;
+        rar.rarPayload.ulMsg3Dci = std::make_shared<DciInfoElementTdma>(tcRnti,
+                                                                        DciInfoElementTdma::UL,
+                                                                        1,
+                                                                        12,
+                                                                        10,
+                                                                        1,
+                                                                        nullptr,
+                                                                        tbSize,
+                                                                        1,
+                                                                        0,
+                                                                        DciInfoElementTdma::MSG3,
+                                                                        0,
+                                                                        0);
+        rar.rarPayload.ulMsg3Dci->m_harqProcess = harqPid;
+        rarMsg->AddRar(rar);
+        return rarMsg;
+    }
+
+    /**
+     * Build a legacy UL data DCI message (m_hasNdiToggle = false, m_ndi = 1 for new TX, 0 for
+     * HARQ retransmission).
+     *
+     * @param rnti Target UE RNTI.
+     * @param harqPid Target UL HARQ process ID.
+     * @param ndi Legacy NDI flag (1 = new TX, 0 = HARQ RETX).
+     * @param tbSize UL grant TB size in bytes.
+     * @return Constructed NrUlDciMessage control message.
+     */
+    static Ptr<NrUlDciMessage> MakeUlDciMessage(uint16_t rnti,
+                                                uint8_t harqPid,
+                                                uint8_t ndi,
+                                                uint32_t tbSize = 128)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        10,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        ndi,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        0);
+        dci->m_harqProcess = harqPid;
+        dci->m_hasNdiToggle = false;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(4);
+        return msg;
+    }
+
+    /**
+     * Build a DL PHY PDU (e.g., Msg4) tagged with @p rnti and @p lcid.
+     *
+     * @param rnti Destination UE RNTI.
+     * @param lcid Destination logical channel ID.
+     * @param payloadBytes SDU payload size in bytes.
+     * @return Constructed MAC PDU packet ready for ReceivePhyPdu().
+     */
+    static Ptr<Packet> MakeDlPhyPdu(uint16_t rnti, uint8_t lcid, uint32_t payloadBytes = 10)
+    {
+        Ptr<Packet> pkt = Create<Packet>(payloadBytes);
+        NrMacHeaderVs hdr;
+        hdr.SetLcId(lcid);
+        hdr.SetSize(payloadBytes);
+        pkt->AddHeader(hdr);
+        NrRadioBearerTag tag(rnti, lcid, 0);
+        pkt->AddPacketTag(tag);
+        return pkt;
+    }
+
+    /**
+     * Sub-test 1: Verify DoStartContentionBasedRandomAccessProcedure() resets
+     * m_preambleTransmissionCounter so a second CBRA after a prior failed CBRA terminates cleanly
+     * at preambleTransMax instead of wrapping uint8_t through 255 runaway GEO NTN attempts
+     * (TS 38.321 Sec. 5.1.1, Sec. 5.1.4).
+     */
+    void RunCbraRepeatedFailureNoWraparoundCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        RachLifecycleMockPhySapProvider phySap;
+        phySap.ntnRaWindowOffset = MilliSeconds(540);
+        phySap.slotPeriod = MilliSeconds(1);
+        RachLifecycleMockCmacSapUser cmacUser;
+        RachLifecycleMockMacSapUser lc0User;
+        std::vector<RachLifecycleTimeoutRecord> timeouts;
+
+        Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+        RachLifecycleCleanupGuard cleanup{mac};
+
+        mac->SetNumHarqProcess(16);
+        mac->SetPhySapProvider(&phySap);
+        mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+        mac->SetUeCmacSapUser(&cmacUser);
+        mac->GetUeCmacSapProvider()->SetImsi(101);
+        mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+        mac->TraceConnectWithoutContext(
+            "RaResponseTimeout",
+            MakeBoundCallback(
+                +[](std::vector<RachLifecycleTimeoutRecord>* out,
+                    uint64_t,
+                    bool contention,
+                    uint8_t counter,
+                    uint8_t maxLimit) {
+                    out->push_back(RachLifecycleTimeoutRecord{Simulator::Now(),
+                                                              contention,
+                                                              counter,
+                                                              maxLimit});
+                },
+                &timeouts));
+
+        const auto rc = MakeRachConfig(3, 10, 52);
+        mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+
+        std::size_t preamblesBefore2 = 0;
+        std::size_t timeoutsBefore2 = 0;
+        std::size_t failsBefore2 = 0;
+
+        // First CBRA at t = 10 ms (all RARs dropped -> fails after <= 4 * 556 ms = 2224 ms).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+        });
+
+        // Second CBRA at t = 3000 ms WITHOUT DoReset() (all RARs dropped).
+        Simulator::Schedule(MilliSeconds(3000), [&]() {
+            preamblesBefore2 = phySap.preambles.size();
+            timeoutsBefore2 = timeouts.size();
+            failsBefore2 = cmacUser.raFailTimes.size();
+            mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+        });
+
+        Simulator::Stop(MilliSeconds(15000));
+        Simulator::Run();
+
+        const uint32_t preambles1 = static_cast<uint32_t>(preamblesBefore2);
+        const uint32_t preambles2 =
+            static_cast<uint32_t>(phySap.preambles.size() - preamblesBefore2);
+
+        NS_TEST_EXPECT_MSG_EQ(failsBefore2,
+                              1u,
+                              "Sub-test 1: First CBRA must notify RA failure once");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(preambles1,
+                              static_cast<uint32_t>(rc.preambleTransMax),
+                              "Sub-test 1: First CBRA must transmit at least preambleTransMax "
+                              "preambles before failing");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(preambles1,
+                              static_cast<uint32_t>(rc.preambleTransMax) + 1u,
+                              "Sub-test 1: First CBRA must not exceed preambleTransMax + 1 "
+                              "preambles");
+
+        NS_TEST_EXPECT_MSG_EQ(cmacUser.raFailTimes.size(),
+                              2u,
+                              "Sub-test 1: Second CBRA after prior failure must reset "
+                              "m_preambleTransmissionCounter and notify RA failure cleanly "
+                              "(not wrap uint8_t through 255 runaway attempts)");
+        NS_TEST_EXPECT_MSG_EQ(preambles2,
+                              preambles1,
+                              "Sub-test 1: Second CBRA must transmit the exact same bounded "
+                              "number of preambles as a fresh first CBRA");
+
+        for (std::size_t i = timeoutsBefore2; i < timeouts.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                +timeouts[i].counter,
+                static_cast<uint32_t>(rc.preambleTransMax) + 1u,
+                "Sub-test 1: Second CBRA timeout counter must never exceed preambleTransMax + 1 "
+                "(wraparound runaway detected)");
+        }
+        if (timeoutsBefore2 > 0 && timeouts.size() > timeoutsBefore2)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                +timeouts[timeoutsBefore2].counter,
+                +timeouts[0].counter,
+                "Sub-test 1: Second CBRA first timeout counter must start from the same reset "
+                "baseline as the first CBRA");
+        }
+    }
+
+    /**
+     * Sub-test 2: Verify RaResponseTimeout() checks >= (not strict ==) against
+     * preambleTransMax + 1 so falling back to a cell with a smaller preambleTransMax while
+     * m_preambleTransmissionCounter is already above the new threshold terminates immediately
+     * instead of wrapping uint8_t through 255 runaway GEO NTN attempts (TS 38.321 Sec. 5.1.4).
+     */
+    void RunSmallerPreambleTransMaxCellFallbackCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        RachLifecycleMockPhySapProvider phySap;
+        phySap.ntnRaWindowOffset = MilliSeconds(540);
+        phySap.slotPeriod = MilliSeconds(1);
+        RachLifecycleMockCmacSapUser cmacUser;
+        RachLifecycleMockMacSapUser lc0User;
+
+        Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+        RachLifecycleCleanupGuard cleanup{mac};
+
+        mac->SetNumHarqProcess(16);
+        mac->SetPhySapProvider(&phySap);
+        mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+        mac->SetUeCmacSapUser(&cmacUser);
+        mac->GetUeCmacSapProvider()->SetImsi(102);
+        mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+
+        const auto rcLarge = MakeRachConfig(10, 10, 52);
+        const auto rcSmall = MakeRachConfig(3, 10, 52);
+        mac->GetUeCmacSapProvider()->ConfigureRach(rcLarge);
+
+        std::size_t preamblesAtReconfig = 0;
+        std::size_t failsAtReconfig = 0;
+
+        // Start CBRA at t = 10 ms; each GEO RA window is 540 + (6 + 10) = 556 ms.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+        });
+
+        // After 5 timeouts (t = 10 + 5 * 556 = 2790 ms), counter is >= 5 (above rcSmall's
+        // preambleTransMax + 1 = 4) and preamble #6 is in-flight waiting for timeout at 3346 ms.
+        Simulator::Schedule(MilliSeconds(2850), [&]() {
+            preamblesAtReconfig = phySap.preambles.size();
+            failsAtReconfig = cmacUser.raFailTimes.size();
+            mac->GetUeCmacSapProvider()->ConfigureRach(rcSmall);
+        });
+
+        Simulator::Stop(MilliSeconds(20000));
+        Simulator::Run();
+
+        const uint32_t preamblesAfterReconfig =
+            static_cast<uint32_t>(phySap.preambles.size() - preamblesAtReconfig);
+
+        NS_TEST_EXPECT_MSG_EQ(failsAtReconfig,
+                              0u,
+                              "Sub-test 2: RA must still be in-flight before cell reconfig");
+        NS_TEST_EXPECT_MSG_EQ(
+            cmacUser.raFailTimes.size(),
+            1u,
+            "Sub-test 2: Shrinking preambleTransMax below current counter must trigger RA failure "
+            "immediately on next timeout (>= check), not wrap around uint8_t");
+        NS_TEST_EXPECT_MSG_EQ(
+            preamblesAfterReconfig,
+            0u,
+            "Sub-test 2: RaResponseTimeout() must use >= (not strict ==) so zero additional "
+            "runaway preambles are transmitted once counter exceeds preambleTransMax + 1");
+    }
+
+    /**
+     * Sub-test 3: Verify RecvRaResponse() / contention-resolution completion resets
+     * m_preambleTransmissionCounter so a subsequent SR-TransMax fallback RA gets the full
+     * preambleTransMax budget, while EnableMsg4ContentionResolution=true still terminates on
+     * repeated Msg4 timeouts without looping infinitely (TS 38.321 Sec. 5.1.4, Sec. 5.1.5).
+     */
+    void RunRecvRaResponseAndSrFallbackCounterResetCheck()
+    {
+        // Part 3A: Default mode (EnableMsg4ContentionResolution = false) -> RAR completes RA and
+        // resets m_preambleTransmissionCounter -> subsequent sr-TransMax fallback RA gets full
+        // preambleTransMax budget.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            RachLifecycleMockMacSapUser lc3User;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(false));
+            mac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(0)));
+            mac->SetAttribute("SrTransMax", UintegerValue(1));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            mac->GetUeCmacSapProvider()->SetImsi(103);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+
+            const auto rc = MakeRachConfig(4, 10, 52);
+            mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+
+            // Start CBRA at t = 1 ms; RA window = 16 ms. Let 3 timeouts occur (17, 33, 49 ms),
+            // then deliver valid RAR at t = 52 ms (inside preamble #4 window [50 ms, 65 ms)).
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(52), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMessage(phySap.preambles.back().preambleId, 55));
+            });
+
+            std::size_t preamblesBeforeSrFallback = 0;
+            // Trigger sr-TransMax fallback (DoSlotIndication -> RandomlySelectAndSendRaPreamble).
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                preamblesBeforeSrFallback = phySap.preambles.size();
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(55, 3, 100));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(7, 0, 0, 0));
+            });
+            Simulator::Schedule(MilliSeconds(71), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(55, 3, 100));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(7, 1, 0, 0));
+            });
+
+            Simulator::Stop(MilliSeconds(500));
+            Simulator::Run();
+
+            const uint32_t srFallbackPreambles =
+                static_cast<uint32_t>(phySap.preambles.size() - preamblesBeforeSrFallback);
+
+            NS_TEST_EXPECT_MSG_EQ(cmacUser.raSuccessTimes.size(),
+                                  1u,
+                                  "Sub-test 3A: Initial CBRA must succeed upon RAR reception");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.raFailTimes.size(),
+                1u,
+                "Sub-test 3A: SR-fallback RA with all RARs dropped must notify RA failure once");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                srFallbackPreambles,
+                static_cast<uint32_t>(rc.preambleTransMax),
+                "Sub-test 3A: RecvRaResponse() must reset m_preambleTransmissionCounter so "
+                "subsequent SR-fallback RA receives the full preambleTransMax budget");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                srFallbackPreambles,
+                static_cast<uint32_t>(rc.preambleTransMax) + 1u,
+                "Sub-test 3A: SR-fallback RA must not exceed preambleTransMax + 1");
+        }
+
+        // Part 3B-i: EnableMsg4ContentionResolution = true -> repeated Msg4 timeouts (RAR received,
+        // Msg3 sent, Msg4 never arrives) must still exhaust preambleTransMax and notify failure
+        // instead of looping forever (TS 38.321 Sec. 5.1.5).
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            lc0User.payloadBytes = 12;
+            lc0User.payloadMarker = 0x41;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(true));
+            mac->SetAttribute("RaContentionResolutionTimer", TimeValue(MilliSeconds(10)));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc0User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(104);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+
+            const auto rc = MakeRachConfig(3, 10, 52);
+            mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+
+            uint32_t rarScheduledCount = 0;
+            phySap.onPreambleTx = [&](uint8_t preambleId, uint8_t) {
+                if (rarScheduledCount >= 20)
+                {
+                    return;
+                }
+                const uint16_t tcRnti = static_cast<uint16_t>(100 + rarScheduledCount);
+                ++rarScheduledCount;
+                Simulator::Schedule(MilliSeconds(3), [&, preambleId, tcRnti]() {
+                    mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                    mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(preambleId, tcRnti));
+                });
+            };
+
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+
+            Simulator::Stop(MilliSeconds(500));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.raFailTimes.size(),
+                1u,
+                "Sub-test 3B-i: With EnableMsg4ContentionResolution=true, RecvRaResponse() must "
+                "not reset m_preambleTransmissionCounter while Msg4 contention resolution is "
+                "pending; repeated Msg4 timeouts must terminate with RA failure (TS 38.321 "
+                "Sec. 5.1.5)");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                phySap.preambles.size(),
+                static_cast<std::size_t>(rc.preambleTransMax) + 1u,
+                "Sub-test 3B-i: Repeated Msg4 contention-resolution timeouts must stay bounded "
+                "by preambleTransMax + 1");
+        }
+
+        // Part 3B-ii: EnableMsg4ContentionResolution = true -> once Msg4 succeeds (ReceivePhyPdu +
+        // NotifyConnectionSuccessful), m_preambleTransmissionCounter is reset so a subsequent
+        // SR-fallback RA receives the full preambleTransMax budget.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            RachLifecycleMockMacSapUser lc3User;
+            lc0User.payloadBytes = 12;
+            lc0User.payloadMarker = 0x42;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(true));
+            mac->SetAttribute("RaContentionResolutionTimer", TimeValue(MilliSeconds(10)));
+            mac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(0)));
+            mac->SetAttribute("SrTransMax", UintegerValue(1));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc0User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(105);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+
+            const auto rc = MakeRachConfig(4, 10, 52);
+            mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+
+            // Start CBRA at t = 1 ms; drop first 3 RARs, deliver RAR + Msg4 on preamble #4.
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(52), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMessage(phySap.preambles.back().preambleId, 66));
+            });
+            Simulator::Schedule(MilliSeconds(55), [&]() {
+                mac->GetPhySapUser()->ReceivePhyPdu(MakeDlPhyPdu(66, 0, 10));
+                mac->GetUeCmacSapProvider()->NotifyConnectionSuccessful();
+            });
+
+            std::size_t preamblesBeforeSrFallback = 0;
+            Simulator::Schedule(MilliSeconds(80), [&]() {
+                preamblesBeforeSrFallback = phySap.preambles.size();
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(66, 3, 100));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(8, 0, 0, 0));
+            });
+            Simulator::Schedule(MilliSeconds(81), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(66, 3, 100));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(8, 1, 0, 0));
+            });
+
+            Simulator::Stop(MilliSeconds(500));
+            Simulator::Run();
+
+            const uint32_t srFallbackPreambles =
+                static_cast<uint32_t>(phySap.preambles.size() - preamblesBeforeSrFallback);
+
+            NS_TEST_EXPECT_MSG_EQ(lc0User.rxPduCount,
+                                  1u,
+                                  "Sub-test 3B-ii: Msg4 DL PHY PDU must be delivered to LC0");
+            NS_TEST_EXPECT_MSG_EQ(cmacUser.raFailTimes.size(),
+                                  1u,
+                                  "Sub-test 3B-ii: Subsequent SR-fallback RA must fail once");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                srFallbackPreambles,
+                static_cast<uint32_t>(rc.preambleTransMax),
+                "Sub-test 3B-ii: Completing Msg4 contention resolution must reset "
+                "m_preambleTransmissionCounter so subsequent RA gets the full preambleTransMax "
+                "budget");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(srFallbackPreambles,
+                                  static_cast<uint32_t>(rc.preambleTransMax) + 1u,
+                                  "Sub-test 3B-ii: Subsequent RA must stay bounded by "
+                                  "preambleTransMax + 1");
+        }
+    }
+
+    /**
+     * Sub-test 4: Verify DoReset() resets m_preambleTransmissionCounter so that after a prior
+     * failed RA on Cell A (preambleTransMax = 5), resetting MAC and triggering RA on Cell B
+     * (preambleTransMax = 3) via SR-TransMax fallback runs Cell B's full bounded budget rather
+     * than prematurely failing or wrapping around uint8_t (TS 38.321 Sec. 5.12).
+     */
+    void RunDoResetClearsCounterCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        RachLifecycleMockPhySapProvider phySap;
+        phySap.ntnRaWindowOffset = MilliSeconds(0);
+        phySap.slotPeriod = MilliSeconds(1);
+        RachLifecycleMockCmacSapUser cmacUser;
+        RachLifecycleMockMacSapUser lc0User;
+        RachLifecycleMockMacSapUser lc3User;
+
+        Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+        RachLifecycleCleanupGuard cleanup{mac};
+
+        mac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(0)));
+        mac->SetAttribute("SrTransMax", UintegerValue(1));
+        mac->SetNumHarqProcess(16);
+        mac->SetPhySapProvider(&phySap);
+        mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+        mac->SetUeCmacSapUser(&cmacUser);
+        mac->GetUeCmacSapProvider()->SetImsi(106);
+        mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+
+        // Cell A: preambleTransMax = 5; all RARs dropped -> fails within <= 6 * 16 ms = 96 ms.
+        const auto rcCellA = MakeRachConfig(5, 10, 52);
+        const auto rcCellB = MakeRachConfig(3, 10, 52);
+        mac->GetUeCmacSapProvider()->ConfigureRach(rcCellA);
+
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+        });
+
+        std::size_t failsBeforeReset = 0;
+        std::size_t preamblesBeforeCellB = 0;
+
+        // At t = 150 ms: DoReset(), then configure Cell B (smaller preambleTransMax = 3) and
+        // trigger RA via DoSlotIndication() SR-TransMax fallback (which calls
+        // RandomlySelectAndSendRaPreamble() directly, isolating DoReset()'s counter reset).
+        Simulator::Schedule(MilliSeconds(150), [&]() {
+            failsBeforeReset = cmacUser.raFailTimes.size();
+            mac->GetUeCmacSapProvider()->Reset();
+            mac->GetUeCmacSapProvider()->ConfigureRach(rcCellB);
+            mac->GetUeCmacSapProvider()->SetRnti(20);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+            preamblesBeforeCellB = phySap.preambles.size();
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(20, 3, 100));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(15, 0, 0, 0));
+        });
+        Simulator::Schedule(MilliSeconds(151), [&]() {
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(20, 3, 100));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(15, 1, 0, 0));
+        });
+
+        Simulator::Stop(MilliSeconds(600));
+        Simulator::Run();
+
+        const uint32_t cellBPreambles =
+            static_cast<uint32_t>(phySap.preambles.size() - preamblesBeforeCellB);
+
+        NS_TEST_EXPECT_MSG_EQ(failsBeforeReset,
+                              1u,
+                              "Sub-test 4: Cell A RA must fail once before DoReset()");
+        NS_TEST_EXPECT_MSG_EQ(
+            cmacUser.raFailTimes.size(),
+            2u,
+            "Sub-test 4: After DoReset(), Cell B RA must fail cleanly once (no wraparound)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            cellBPreambles,
+            static_cast<uint32_t>(rcCellB.preambleTransMax),
+            "Sub-test 4: DoReset() must reset m_preambleTransmissionCounter so Cell B RA gets "
+            "its full preambleTransMax budget instead of failing immediately on stale counter");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            cellBPreambles,
+            static_cast<uint32_t>(rcCellB.preambleTransMax) + 1u,
+            "Sub-test 4: Cell B RA after DoReset() must not exceed preambleTransMax + 1 preambles");
+    }
+
+    /**
+     * Sub-test 5: Verify DoReset() cancels the StartWaitingForRaResponse timer (scheduled at
+     * ~540 ms in GEO NTN) and clears m_waitingForRaResponse so post-reset or premature old-cell
+     * RARs cannot spuriously re-arm m_waitingForRaResponse or adopt a stale T-C-RNTI
+     * (TS 38.321 Sec. 5.12).
+     */
+    void RunDoResetCancelsStartWaitingForRaResponseTimerCheck()
+    {
+        // Part 5A: Post-DoReset() idle UE (no new RACH started): leaked GEO 540 ms
+        // StartWaitingForRaResponse timer must NOT fire and re-arm m_waitingForRaResponse.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            mac->GetUeCmacSapProvider()->SetImsi(107);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+
+            // Prime m_waitingForRaResponse to false via a normal completed RAR at t = 3 ms.
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(10, 5, 0);
+            });
+            Simulator::Schedule(MilliSeconds(3), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(5, 10));
+            });
+
+            // Switch to GEO NTN offset (540 ms) and send preamble #11 at t = 10 ms:
+            // StartWaitingForRaResponse scheduled for t = 10 + 540 + 1 = 551 ms.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                phySap.ntnRaWindowOffset = MilliSeconds(540);
+                mac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(20,
+                                                                                          11,
+                                                                                          0);
+            });
+
+            std::size_t raSuccessAtReset = 0;
+            std::size_t tempRntiAtReset = 0;
+            // Reset MAC at t = 100 ms (451 ms before GEO StartWaitingForRaResponse would fire).
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                mac->GetUeCmacSapProvider()->Reset();
+                raSuccessAtReset = cmacUser.raSuccessTimes.size();
+                tempRntiAtReset = cmacUser.tempRntis.size();
+            });
+
+            // Deliver a stray old-cell RAR at t = 555 ms (after leaked 551 ms timer).
+            Simulator::Schedule(MilliSeconds(555), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(11, 777));
+            });
+
+            Simulator::Stop(MilliSeconds(650));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                mac->GetRnti(),
+                0u,
+                "Sub-test 5A: DoReset() must cancel StartWaitingForRaResponse so a stray old-cell "
+                "RAR at 555 ms cannot spuriously adopt RNTI 777");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.raSuccessTimes.size(),
+                raSuccessAtReset,
+                "Sub-test 5A: Leaked StartWaitingForRaResponse must not cause spurious "
+                "NotifyRandomAccessSuccessful() after DoReset()");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.tempRntis.size(),
+                tempRntiAtReset,
+                "Sub-test 5A: Leaked StartWaitingForRaResponse must not cause spurious "
+                "SetTemporaryCellRnti() after DoReset()");
+        }
+
+        // Part 5B: Post-DoReset() immediate new GEO RACH on Cell B reusing the same preamble ID:
+        // Cell A's cancelled 551 ms timer must NOT prematurely open m_waitingForRaResponse before
+        // Cell B's true ra-ResponseWindow opens at 641 ms.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            mac->GetUeCmacSapProvider()->SetImsi(108);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+
+            // Prime m_waitingForRaResponse to false.
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(10, 5, 0);
+            });
+            Simulator::Schedule(MilliSeconds(3), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(5, 10));
+            });
+
+            // Cell A GEO RACH at t = 10 ms -> StartWaitingForRaResponse at t = 551 ms.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                phySap.ntnRaWindowOffset = MilliSeconds(540);
+                mac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(20,
+                                                                                          11,
+                                                                                          0);
+            });
+
+            // Reset at t = 50 ms, then start Cell B GEO RACH at t = 100 ms with preamble #11 ->
+            // Cell B ra-ResponseWindow is [641 ms, 656 ms).
+            std::size_t raSuccessBeforeCellB = 0;
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                mac->GetUeCmacSapProvider()->Reset();
+            });
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                raSuccessBeforeCellB = cmacUser.raSuccessTimes.size();
+                mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+                mac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(30,
+                                                                                          11,
+                                                                                          0);
+            });
+
+            bool prematureAccepted = false;
+            // Deliver premature old-cell RAR at t = 560 ms (after Cell A's 551 ms, 81 ms before
+            // Cell B's true ra-ResponseWindow opens at 641 ms).
+            Simulator::Schedule(MilliSeconds(560), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(11, 888));
+                prematureAccepted = (cmacUser.raSuccessTimes.size() > raSuccessBeforeCellB);
+            });
+
+            // Deliver valid Cell B RAR inside Cell B's true window at t = 645 ms.
+            Simulator::Schedule(MilliSeconds(645), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(11, 30));
+            });
+
+            Simulator::Stop(MilliSeconds(700));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                prematureAccepted,
+                false,
+                "Sub-test 5B: Cell A's StartWaitingForRaResponse timer must be cancelled by "
+                "DoReset() so premature RAR at 560 ms is rejected before Cell B's 641 ms window");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.raSuccessTimes.size(),
+                raSuccessBeforeCellB + 1u,
+                "Sub-test 5B: Cell B's valid RAR at 645 ms must complete RA exactly once");
+            NS_TEST_EXPECT_MSG_EQ(
+                mac->GetRnti(),
+                30u,
+                "Sub-test 5B: UE MAC must adopt Cell B's RNTI 30 (not stale 888)");
+        }
+
+        // Part 5C: DoReset() called while m_waitingForRaResponse is ALREADY true (inside active
+        // RAR window) must immediately clear m_waitingForRaResponse to false.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(540);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            mac->GetUeCmacSapProvider()->SetImsi(109);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                mac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(20,
+                                                                                          11,
+                                                                                          0);
+            });
+            // At t = 555 ms, StartWaitingForRaResponse already fired at 551 ms.
+            Simulator::Schedule(MilliSeconds(555), [&]() {
+                mac->GetUeCmacSapProvider()->Reset();
+            });
+            // Stray RAR 5 ms later must be ignored.
+            Simulator::Schedule(MilliSeconds(560), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(11, 999));
+            });
+
+            Simulator::Stop(MilliSeconds(600));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                mac->GetRnti(),
+                0u,
+                "Sub-test 5C: DoReset() inside active RAR window must clear "
+                "m_waitingForRaResponse so post-reset RAR is ignored");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.raSuccessTimes.size(),
+                0u,
+                "Sub-test 5C: Post-reset RAR must not fire NotifyRandomAccessSuccessful()");
+        }
+    }
+
+    /**
+     * Sub-test 6: Verify DoReset() cancels m_raContentionResolutionEvent so an old-cell GEO Msg4
+     * contention-resolution timer (~604 ms) cannot fire after DoReset() to trigger spurious
+     * timeouts, preambles, or disruption of a new cell's RACH (TS 38.321 Sec. 5.12).
+     */
+    void RunDoResetCancelsContentionResolutionTimerCheck()
+    {
+        // Part 6A: Post-DoReset() UE re-camps on Cell B (ConfigureRach called, NO RACH started on
+        // Cell B). Cell A's uncancelled m_raContentionResolutionEvent must NOT fire at t = 1159 ms.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(540);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            lc0User.payloadBytes = 12;
+            lc0User.payloadMarker = 0x51;
+            uint32_t raTimeoutCount = 0;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(true));
+            mac->SetAttribute("RaContentionResolutionTimer", TimeValue(MilliSeconds(64)));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc0User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(110);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->TraceConnectWithoutContext(
+                "RaResponseTimeout",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt, uint64_t, bool, uint8_t, uint8_t) { ++(*cnt); },
+                    &raTimeoutCount));
+
+            const auto rc = MakeRachConfig(3, 10, 52);
+            mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+
+            // Start Cell A CBRA at t = 10 ms -> RAR window [551 ms, 566 ms).
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+
+            // Deliver Cell A RAR at t = 555 ms -> sends Msg3 and arms m_raContentionResolutionEvent
+            // for t = 555 + 64 + 540 = 1159 ms.
+            Simulator::Schedule(MilliSeconds(555), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMessage(phySap.preambles.back().preambleId, 41));
+            });
+
+            std::size_t preamblesAtReset = 0;
+            uint32_t timeoutsAtReset = 0;
+            std::size_t failsAtReset = 0;
+
+            // Reset MAC at t = 600 ms (before 1159 ms contention-resolution expiry).
+            Simulator::Schedule(MilliSeconds(600), [&]() {
+                mac->GetUeCmacSapProvider()->Reset();
+                preamblesAtReset = phySap.preambles.size();
+                timeoutsAtReset = raTimeoutCount;
+                failsAtReset = cmacUser.raFailTimes.size();
+            });
+
+            // Re-camp on Cell B at t = 650 ms (ConfigureRach sets m_rachConfigured = true without
+            // starting any new RA procedure).
+            Simulator::Schedule(MilliSeconds(650), [&]() {
+                mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+            });
+
+            Simulator::Stop(MilliSeconds(1300));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                raTimeoutCount - timeoutsAtReset,
+                0u,
+                "Sub-test 6A: DoReset() must cancel m_raContentionResolutionEvent so zero "
+                "post-reset RaResponseTimeout events fire");
+            NS_TEST_EXPECT_MSG_EQ(
+                phySap.preambles.size() - preamblesAtReset,
+                0u,
+                "Sub-test 6A: Cancelled m_raContentionResolutionEvent must not trigger spurious "
+                "post-reset RACH preambles on Cell B");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.raFailTimes.size() - failsAtReset,
+                0u,
+                "Sub-test 6A: Cancelled m_raContentionResolutionEvent must not trigger spurious "
+                "post-reset RA failure");
+        }
+
+        // Part 6B: Post-DoReset() immediate GEO CFRA handover on Cell B at t = 650 ms (window
+        // [1191 ms, 1206 ms)): stale Cell A contention-resolution timer at 1159 ms must NOT fire
+        // mid-window and hijack Cell B's CFRA.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(540);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            lc0User.payloadBytes = 12;
+            lc0User.payloadMarker = 0x52;
+            uint32_t raTimeoutCount = 0;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(true));
+            mac->SetAttribute("RaContentionResolutionTimer", TimeValue(MilliSeconds(64)));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc0User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(111);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->TraceConnectWithoutContext(
+                "RaResponseTimeout",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt, uint64_t, bool, uint8_t, uint8_t) { ++(*cnt); },
+                    &raTimeoutCount));
+
+            const auto rc = MakeRachConfig(3, 10, 52);
+            mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(555), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMessage(phySap.preambles.back().preambleId, 41));
+            });
+
+            std::size_t preamblesAtReset = 0;
+            std::size_t raSuccessAtReset = 0;
+            Simulator::Schedule(MilliSeconds(600), [&]() {
+                mac->GetUeCmacSapProvider()->Reset();
+                preamblesAtReset = phySap.preambles.size();
+                raSuccessAtReset = cmacUser.raSuccessTimes.size();
+            });
+            Simulator::Schedule(MilliSeconds(650), [&]() {
+                mac->GetUeCmacSapProvider()->ConfigureRach(rc);
+                mac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(52, 9, 0);
+            });
+            Simulator::Schedule(MilliSeconds(1195), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeRarMessage(9, 52));
+            });
+
+            Simulator::Stop(MilliSeconds(1300));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                raTimeoutCount,
+                0u,
+                "Sub-test 6B: Cell A contention-resolution timer must not fire during Cell B CFRA");
+            NS_TEST_EXPECT_MSG_EQ(
+                phySap.preambles.size() - preamblesAtReset,
+                1u,
+                "Sub-test 6B: Cell B CFRA must transmit exactly 1 preamble (no stale CBRA hijack)");
+            NS_TEST_EXPECT_MSG_EQ(cmacUser.raSuccessTimes.size(),
+                                  raSuccessAtReset + 1u,
+                                  "Sub-test 6B: Cell B CFRA RAR at 1195 ms must succeed cleanly");
+            NS_TEST_EXPECT_MSG_EQ(mac->GetRnti(),
+                                  52u,
+                                  "Sub-test 6B: UE MAC must hold Cell B RNTI 52 after CFRA");
+        }
+    }
+
+    /**
+     * Sub-test 7: Verify both RecvRaResponse() and DoReset() flush m_miUlHarqProcessesPacket so
+     * new-cell Msg3 HARQ process 0 is never contaminated with stale pre-HO/RLF DRB packets or
+     * prior-attempt Msg3 packets upon HARQ retransmission (TS 38.321 Sec. 5.1.4, Sec. 5.12).
+     */
+    void RunUlHarqBufferFlushOnDoResetAndRecvRaResponseCheck()
+    {
+        // Part 7A: RecvRaResponse() flushes stale DRB packet in HARQ process 0 before Msg3 TX.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            lc0User.payloadBytes = 12;
+            lc0User.payloadMarker = 0x33;
+            RachLifecycleMockMacSapUser lc3User;
+            lc3User.payloadBytes = 40;
+            lc3User.payloadMarker = 0xAA;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc0User.macSapProvider = mac->GetUeMacSapProvider();
+            lc3User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(112);
+            mac->GetUeCmacSapProvider()->SetRnti(10);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+
+            // Step 1: Populate HARQ process 0 with a pre-RA DRB packet (LCID 3, RNTI 10, 0xAA).
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(10, 3, 40));
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(10, 0, 1, 128));
+            });
+
+            // Step 2: Run CBRA and receive RAR carrying Msg3 grant on HARQ process 0 (T-C-RNTI 77).
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            std::vector<RachLifecycleMacPduTx> initialMsg3Pdus;
+            Simulator::Schedule(MilliSeconds(8), [&]() {
+                phySap.dataPdus.clear();
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMessage(phySap.preambles.back().preambleId, 77, 64, 0));
+                initialMsg3Pdus = phySap.dataPdus;
+            });
+
+            // Step 3: Trigger Msg3 HARQ retransmission (UL DCI with ndi = 0, harqPid = 0).
+            std::vector<RachLifecycleMacPduTx> retxPdus;
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                phySap.dataPdus.clear();
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(77, 0, 0, 64));
+                retxPdus = phySap.dataPdus;
+            });
+
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(initialMsg3Pdus.size(),
+                                  1u,
+                                  "Sub-test 7A: Initial Msg3 TX must emit exactly 1 LC0 PDU");
+            NS_TEST_EXPECT_MSG_EQ(
+                retxPdus.size(),
+                1u,
+                "Sub-test 7A: RecvRaResponse() must flush stale HARQ process 0 buffer so Msg3 "
+                "HARQ RETX transmits only the single new Msg3 (no stale pre-RA DRB packet)");
+            if (!retxPdus.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(+retxPdus[0].lcid,
+                                      0u,
+                                      "Sub-test 7A: Msg3 RETX PDU must belong to LC0 (not stale "
+                                      "LC3)");
+                NS_TEST_EXPECT_MSG_EQ(retxPdus[0].tagRnti,
+                                      77u,
+                                      "Sub-test 7A: Msg3 RETX PDU must carry new T-C-RNTI 77 (not "
+                                      "stale RNTI 10)");
+                NS_TEST_EXPECT_MSG_EQ(+retxPdus[0].firstByte,
+                                      0x33u,
+                                      "Sub-test 7A: Msg3 RETX payload must match new Msg3 marker "
+                                      "0x33 (not stale 0xAA)");
+            }
+        }
+
+        // Part 7B: RecvRaResponse() flushes prior-attempt Msg3 in HARQ process 0 after a Msg4
+        // contention-resolution retry so attempt #2 Msg3 RETX does not replay attempt #1's Msg3.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            lc0User.payloadBytes = 12;
+            lc0User.payloadMarker = 0x11;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(true));
+            mac->SetAttribute("RaContentionResolutionTimer", TimeValue(MilliSeconds(10)));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc0User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(113);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+
+            // Attempt 1: preamble at t = 1 ms, RAR #1 at t = 4 ms (T-C-RNTI 101, marker 0x11).
+            // Msg4 is lost -> RaContentionResolutionTimeout fires at t = 14 ms -> preamble #2.
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(4), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMessage(phySap.preambles.back().preambleId, 101, 64, 0));
+            });
+
+            // Attempt 2: RAR #2 at t = 17 ms (T-C-RNTI 202, marker 0x22).
+            Simulator::Schedule(MilliSeconds(17), [&]() {
+                NS_ASSERT(phySap.preambles.size() >= 2);
+                lc0User.payloadMarker = 0x22;
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMessage(phySap.preambles.back().preambleId, 202, 64, 0));
+            });
+
+            // Msg3 RETX for attempt #2 at t = 20 ms (before attempt #2's Msg4 timeout at 27 ms).
+            std::vector<RachLifecycleMacPduTx> retxPdus;
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                phySap.dataPdus.clear();
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(202, 0, 0, 64));
+                retxPdus = phySap.dataPdus;
+            });
+
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                retxPdus.size(),
+                1u,
+                "Sub-test 7B: RecvRaResponse() on contention-resolution retry must flush attempt "
+                "#1's Msg3 from HARQ process 0 before storing attempt #2's Msg3");
+            if (!retxPdus.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(retxPdus[0].tagRnti,
+                                      202u,
+                                      "Sub-test 7B: Retransmitted Msg3 must carry attempt #2 "
+                                      "T-C-RNTI 202 (not stale T-C-RNTI 101)");
+                NS_TEST_EXPECT_MSG_EQ(+retxPdus[0].firstByte,
+                                      0x22u,
+                                      "Sub-test 7B: Retransmitted Msg3 payload must carry attempt "
+                                      "#2 marker 0x22 (not stale 0x11)");
+            }
+        }
+
+        // Part 7C: DoReset() flushes all UL HARQ process buffers (PID 0 and non-zero PID 3).
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            RachLifecycleMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            RachLifecycleMockMacSapUser lc3User;
+            lc3User.payloadBytes = 40;
+            lc3User.payloadMarker = 0xAA;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc3User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(114);
+            mac->GetUeCmacSapProvider()->SetRnti(10);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+
+            // Populate HARQ PID 0 (0xAA) and HARQ PID 3 (0xBB).
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(10, 3, 40));
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(10, 0, 1, 128));
+            });
+            Simulator::Schedule(MilliSeconds(2), [&]() {
+                lc3User.payloadMarker = 0xBB;
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(10, 3, 40));
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(10, 3, 1, 128));
+            });
+
+            // Reset MAC, assign new RNTI 88, then probe HARQ PID 0 and PID 3 with UL RETX DCIs.
+            std::vector<RachLifecycleMacPduTx> postResetRetxPdus;
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                mac->GetUeCmacSapProvider()->Reset();
+                mac->GetUeCmacSapProvider()->SetRnti(88);
+                phySap.dataPdus.clear();
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(88, 0, 0, 128));
+                mac->GetPhySapUser()->ReceiveControlMessage(MakeUlDciMessage(88, 3, 0, 128));
+                postResetRetxPdus = phySap.dataPdus;
+            });
+
+            Simulator::Stop(MilliSeconds(10));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                postResetRetxPdus.size(),
+                0u,
+                "Sub-test 7C: DoReset() must flush all UL HARQ process buffers (PID 0 and PID 3) "
+                "so zero stale pre-HO/RLF packets are retransmitted (TS 38.321 Sec. 5.12)");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunCbraRepeatedFailureNoWraparoundCheck();
+        RunSmallerPreambleTransMaxCellFallbackCheck();
+        RunRecvRaResponseAndSrFallbackCounterResetCheck();
+        RunDoResetClearsCounterCheck();
+        RunDoResetCancelsStartWaitingForRaResponseTimerCheck();
+        RunDoResetCancelsContentionResolutionTimerCheck();
+        RunUlHarqBufferFlushOnDoResetAndRecvRaResponseCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -21996,6 +23634,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnInterferenceSetNoisePsdBwSwitchMimoResetTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSpectrumPhyStartRxUlCtrlDeferralTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSchedUlHarqZeroSymAvailTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUeMacRachCounterResetAndHarqFlushTestCase(), Duration::QUICK);
     }
 };
 

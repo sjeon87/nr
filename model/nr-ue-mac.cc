@@ -343,6 +343,9 @@ NrUeMac::~NrUeMac()
 void
 NrUeMac::DoDispose()
 {
+    m_startWaitingForRaResponseEvent.Cancel();
+    m_noRaResponseReceivedEvent.Cancel();
+    m_raContentionResolutionEvent.Cancel();
     m_miUlHarqProcessesPacket.clear();
     m_miUlHarqProcessesPacketTimer.clear();
     m_ulHarqLastNdi.clear();
@@ -366,6 +369,7 @@ NrUeMac::DoNotifyConnectionSuccessful()
 {
     NS_LOG_FUNCTION(this);
     m_raContentionResolutionEvent.Cancel();
+    m_preambleTransmissionCounter = 0;
     m_phySapProvider->NotifyConnectionSuccessful();
 }
 
@@ -734,6 +738,19 @@ NrUeMac::RefreshHarqProcessesPacketBuffer()
 }
 
 void
+NrUeMac::FlushUlHarqBuffers()
+{
+    NS_LOG_FUNCTION(this);
+    for (auto& harqProc : m_miUlHarqProcessesPacket)
+    {
+        harqProc.m_pktBurst = nullptr;
+        harqProc.m_lcidList.clear();
+    }
+    std::fill(m_miUlHarqProcessesPacketTimer.begin(), m_miUlHarqProcessesPacketTimer.end(), 0);
+    m_ulHarqLastNdi.clear();
+}
+
+void
 NrUeMac::DoSlotIndication(const SfnSf& sfn)
 {
     NS_LOG_FUNCTION(this);
@@ -791,7 +808,7 @@ NrUeMac::DoSlotIndication(const SfnSf& sfn)
 
             if (m_rachConfigured)
             {
-                RandomlySelectAndSendRaPreamble();
+                DoStartContentionBasedRandomAccessProcedure();
             }
             else
             {
@@ -840,6 +857,7 @@ NrUeMac::DoReceivePhyPdu(Ptr<Packet> p)
     if (m_raContentionResolutionEvent.IsPending())
     {
         m_raContentionResolutionEvent.Cancel();
+        m_preambleTransmissionCounter = 0;
     }
 
     NrMacHeaderVs header;
@@ -882,17 +900,36 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
 {
     NS_LOG_FUNCTION(this);
     m_waitingForRaResponse = false;
+    m_startWaitingForRaResponseEvent.Cancel();
     m_noRaResponseReceivedEvent.Cancel();
     NS_LOG_INFO(" IMSI " << m_imsi << " RNTI " << m_rnti << " received RAR for RA preamble ID "
                          << +m_raPreambleId
                          << ", setting T-C-RNTI = " << raResponse.ulMsg3Dci->m_rnti
                          << " at: " << Simulator::Now().As(Time::MS));
+    const uint16_t prevRnti = m_rnti;
+    const uint8_t msg3HarqId = raResponse.ulMsg3Dci->m_harqProcess;
     // Save data for MSG3
     m_rnti = raResponse.ulMsg3Dci->m_rnti;
     m_ulDciSfnsf = rxSfnSf;
     m_ulDciSfnsf.Add(raResponse.k2Delay);
     m_ulDciTotalUsed = 0;
     m_ulDci = raResponse.ulMsg3Dci;
+
+    // Flush stale UL HARQ state before Msg3 transmission (TS 38.321 Sec. 5.1.4 / Sec. 5.12).
+    if (m_rnti != prevRnti)
+    {
+        FlushUlHarqBuffers();
+    }
+    else
+    {
+        if (msg3HarqId < m_miUlHarqProcessesPacket.size())
+        {
+            m_miUlHarqProcessesPacket.at(msg3HarqId).m_pktBurst = nullptr;
+            m_miUlHarqProcessesPacket.at(msg3HarqId).m_lcidList.clear();
+            m_miUlHarqProcessesPacketTimer.at(msg3HarqId) = 0;
+        }
+        m_ulHarqLastNdi.erase(msg3HarqId);
+    }
 
     m_cmacSapUser->SetTemporaryCellRnti(m_rnti);
     // in principle we should wait for contention resolution,
@@ -902,6 +939,7 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
     m_cmacSapUser->NotifyRandomAccessSuccessful();
     // Trigger Tx opportunity for Message 3 over LC 0
     // this is needed since Message 3's UL GRANT is in the RAR, not in UL-DCIs
+    bool contentionResolutionStarted = false;
     const uint8_t lc0Lcid = 0;
     auto lc0InfoIt = m_lcInfoMap.find(lc0Lcid);
     NS_ASSERT_MSG(lc0InfoIt != m_lcInfoMap.end(),
@@ -918,7 +956,7 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
         txOpParams.rnti = m_rnti;
         txOpParams.bytes = raResponse.ulMsg3Dci->m_tbSize;
         txOpParams.layer = 0;
-        txOpParams.harqId = 0;
+        txOpParams.harqId = msg3HarqId;
         txOpParams.componentCarrierId = GetBwpId();
 
         lc0InfoIt->second.macSapUser->NotifyTxOpportunity(txOpParams);
@@ -935,7 +973,13 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
                            (m_phySapProvider ? m_phySapProvider->GetNtnRaWindowOffset() : Time(0));
             m_raContentionResolutionEvent =
                 Simulator::Schedule(timeout, &NrUeMac::RaContentionResolutionTimeout, this);
+            contentionResolutionStarted = true;
         }
+    }
+
+    if (!contentionResolutionStarted)
+    {
+        m_preambleTransmissionCounter = 0;
     }
 }
 
@@ -1505,7 +1549,11 @@ NrUeMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
 
         m_macRxedCtrlMsgsTrace(m_imsi, m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
 
-        if (m_waitingForRaResponse)
+        const bool raWindowOpen =
+            m_waitingForRaResponse ||
+            (m_startWaitingForRaResponseEvent.IsPending() &&
+             Simulator::Now() >= TimeStep(m_startWaitingForRaResponseEvent.GetTs()));
+        if (raWindowOpen)
         {
             Ptr<NrRarMessage> rarMsg = DynamicCast<NrRarMessage>(msg);
             NS_LOG_LOGIC("got RAR with RA-RNTI " << +rarMsg->GetRaRnti() << ", expecting "
@@ -1517,6 +1565,7 @@ NrUeMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
                     const SfnSf rxSfn =
                         rarMsg->HasRxSfnSf() ? rarMsg->GetRxSfnSf() : m_currentSlot;
                     RecvRaResponse(it->rarPayload, rxSfn);
+                    break;
                 }
             }
         }
@@ -1545,16 +1594,24 @@ NrUeMac::RaResponseTimeout(bool contention)
 {
     NS_LOG_FUNCTION(this << contention);
     m_waitingForRaResponse = false;
-    // 3GPP 36.321 5.1.4
-    ++m_preambleTransmissionCounter;
+    m_startWaitingForRaResponseEvent.Cancel();
+    m_noRaResponseReceivedEvent.Cancel();
+    m_raContentionResolutionEvent.Cancel();
+    // 3GPP TS 38.321 Sec. 5.1.4 / Sec. 5.1.5
+    if (m_preambleTransmissionCounter < std::numeric_limits<uint8_t>::max())
+    {
+        ++m_preambleTransmissionCounter;
+    }
+    const uint16_t maxLimit = static_cast<uint16_t>(m_rachConfig.preambleTransMax) + 1u;
+    const uint8_t traceMaxLimit =
+        static_cast<uint8_t>(std::min<uint16_t>(maxLimit, std::numeric_limits<uint8_t>::max()));
     // fire RA response timeout trace
-    m_raResponseTimeoutTrace(m_imsi,
-                             contention,
-                             m_preambleTransmissionCounter,
-                             m_rachConfig.preambleTransMax + 1);
-    if (m_preambleTransmissionCounter == m_rachConfig.preambleTransMax + 1)
+    m_raResponseTimeoutTrace(m_imsi, contention, m_preambleTransmissionCounter, traceMaxLimit);
+    if (static_cast<uint16_t>(m_preambleTransmissionCounter) >= maxLimit ||
+        m_preambleTransmissionCounter == std::numeric_limits<uint8_t>::max())
     {
         NS_LOG_INFO("RAR timeout, preambleTransMax reached => giving up");
+        m_preambleTransmissionCounter = 0;
         m_cmacSapUser->NotifyRandomAccessFailed();
     }
     else
@@ -1590,6 +1647,7 @@ void
 NrUeMac::DoStartContentionBasedRandomAccessProcedure()
 {
     NS_LOG_FUNCTION(this);
+    m_preambleTransmissionCounter = 0;
     RandomlySelectAndSendRaPreamble();
 }
 
@@ -1625,6 +1683,10 @@ NrUeMac::SendRaPreamble(bool contention)
     m_raRnti = 1;
 
     // 3GPP TS 38.321 5.1.4: in NTN, ra-ResponseWindow starts after RTT / T_TA offset
+    m_startWaitingForRaResponseEvent.Cancel();
+    m_noRaResponseReceivedEvent.Cancel();
+    m_raContentionResolutionEvent.Cancel();
+    m_waitingForRaResponse = false;
     m_phySapProvider->SendRachPreamble(m_raPreambleId, m_raRnti);
     NS_LOG_INFO(" Sent preamble id " << +m_raPreambleId
                                      << " at: " << Simulator::Now().As(Time::MS));
@@ -1632,7 +1694,8 @@ NrUeMac::SendRaPreamble(bool contention)
     Time raWindowBegin = raOffset + m_phySapProvider->GetSlotPeriod();
     Time raWindowEnd =
         raOffset + m_phySapProvider->GetSlotPeriod() * (6 + m_rachConfig.raResponseWindowSize);
-    Simulator::Schedule(raWindowBegin, &NrUeMac::StartWaitingForRaResponse, this);
+    m_startWaitingForRaResponseEvent =
+        Simulator::Schedule(raWindowBegin, &NrUeMac::StartWaitingForRaResponse, this);
     m_noRaResponseReceivedEvent =
         Simulator::Schedule(raWindowEnd, &NrUeMac::RaResponseTimeout, this, contention);
 
@@ -1733,19 +1796,19 @@ NrUeMac::DoReset()
     }
     // note: rnti will be assigned by the gNB using RA response message
     m_rnti = 0;
+    m_startWaitingForRaResponseEvent.Cancel();
     m_noRaResponseReceivedEvent.Cancel();
+    m_raContentionResolutionEvent.Cancel();
+    m_waitingForRaResponse = false;
+    m_preambleTransmissionCounter = 0;
+    m_raPreambleId = 255;
+    m_raRnti = 0;
     m_rachConfigured = false;
     m_ulBsrReceived.clear();
     m_srState = INACTIVE;
     m_lastSrSent = Time::Min();
     m_srCounter = 0;
-    for (auto& harqProc : m_miUlHarqProcessesPacket)
-    {
-        harqProc.m_pktBurst = nullptr;
-        harqProc.m_lcidList.clear();
-    }
-    std::fill(m_miUlHarqProcessesPacketTimer.begin(), m_miUlHarqProcessesPacketTimer.end(), 0);
-    m_ulHarqLastNdi.clear();
+    FlushUlHarqBuffers();
 }
 
 //////////////////////////////////////////////
