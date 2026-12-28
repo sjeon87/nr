@@ -64,13 +64,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <functional>
+#include <iostream>
+#include <list>
 #include <map>
 #include <set>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#define NR_NTN_S1AP_TEST_HAS_FORK 1
+#endif
 
 using namespace ns3;
 
@@ -7497,6 +7507,627 @@ class NrNtnTransparentFeederRlmRlfAndSrsTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 10: Delayed S1-AP responses via NrNtnS1apDelayProxy (stale UE context / disposal / FIFO)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief NrEpcGnbS1SapUser stub recording the RNTIs targeted by S1-AP driven RRC requests.
+ */
+class S1apDelayRecordingS1SapUser : public NrEpcGnbS1SapUser
+{
+  public:
+    void InitialContextSetupRequest(InitialContextSetupRequestParameters params) override
+    {
+        icsRntis.push_back(params.rnti);
+    }
+
+    void DataRadioBearerSetupRequest(DataRadioBearerSetupRequestParameters params) override
+    {
+        drbRntis.push_back(params.rnti);
+    }
+
+    void PathSwitchRequestAcknowledge(PathSwitchRequestAcknowledgeParameters params) override
+    {
+        psrAckRntis.push_back(params.rnti);
+    }
+
+    void UeContextReleaseCommand(uint64_t imsi, uint16_t rnti) override
+    {
+    }
+
+    std::vector<uint16_t> icsRntis;    ///< RNTIs of InitialContextSetupRequest deliveries
+    std::vector<uint16_t> drbRntis;    ///< RNTIs of DataRadioBearerSetupRequest deliveries
+    std::vector<uint16_t> psrAckRntis; ///< RNTIs of PathSwitchRequestAcknowledge deliveries
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.413 Sec. 8.3.1 / TS 36.413 Sec. 8.3.1 (Initial Context Setup) and
+ *        TS 38.413 Sec. 8.4.4 (Path Switch Request) UE-associated logical S1/NG connection
+ *        semantics when S1-AP responses are delayed by the regenerative feeder link
+ *        (NrNtnS1apDelayProxy, 20-500 ms RTT):
+ *        (1) NrEpcGnbApplication releases the IMSI -> RNTI association on UeContextRelease and
+ *            drops an INITIAL CONTEXT SETUP REQUEST that arrives after the UE context is gone,
+ *            instead of driving NrGnbRrc with a released RNTI;
+ *        (2) A delayed INITIAL CONTEXT SETUP REQUEST whose gNB UE S1AP ID belongs to a released
+ *            association is not redirected to the RNTI of a re-attached UE (same IMSI) nor to
+ *            a different UE that reuses the released RNTI;
+ *        (3) A delayed PATH SWITCH REQUEST ACKNOWLEDGE after release or re-attach is dropped,
+ *            while a matching one is delivered;
+ *        (4) NrGnbRrc ignores InitialContextSetupRequest, DataRadioBearerSetupRequest and
+ *            PathSwitchRequestAcknowledge for an RNTI without UE context instead of
+ *            dereferencing a null NrUeManager;
+ *        (5) NrNtnS1apDelayProxy::Dispose cancels in-flight deliveries that hold raw SAP
+ *            pointers;
+ *        (6) NrNtnS1apDelayProxy preserves SCTP in-order delivery (TS 38.412 / TS 36.412)
+ *            when the feeder one-way delay shrinks between two messages.
+ */
+class NrNtnS1apDelayedResponseStaleContextTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnS1apDelayedResponseStaleContextTestCase()
+        : TestCase("Delayed S1-AP responses via NrNtnS1apDelayProxy do not target released or "
+                   "reassigned RNTIs, and proxy disposal and delay shrink stay safe and ordered")
+    {
+    }
+
+  private:
+    static constexpr uint16_t kCellId = 1; ///< Cell ID of the isolated gNB
+
+    /**
+     * @brief RAII guard detaching raw SAP pointers and disposing ns-3 objects before the
+     *        stack-allocated stubs go out of scope.
+     */
+    struct S1apHarnessGuard
+    {
+        /**
+         * @brief Detach SAPs, dispose objects and destroy the simulator.
+         */
+        ~S1apHarnessGuard()
+        {
+            if (gnbApp)
+            {
+                gnbApp->SetS1SapUser(nullptr);
+                gnbApp->SetS1apSapMme(nullptr);
+            }
+            if (proxy)
+            {
+                proxy->Dispose();
+                proxy = nullptr;
+            }
+            if (gnbApp)
+            {
+                gnbApp->Dispose();
+                gnbApp = nullptr;
+            }
+            if (mmeApp)
+            {
+                mmeApp->Dispose();
+                mmeApp = nullptr;
+            }
+            if (rrc)
+            {
+                rrc->Dispose();
+                rrc = nullptr;
+            }
+            Simulator::Destroy();
+        }
+
+        Ptr<NrEpcGnbApplication> gnbApp; ///< gNB application under test
+        Ptr<NrEpcMmeApplication> mmeApp; ///< MME application behind the proxy
+        Ptr<NrNtnS1apDelayProxy> proxy;  ///< S1-AP feeder delay proxy
+        Ptr<NrGnbRrc> rrc;               ///< Standalone gNB RRC
+    };
+
+    /**
+     * @brief Format a list of RNTIs as a comma separated string.
+     *
+     * @param v RNTI list.
+     * @return Comma separated representation (empty string for an empty list).
+     */
+    static std::string Join(const std::vector<uint16_t>& v)
+    {
+        std::ostringstream oss;
+        for (size_t i = 0; i < v.size(); ++i)
+        {
+            oss << (i ? "," : "") << v[i];
+        }
+        return oss.str();
+    }
+
+    /**
+     * @brief Create a node with an Internet stack hosting the S1-related sockets.
+     *
+     * @return Node with an Internet stack installed.
+     */
+    static Ptr<Node> CreateInternetNode()
+    {
+        Ptr<Node> node = CreateObject<Node>();
+        InternetStackHelper internet;
+        internet.Install(node);
+        return node;
+    }
+
+    /**
+     * @brief Create an isolated NrEpcGnbApplication bound to UDP placeholder NR sockets.
+     *
+     * @param node Node with an Internet stack.
+     * @return The gNB application for cell kCellId.
+     */
+    static Ptr<NrEpcGnbApplication> CreateGnbApp(Ptr<Node> node)
+    {
+        const TypeId udp = TypeId::LookupByName("ns3::UdpSocketFactory");
+        return CreateObject<NrEpcGnbApplication>(Socket::CreateSocket(node, udp),
+                                                 Socket::CreateSocket(node, udp),
+                                                 Socket::CreateSocket(node, udp),
+                                                 kCellId);
+    }
+
+    /**
+     * @brief Build a single E-RAB to be setup item.
+     *
+     * @param qfi QoS flow / E-RAB identifier.
+     * @param teid SGW GTP-U TEID.
+     * @return E-RAB item.
+     */
+    static std::list<NrEpcS1apSapGnb::ErabToBeSetupItem> MakeErab(uint8_t qfi, uint32_t teid)
+    {
+        NrEpcS1apSapGnb::ErabToBeSetupItem erab;
+        erab.erabId = qfi;
+        erab.erabLevelQosParameters = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+        erab.transportLayerAddress = Ipv4Address("10.0.0.1");
+        erab.sgwTeid = teid;
+        erab.gnbTeid = teid;
+        return {erab};
+    }
+
+    /**
+     * @brief Sub-test 1: UE detaches / RLFs during the S1-AP RTT; the delayed INITIAL CONTEXT
+     *        SETUP REQUEST must not reach NrGnbRrc for the released RNTI.
+     */
+    void VerifyStaleIcsAfterUeContextReleaseIsDropped()
+    {
+        GnbS1uHandoverTestS1apSapMme mme;
+        S1apDelayRecordingS1SapUser rrcUser;
+        S1apHarnessGuard guard;
+        guard.gnbApp = CreateGnbApp(CreateInternetNode());
+        guard.gnbApp->SetS1SapUser(&rrcUser);
+        guard.gnbApp->SetS1apSapMme(&mme);
+
+        constexpr uint64_t imsi = 11;
+        constexpr uint16_t rnti = 5;
+        guard.gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, rnti);
+        guard.gnbApp->GetS1SapProvider()->UeContextRelease(rnti);
+        guard.gnbApp->GetS1apSapGnb()->InitialContextSetupRequest(imsi, rnti, MakeErab(1, 100));
+
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.drbRntis),
+                              std::string(""),
+                              "Delayed ICS after UeContextRelease must not request a DRB for the "
+                              "released RNTI (NrGnbRrc would dereference a null UE manager)");
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.icsRntis),
+                              std::string(""),
+                              "Delayed ICS after UeContextRelease must not be forwarded to RRC");
+    }
+
+    /**
+     * @brief Sub-test 2: the UE re-attaches with a new RNTI during the S1-AP RTT; the delayed
+     *        response of the released association must not be redirected to the new RNTI.
+     */
+    void VerifyStaleIcsNotRedirectedToReattachedRnti()
+    {
+        GnbS1uHandoverTestS1apSapMme mme;
+        S1apDelayRecordingS1SapUser rrcUser;
+        S1apHarnessGuard guard;
+        guard.gnbApp = CreateGnbApp(CreateInternetNode());
+        guard.gnbApp->SetS1SapUser(&rrcUser);
+        guard.gnbApp->SetS1apSapMme(&mme);
+
+        constexpr uint64_t imsi = 11;
+        constexpr uint16_t oldRnti = 5;
+        constexpr uint16_t newRnti = 7;
+        guard.gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, oldRnti);
+        guard.gnbApp->GetS1SapProvider()->UeContextRelease(oldRnti);
+        guard.gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, newRnti);
+
+        guard.gnbApp->GetS1apSapGnb()->InitialContextSetupRequest(imsi,
+                                                                  oldRnti,
+                                                                  MakeErab(1, 100));
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.drbRntis),
+                              std::string(""),
+                              "Stale ICS (gNB UE S1AP ID " << oldRnti
+                                                           << ") must not set up a DRB on the "
+                                                              "re-attached RNTI "
+                                                           << newRnti);
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.icsRntis),
+                              std::string(""),
+                              "Stale ICS must not be delivered to the re-attached RNTI");
+
+        guard.gnbApp->GetS1apSapGnb()->InitialContextSetupRequest(imsi,
+                                                                  newRnti,
+                                                                  MakeErab(1, 200));
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.drbRntis),
+                              std::string("7"),
+                              "The ICS of the current association must set up exactly one DRB "
+                              "on the re-attached RNTI");
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.icsRntis),
+                              std::string("7"),
+                              "The ICS of the current association must reach the re-attached "
+                              "RNTI exactly once");
+    }
+
+    /**
+     * @brief Sub-test 3: the released RNTI is reassigned to another UE during the S1-AP RTT;
+     *        the delayed response of the first UE must not corrupt the second UE context.
+     */
+    void VerifyStaleIcsNotDeliveredToReusedRnti()
+    {
+        GnbS1uHandoverTestS1apSapMme mme;
+        S1apDelayRecordingS1SapUser rrcUser;
+        S1apHarnessGuard guard;
+        guard.gnbApp = CreateGnbApp(CreateInternetNode());
+        guard.gnbApp->SetS1SapUser(&rrcUser);
+        guard.gnbApp->SetS1apSapMme(&mme);
+
+        constexpr uint64_t imsiA = 11;
+        constexpr uint64_t imsiB = 22;
+        constexpr uint16_t rnti = 5;
+        guard.gnbApp->GetS1SapProvider()->InitialUeMessage(imsiA, rnti);
+        guard.gnbApp->GetS1SapProvider()->UeContextRelease(rnti);
+        guard.gnbApp->GetS1SapProvider()->InitialUeMessage(imsiB, rnti);
+
+        guard.gnbApp->GetS1apSapGnb()->InitialContextSetupRequest(imsiA, rnti, MakeErab(1, 100));
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.drbRntis),
+                              std::string(""),
+                              "Stale ICS of IMSI " << imsiA << " must not set up a DRB on RNTI "
+                                                   << rnti << " now owned by IMSI " << imsiB);
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.icsRntis),
+                              std::string(""),
+                              "Stale ICS of a released UE must not reach a UE reusing its RNTI");
+
+        guard.gnbApp->GetS1apSapGnb()->InitialContextSetupRequest(imsiB, rnti, MakeErab(1, 300));
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.drbRntis),
+                              std::string("5"),
+                              "The ICS of the UE owning the RNTI must set up exactly one DRB");
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.icsRntis),
+                              std::string("5"),
+                              "The ICS of the UE owning the RNTI must be delivered once");
+    }
+
+    /**
+     * @brief Sub-test 4: delayed PATH SWITCH REQUEST ACKNOWLEDGE after the target-cell UE
+     *        context is released, or after the UE re-attached with another RNTI, is dropped,
+     *        while a matching acknowledge is still delivered.
+     */
+    void VerifyStalePathSwitchAckIsDropped()
+    {
+        GnbS1uHandoverTestS1apSapMme mme;
+        S1apDelayRecordingS1SapUser rrcUser;
+        S1apHarnessGuard guard;
+        guard.gnbApp = CreateGnbApp(CreateInternetNode());
+        guard.gnbApp->SetS1SapUser(&rrcUser);
+        guard.gnbApp->SetS1apSapMme(&mme);
+
+        auto pathSwitch = [&](uint64_t imsi, uint16_t rnti, uint32_t teid) {
+            NrEpcGnbS1SapProvider::PathSwitchRequestParameters p;
+            p.rnti = rnti;
+            p.cellId = kCellId;
+            p.mmeUeS1Id = static_cast<uint32_t>(imsi);
+            p.flowsToBeSwitched.push_back({1, teid});
+            guard.gnbApp->GetS1SapProvider()->PathSwitchRequest(p);
+        };
+        auto ack = [&](uint64_t imsi, uint16_t rnti) {
+            guard.gnbApp->GetS1apSapGnb()->PathSwitchRequestAcknowledge(rnti, imsi, kCellId, {});
+        };
+
+        // Matching acknowledge is delivered
+        pathSwitch(31, 4, 400);
+        ack(31, 4);
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.psrAckRntis),
+                              std::string("4"),
+                              "A matching PATH SWITCH REQUEST ACKNOWLEDGE must be delivered");
+
+        // Released during the S1-AP RTT
+        pathSwitch(11, 5, 500);
+        guard.gnbApp->GetS1SapProvider()->UeContextRelease(5);
+        ack(11, 5);
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.psrAckRntis),
+                              std::string("4"),
+                              "PATH SWITCH REQUEST ACKNOWLEDGE after UeContextRelease must not "
+                              "reach RRC for the released RNTI");
+
+        // Re-attached with another RNTI during the S1-AP RTT
+        pathSwitch(12, 6, 600);
+        guard.gnbApp->GetS1SapProvider()->UeContextRelease(6);
+        guard.gnbApp->GetS1SapProvider()->InitialUeMessage(12, 9);
+        ack(12, 6);
+        NS_TEST_EXPECT_MSG_EQ(Join(rrcUser.psrAckRntis),
+                              std::string("4"),
+                              "Stale PATH SWITCH REQUEST ACKNOWLEDGE (gNB UE S1AP ID 6) must not "
+                              "be redirected to the re-attached RNTI 9");
+    }
+
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+    /**
+     * @brief Run @p fn in a forked child process so a crash is reported as a test failure.
+     *
+     * @param fn Function to run in the child process.
+     * @param outcome Output description of how the child terminated.
+     * @return True if the child exited normally with status 0.
+     */
+    static bool RunsWithoutCrash(const std::function<void()>& fn, std::string* outcome)
+    {
+        std::cout.flush();
+        std::cerr.flush();
+        std::clog.flush();
+        std::fflush(nullptr);
+        const pid_t pid = fork();
+        if (pid < 0)
+        {
+            *outcome = "fork failed";
+            return false;
+        }
+        if (pid == 0)
+        {
+            fn();
+            _exit(0);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid)
+        {
+            *outcome = "waitpid failed";
+            return false;
+        }
+        std::ostringstream oss;
+        if (WIFEXITED(status))
+        {
+            oss << "exited with status " << WEXITSTATUS(status);
+            *outcome = oss.str();
+            return WEXITSTATUS(status) == 0;
+        }
+        if (WIFSIGNALED(status))
+        {
+            oss << "terminated by signal " << WTERMSIG(status);
+        }
+        else
+        {
+            oss << "terminated abnormally";
+        }
+        *outcome = oss.str();
+        return false;
+    }
+#endif
+
+    /**
+     * @brief Sub-test 5: NrGnbRrc S1 SAP user handlers for an RNTI without UE context (UE
+     *        released during the S1-AP RTT) must be ignored instead of dereferencing a null
+     *        NrUeManager. Each call runs in a child process so a crash fails cleanly.
+     */
+    void VerifyGnbRrcIgnoresS1apResponsesForUnknownRnti()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        S1apHarnessGuard guard;
+        guard.rrc = CreateObject<NrGnbRrc>();
+        constexpr uint16_t releasedRnti = 7;
+        NS_TEST_ASSERT_MSG_EQ(guard.rrc->HasUeManager(releasedRnti),
+                              false,
+                              "Precondition: no UE context for the released RNTI");
+        NrEpcGnbS1SapUser* sap = guard.rrc->GetS1SapUser();
+        NS_TEST_ASSERT_MSG_NE(sap, nullptr, "NrGnbRrc must expose its S1 SAP user");
+
+        std::string outcome;
+        bool ok = RunsWithoutCrash(
+            [sap]() {
+                NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters p;
+                p.rnti = releasedRnti;
+                p.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                p.qfi = 1;
+                p.gtpTeid = 100;
+                p.transportLayerAddress = Ipv4Address("10.0.0.1");
+                sap->DataRadioBearerSetupRequest(p);
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(ok,
+                              true,
+                              "NrGnbRrc::DoDataRadioBearerSetupRequest for an RNTI without UE "
+                              "context must be ignored (child "
+                                  << outcome << ")");
+
+        ok = RunsWithoutCrash(
+            [sap]() {
+                NrEpcGnbS1SapUser::InitialContextSetupRequestParameters p;
+                p.rnti = releasedRnti;
+                sap->InitialContextSetupRequest(p);
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(ok,
+                              true,
+                              "NrGnbRrc::DoInitialContextSetupRequest for an RNTI without UE "
+                              "context must be ignored (child "
+                                  << outcome << ")");
+
+        ok = RunsWithoutCrash(
+            [sap]() {
+                NrEpcGnbS1SapUser::PathSwitchRequestAcknowledgeParameters p;
+                p.rnti = releasedRnti;
+                sap->PathSwitchRequestAcknowledge(p);
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(ok,
+                              true,
+                              "NrGnbRrc::DoPathSwitchRequestAcknowledge for an RNTI without UE "
+                              "context must be ignored (child "
+                                  << outcome << ")");
+#endif
+    }
+
+    /**
+     * @brief Record of an MME Attach trace firing (InitialUeMessage processed by the MME).
+     */
+    struct AttachRecord
+    {
+        Time at;          ///< Simulation time of the delivery at the MME
+        uint64_t imsi{0}; ///< IMSI reported by the MME
+    };
+
+    /**
+     * @brief Build the gNB / MME pair with the S1-AP delay proxy installed in between.
+     *
+     * @param guard Guard receiving the created objects.
+     * @param rrcUser Stub S1 SAP user of the gNB application.
+     * @param imsi Subscriber registered at the MME.
+     * @param delayCb One-way delay provider of the proxy.
+     * @param attaches Output vector receiving MME Attach records.
+     */
+    static void BuildProxyHarness(S1apHarnessGuard& guard,
+                                  S1apDelayRecordingS1SapUser& rrcUser,
+                                  uint64_t imsi,
+                                  NrNtnS1apDelayProxy::DelayProviderCallback delayCb,
+                                  std::vector<AttachRecord>* attaches)
+    {
+        Ptr<Node> node = CreateInternetNode();
+        guard.gnbApp = CreateGnbApp(node);
+        guard.gnbApp->SetS1SapUser(&rrcUser);
+
+        guard.mmeApp = CreateObject<NrEpcMmeApplication>();
+        Ptr<Socket> s11 = Socket::CreateSocket(node, TypeId::LookupByName("ns3::UdpSocketFactory"));
+        // Unroutable SGW: the CreateSessionRequest is dropped, only the attach is observed
+        guard.mmeApp->AddSgw(Ipv4Address("10.255.255.1"), Ipv4Address("10.255.255.2"), s11);
+        guard.mmeApp->AddUe(imsi);
+        guard.mmeApp->TraceConnectWithoutContext(
+            "Attach",
+            MakeBoundCallback(
+                +[](std::vector<AttachRecord>* out, uint64_t id, uint16_t cellId, bool roaming) {
+                    out->push_back({Simulator::Now(), id});
+                },
+                attaches));
+
+        guard.proxy = CreateObject<NrNtnS1apDelayProxy>();
+        guard.proxy->Install(kCellId, guard.gnbApp, guard.mmeApp, delayCb);
+    }
+
+    /**
+     * @brief Sub-test 6: disposing the proxy while an S1-AP message is in flight must cancel
+     *        the pending delivery that holds a raw SAP pointer.
+     */
+    void VerifyProxyDisposeCancelsInFlightDelivery()
+    {
+        constexpr uint64_t imsi = 41;
+        S1apDelayRecordingS1SapUser rrcUser;
+        std::vector<AttachRecord> controlAttaches;
+        std::vector<AttachRecord> attaches;
+
+        // Control: without disposal the InitialUeMessage reaches the MME after the delay
+        {
+            S1apHarnessGuard guard;
+            BuildProxyHarness(guard,
+                              rrcUser,
+                              imsi,
+                              NrNtnS1apDelayProxy::DelayProviderCallback(),
+                              &controlAttaches);
+            guard.proxy->SetFixedOneWayDelay(MilliSeconds(100));
+            Ptr<NrEpcGnbApplication> gnbApp = guard.gnbApp;
+            Simulator::Schedule(MilliSeconds(0), [gnbApp]() {
+                gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, 5);
+            });
+            Simulator::Stop(Seconds(1));
+            Simulator::Run();
+            NS_TEST_EXPECT_MSG_EQ(controlAttaches.size(),
+                                  1U,
+                                  "Control: InitialUeMessage must reach the MME via the proxy");
+            if (!controlAttaches.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(controlAttaches[0].at,
+                                      MilliSeconds(100),
+                                      "Control: the feeder one-way delay must be applied");
+            }
+        }
+
+        S1apHarnessGuard guard;
+        BuildProxyHarness(guard,
+                          rrcUser,
+                          imsi,
+                          NrNtnS1apDelayProxy::DelayProviderCallback(),
+                          &attaches);
+        guard.proxy->SetFixedOneWayDelay(MilliSeconds(100));
+        Ptr<NrEpcGnbApplication> gnbApp = guard.gnbApp;
+        Ptr<NrNtnS1apDelayProxy> proxy = guard.proxy;
+        Simulator::Schedule(MilliSeconds(0), [gnbApp]() {
+            gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, 5);
+        });
+        Simulator::Schedule(MilliSeconds(50), [proxy, gnbApp]() {
+            // The gNB application must not keep using the disposed proxy SAP
+            gnbApp->SetS1apSapMme(nullptr);
+            proxy->Dispose();
+        });
+        Simulator::Stop(Seconds(1));
+        Simulator::Run();
+        NS_TEST_EXPECT_MSG_EQ(attaches.size(),
+                              0U,
+                              "NrNtnS1apDelayProxy::Dispose must cancel the in-flight S1-AP "
+                              "delivery holding a raw SAP pointer (use-after-free on disposal)");
+    }
+
+    /**
+     * @brief Sub-test 7: when the dynamic feeder one-way delay shrinks between two S1-AP
+     *        messages of the same UE, the later message must not overtake the earlier one
+     *        (SCTP in-order delivery).
+     */
+    void VerifyProxyPreservesFifoWhenDelayShrinks()
+    {
+        constexpr uint64_t imsi = 51;
+        S1apDelayRecordingS1SapUser rrcUser;
+        std::vector<AttachRecord> attaches;
+        Time oneWayDelay = MilliSeconds(300);
+
+        S1apHarnessGuard guard;
+        BuildProxyHarness(guard,
+                          rrcUser,
+                          imsi,
+                          MakeBoundCallback(+[](Time* d) -> Time { return *d; }, &oneWayDelay),
+                          &attaches);
+        Ptr<NrEpcGnbApplication> gnbApp = guard.gnbApp;
+        Simulator::Schedule(MilliSeconds(0), [gnbApp]() {
+            gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, 5);
+        });
+        Simulator::Schedule(MilliSeconds(10), [gnbApp, &oneWayDelay]() {
+            // Gateway switch: the feeder one-way delay drops from 300 ms to 20 ms
+            oneWayDelay = MilliSeconds(20);
+            gnbApp->GetS1SapProvider()->InitialUeMessage(imsi, 6);
+        });
+        Simulator::Stop(Seconds(1));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(attaches.size(), 2U, "Both S1-AP messages must reach the MME");
+        NS_TEST_EXPECT_MSG_EQ(attaches[0].at,
+                              MilliSeconds(300),
+                              "The first S1-AP message must be delivered first, after its "
+                              "300 ms one-way delay (no overtaking by the later message)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(attaches[1].at,
+                                    attaches[0].at,
+                                    "S1-AP deliveries must stay in sending order");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(attaches[1].at,
+                                    MilliSeconds(300),
+                                    "The second S1-AP message must not overtake the first one "
+                                    "sent with a longer feeder delay (SCTP FIFO)");
+    }
+
+    void DoRun() override
+    {
+        VerifyStaleIcsAfterUeContextReleaseIsDropped();
+        VerifyStaleIcsNotRedirectedToReattachedRnti();
+        VerifyStaleIcsNotDeliveredToReusedRnti();
+        VerifyStalePathSwitchAckIsDropped();
+        VerifyGnbRrcIgnoresS1apResponsesForUnknownRnti();
+        VerifyProxyDisposeCancelsInFlightDelivery();
+        VerifyProxyPreservesFifoWhenDelayShrinks();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -7512,6 +8143,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnMultiSatTransparentFeederSnrTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperS1uKoffsetSrb1HoConfigTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTransparentFeederRlmRlfAndSrsTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnS1apDelayedResponseStaleContextTestCase(), Duration::QUICK);
     }
 };
 
