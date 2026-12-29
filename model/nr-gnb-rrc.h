@@ -1199,10 +1199,10 @@ class NR_EXPORT NrGnbRrc : public Object
      * already covered by this gNB's own carriers are silently ignored.
      *
      * @param arfcn the neighbour carrier frequency (ARFCN)
-     * @param dlBandwidth the downlink bandwidth (in RBs) advertised for the
-     *        neighbour measurement object
+     * @param dlBandwidth the downlink bandwidth (in 100 kHz units) advertised
+     *        for the neighbour measurement object
      */
-    void AddNeighbourMeasFrequency(uint32_t arfcn, uint8_t dlBandwidth);
+    void AddNeighbourMeasFrequency(uint32_t arfcn, uint16_t dlBandwidth);
 
     /**
      * @brief Configure cell-specific parameters.
@@ -2077,9 +2077,10 @@ class NR_EXPORT NrGnbRrc : public Object
     /**
      * Neighbour carrier frequencies (ARFCNs) registered for inter-frequency
      * measurements via `NrGnbRrc::AddNeighbourMeasFrequency`. Each entry maps an
-     * ARFCN to the downlink bandwidth advertised for its measurement object.
+     * ARFCN to the downlink bandwidth (in 100 kHz units) advertised for its
+     * measurement object.
      */
-    std::map<uint32_t, uint8_t> m_neighbourMeasFreqs;
+    std::map<uint32_t, uint16_t> m_neighbourMeasFreqs;
 
     /// List of measurement identities which are intended for handover purpose.
     std::set<uint8_t> m_handoverMeasIds;
