@@ -36,7 +36,9 @@
 #include "ns3/nr-helper.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
+#include "ns3/nr-no-op-component-carrier-manager.h"
 #include "ns3/nr-ntn-helper.h"
+#include "ns3/nr-ntn-kpi-collector.h"
 #include "ns3/nr-ntn-s1ap-socket-proxy.h"
 #include "ns3/nr-ntn-timing-advance.h"
 #include "ns3/nr-ntn-transparent-relay.h"
@@ -8128,6 +8130,1503 @@ class NrNtnS1apDelayedResponseStaleContextTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 11: NrNtnKpiCollector Handover Trace Lifecycle & Multi-UE / Sub-Window Throughput
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Minimal mock UE CPHY SAP provider for deterministic NrNtnKpiCollector handover tests.
+ */
+class MockKpiUeCphySapProvider : public NrUeCphySapProvider
+{
+  public:
+    void Reset() override
+    {
+    }
+    void StartCellSearch(uint32_t) override
+    {
+    }
+    void SynchronizeWithGnb(uint16_t cellId) override
+    {
+        m_cellId = cellId;
+    }
+    void SynchronizeWithGnb(uint16_t cellId, uint32_t arfcn) override
+    {
+        m_cellId = cellId;
+        m_arfcn = arfcn;
+    }
+    uint16_t GetCellId() override
+    {
+        return m_cellId;
+    }
+    uint32_t GetArfcn() override
+    {
+        return m_arfcn;
+    }
+    void SetNumerology(uint16_t) override
+    {
+    }
+    void SetDlBandwidth(uint16_t) override
+    {
+    }
+    void ConfigureUplink(uint32_t, uint16_t) override
+    {
+    }
+    void ConfigureReferenceSignalPower(int8_t) override
+    {
+    }
+    void SetRnti(uint16_t) override
+    {
+    }
+    void SetTransmissionMode(uint8_t) override
+    {
+    }
+    void SetSrsConfigurationIndex(uint16_t) override
+    {
+    }
+    void SetPa(double) override
+    {
+    }
+    void SetRsrpFilterCoefficient(uint8_t) override
+    {
+    }
+    void ResetPhyAfterRlf() override
+    {
+    }
+    void ResetRlfParams() override
+    {
+    }
+    void StartInSyncDetection() override
+    {
+    }
+    void StartRadioLinkMonitoring() override
+    {
+    }
+    void StopRadioLinkMonitoring() override
+    {
+    }
+    Time GetLastDciTime() override
+    {
+        return Seconds(0);
+    }
+    void SetImsi(uint64_t) override
+    {
+    }
+    void SetSymbolsPerSlot(uint32_t) override
+    {
+    }
+    void SetPattern(std::string) override
+    {
+    }
+    void SetDlCtrlSyms(uint8_t) override
+    {
+    }
+    void SetUlCtrlSyms(uint8_t) override
+    {
+    }
+    void SetNumRbPerRbg(uint32_t) override
+    {
+    }
+
+  private:
+    uint16_t m_cellId{0};  ///< Synchronized cell ID
+    uint32_t m_arfcn{100}; ///< Configured carrier ARFCN
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal mock UE CMAC SAP provider for deterministic NrNtnKpiCollector handover tests.
+ */
+class MockKpiUeCmacSapProvider : public NrUeCmacSapProvider
+{
+  public:
+    void ConfigureRach(RachConfig) override
+    {
+    }
+    void StartContentionBasedRandomAccessProcedure() override
+    {
+    }
+    void StartNonContentionBasedRandomAccessProcedure(uint16_t, uint8_t, uint8_t) override
+    {
+    }
+    void AddLc(uint8_t, LogicalChannelConfig, NrMacSapUser*) override
+    {
+    }
+    void RemoveLc(uint8_t) override
+    {
+    }
+    void Reset() override
+    {
+    }
+    void SetRnti(uint16_t) override
+    {
+    }
+    void NotifyConnectionSuccessful() override
+    {
+    }
+    void SetImsi(uint64_t) override
+    {
+    }
+    void RegisterToGnb(uint16_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal mock UE CCM RRC SAP provider for deterministic NrNtnKpiCollector handover tests.
+ */
+class MockKpiUeCcmRrcSapProvider : public NrUeCcmRrcSapProvider
+{
+  public:
+    std::vector<LcsConfig> AddLc(uint8_t,
+                                 NrUeCmacSapProvider::LogicalChannelConfig lcConfig,
+                                 NrMacSapUser* msu) override
+    {
+        LcsConfig cfg{};
+        cfg.componentCarrierId = 0;
+        cfg.lcConfig = lcConfig;
+        cfg.msu = msu;
+        return {cfg};
+    }
+    std::vector<uint16_t> RemoveLc(uint8_t) override
+    {
+        return {0};
+    }
+    void Reset() override
+    {
+    }
+    void NotifyConnectionReconfigurationMsg() override
+    {
+    }
+    NrMacSapUser* ConfigureSignalBearer(uint8_t,
+                                        NrUeCmacSapProvider::LogicalChannelConfig,
+                                        NrMacSapUser* msu) override
+    {
+        return msu;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op MAC SAP provider for deterministic NrNtnKpiCollector handover tests.
+ */
+class MockKpiMacSapProvider : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters) override
+    {
+    }
+    void BufferStatusReport(BufferStatusReportParameters) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op UE RRC SAP user for deterministic NrNtnKpiCollector handover tests.
+ */
+class MockKpiUeRrcSapUser : public NrUeRrcSapUser
+{
+  public:
+    void Setup(SetupParameters) override
+    {
+    }
+    void SendRrcConnectionRequest(RrcConnectionRequest) override
+    {
+    }
+    void SendRrcConnectionSetupCompleted(RrcConnectionSetupCompleted) override
+    {
+    }
+    void SendRrcConnectionReconfigurationCompleted(RrcConnectionReconfigurationCompleted) override
+    {
+    }
+    void SendRrcConnectionReestablishmentRequest(RrcConnectionReestablishmentRequest) override
+    {
+    }
+    void SendRrcConnectionReestablishmentComplete(RrcConnectionReestablishmentComplete) override
+    {
+    }
+    void SendMeasurementReport(MeasurementReport) override
+    {
+    }
+    void SendIdealUeContextRemoveRequest(uint16_t) override
+    {
+    }
+    void SendIdealBwpSwitchIndication(uint16_t, uint8_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op AS SAP user for deterministic NrNtnKpiCollector handover tests.
+ */
+class MockKpiAsSapUser : public NrAsSapUser
+{
+  public:
+    void NotifyConnectionSuccessful() override
+    {
+    }
+    void NotifyConnectionFailed() override
+    {
+    }
+    void NotifyConnectionReleased() override
+    {
+    }
+    void DeactivateQosFlow(uint8_t) override
+    {
+    }
+    void RecvData(Ptr<Packet>, uint8_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Quarantine buffer tracking destruction and poisoning freed NrNtnKpiCollector memory.
+ */
+struct KpiCollectorQuarantine
+{
+    static constexpr uint8_t kPoisonByte = 0x5A; ///< Poison fill written upon deletion
+    void* ptr{nullptr};                          ///< Quarantined object storage address
+    std::size_t size{0};                         ///< Quarantined object byte size
+    bool destroyed{false};                       ///< True once operator delete ran
+
+    /**
+     * @brief Release any quarantined storage back to the global allocator.
+     */
+    void Release()
+    {
+        if (ptr != nullptr)
+        {
+            ::operator delete(ptr);
+            ptr = nullptr;
+            size = 0;
+        }
+    }
+
+    /**
+     * @brief Verify all bytes in the quarantined object storage still hold the poison fill.
+     *
+     * @return True if storage was quarantined and zero bytes were mutated after deletion.
+     */
+    bool IsPoisonIntact() const
+    {
+        if (ptr == nullptr || size == 0)
+        {
+            return false;
+        }
+        const auto* bytes = static_cast<const uint8_t*>(ptr);
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            if (bytes[i] != kPoisonByte)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Zero-overhead NrNtnKpiCollector subclass that poisons and quarantines its storage on
+ *        destruction so any dangling raw-this trace callback fails deterministically.
+ */
+class QuarantinedKpiCollector : public NrNtnKpiCollector
+{
+  public:
+    /**
+     * @brief Get the TypeId for the test subclass.
+     *
+     * @return Object TypeId inheriting from NrNtnKpiCollector.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::QuarantinedNrNtnKpiCollectorTest")
+                                .SetParent<NrNtnKpiCollector>()
+                                .AddConstructor<QuarantinedKpiCollector>();
+        return tid;
+    }
+
+    /**
+     * @brief Access the process-local quarantine state.
+     *
+     * @return Reference to the quarantine record.
+     */
+    static KpiCollectorQuarantine& Quarantine()
+    {
+        static KpiCollectorQuarantine q;
+        return q;
+    }
+
+    /**
+     * @brief Allocate storage from the global operator new.
+     *
+     * @param sz Allocation size in bytes.
+     * @return Allocated storage pointer.
+     */
+    static void* operator new(std::size_t sz)
+    {
+        return ::operator new(sz);
+    }
+
+    /**
+     * @brief Poison and quarantine storage on unsized delete.
+     *
+     * @param ptr Pointer to freed object storage.
+     */
+    static void operator delete(void* ptr) noexcept
+    {
+        operator delete(ptr, sizeof(QuarantinedKpiCollector));
+    }
+
+    /**
+     * @brief Poison and quarantine storage on sized delete.
+     *
+     * @param ptr Pointer to freed object storage.
+     * @param sz Size in bytes of the freed object.
+     */
+    static void operator delete(void* ptr, std::size_t sz) noexcept
+    {
+        if (ptr == nullptr)
+        {
+            return;
+        }
+        auto& q = Quarantine();
+        q.Release();
+        std::memset(ptr, KpiCollectorQuarantine::kPoisonByte, sz);
+        q.ptr = ptr;
+        q.size = sz;
+        q.destroyed = true;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Bundle of mock SAP objects backing a single standalone NrUeRrc.
+ */
+struct KpiMockUeSapBundle
+{
+    MockKpiUeCphySapProvider cphy;   ///< Mock UE CPHY SAP provider
+    MockKpiUeCmacSapProvider cmac;   ///< Mock UE CMAC SAP provider
+    MockKpiUeCcmRrcSapProvider ccm;  ///< Mock UE CCM RRC SAP provider
+    MockKpiMacSapProvider mac;       ///< Mock MAC SAP provider
+    MockKpiUeRrcSapUser rrcUser;     ///< Mock UE RRC SAP user
+    MockKpiAsSapUser asUser;         ///< Mock AS SAP user
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII cleanup guard disposing KPI collectors, UE RRCs, sockets, and simulator state
+ *        before stack-allocated mock SAPs leave scope.
+ */
+struct KpiCollectorTestGuard
+{
+    std::vector<Ptr<NrNtnKpiCollector>> collectors; ///< Collectors to dispose on scope exit
+    std::vector<Ptr<NrUeNetDevice>> ueDevs;         ///< UE devices to detach from nodes/RRCs
+    std::vector<Ptr<NrGnbNetDevice>> gnbDevs;       ///< gNB devices to detach from nodes
+    std::vector<Ptr<NrUeRrc>> ueRrcs;               ///< Standalone UE RRCs to dispose cleanly
+    std::vector<Ptr<Socket>> txSockets;             ///< UDP sender sockets to close on exit
+
+    /**
+     * @brief Dispose all tracked radio bearers on a standalone NrUeRrc.
+     *
+     * @param rrc Standalone NrUeRrc to dispose.
+     */
+    static void DisposeUeRrc(Ptr<NrUeRrc>& rrc)
+    {
+        if (!rrc)
+        {
+            return;
+        }
+        ObjectMapValue drbMapVal;
+        rrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+        for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+        {
+            if (auto info = DynamicCast<NrDataRadioBearerInfo>(it->second))
+            {
+                if (info->m_rlc)
+                {
+                    info->m_rlc->Dispose();
+                }
+                if (info->m_pdcp)
+                {
+                    info->m_pdcp->Dispose();
+                }
+            }
+        }
+        PointerValue srb1Val;
+        rrc->GetAttribute("Srb1", srb1Val);
+        if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+        {
+            if (srb1->m_rlc)
+            {
+                srb1->m_rlc->Dispose();
+            }
+            if (srb1->m_pdcp)
+            {
+                srb1->m_pdcp->Dispose();
+            }
+        }
+        PointerValue srb0Val;
+        rrc->GetAttribute("Srb0", srb0Val);
+        if (auto srb0 = srb0Val.Get<NrSignalingRadioBearerInfo>())
+        {
+            if (srb0->m_rlc)
+            {
+                srb0->m_rlc->Dispose();
+            }
+        }
+        rrc->Dispose();
+        rrc = nullptr;
+    }
+
+    /**
+     * @brief Destructor releasing all tracked objects before Simulator::Destroy().
+     */
+    ~KpiCollectorTestGuard()
+    {
+        for (auto& c : collectors)
+        {
+            if (c)
+            {
+                c->Dispose();
+                c = nullptr;
+            }
+        }
+        collectors.clear();
+        for (auto& rrc : ueRrcs)
+        {
+            DisposeUeRrc(rrc);
+        }
+        ueRrcs.clear();
+        for (auto& ue : ueDevs)
+        {
+            if (ue)
+            {
+                ue->Dispose();
+                ue = nullptr;
+            }
+        }
+        ueDevs.clear();
+        for (auto& gnb : gnbDevs)
+        {
+            if (gnb)
+            {
+                gnb->Dispose();
+                gnb = nullptr;
+            }
+        }
+        gnbDevs.clear();
+        for (auto& sock : txSockets)
+        {
+            if (sock)
+            {
+                sock->Close();
+                sock = nullptr;
+            }
+        }
+        txSockets.clear();
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Regression tests for NrNtnKpiCollector handover trace lifecycle safety (destructor,
+ *        DoDispose, re-Configure) and throughput window accounting (multi-UE single snapshot
+ *        and sub-window delta bytes per 3GPP TR 38.821 Sec. 6.1.1).
+ */
+class NrNtnKpiCollectorLifecycleAndThroughputTestCase : public TestCase
+{
+  public:
+    NrNtnKpiCollectorLifecycleAndThroughputTestCase()
+        : TestCase("NrNtnKpiCollector disconnects handover traces on lifecycle transitions and "
+                   "computes accurate multi-UE single-snapshot and sub-window throughput")
+    {
+    }
+
+  private:
+    /**
+     * @brief Build an NrGnbNetDevice mounted on a LEO-altitude ECEF node.
+     *
+     * @param guard RAII cleanup guard tracking the device.
+     * @param cellId Serving cell ID.
+     * @return Pair of (gNB node, gNB net device).
+     */
+    static std::pair<Ptr<Node>, Ptr<NrGnbNetDevice>> CreateMockGnb(KpiCollectorTestGuard& guard,
+                                                                   uint16_t cellId)
+    {
+        Ptr<Node> node = CreateObject<Node>();
+        Ptr<GeocentricEcefMobilityModel> mob = CreateObject<GeocentricEcefMobilityModel>();
+        mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        node->AggregateObject(mob);
+
+        Ptr<NrGnbNetDevice> dev = CreateObject<NrGnbNetDevice>();
+        dev->SetNode(node);
+        dev->SetCellId(cellId);
+        dev->SetRrc(CreateObject<NrGnbRrc>());
+        dev->SetAttribute("NrGnbComponentCarrierManager",
+                          PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+        guard.gnbDevs.push_back(dev);
+        return {node, dev};
+    }
+
+    /**
+     * @brief Build an NrUeNetDevice paired with a standalone NrUeRrc backed by mock SAPs.
+     *
+     * @param guard RAII cleanup guard tracking the device and RRC.
+     * @param saps Caller-owned mock SAP bundle outliving @p guard.
+     * @param imsi UE IMSI.
+     * @return Tuple of (UE node, UE net device, UE RRC).
+     */
+    static std::tuple<Ptr<Node>, Ptr<NrUeNetDevice>, Ptr<NrUeRrc>> CreateMockUeWithRrc(
+        KpiCollectorTestGuard& guard,
+        KpiMockUeSapBundle& saps,
+        uint64_t imsi)
+    {
+        Ptr<Node> node = CreateObject<Node>();
+        Ptr<GeocentricEcefMobilityModel> mob = CreateObject<GeocentricEcefMobilityModel>();
+        mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        node->AggregateObject(mob);
+
+        Ptr<NrUeRrc> rrc = CreateObject<NrUeRrc>();
+        rrc->SetUseRlcSm(false);
+        rrc->SetAttribute("UseNtnRlcAm", BooleanValue(false));
+        rrc->SetAttribute("EnableRachLessHandover", BooleanValue(false));
+        rrc->InitializeSap();
+        rrc->SetNrCcmRrcSapProvider(&saps.ccm);
+        rrc->SetNrMacSapProvider(&saps.mac);
+        rrc->SetNrUeCphySapProvider(&saps.cphy, 0);
+        rrc->SetNrUeCmacSapProvider(&saps.cmac, 0);
+        rrc->SetNrUeRrcSapUser(&saps.rrcUser);
+        rrc->SetAsSapUser(&saps.asUser);
+        rrc->SetImsi(imsi);
+        rrc->InitializeSrb0();
+
+        Ptr<NrUeNetDevice> dev = CreateObject<NrUeNetDevice>();
+        dev->SetNode(node);
+        dev->SetAttribute("NrUeRrc", PointerValue(rrc));
+        dev->SetImsi(imsi);
+
+        guard.ueDevs.push_back(dev);
+        guard.ueRrcs.push_back(rrc);
+        return {node, dev, rrc};
+    }
+
+    /**
+     * @brief Build a standalone NrUeNetDevice without RRC for throughput-only tests.
+     *
+     * @param guard RAII cleanup guard tracking the device.
+     * @param imsi UE IMSI.
+     * @return Pair of (UE node, UE net device).
+     */
+    static std::pair<Ptr<Node>, Ptr<NrUeNetDevice>> CreateMockUeForTraffic(
+        KpiCollectorTestGuard& guard,
+        uint64_t imsi)
+    {
+        Ptr<Node> node = CreateObject<Node>();
+        Ptr<GeocentricEcefMobilityModel> mob = CreateObject<GeocentricEcefMobilityModel>();
+        mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        node->AggregateObject(mob);
+
+        Ptr<NrUeNetDevice> dev = CreateObject<NrUeNetDevice>();
+        dev->SetNode(node);
+        dev->SetImsi(imsi);
+        guard.ueDevs.push_back(dev);
+        return {node, dev};
+    }
+
+    /**
+     * @brief Schedule mock-attached NrUeRrc transition to CONNECTED_NORMALLY by t = 4 ms.
+     *
+     * @param rrc Standalone NrUeRrc instance.
+     * @param cellId Initial serving cell ID.
+     * @param rnti Initial C-RNTI.
+     */
+    static void ScheduleUeAttach(Ptr<NrUeRrc> rrc, uint16_t cellId, uint16_t rnti)
+    {
+        Simulator::Schedule(MilliSeconds(1), [rrc, cellId]() {
+            rrc->GetAsSapProvider()->ForceCampedOnGnb(cellId, 100);
+            rrc->GetAsSapProvider()->Connect();
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = 25;
+            mib.numerology = 0;
+            rrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(cellId, 100, mib);
+
+            NrRrcSap::SystemInformation si{};
+            si.haveSib2 = true;
+            si.sib2.freqInfo.ulCarrierFreq = 100;
+            si.sib2.freqInfo.ulBandwidth = 25;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+                52;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+                10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 2;
+            si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 0;
+            rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(si);
+        });
+
+        Simulator::Schedule(MilliSeconds(2), [rrc, rnti]() {
+            rrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(rnti);
+            rrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+        });
+
+        Simulator::Schedule(MilliSeconds(3), [rrc]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 1;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+    }
+
+    /**
+     * @brief Build a handover RrcConnectionReconfiguration command for a standalone NrUeRrc.
+     *
+     * @param targetCellId Target cell ID.
+     * @param newRnti Target C-RNTI.
+     * @param txId RRC transaction identifier.
+     * @return Handover reconfiguration message.
+     */
+    static NrRrcSap::RrcConnectionReconfiguration BuildHandoverCmd(uint16_t targetCellId,
+                                                                   uint16_t newRnti,
+                                                                   uint8_t txId)
+    {
+        NrRrcSap::RrcConnectionReconfiguration hoCmd{};
+        hoCmd.rrcTransactionIdentifier = txId;
+        hoCmd.haveMobilityControlInfo = true;
+        hoCmd.mobilityControlInfo.targetPhysCellId = targetCellId;
+        hoCmd.mobilityControlInfo.newUeIdentity = newRnti;
+        hoCmd.mobilityControlInfo.haveCarrierFreq = true;
+        hoCmd.mobilityControlInfo.carrierFreq.dlCarrierFreq = 100;
+        hoCmd.mobilityControlInfo.carrierFreq.ulCarrierFreq = 100;
+        hoCmd.mobilityControlInfo.haveCarrierBandwidth = true;
+        hoCmd.mobilityControlInfo.carrierBandwidth.dlBandwidth = 25;
+        hoCmd.mobilityControlInfo.carrierBandwidth.ulBandwidth = 25;
+        hoCmd.mobilityControlInfo.haveServingCellConfigCommon = true;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.ulNumerology = 0;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.tddPattern =
+            "DL|DL|DL|DL|DL|S|UL|UL|UL|UL|";
+        hoCmd.mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+        hoCmd.mobilityControlInfo.haveRachConfigDedicated = true;
+        hoCmd.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 60;
+        hoCmd.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+            .numberOfRaPreambles = 52;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .preambleTransMax = 10;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .raResponseWindowSize = 10;
+        hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+            .connEstFailCount = 2;
+        hoCmd.haveRadioResourceConfigDedicated = true;
+        hoCmd.radioResourceConfigDedicated.havePhysicalConfigDedicated = false;
+        NrRrcSap::SrbToAddMod srb1{};
+        srb1.srbIdentity = 1;
+        srb1.logicalChannelConfig.priority = 1;
+        srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+        srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+        srb1.logicalChannelConfig.logicalChannelGroup = 0;
+        hoCmd.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+        return hoCmd;
+    }
+
+    /**
+     * @brief Schedule one complete UE handover (HandoverStart at @p startAt, HandoverEndOk at
+     *        @p endAt).
+     *
+     * @param rrc Target standalone NrUeRrc.
+     * @param startAt Simulation time of HandoverStart.
+     * @param endAt Simulation time of HandoverEndOk.
+     * @param targetCellId Target cell ID.
+     * @param newRnti New C-RNTI.
+     * @param txId RRC transaction identifier.
+     */
+    static void ScheduleHandover(Ptr<NrUeRrc> rrc,
+                                 Time startAt,
+                                 Time endAt,
+                                 uint16_t targetCellId,
+                                 uint16_t newRnti,
+                                 uint8_t txId)
+    {
+        Simulator::Schedule(startAt, [rrc, targetCellId, newRnti, txId]() {
+            rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(
+                BuildHandoverCmd(targetCellId, newRnti, txId));
+        });
+        Simulator::Schedule(endAt, [rrc]() {
+            rrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+        });
+    }
+
+    /**
+     * @brief Install a loopback UDP PacketSink and matching sender socket on @p node.
+     *
+     * @param guard RAII cleanup guard tracking the sender socket.
+     * @param node Node with InternetStackHelper installed.
+     * @param port Local UDP listening port.
+     * @return Pair of (PacketSink, UDP sender socket targeting 127.0.0.1:@p port).
+     */
+    static std::pair<Ptr<PacketSink>, Ptr<Socket>> InstallLoopbackSink(
+        KpiCollectorTestGuard& guard,
+        Ptr<Node> node,
+        uint16_t port)
+    {
+        PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), port));
+        ApplicationContainer apps = sinkHelper.Install(node);
+        apps.Start(Seconds(0.0));
+        Ptr<PacketSink> sink = DynamicCast<PacketSink>(apps.Get(0));
+
+        Ptr<Socket> txSock = Socket::CreateSocket(node, UdpSocketFactory::GetTypeId());
+        txSock->Connect(InetSocketAddress(Ipv4Address("127.0.0.1"), port));
+        guard.txSockets.push_back(txSock);
+        return {sink, txSock};
+    }
+
+    /**
+     * @brief Schedule a deterministic burst of UDP payload packets into a loopback PacketSink.
+     *
+     * @param at Simulation time to transmit the burst.
+     * @param txSock Connected loopback UDP socket.
+     * @param numPackets Number of packets to send in the burst.
+     * @param packetBytes Payload size of each packet in bytes.
+     */
+    static void ScheduleUdpBurst(Time at,
+                                 Ptr<Socket> txSock,
+                                 uint32_t numPackets,
+                                 uint32_t packetBytes)
+    {
+        Simulator::Schedule(at, [txSock, numPackets, packetBytes]() {
+            for (uint32_t i = 0; i < numPackets; ++i)
+            {
+                txSock->Send(Create<Packet>(packetBytes));
+            }
+        });
+    }
+
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+    /**
+     * @brief Run @p fn in a forked child process so a UAF crash is caught as a clean failure.
+     *
+     * @param fn Function to execute in the child process.
+     * @param outcome Output description of child termination status.
+     * @return True if the child exited normally with status 0.
+     */
+    static bool RunsWithoutCrash(const std::function<void()>& fn, std::string* outcome)
+    {
+        std::cout.flush();
+        std::cerr.flush();
+        std::clog.flush();
+        std::fflush(nullptr);
+        const pid_t pid = fork();
+        if (pid < 0)
+        {
+            *outcome = "fork failed";
+            return false;
+        }
+        if (pid == 0)
+        {
+            fn();
+            _exit(0);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid)
+        {
+            *outcome = "waitpid failed";
+            return false;
+        }
+        std::ostringstream oss;
+        if (WIFEXITED(status))
+        {
+            oss << "exited with status " << WEXITSTATUS(status);
+            *outcome = oss.str();
+            return WEXITSTATUS(status) == 0;
+        }
+        if (WIFSIGNALED(status))
+        {
+            oss << "terminated by signal " << WTERMSIG(status);
+        }
+        else
+        {
+            oss << "terminated abnormally";
+        }
+        *outcome = oss.str();
+        return false;
+    }
+#endif
+
+    /**
+     * @brief Sub-test 1: Destroying NrNtnKpiCollector without calling Dispose() (e.g., when
+     *        NrNtnScenarioResult leaves scope before simulation end) must disconnect raw-this
+     *        HandoverStart and HandoverEndOk callbacks from NrUeRrc so subsequent handovers do
+     *        not trigger heap use-after-free.
+     */
+    void VerifyDestructorDisconnectsHandoverTracesNoUaf()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        for (const bool callStartBeforeDrop : {false, true})
+        {
+            std::string outcome;
+            const bool ok = RunsWithoutCrash(
+                [callStartBeforeDrop]() {
+                    Config::Reset();
+                    KpiMockUeSapBundle ueSaps;
+                    KpiCollectorTestGuard guard;
+
+                    auto [gnbNode, gnbDev] = CreateMockGnb(guard, 1);
+                    auto [ueNode, ueDev, ueRrc] = CreateMockUeWithRrc(guard, ueSaps, 101);
+                    NetDeviceContainer gnbDevs;
+                    gnbDevs.Add(gnbDev);
+                    NetDeviceContainer ueDevs;
+                    ueDevs.Add(ueDev);
+
+                    uint32_t observedStarts = 0;
+                    uint32_t observedEnds = 0;
+                    ueRrc->TraceConnectWithoutContext(
+                        "HandoverStart",
+                        MakeBoundCallback(
+                            +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t, uint16_t) {
+                                ++(*cnt);
+                            },
+                            &observedStarts));
+                    ueRrc->TraceConnectWithoutContext(
+                        "HandoverEndOk",
+                        MakeBoundCallback(
+                            +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); },
+                            &observedEnds));
+
+                    ScheduleUeAttach(ueRrc, 1, 11);
+
+                    auto& quarantine = QuarantinedKpiCollector::Quarantine();
+                    quarantine.Release();
+                    quarantine.destroyed = false;
+
+                    Ptr<NrNtnKpiCollector> collector = CreateObject<QuarantinedKpiCollector>();
+                    collector->Configure(gnbDevs, ueDevs);
+                    if (callStartBeforeDrop)
+                    {
+                        collector->Start(MilliSeconds(5));
+                    }
+
+                    // Drop collector without Dispose(), mirroring NrNtnScenarioResult leaving
+                    // scope before simulation end.
+                    Simulator::Schedule(MilliSeconds(6), [&collector, &quarantine]() {
+                        collector = nullptr;
+                        if (!quarantine.destroyed)
+                        {
+                            _exit(3);
+                        }
+                    });
+
+                    // Subsequent handover fires both HandoverStart and HandoverEndOk while the
+                    // freed collector memory is quarantined and poisoned with 0x5A.
+                    ScheduleHandover(ueRrc, MilliSeconds(10), MilliSeconds(25), 1, 22, 2);
+
+                    Simulator::Stop(MilliSeconds(35));
+                    Simulator::Run();
+
+                    if (observedStarts != 1u || observedEnds != 1u)
+                    {
+                        quarantine.Release();
+                        _exit(5);
+                    }
+                    if (!quarantine.IsPoisonIntact())
+                    {
+                        quarantine.Release();
+                        _exit(4);
+                    }
+                    quarantine.Release();
+                },
+                &outcome);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "~NrNtnKpiCollector() (startBeforeDrop="
+                    << callStartBeforeDrop
+                    << ") must disconnect HandoverStart/HandoverEndOk traces before freeing "
+                       "memory to prevent heap UAF ("
+                    << outcome << ")");
+        }
+#endif
+    }
+
+    /**
+     * @brief Sub-test 2: NrNtnKpiCollector::DoDispose() must disconnect HandoverStart and
+     *        HandoverEndOk trace callbacks so handovers occurring after Dispose() do not fire
+     *        into the disposed collector.
+     */
+    void VerifyDoDisposeDisconnectsHandoverTraces()
+    {
+        Config::Reset();
+        KpiMockUeSapBundle ueSaps;
+        KpiCollectorTestGuard guard;
+
+        auto [gnbNode, gnbDev] = CreateMockGnb(guard, 1);
+        auto [ueNode, ueDev, ueRrc] = CreateMockUeWithRrc(guard, ueSaps, 102);
+        NetDeviceContainer gnbDevs;
+        gnbDevs.Add(gnbDev);
+        NetDeviceContainer ueDevs;
+        ueDevs.Add(ueDev);
+
+        uint32_t observedStarts = 0;
+        uint32_t observedEnds = 0;
+        ueRrc->TraceConnectWithoutContext(
+            "HandoverStart",
+            MakeBoundCallback(
+                +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*cnt); },
+                &observedStarts));
+        ueRrc->TraceConnectWithoutContext(
+            "HandoverEndOk",
+            MakeBoundCallback(+[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); },
+                              &observedEnds));
+
+        ScheduleUeAttach(ueRrc, 1, 12);
+
+        Ptr<NrNtnKpiCollector> collector = CreateObject<NrNtnKpiCollector>();
+        collector->Configure(gnbDevs, ueDevs);
+
+        // Handover #1 while active: 15 ms interruption.
+        ScheduleHandover(ueRrc, MilliSeconds(10), MilliSeconds(25), 1, 22, 2);
+
+        NrNtnKpiSummary beforeDispose;
+        NrNtnKpiSummary rightAfterDispose;
+        Simulator::Schedule(MilliSeconds(30), [&]() {
+            beforeDispose = collector->GetSummary();
+            collector->Dispose();
+            rightAfterDispose = collector->GetSummary();
+        });
+
+        // Handover #2 after Dispose(): must not be delivered to collector.
+        ScheduleHandover(ueRrc, MilliSeconds(40), MilliSeconds(60), 1, 33, 3);
+
+        Simulator::Stop(MilliSeconds(70));
+        Simulator::Run();
+
+        const NrNtnKpiSummary afterPostDisposeHo = collector->GetSummary();
+
+        NS_TEST_EXPECT_MSG_EQ(observedStarts,
+                              2u,
+                              "Precondition: UE RRC must fire HandoverStart twice");
+        NS_TEST_EXPECT_MSG_EQ(observedEnds,
+                              2u,
+                              "Precondition: UE RRC must fire HandoverEndOk twice");
+        NS_TEST_EXPECT_MSG_EQ(beforeDispose.totalHandoverStarts,
+                              1u,
+                              "Active collector must record the first HandoverStart");
+        NS_TEST_EXPECT_MSG_EQ(beforeDispose.totalHandoverCompletions,
+                              1u,
+                              "Active collector must record the first HandoverEndOk");
+        NS_TEST_EXPECT_MSG_EQ_TOL(beforeDispose.meanHandoverInterruptionMs,
+                                  15.0,
+                                  1e-3,
+                                  "First handover interruption time must be 15.0 ms");
+        NS_TEST_EXPECT_MSG_EQ(
+            afterPostDisposeHo.totalHandoverStarts,
+            rightAfterDispose.totalHandoverStarts,
+            "DoDispose() must disconnect HandoverStart so post-dispose handovers are not counted");
+        NS_TEST_EXPECT_MSG_EQ(
+            afterPostDisposeHo.totalHandoverCompletions,
+            rightAfterDispose.totalHandoverCompletions,
+            "DoDispose() must disconnect HandoverEndOk so post-dispose handovers are not counted");
+    }
+
+    /**
+     * @brief Sub-test 3: Re-calling NrNtnKpiCollector::Configure() must disconnect previously
+     *        connected UE RRC handover traces so re-Configure() with the same UE does not
+     *        double-count handovers, and re-Configure() with a replacement or empty UE set stops
+     *        counting handovers on removed UEs.
+     */
+    void VerifyReConfigureDisconnectsPreviousHandoverTraces()
+    {
+        Config::Reset();
+        KpiMockUeSapBundle ue0Saps;
+        KpiMockUeSapBundle ue1Saps;
+        KpiCollectorTestGuard guard;
+
+        auto [gnbNode, gnbDev] = CreateMockGnb(guard, 1);
+        auto [ue0Node, ue0Dev, ue0Rrc] = CreateMockUeWithRrc(guard, ue0Saps, 201);
+        auto [ue1Node, ue1Dev, ue1Rrc] = CreateMockUeWithRrc(guard, ue1Saps, 202);
+
+        NetDeviceContainer gnbDevs;
+        gnbDevs.Add(gnbDev);
+        NetDeviceContainer ue0Only;
+        ue0Only.Add(ue0Dev);
+        NetDeviceContainer ue1Only;
+        ue1Only.Add(ue1Dev);
+
+        ScheduleUeAttach(ue0Rrc, 1, 11);
+        ScheduleUeAttach(ue1Rrc, 1, 12);
+
+        Ptr<NrNtnKpiCollector> collector = CreateObject<NrNtnKpiCollector>();
+        guard.collectors.push_back(collector);
+
+        // Configure twice with the same UE: must not attach duplicate handover callbacks.
+        collector->Configure(gnbDevs, ue0Only);
+        collector->Configure(gnbDevs, ue0Only);
+
+        // Single handover on UE0 (20 ms interruption).
+        ScheduleHandover(ue0Rrc, MilliSeconds(10), MilliSeconds(30), 1, 21, 2);
+
+        NrNtnKpiSummary afterSameUeReconfig;
+        uint32_t sampleHoCountAfterReconfig = 0;
+        NrNtnKpiSummary rightAfterSwitchToUe1;
+        NrNtnKpiSummary afterOldUe0Ho;
+        NrNtnKpiSummary afterNewUe1Ho;
+        NrNtnKpiSummary rightAfterEmptyReconfig;
+        NrNtnKpiSummary afterUe1HoWhenEmpty;
+
+        Simulator::Schedule(MilliSeconds(35), [&]() {
+            collector->SampleNow();
+            afterSameUeReconfig = collector->GetSummary();
+            if (!collector->GetSamples().empty())
+            {
+                sampleHoCountAfterReconfig = collector->GetSamples().back().handoverCount;
+            }
+            // Re-Configure to monitor only UE1, replacing UE0.
+            collector->Configure(gnbDevs, ue1Only);
+            rightAfterSwitchToUe1 = collector->GetSummary();
+        });
+
+        // Handover on replaced UE0 must not increment collector counts.
+        ScheduleHandover(ue0Rrc, MilliSeconds(45), MilliSeconds(60), 1, 31, 3);
+        Simulator::Schedule(MilliSeconds(65), [&]() { afterOldUe0Ho = collector->GetSummary(); });
+
+        // Handover on newly configured UE1 must increment collector counts exactly once.
+        ScheduleHandover(ue1Rrc, MilliSeconds(75), MilliSeconds(100), 1, 22, 2);
+        Simulator::Schedule(MilliSeconds(105), [&]() {
+            afterNewUe1Ho = collector->GetSummary();
+            // Re-Configure with an empty UE container must disconnect UE1 as well.
+            collector->Configure(gnbDevs, NetDeviceContainer());
+            rightAfterEmptyReconfig = collector->GetSummary();
+        });
+
+        ScheduleHandover(ue1Rrc, MilliSeconds(115), MilliSeconds(130), 1, 32, 3);
+        Simulator::Schedule(MilliSeconds(135),
+                            [&]() { afterUe1HoWhenEmpty = collector->GetSummary(); });
+
+        Simulator::Stop(MilliSeconds(145));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(
+            afterSameUeReconfig.totalHandoverStarts,
+            1u,
+            "Re-Configure() with the same UE must not double-count HandoverStart");
+        NS_TEST_EXPECT_MSG_EQ(
+            afterSameUeReconfig.totalHandoverCompletions,
+            1u,
+            "Re-Configure() with the same UE must not double-count HandoverEndOk");
+        NS_TEST_EXPECT_MSG_EQ(
+            sampleHoCountAfterReconfig,
+            1u,
+            "Per-UE sample handoverCount must equal 1 after re-Configure() and one handover");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            afterSameUeReconfig.meanHandoverInterruptionMs,
+            20.0,
+            1e-3,
+            "Handover interruption time after re-Configure() must remain 20.0 ms");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            afterOldUe0Ho.totalHandoverStarts,
+            rightAfterSwitchToUe1.totalHandoverStarts,
+            "Re-Configure() to a different UE must disconnect HandoverStart from the removed UE");
+        NS_TEST_EXPECT_MSG_EQ(
+            afterOldUe0Ho.totalHandoverCompletions,
+            rightAfterSwitchToUe1.totalHandoverCompletions,
+            "Re-Configure() to a different UE must disconnect HandoverEndOk from the removed UE");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            afterNewUe1Ho.totalHandoverStarts,
+            rightAfterSwitchToUe1.totalHandoverStarts + 1u,
+            "Re-Configure() must connect HandoverStart on the newly configured UE");
+        NS_TEST_EXPECT_MSG_EQ(
+            afterNewUe1Ho.totalHandoverCompletions,
+            rightAfterSwitchToUe1.totalHandoverCompletions + 1u,
+            "Re-Configure() must connect HandoverEndOk on the newly configured UE");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            afterUe1HoWhenEmpty.totalHandoverStarts,
+            rightAfterEmptyReconfig.totalHandoverStarts,
+            "Re-Configure() with an empty UE container must disconnect previous HandoverStart");
+        NS_TEST_EXPECT_MSG_EQ(
+            afterUe1HoWhenEmpty.totalHandoverCompletions,
+            rightAfterEmptyReconfig.totalHandoverCompletions,
+            "Re-Configure() with an empty UE container must disconnect previous HandoverEndOk");
+    }
+
+    /**
+     * @brief Sub-test 4: On a multi-UE single-snapshot run (delta_t == 0.0 with m_samples.size()
+     *        >= 2 and no explicit throughputWindow or trafficDuration), GetSummary() must not
+     *        clamp winSec to 1 us and inflate throughput by 1,000,000x.
+     */
+    void VerifyMultiUeSingleSnapshotThroughputNotInflated()
+    {
+        Config::Reset();
+        KpiCollectorTestGuard guard;
+
+        auto [gnbNode, gnbDev] = CreateMockGnb(guard, 1);
+        auto [ue0Node, ue0Dev] = CreateMockUeForTraffic(guard, 301);
+        auto [ue1Node, ue1Dev] = CreateMockUeForTraffic(guard, 302);
+
+        InternetStackHelper internet;
+        internet.Install(ue0Node);
+        internet.Install(ue1Node);
+
+        auto [ue0DlSink, ue0DlTx] = InstallLoopbackSink(guard, ue0Node, 9100);
+        auto [ue0UlSink, ue0UlTx] = InstallLoopbackSink(guard, ue0Node, 9101);
+        auto [ue1DlSink, ue1DlTx] = InstallLoopbackSink(guard, ue1Node, 9100);
+        auto [ue1UlSink, ue1UlTx] = InstallLoopbackSink(guard, ue1Node, 9101);
+
+        NetDeviceContainer gnbDevs;
+        gnbDevs.Add(gnbDev);
+        NetDeviceContainer ueDevs;
+        ueDevs.Add(ue0Dev);
+        ueDevs.Add(ue1Dev);
+
+        Ptr<NrNtnKpiCollector> singleSnapCollector = CreateObject<NrNtnKpiCollector>();
+        Ptr<NrNtnKpiCollector> startOnceCollector = CreateObject<NrNtnKpiCollector>();
+        guard.collectors.push_back(singleSnapCollector);
+        guard.collectors.push_back(startOnceCollector);
+
+        singleSnapCollector->Configure(gnbDevs, ueDevs);
+        singleSnapCollector->RegisterDlPacketSink(0, ue0DlSink);
+        singleSnapCollector->RegisterDlPacketSink(1, ue1DlSink);
+        singleSnapCollector->RegisterUlPacketSink(0, ue0UlSink);
+        singleSnapCollector->RegisterUlPacketSink(1, ue1UlSink);
+
+        startOnceCollector->Configure(gnbDevs, ueDevs);
+        startOnceCollector->RegisterDlPacketSink(0, ue0DlSink);
+        startOnceCollector->RegisterDlPacketSink(1, ue1DlSink);
+        startOnceCollector->RegisterUlPacketSink(0, ue0UlSink);
+        startOnceCollector->RegisterUlPacketSink(1, ue1UlSink);
+
+        // Deliver 1.0 Mb DL (62,500 B/UE = 125,000 B total) and 0.5 Mb UL (31,250 B/UE =
+        // 62,500 B total) across [0.1 s, 0.9 s] in 5 bursts of 1,250 B packets.
+        constexpr uint32_t kPktBytes = 1250;
+        for (uint32_t b = 0; b < 5; ++b)
+        {
+            const Time t = MilliSeconds(100 + b * 200);
+            ScheduleUdpBurst(t, ue0DlTx, 10, kPktBytes);
+            ScheduleUdpBurst(t, ue1DlTx, 10, kPktBytes);
+            ScheduleUdpBurst(t, ue0UlTx, 5, kPktBytes);
+            ScheduleUdpBurst(t, ue1UlTx, 5, kPktBytes);
+        }
+
+        // Start() with 500 ms interval at t = 0.95 s before stop at t = 1.0 s triggers only one
+        // snapshot for 2 UEs (m_samples.size() == 2, delta_t == 0.0).
+        Simulator::Schedule(MilliSeconds(950), [startOnceCollector]() {
+            startOnceCollector->Start(MilliSeconds(500));
+        });
+
+        // Single manual SampleNow() at t = 1.0 s for 2 UEs (m_samples.size() == 2, delta_t == 0).
+        Simulator::Schedule(Seconds(1.0),
+                            [singleSnapCollector]() { singleSnapCollector->SampleNow(); });
+
+        Simulator::Stop(Seconds(1.0));
+        Simulator::Run();
+
+        const NrNtnKpiSummary singleSum = singleSnapCollector->GetSummary();
+        NS_TEST_EXPECT_MSG_EQ(singleSum.sampleCount,
+                              2u,
+                              "One SampleNow() across 2 UEs must yield 2 samples");
+        NS_TEST_EXPECT_MSG_EQ(singleSum.totalDlRxBytes,
+                              125000u,
+                              "Cumulative DL bytes across 2 UEs must be 125,000 B");
+        NS_TEST_EXPECT_MSG_EQ(singleSum.totalUlRxBytes,
+                              62500u,
+                              "Cumulative UL bytes across 2 UEs must be 62,500 B");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            singleSum.dlThroughputMbps,
+            0.0,
+            1e-9,
+            "Multi-UE single snapshot (delta_t == 0) without explicit window must report 0.0 Mbps "
+            "DL rather than clamping winSec to 1 us (1,000,000x inflation)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            singleSum.ulThroughputMbps,
+            0.0,
+            1e-9,
+            "Multi-UE single snapshot (delta_t == 0) without explicit window must report 0.0 Mbps "
+            "UL rather than clamping winSec to 1 us (1,000,000x inflation)");
+
+        // Explicit throughputWindow = 1.0 s must still report exact 1.0 Mbps DL / 0.5 Mbps UL.
+        const NrNtnKpiSummary explicitWinSum = singleSnapCollector->GetSummary(Seconds(1.0));
+        NS_TEST_EXPECT_MSG_EQ_TOL(explicitWinSum.dlThroughputMbps,
+                                  1.0,
+                                  1e-6,
+                                  "Explicit 1.0 s throughputWindow must yield 1.0 Mbps DL");
+        NS_TEST_EXPECT_MSG_EQ_TOL(explicitWinSum.ulThroughputMbps,
+                                  0.5,
+                                  1e-6,
+                                  "Explicit 1.0 s throughputWindow must yield 0.5 Mbps UL");
+
+        // Second SampleNow() at the exact same timestamp (t = 1.0 s) still has delta_t == 0.
+        singleSnapCollector->SampleNow();
+        const NrNtnKpiSummary sameTimeSum = singleSnapCollector->GetSummary();
+        NS_TEST_EXPECT_MSG_EQ(sameTimeSum.sampleCount,
+                              4u,
+                              "Two SampleNow() calls at t = 1.0 s across 2 UEs yield 4 samples");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            sameTimeSum.dlThroughputMbps,
+            0.0,
+            1e-9,
+            "Repeated snapshots at identical timestamp (delta_t == 0) must report 0.0 Mbps DL");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            sameTimeSum.ulThroughputMbps,
+            0.0,
+            1e-9,
+            "Repeated snapshots at identical timestamp (delta_t == 0) must report 0.0 Mbps UL");
+
+        // Start() that fires only once before simulation end must also not inflate throughput.
+        const NrNtnKpiSummary startOnceSum = startOnceCollector->GetSummary();
+        NS_TEST_EXPECT_MSG_EQ(startOnceSum.sampleCount,
+                              2u,
+                              "Start(500 ms) at 0.95 s before stop at 1.0 s yields 2 samples");
+        NS_TEST_EXPECT_MSG_EQ(startOnceSum.totalDlRxBytes,
+                              125000u,
+                              "Cumulative DL bytes must be 125,000 B");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            startOnceSum.dlThroughputMbps,
+            0.0,
+            1e-9,
+            "Single-snapshot Start() across 2 UEs must report 0.0 Mbps DL, not 1 Tbps");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            startOnceSum.ulThroughputMbps,
+            0.0,
+            1e-9,
+            "Single-snapshot Start() across 2 UEs must report 0.0 Mbps UL, not 500 Gbps");
+    }
+
+    /**
+     * @brief Sub-test 5: When GetSummary() falls back to the sampling window (no explicit
+     *        throughputWindow or trafficDuration), it must compute throughput from in-window
+     *        per-UE delta bytes rather than dividing live cumulative sink->GetTotalRx() by the
+     *        sub-window duration, while preserving explicit trafficDuration / throughputWindow
+     *        semantics.
+     */
+    void VerifySubWindowSamplingUsesDeltaBytesNotCumulativeBytes()
+    {
+        Config::Reset();
+        KpiCollectorTestGuard guard;
+
+        auto [gnbNode, gnbDev] = CreateMockGnb(guard, 1);
+        auto [ue0Node, ue0Dev] = CreateMockUeForTraffic(guard, 401);
+        auto [ue1Node, ue1Dev] = CreateMockUeForTraffic(guard, 402);
+
+        InternetStackHelper internet;
+        internet.Install(ue0Node);
+        internet.Install(ue1Node);
+
+        auto [ue0DlSink, ue0DlTx] = InstallLoopbackSink(guard, ue0Node, 9200);
+        auto [ue0UlSink, ue0UlTx] = InstallLoopbackSink(guard, ue0Node, 9201);
+        auto [ue1DlSink, ue1DlTx] = InstallLoopbackSink(guard, ue1Node, 9200);
+        auto [ue1UlSink, ue1UlTx] = InstallLoopbackSink(guard, ue1Node, 9201);
+
+        NetDeviceContainer gnbDevs;
+        gnbDevs.Add(gnbDev);
+        NetDeviceContainer ueDevs;
+        ueDevs.Add(ue0Dev);
+        ueDevs.Add(ue1Dev);
+
+        auto setupCollector = [&]() {
+            Ptr<NrNtnKpiCollector> c = CreateObject<NrNtnKpiCollector>();
+            guard.collectors.push_back(c);
+            c->Configure(gnbDevs, ueDevs);
+            c->RegisterDlPacketSink(0, ue0DlSink);
+            c->RegisterDlPacketSink(1, ue1DlSink);
+            c->RegisterUlPacketSink(0, ue0UlSink);
+            c->RegisterUlPacketSink(1, ue1UlSink);
+            return c;
+        };
+
+        Ptr<NrNtnKpiCollector> periodicSubWin = setupCollector();
+        Ptr<NrNtnKpiCollector> manualSubWin = setupCollector();
+        Ptr<NrNtnKpiCollector> idleSubWin = setupCollector();
+        Ptr<NrNtnKpiCollector> explicitDurCollector = setupCollector();
+
+        // Asymmetric steady rates using 1,250 B packets (0.01 Mb/pkt):
+        //   UE0 DL: 12 pkts / 100 ms = 1.2 Mbps    UE1 DL: 4 pkts / 100 ms = 0.4 Mbps (sum 1.6)
+        //   UE0 UL:  2 pkts / 100 ms = 0.2 Mbps    UE1 UL: 6 pkts / 100 ms = 0.6 Mbps (sum 0.8)
+        constexpr uint32_t kPktBytes = 1250;
+        auto scheduleSteadyBurst = [&](Time at) {
+            ScheduleUdpBurst(at, ue0DlTx, 12, kPktBytes);
+            ScheduleUdpBurst(at, ue1DlTx, 4, kPktBytes);
+            ScheduleUdpBurst(at, ue0UlTx, 2, kPktBytes);
+            ScheduleUdpBurst(at, ue1UlTx, 6, kPktBytes);
+        };
+
+        // Pre-window traffic: 10 bursts in [0.05 s, 0.95 s] -> 200,000 B DL, 100,000 B UL.
+        for (uint32_t b = 0; b < 10; ++b)
+        {
+            scheduleSteadyBurst(MilliSeconds(50 + b * 100));
+        }
+        // In-window traffic: 5 bursts in [1.05 s, 1.45 s] -> +100,000 B DL, +50,000 B UL
+        // over the 0.5 s sampling window [1.0 s, 1.5 s] (true rates: 1.6 Mbps DL, 0.8 Mbps UL).
+        for (uint32_t b = 0; b < 5; ++b)
+        {
+            scheduleSteadyBurst(MilliSeconds(1050 + b * 100));
+        }
+        // Post-window traffic: 5 bursts in [1.55 s, 1.75 s] -> +100,000 B DL, +50,000 B UL
+        // (final cumulative totals: 400,000 B DL, 200,000 B UL).
+        for (uint32_t b = 0; b < 5; ++b)
+        {
+            scheduleSteadyBurst(MilliSeconds(1550 + b * 50));
+        }
+
+        // Collector D: explicit trafficDuration = 0.5 s started at t = 0.0 s.
+        explicitDurCollector->Start(MilliSeconds(200), Seconds(0.5));
+
+        // Collector A: periodic sampling over sub-window [1.0 s, 1.5 s] with trafficDuration == 0.
+        Simulator::Schedule(Seconds(1.0),
+                            [periodicSubWin]() { periodicSubWin->Start(MilliSeconds(100)); });
+        NrNtnKpiSummary periodicMidSum;
+        Simulator::Schedule(MilliSeconds(1520), [periodicSubWin, &periodicMidSum]() {
+            periodicSubWin->Stop();
+            periodicMidSum = periodicSubWin->GetSummary();
+        });
+
+        // Collector B: manual SampleNow() bounding the exact same sub-window [1.0 s, 1.5 s].
+        Simulator::Schedule(Seconds(1.0), [manualSubWin]() { manualSubWin->SampleNow(); });
+        Simulator::Schedule(MilliSeconds(1500), [manualSubWin]() { manualSubWin->SampleNow(); });
+
+        // Collector C: idle post-traffic sub-window [1.8 s, 2.0 s] receiving zero new bytes.
+        Simulator::Schedule(MilliSeconds(1800), [idleSubWin]() { idleSubWin->SampleNow(); });
+        Simulator::Schedule(Seconds(2.0), [idleSubWin]() { idleSubWin->SampleNow(); });
+
+        Simulator::Stop(Seconds(2.0));
+        Simulator::Run();
+
+        // Mid-run summary at t = 1.52 s (pre-window bytes excluded, no post-window bytes yet).
+        NS_TEST_EXPECT_MSG_EQ(periodicMidSum.sampleCount,
+                              12u,
+                              "Periodic 100 ms sampling over [1.0 s, 1.5 s] for 2 UEs yields 12 "
+                              "samples");
+        NS_TEST_EXPECT_MSG_EQ(periodicMidSum.totalDlRxBytes,
+                              300000u,
+                              "Cumulative DL bytes at t = 1.52 s must be 300,000 B");
+        NS_TEST_EXPECT_MSG_EQ(periodicMidSum.totalUlRxBytes,
+                              150000u,
+                              "Cumulative UL bytes at t = 1.52 s must be 150,000 B");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            periodicMidSum.dlThroughputMbps,
+            1.6,
+            1e-6,
+            "Periodic sub-window [1.0 s, 1.5 s] DL throughput must use in-window delta (1.6 Mbps) "
+            "instead of cumulative bytes / 0.5 s (4.8 Mbps)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            periodicMidSum.ulThroughputMbps,
+            0.8,
+            1e-6,
+            "Periodic sub-window [1.0 s, 1.5 s] UL throughput must use in-window delta (0.8 Mbps) "
+            "instead of cumulative bytes / 0.5 s (2.4 Mbps)");
+
+        // End-of-sim summary at t = 2.0 s (both pre-window and post-window bytes excluded).
+        const NrNtnKpiSummary periodicEndSum = periodicSubWin->GetSummary();
+        NS_TEST_EXPECT_MSG_EQ(periodicEndSum.totalDlRxBytes,
+                              400000u,
+                              "Final cumulative DL bytes across 2 UEs must be 400,000 B");
+        NS_TEST_EXPECT_MSG_EQ(periodicEndSum.totalUlRxBytes,
+                              200000u,
+                              "Final cumulative UL bytes across 2 UEs must be 200,000 B");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            periodicEndSum.dlThroughputMbps,
+            1.6,
+            1e-6,
+            "Post-Stop traffic must not inflate periodic sub-window DL throughput above 1.6 Mbps");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            periodicEndSum.ulThroughputMbps,
+            0.8,
+            1e-6,
+            "Post-Stop traffic must not inflate periodic sub-window UL throughput above 0.8 Mbps");
+
+        // Manual SampleNow() sub-window [1.0 s, 1.5 s] with asymmetric UE0/UE1 rates.
+        const NrNtnKpiSummary manualEndSum = manualSubWin->GetSummary();
+        NS_TEST_EXPECT_MSG_EQ(manualEndSum.sampleCount,
+                              4u,
+                              "Two SampleNow() snapshots across 2 UEs must yield 4 samples");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            manualEndSum.dlThroughputMbps,
+            1.6,
+            1e-6,
+            "Manual sub-window [1.0 s, 1.5 s] DL throughput must sum per-UE deltas (1.6 Mbps)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            manualEndSum.ulThroughputMbps,
+            0.8,
+            1e-6,
+            "Manual sub-window [1.0 s, 1.5 s] UL throughput must sum per-UE deltas (0.8 Mbps)");
+
+        // Idle post-traffic sub-window [1.8 s, 2.0 s] must report 0.0 Mbps despite 400 kB prior rx.
+        const NrNtnKpiSummary idleSum = idleSubWin->GetSummary();
+        NS_TEST_EXPECT_MSG_EQ(idleSum.totalDlRxBytes,
+                              400000u,
+                              "Idle-window summary must still report 400,000 cumulative DL bytes");
+        NS_TEST_EXPECT_MSG_EQ(idleSum.totalUlRxBytes,
+                              200000u,
+                              "Idle-window summary must still report 200,000 cumulative UL bytes");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            idleSum.dlThroughputMbps,
+            0.0,
+            1e-9,
+            "Idle post-traffic sub-window must report 0.0 Mbps DL rather than cumulative / 0.2 s");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            idleSum.ulThroughputMbps,
+            0.0,
+            1e-9,
+            "Idle post-traffic sub-window must report 0.0 Mbps UL rather than cumulative / 0.2 s");
+
+        // Explicit trafficDuration and explicit throughputWindow precedence must remain intact.
+        const NrNtnKpiSummary explicitDurSum = explicitDurCollector->GetSummary();
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            explicitDurSum.dlThroughputMbps,
+            6.4,
+            1e-6,
+            "Explicit trafficDuration (0.5 s) must divide cumulative 400,000 B DL to 6.4 Mbps");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            explicitDurSum.ulThroughputMbps,
+            3.2,
+            1e-6,
+            "Explicit trafficDuration (0.5 s) must divide cumulative 200,000 B UL to 3.2 Mbps");
+
+        const NrNtnKpiSummary explicitOverrideSum = explicitDurCollector->GetSummary(Seconds(1.0));
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            explicitOverrideSum.dlThroughputMbps,
+            3.2,
+            1e-6,
+            "Explicit throughputWindow (1.0 s) must override trafficDuration (3.2 Mbps DL)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            explicitOverrideSum.ulThroughputMbps,
+            1.6,
+            1e-6,
+            "Explicit throughputWindow (1.0 s) must override trafficDuration (1.6 Mbps UL)");
+    }
+
+    void DoRun() override
+    {
+        VerifyDestructorDisconnectsHandoverTracesNoUaf();
+        VerifyDoDisposeDisconnectsHandoverTraces();
+        VerifyReConfigureDisconnectsPreviousHandoverTraces();
+        VerifyMultiUeSingleSnapshotThroughputNotInflated();
+        VerifySubWindowSamplingUsesDeltaBytesNotCumulativeBytes();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -8144,6 +9643,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnHelperS1uKoffsetSrb1HoConfigTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTransparentFeederRlmRlfAndSrsTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnS1apDelayedResponseStaleContextTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnKpiCollectorLifecycleAndThroughputTestCase(), Duration::QUICK);
     }
 };
 
