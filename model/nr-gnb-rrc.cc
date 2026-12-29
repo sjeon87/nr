@@ -391,6 +391,7 @@ NrUeManager::DoDispose()
     m_pendingChoRemoveX2apIds.clear();
     m_inFlightChoRemoveX2apIds.clear();
     m_deferredChoCandidates.clear();
+    m_hasDeferredChoCandidates = false;
     m_choDelivered = false;
     m_awaitingSnStatusTransfer = false;
     m_ueConnectedNotified = false;
@@ -945,12 +946,13 @@ void
 NrUeManager::DispatchDeferredChoPreparation()
 {
     NS_LOG_FUNCTION(this);
-    if (m_deferredChoCandidates.empty())
+    if (!m_hasDeferredChoCandidates)
     {
         return;
     }
     auto deferred = std::move(m_deferredChoCandidates);
     m_deferredChoCandidates.clear();
+    m_hasDeferredChoCandidates = false;
     PrepareConditionalHandover(deferred);
 }
 
@@ -969,7 +971,7 @@ NrUeManager::PrepareConditionalHandover(
     const std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>& candidates)
 {
     NS_LOG_FUNCTION(this << candidates.size());
-    if (candidates.empty() || m_rrc->m_x2SapProvider == nullptr)
+    if (m_rrc->m_x2SapProvider == nullptr)
     {
         return;
     }
@@ -980,7 +982,16 @@ NrUeManager::PrepareConditionalHandover(
     case CONNECTION_SETUP:
     case ATTACH_REQUEST:
     case CONNECTION_RECONFIGURATION:
-        m_deferredChoCandidates = candidates;
+        if (!candidates.empty() || !m_choCandidates.empty())
+        {
+            m_deferredChoCandidates = candidates;
+            m_hasDeferredChoCandidates = true;
+        }
+        else
+        {
+            m_deferredChoCandidates.clear();
+            m_hasDeferredChoCandidates = false;
+        }
         return;
 
     case CONNECTED_NORMALLY:
@@ -1133,7 +1144,7 @@ NrUeManager::PrepareConditionalHandover(
         anyPendingAck = true;
     }
 
-    if (anyNewOrUpdated && !anyPendingAck)
+    if ((anyNewOrUpdated || m_pendingChoReconfiguration) && !anyPendingAck)
     {
         m_pendingChoReconfiguration = true;
         SendConditionalReconfigurationIfReady();
@@ -1272,6 +1283,7 @@ NrUeManager::CancelAllChoCandidates(uint16_t excludeTargetCellId)
     m_pendingChoRemoveIds.clear();
     m_pendingChoReconfiguration = false;
     m_deferredChoCandidates.clear();
+    m_hasDeferredChoCandidates = false;
     m_deferredChoPrepEvent.Cancel();
     m_sendChoReconfigEvent.Cancel();
     m_choDelivered = false;
@@ -2960,7 +2972,7 @@ NrUeManager::SwitchToState(State newState)
             {
                 m_ueConnectedNotified = true;
             }
-            if (!m_deferredChoCandidates.empty())
+            if (m_hasDeferredChoCandidates)
             {
                 m_deferredChoPrepEvent.Cancel();
                 m_deferredChoPrepEvent =

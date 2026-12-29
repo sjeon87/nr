@@ -413,10 +413,6 @@ NrNtnChoAlgorithm::PrepareUe(uint16_t rnti)
 
     std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> allCandidates =
         BuildCandidateConfigs();
-    if (allCandidates.empty())
-    {
-        return;
-    }
 
     std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> allowedCandidates;
     allowedCandidates.reserve(allCandidates.size());
@@ -428,10 +424,10 @@ NrNtnChoAlgorithm::PrepareUe(uint16_t rnti)
         }
     }
 
-    if (!allowedCandidates.empty())
-    {
-        m_handoverManagementSapUser->PrepareConditionalHandover(rnti, allowedCandidates);
-    }
+    // Forward even an empty candidate list so gNB RRC cancels previously prepared CHO
+    // targets via X2 HANDOVER CANCEL (TS 38.423 Sec. 8.2.4) and removes them on the UE
+    // via condReconfigToRemoveList (TS 38.331 Sec. 5.3.5.13.3).
+    m_handoverManagementSapUser->PrepareConditionalHandover(rnti, allowedCandidates);
 }
 
 void
