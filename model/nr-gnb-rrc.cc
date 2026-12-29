@@ -579,9 +579,12 @@ NrUeManager::SetupDataRadioBearer(NrQosFlow flow,
 
     // we need PDCP only for real RLC, i.e., RLC/UM or RLC/AM
     // if we are using RLC/SM we don't care of anything above RLC
+    const bool isAmDrb =
+        (rlcTypeId == NrRlcAm::GetTypeId() || rlcTypeId == NrNtnRlcAm::GetTypeId());
     if (rlcTypeId != NrRlcSm::GetTypeId())
     {
         Ptr<NrPdcp> pdcp = CreateObject<NrPdcp>();
+        pdcp->SetAmDrb(isAmDrb);
         pdcp->SetRnti(m_rnti);
         pdcp->SetLcId(lcid);
         pdcp->SetNrPdcpSapUser(m_drbPdcpSapUser);
@@ -627,7 +630,7 @@ NrUeManager::SetupDataRadioBearer(NrQosFlow flow,
         m_rrc->m_ccmRrcSapProvider->AddLc(lcinfo, msu);
     }
 
-    if (rlcTypeId == NrRlcAm::GetTypeId() || rlcTypeId == NrNtnRlcAm::GetTypeId())
+    if (isAmDrb)
     {
         drbInfo->m_rlcConfig.choice = NrRrcSap::RlcConfig::AM;
     }

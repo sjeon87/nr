@@ -5,8 +5,10 @@
 #include "ns3/boolean.h"
 #include "ns3/log.h"
 #include "ns3/nr-gnb-rrc.h"
+#include "ns3/nr-ntn-rlc-am.h"
 #include "ns3/nr-pdcp-header.h"
 #include "ns3/nr-radio-bearer-info.h"
+#include "ns3/nr-rlc-am.h"
 #include "ns3/nr-rrc-protocol-ideal.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/simulator.h"
@@ -55,6 +57,19 @@ TryExtractPdcpSn(Ptr<const Packet> pdcpPdu, uint8_t snFieldLength, uint32_t& snO
     copy->RemoveHeader(hdr);
     snOut = hdr.GetSequenceNumber();
     return true;
+}
+
+/**
+ * @brief Check whether an NrRlc entity implements AM RLC (legacy NrRlcAm or NrNtnRlcAm).
+ *
+ * @param rlc Candidate lower-layer RLC entity.
+ * @return True if @p rlc is an NrRlcAm or NrNtnRlcAm instance.
+ */
+bool
+IsAmRlcEntity(Ptr<NrRlc> rlc)
+{
+    return rlc &&
+           (rlc->GetObject<NrRlcAm>() != nullptr || rlc->GetObject<NrNtnRlcAm>() != nullptr);
 }
 
 } // namespace
@@ -192,6 +207,13 @@ NrNtnF1UProxy::AttachToBearer(Ptr<NrPdcp> cuPdcp,
 
     m_cuPdcp->SetNrRlcSapProvider(this);
     m_duRlc->SetNrRlcSapUser(this);
+
+    // F1-U strictly carries DRBs (3GPP TS 38.401 / TS 38.425): ensure CU AM PDCP retains
+    // unconfirmed TX SDUs for lossless DU-switch recovery even when DiscardTimer == 0.
+    if (!m_cuPdcp->IsAmDrb() && IsAmRlcEntity(m_duRlc))
+    {
+        m_cuPdcp->SetAmDrb(true);
+    }
 
     if (m_enableDddsFlowControl && !m_dddsEvent.IsPending() && m_dddsReportInterval > Time(0))
     {
@@ -560,6 +582,10 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
     m_duRlc = newDuRlc;
     m_realDuRlcProvider = m_duRlc->GetNrRlcSapProvider();
     m_duRlc->SetNrRlcSapUser(this);
+    if (m_cuPdcp && !m_cuPdcp->IsAmDrb() && IsAmRlcEntity(m_duRlc))
+    {
+        m_cuPdcp->SetAmDrb(true);
+    }
     if (!newDelayCb.IsNull())
     {
         m_delayCb = newDelayCb;
@@ -655,12 +681,13 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
             {
                 continue;
             }
-            const uint32_t age = computeAge(entry.sn);
+            const uint32_t sn = entry.sn % snMod;
+            const uint32_t age = computeAge(sn);
             if (age > halfMod)
             {
                 continue;
             }
-            if (!queuedSns.insert(entry.sn).second)
+            if (!queuedSns.insert(sn).second)
             {
                 continue;
             }
