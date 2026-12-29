@@ -96,6 +96,7 @@ class NR_EXPORT NrInterference : public NrInterferenceBase
 
     // inherited from LteInterference
     void EndRx() override;
+    void AbortRx() override;
     void SetNoisePowerSpectralDensity(Ptr<const SpectrumValue> noisePsd) override;
 
     /// @brief Notify that a new signal is being perceived in the medium.

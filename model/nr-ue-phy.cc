@@ -2019,6 +2019,7 @@ NrUePhy::DoResetHarq()
     m_harqIdToK1Map.clear();
     m_sendDataChannelsEvent.Cancel();
     m_packetBurstMap.clear();
+    m_receptionEnabled = false;
     if (m_rnti != 0)
     {
         ClearRntiSlotAllocInfo(m_rnti);
@@ -2074,6 +2075,10 @@ NrUePhy::DoReset()
     // control messages queued for the slots ahead (e.g. HARQ feedback) are
     // dropped. Their UL carrier may no longer be the one of this PHY.
     m_rnti = 0;
+    if (m_spectrumPhy)
+    {
+        m_spectrumPhy->SetRnti(0);
+    }
     InitializeMessageList();
 }
 
@@ -3266,6 +3271,10 @@ NrUePhy::ResyncNtnSlotTimeline()
     m_currSlotAllocInfo.m_varTtiAllocInfo.clear();
     m_receptionEnabled = false;
     m_tryToPerformLbt = false;
+    if (m_spectrumPhy)
+    {
+        m_spectrumPhy->AbortActiveRxTx();
+    }
     PurgeStaleSlotAllocInfo();
 
     const Time now = Simulator::Now();

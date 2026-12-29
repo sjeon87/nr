@@ -501,10 +501,30 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
 
     /**
      * @brief Flush all HARQ soft-combining buffers, decoded-TB flags, stored NDI toggle states,
-     *        pending expected TBs, and deferred NDI resets across all RNTIs (3GPP TS 38.321
-     *        Sec. 5.12).
+     *        pending expected TBs, and deferred NDI resets across all RNTIs, and abort any
+     *        in-flight RX/TX operations (3GPP TS 38.321 Sec. 5.12, TS 38.331 Sec. 5.3.5.5.2,
+     *        Sec. 5.3.10.3).
      */
     void ResetHarq();
+
+    /**
+     * @brief Abort any in-flight reception, cancelling pending EndRx and deferred RX events,
+     *        resetting interference RX state, and returning RX states to IDLE.
+     */
+    void AbortActiveRx();
+
+    /**
+     * @brief Abort any in-flight transmission, cancelling pending EndTx events, clearing
+     *        active transmission counters, and returning TX state to IDLE.
+     */
+    void AbortActiveTx();
+
+    /**
+     * @brief Abort both in-flight reception and in-flight transmission, returning the spectrum
+     *        PHY transceiver state machine to IDLE (3GPP TS 38.331 Sec. 5.3.5.5.2, Sec. 5.3.10.3,
+     *        TS 38.213 Sec. 4.1).
+     */
+    void AbortActiveRxTx();
 
     /**
      * @brief Flush HARQ soft-combining buffers, decoded-TB flags, stored NDI toggle states,
@@ -856,11 +876,18 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
                             bool isDeferred);
 
     /**
-     * @brief Record a TA-tolerance deferred RX event so DoDispose can cancel it cleanly.
+     * @brief Record a TA-tolerance deferred RX event so DoDispose and AbortActiveRx can cancel it.
      *
      * @param event Scheduled deferral event ID.
      */
     void TrackDeferredRxEvent(EventId event);
+
+    /**
+     * @brief Record a scheduled EndTx event so DoDispose and AbortActiveTx can cancel it.
+     *
+     * @param event Scheduled EndTx event ID.
+     */
+    void TrackEndTxEvent(EventId event);
     /**
      * @brief Checks if CSI-IM measurement is needed, if not, then it checks if needed to
      * call directly the generation of CSI feedback
@@ -1170,6 +1197,7 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     EventId m_endRxCtrlEvent;                  ///< Pending scheduled EndRxCtrl event
     EventId m_endRxSrsEvent;                   ///< Pending scheduled EndRxSrs event
     std::vector<EventId> m_deferredRxEvents;   ///< Pending TA-tolerance deferred RX events
+    std::vector<EventId> m_endTxEvents;        ///< Pending scheduled EndTx events
     std::vector<ActiveRxDataSignal>
         m_activeRxDataSignals; ///< Accepted signals currently received in RX_DATA
     std::vector<Ptr<const SpectrumSignalParameters>>
