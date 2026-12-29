@@ -5455,13 +5455,23 @@ class NrNtnF1UProxySwitchDuRecoveryAckAndWindowTestCase : public TestCase
                 du1Rlc->GetNrMacSapUser()->ReceivePdu({statusPkt, 1, 3});
             });
 
-            // At t=35 ms (after F1-U feedback delay): switch to DU2 and invoke ReestablishAmDrb().
+            // At t=35 ms (after F1-U feedback delay): switch to DU2 (recovers unconfirmed AM
+            // SDUs SN 3..4 even under DiscardTimer=0). At t=45 ms: sample DU2 deliveries from
+            // SwitchDuBearer(), then invoke ReestablishAmDrb() to verify it also retransmits
+            // only the still-unconfirmed SN 3..4.
+            uint32_t du2CountAfterSwitch = 0U;
+            std::vector<uint32_t> du2SnsAfterSwitch;
             Simulator::Schedule(MilliSeconds(35), [f1u, cuPdcp, du2Rlc]() {
                 f1u->SwitchDuBearer(du2Rlc,
                                     MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(5)),
                                     9,
                                     3);
                 cuPdcp->SetRnti(9);
+            });
+
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                du2CountAfterSwitch = du2Rlc->rxCount;
+                du2SnsAfterSwitch = du2Rlc->receivedSns;
                 cuPdcp->ReestablishAmDrb();
             });
 
@@ -5469,14 +5479,24 @@ class NrNtnF1UProxySwitchDuRecoveryAckAndWindowTestCase : public TestCase
             Simulator::Run();
 
             NS_TEST_EXPECT_MSG_EQ(
-                du2Rlc->rxCount,
+                du2CountAfterSwitch,
                 2U,
-                "[2C] NrNtnF1UProxy must deliver AM ACKs to NrPdcp::m_amUnconfirmedTxSdus so "
-                "ReestablishAmDrb() retransmits only unconfirmed SN 3..4");
-            if (du2Rlc->receivedSns.size() == 2U)
+                "[2C] NrNtnF1UProxy must deliver AM ACKs to NrPdcp::m_amUnconfirmedTxSdus and "
+                "SwitchDuBearer() must recover only unconfirmed SN 3..4 under DiscardTimer=0");
+            if (du2SnsAfterSwitch.size() == 2U)
             {
-                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[0], 3U, "[2C] Retransmitted SN 3");
-                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[1], 4U, "[2C] Retransmitted SN 4");
+                NS_TEST_EXPECT_MSG_EQ(du2SnsAfterSwitch[0], 3U, "[2C] SwitchDuBearer SN 3");
+                NS_TEST_EXPECT_MSG_EQ(du2SnsAfterSwitch[1], 4U, "[2C] SwitchDuBearer SN 4");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->rxCount,
+                4U,
+                "[2C] Subsequent ReestablishAmDrb() must retransmit only still-unconfirmed "
+                "SN 3..4 (never ACKed SN 0..2)");
+            if (du2Rlc->receivedSns.size() == 4U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[2], 3U, "[2C] Retransmitted SN 3");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[3], 4U, "[2C] Retransmitted SN 4");
             }
         }
 
@@ -8057,6 +8077,1497 @@ class NrNtnF1SplitManagerDisposeAndDestructorTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief InspectingMockDuRlc extension retaining copies of every received PDCP PDU so tests can
+ *        trigger out-of-order lower-layer AM delivery confirmations for arbitrary PDCP SNs.
+ */
+class AmAckCapableMockDuRlc : public InspectingMockDuRlc
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param snFieldLength Expected PDCP SN length in bits (12 or 18).
+     */
+    explicit AmAckCapableMockDuRlc(uint8_t snFieldLength = 18)
+        : InspectingMockDuRlc(snFieldLength)
+    {
+    }
+
+    void DoDispose() override
+    {
+        capturedPdus.clear();
+        InspectingMockDuRlc::DoDispose();
+    }
+
+    void DoTransmitPdcpPdu(Ptr<Packet> p) override
+    {
+        if (p)
+        {
+            capturedPdus.push_back(p->Copy());
+        }
+        InspectingMockDuRlc::DoTransmitPdcpPdu(p);
+    }
+
+    std::vector<Ptr<Packet>> capturedPdus; ///< Copies of every received PDCP PDU in arrival order
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.323 Sec. 5.1.2 and TS 38.401 Sec. 8.2.1.1 AM DRB retransmission and
+ *        F1-U Intra-CU Inter-DU handover recovery:
+ *        - Part 1 (1A-1C): NrPdcp::ReestablishAmDrb() must skip already-confirmed SDUs pinned
+ *          behind an unconfirmed SDU, preserve their confirmed status across repeated
+ *          re-establishments, avoid duplicate delivery when EnableReordering=false, prevent target
+ *          RLC TX buffer overflow from dropping genuinely unconfirmed SDUs, and scale cleanly in
+ *          18-bit NTN mode and across SN wrap-around.
+ *        - Part 2 (2A-2D): NrNtnF1UProxy::SwitchDuBearer() must recover unacknowledged AM DRB
+ *          SDUs from m_amUnconfirmedTxSdus even under default DiscardTimer=0 once already
+ *          delivered to the source DU, skip out-of-order confirmed AM SDUs, deduplicate across
+ *          in-flight salvage / DDDS pacing queue / DiscardTimer buffer, support chained DU
+ *          switches, and respect DiscardTimer expiry, SN wrap-around, and half-modulus bounds.
+ */
+class NrPdcpAmReestablishAndF1UAmRecoveryTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrPdcpAmReestablishAndF1UAmRecoveryTestCase()
+        : TestCase("NrPdcp::ReestablishAmDrb skips confirmed AM SDUs and "
+                   "NrNtnF1UProxy::SwitchDuBearer recovers m_amUnconfirmedTxSdus")
+    {
+    }
+
+  private:
+    /**
+     * Part 1 (Sub-cases 1A-1C): NrPdcp::ReestablishAmDrb() skips confirmed SDUs pinned behind
+     * unconfirmed entries.
+     */
+    void RunReestablishAmDrbSkipsConfirmedSdus()
+    {
+        // --- Sub-case 1A: Direct NrPdcp::ReestablishAmDrb() (12-bit & 18-bit), repeated calls,
+        // EnableReordering=false duplicate check, and confirmed-flag preservation ---
+        for (uint8_t snBits : {uint8_t{12}, uint8_t{18}})
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            const std::string tag =
+                std::string("[1A-") + std::to_string(snBits) + "b] ";
+
+            MockCuPdcpSapUser txUser;
+            RecordingTaggedPdcpSapUser rxUser;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> rxPdcp = CreateObject<NrPdcp>();
+            Ptr<AmAckCapableMockDuRlc> srcRlc = CreateObject<AmAckCapableMockDuRlc>(snBits);
+            Ptr<InspectingMockDuRlc> tgtRlc1 = CreateObject<InspectingMockDuRlc>(snBits);
+            Ptr<InspectingMockDuRlc> tgtRlc2 = CreateObject<InspectingMockDuRlc>(snBits);
+            Ptr<InspectingMockDuRlc> tgtRlc3 = CreateObject<InspectingMockDuRlc>(snBits);
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (rxPdcp)
+                {
+                    rxPdcp->SetNrPdcpSapUser(nullptr);
+                    rxPdcp->SetNrRlcSapProvider(nullptr);
+                    rxPdcp->Dispose();
+                    rxPdcp = nullptr;
+                }
+                if (srcRlc)
+                {
+                    srcRlc->SetNrRlcSapUser(nullptr);
+                    srcRlc->Dispose();
+                    srcRlc = nullptr;
+                }
+                for (auto* rlc : {&tgtRlc1, &tgtRlc2, &tgtRlc3})
+                {
+                    if (*rlc)
+                    {
+                        (*rlc)->SetNrRlcSapUser(nullptr);
+                        (*rlc)->Dispose();
+                        *rlc = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            txPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            txPdcp->SetAmDrb(true);
+            txPdcp->SetRnti(1);
+            txPdcp->SetLcId(3);
+            txPdcp->SetNrPdcpSapUser(&txUser);
+            txPdcp->SetNrRlcSapProvider(srcRlc->GetNrRlcSapProvider());
+            srcRlc->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+
+            // Peer RX PDCP with EnableReordering=false (exposes duplicate retransmissions).
+            rxPdcp->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            rxPdcp->SetAttribute("EnableReordering", BooleanValue(false));
+            rxPdcp->SetRnti(1);
+            rxPdcp->SetLcId(3);
+            rxPdcp->SetNrPdcpSapUser(&rxUser);
+
+            // Source delivers confirmed SNs {0, 2, 3, 4, 6} to peer; SNs {1, 5, 7} are lost.
+            srcRlc->SetUePdcpForwarding(rxPdcp, [](uint32_t sn) {
+                return sn != 1U && sn != 5U && sn != 7U;
+            });
+            tgtRlc1->SetUePdcpForwarding(rxPdcp);
+
+            for (uint32_t i = 0; i < 8U; ++i)
+            {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                    CreateTaggedSeqSdu(i, 0x11, 40U + i),
+                    1,
+                    3};
+                txPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(srcRlc->capturedPdus.size(),
+                                  8U,
+                                  tag + "Precondition: source RLC must capture all 8 PDUs");
+
+            // Confirm SN 0 (pops front) and out-of-order SN 2, 3, 4, 6 behind unconfirmed SN 1.
+            for (uint32_t ackIdx : {0U, 2U, 3U, 4U, 6U})
+            {
+                srcRlc->EmitTxPduDelivered(srcRlc->capturedPdus[ackIdx]);
+            }
+
+            // 1st ReestablishAmDrb() into tgtRlc1 (forwarding to EnableReordering=false rxPdcp).
+            txPdcp->SetNrRlcSapProvider(tgtRlc1->GetNrRlcSapProvider());
+            tgtRlc1->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+            txPdcp->ReestablishAmDrb();
+
+            // 2nd ReestablishAmDrb() into tgtRlc2 (consecutive HO/CHO before SN 1 is confirmed):
+            // already-confirmed SN 2, 3, 4, 6 must NOT have been reset to confirmed=false.
+            txPdcp->SetNrRlcSapProvider(tgtRlc2->GetNrRlcSapProvider());
+            tgtRlc2->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+            txPdcp->ReestablishAmDrb();
+
+            // Confirm SN 1 (fills front gap): SN 1 and preserved confirmed SN 2..4 must all pop,
+            // leaving only unconfirmed SN 5 and SN 7 for a 3rd ReestablishAmDrb().
+            tgtRlc2->EmitTxPduDelivered(srcRlc->capturedPdus[1]);
+            txPdcp->SetNrRlcSapProvider(tgtRlc3->GetNrRlcSapProvider());
+            tgtRlc3->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+            txPdcp->ReestablishAmDrb();
+
+            NS_TEST_EXPECT_MSG_EQ(txPdcp->GetStatus().txSn,
+                                  8U,
+                                  tag + "ReestablishAmDrb must preserve TX_NEXT=8");
+            NS_TEST_EXPECT_MSG_EQ(
+                tgtRlc1->rxCount,
+                3U,
+                tag + "1st ReestablishAmDrb must retransmit only unconfirmed SN {1, 5, 7}, "
+                      "skipping confirmed SN {2, 3, 4, 6} pinned behind SN 1");
+            if (tgtRlc1->receivedSns.size() == 3U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc1->receivedSns[0], 1U, tag + "1st retx SN 1");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc1->receivedSns[1], 5U, tag + "1st retx SN 5");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc1->receivedSns[2], 7U, tag + "1st retx SN 7");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc1->receivedPayloadSizes[0], 41U, tag + "SN 1 size");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc1->receivedPayloadSizes[1], 45U, tag + "SN 5 size");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc1->receivedPayloadSizes[2], 47U, tag + "SN 7 size");
+            }
+
+            // Peer RX PDCP (EnableReordering=false) must receive all 8 unique SDUs with 0 dups.
+            NS_TEST_EXPECT_MSG_EQ(
+                rxUser.records.size(),
+                8U,
+                tag + "Peer PDCP (EnableReordering=false) must receive 8 unique SDUs with zero "
+                      "duplicate deliveries of already-confirmed SNs");
+            std::map<uint32_t, uint32_t> rxSeqCounts;
+            for (const auto& rec : rxUser.records)
+            {
+                ++rxSeqCounts[rec.seq];
+            }
+            for (uint32_t seq = 0; seq < 8U; ++seq)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxSeqCounts[seq],
+                                      1U,
+                                      tag + "Seq " << seq << " must be delivered exactly once");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                tgtRlc2->rxCount,
+                3U,
+                tag + "2nd ReestablishAmDrb must still skip confirmed SN {2, 3, 4, 6} without "
+                      "overwriting entry.confirmed = false");
+            if (tgtRlc2->receivedSns.size() == 3U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc2->receivedSns[0], 1U, tag + "2nd retx SN 1");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc2->receivedSns[1], 5U, tag + "2nd retx SN 5");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc2->receivedSns[2], 7U, tag + "2nd retx SN 7");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                tgtRlc3->rxCount,
+                2U,
+                tag + "After confirming SN 1, preserved confirmed SN 2..4 must pop so 3rd "
+                      "ReestablishAmDrb retransmits only SN {5, 7}");
+            if (tgtRlc3->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc3->receivedSns[0], 5U, tag + "3rd retx SN 5");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc3->receivedSns[1], 7U, tag + "3rd retx SN 7");
+            }
+        }
+
+        // --- Sub-case 1B: Real 18-bit NrNtnRlcAm STATUS PDU (ACK_SN=19, NACK=0) followed by
+        // ReestablishAmDrb() into a capacity-constrained target NrNtnRlcAm (MaxTxBufferSize) ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            constexpr uint32_t kTotalSdus = 20U;
+            constexpr uint32_t kSduBytes = 1000U;
+            constexpr uint32_t kTargetMaxTxBufBytes = 5000U; // Fits 2 unconfirmed (2006 B), not 20
+
+            F1AmLoopbackMacSapProvider srcMac;
+            F1AmLoopbackMacSapProvider tgtMac;
+            F1AmLoopbackMacSapProvider ueMac;
+            MockCuPdcpSapUser txUser;
+            RecordingTaggedPdcpSapUser ueUser;
+
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp = CreateObject<NrPdcp>();
+            Ptr<NrNtnRlcAm> srcRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> tgtRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                srcMac.CancelPending();
+                tgtMac.CancelPending();
+                ueMac.CancelPending();
+                srcMac.peer = nullptr;
+                tgtMac.peer = nullptr;
+                ueMac.peer = nullptr;
+                if (txPdcp)
+                {
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (uePdcp)
+                {
+                    uePdcp->SetNrPdcpSapUser(nullptr);
+                    uePdcp->SetNrRlcSapProvider(nullptr);
+                    uePdcp->Dispose();
+                    uePdcp = nullptr;
+                }
+                for (auto* rlc : {&srcRlc, &tgtRlc, &ueRlc})
+                {
+                    if (*rlc)
+                    {
+                        (*rlc)->SetNrMacSapProvider(nullptr);
+                        (*rlc)->SetNrRlcSapUser(nullptr);
+                        (*rlc)->Dispose();
+                        *rlc = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            txPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            txPdcp->SetAmDrb(true);
+            txPdcp->SetRnti(1);
+            txPdcp->SetLcId(3);
+            txPdcp->SetNrPdcpSapUser(&txUser);
+
+            uePdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            uePdcp->SetAttribute("EnableReordering", BooleanValue(false));
+            uePdcp->SetRnti(7);
+            uePdcp->SetLcId(3);
+            uePdcp->SetNrPdcpSapUser(&ueUser);
+
+            for (Ptr<NrNtnRlcAm> rlc : {srcRlc, tgtRlc, ueRlc})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+                rlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(600)));
+                rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(100)));
+                rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+                rlc->SetAttribute("PollPdu", UintegerValue(64));
+                rlc->SetAttribute("PollByte", UintegerValue(1000000));
+                rlc->SetLcId(3);
+            }
+            srcRlc->SetRnti(1);
+            tgtRlc->SetRnti(7);
+            tgtRlc->SetAttribute("MaxTxBufferSize", UintegerValue(kTargetMaxTxBufBytes));
+            ueRlc->SetRnti(7);
+
+            srcRlc->SetNrMacSapProvider(&srcMac);
+            tgtMac.peer = ueRlc->GetNrMacSapUser();
+            tgtMac.delay = MilliSeconds(2);
+            tgtRlc->SetNrMacSapProvider(&tgtMac);
+            ueRlc->SetNrMacSapProvider(&ueMac);
+            ueRlc->SetNrRlcSapUser(uePdcp->GetNrRlcSapUser());
+
+            txPdcp->SetNrRlcSapProvider(srcRlc->GetNrRlcSapProvider());
+            srcRlc->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+
+            // Phase 1: Transmit 20 x 1000 B SDUs over source NrNtnRlcAm (RLC SN 0..19).
+            Simulator::Schedule(MilliSeconds(1), [txPdcp]() {
+                for (uint32_t i = 0; i < kTotalSdus; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateTaggedSeqSdu(i, 0x22, kSduBytes),
+                        1,
+                        3};
+                    txPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(5), [srcRlc]() {
+                for (uint32_t i = 0; i < kTotalSdus; ++i)
+                {
+                    NrMacSapUser::TxOpportunityParameters opp{1024, 0, 0, 0, 1, 3};
+                    srcRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+                }
+            });
+
+            // Phase 2: Source NrNtnRlcAm receives STATUS PDU (ACK_SN=19, NACK=0), confirming
+            // SN 1..18 while SN 0 (NACKed) and SN 19 (unacked tail) remain unconfirmed.
+            Simulator::Schedule(MilliSeconds(10), [srcRlc]() {
+                NrNtnRlcAmHeader hdr;
+                hdr.SetControlPdu(true);
+                hdr.SetAckSn(19);
+                hdr.PushNack(0);
+                Ptr<Packet> statusPkt = Create<Packet>();
+                statusPkt->AddHeader(hdr);
+                NrRlcTag tag(Simulator::Now());
+                statusPkt->AddByteTag(tag);
+                srcRlc->GetNrMacSapUser()->ReceivePdu({statusPkt, 1, 3});
+            });
+
+            // Phase 3: Handover to capacity-constrained target NrNtnRlcAm and ReestablishAmDrb().
+            Simulator::Schedule(MilliSeconds(15), [txPdcp, srcRlc, tgtRlc]() {
+                srcRlc->SetNrRlcSapUser(nullptr);
+                txPdcp->SetRnti(7);
+                txPdcp->SetNrRlcSapProvider(tgtRlc->GetNrRlcSapProvider());
+                tgtRlc->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+                txPdcp->ReestablishAmDrb();
+            });
+
+            Simulator::Schedule(MilliSeconds(20), [tgtRlc]() {
+                for (uint32_t i = 0; i < kTotalSdus; ++i)
+                {
+                    NrMacSapUser::TxOpportunityParameters opp{1024, 0, 0, 0, 7, 3};
+                    tgtRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                tgtRlc->GetTxNext(),
+                2U,
+                "[1B] ReestablishAmDrb must submit only unconfirmed SN 0 and SN 19 to target "
+                "NrNtnRlcAm without replaying confirmed SN 1..18 and overflowing MaxTxBufferSize");
+            NS_TEST_EXPECT_MSG_EQ(
+                ueUser.records.size(),
+                2U,
+                "[1B] Target NrNtnRlcAm must deliver only SN 0 and SN 19 (zero confirmed "
+                "duplicates and zero buffer-overflow drop of genuinely unconfirmed SN 19)");
+            if (ueUser.records.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueUser.records[0].seq, 0U, "[1B] Delivered unconfirmed SN 0");
+                NS_TEST_EXPECT_MSG_EQ(
+                    ueUser.records[1].seq,
+                    19U,
+                    "[1B] Genuinely unconfirmed tail SN 19 must survive without TX buffer overflow");
+            }
+        }
+
+        // --- Sub-case 1C: Large-scale 18-bit NTN mode + 12-bit SN wrap-around ---
+        {
+            // 1C-i: 18-bit NTN mode with 3,000 confirmed SDUs pinned behind unconfirmed SN 0.
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            constexpr uint32_t kConfirmedRun = 3000U;
+            constexpr uint32_t kTotal18b = kConfirmedRun + 2U; // SN 0 + SN 1..3000 + SN 3001
+
+            MockCuPdcpSapUser txUser;
+            CapturingDirectRlcSapProvider srcRlc;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<InspectingMockDuRlc> tgtRlc = CreateObject<InspectingMockDuRlc>(18);
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (tgtRlc)
+                {
+                    tgtRlc->SetNrRlcSapUser(nullptr);
+                    tgtRlc->Dispose();
+                    tgtRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            txPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            txPdcp->SetAmDrb(true);
+            txPdcp->SetRnti(1);
+            txPdcp->SetLcId(3);
+            txPdcp->SetNrPdcpSapUser(&txUser);
+            txPdcp->SetNrRlcSapProvider(&srcRlc);
+
+            for (uint32_t i = 0; i < kTotal18b; ++i)
+            {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                    CreateTaggedSeqSdu(i, 0x33, 24),
+                    1,
+                    3};
+                txPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            }
+
+            // Confirm all 3,000 middle SDUs (SN 1..3000) while SN 0 and SN 3001 stay unconfirmed.
+            for (uint32_t i = 1U; i <= kConfirmedRun; ++i)
+            {
+                txPdcp->GetNrRlcSapUser()->NotifyTxPduDelivered(srcRlc.txPdus[i]);
+            }
+
+            txPdcp->SetNrRlcSapProvider(tgtRlc->GetNrRlcSapProvider());
+            tgtRlc->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+            txPdcp->ReestablishAmDrb();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                tgtRlc->rxCount,
+                2U,
+                "[1C-18b] 18-bit ReestablishAmDrb must skip all 3,000 pinned confirmed SDUs "
+                "and retransmit only SN 0 and SN 3001");
+            if (tgtRlc->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc->receivedSns[0], 0U, "[1C-18b] Retx SN 0");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc->receivedSns[1], 3001U, "[1C-18b] Retx SN 3001");
+            }
+        }
+        {
+            // 1C-ii: 12-bit SN wrap-around (SN 4094..2) with confirmed SN {4095, 0, 1}.
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser txUser;
+            CapturingDirectRlcSapProvider srcRlc;
+            Ptr<NrPdcp> txPdcp = CreateObject<NrPdcp>();
+            Ptr<InspectingMockDuRlc> tgtRlc = CreateObject<InspectingMockDuRlc>(12);
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (txPdcp)
+                {
+                    txPdcp->SetNrPdcpSapUser(nullptr);
+                    txPdcp->SetNrRlcSapProvider(nullptr);
+                    txPdcp->Dispose();
+                    txPdcp = nullptr;
+                }
+                if (tgtRlc)
+                {
+                    tgtRlc->SetNrRlcSapUser(nullptr);
+                    tgtRlc->Dispose();
+                    tgtRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            txPdcp->SetAttribute("SnFieldLength", UintegerValue(12));
+            txPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            txPdcp->SetAmDrb(true);
+            txPdcp->SetRnti(1);
+            txPdcp->SetLcId(3);
+            txPdcp->SetNrPdcpSapUser(&txUser);
+            txPdcp->SetNrRlcSapProvider(&srcRlc);
+            txPdcp->SetStatus(NrPdcp::Status{4094U, 0U});
+
+            // Transmit SNs 4094, 4095, 0, 1, 2.
+            for (uint32_t i = 0; i < 5U; ++i)
+            {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                    CreateMarkedSdu(50U + i, static_cast<uint8_t>(0x21 + i)),
+                    1,
+                    3};
+                txPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+            }
+
+            // Confirm SN 4095 (idx 1), SN 0 (idx 2), SN 1 (idx 3) pinned behind unconfirmed 4094.
+            for (uint32_t idx : {1U, 2U, 3U})
+            {
+                txPdcp->GetNrRlcSapUser()->NotifyTxPduDelivered(srcRlc.txPdus[idx]);
+            }
+
+            txPdcp->SetNrRlcSapProvider(tgtRlc->GetNrRlcSapProvider());
+            tgtRlc->SetNrRlcSapUser(txPdcp->GetNrRlcSapUser());
+            txPdcp->ReestablishAmDrb();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                tgtRlc->rxCount,
+                2U,
+                "[1C-wrap] ReestablishAmDrb across 12-bit wrap-around must retransmit only "
+                "unconfirmed SN 4094 and SN 2");
+            if (tgtRlc->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc->receivedSns[0], 4094U, "[1C-wrap] First retx SN");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc->receivedSns[1], 2U, "[1C-wrap] Second retx SN");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc->receivedFirstPayloadBytes[0],
+                                      0x21U,
+                                      "[1C-wrap] SN 4094 payload marker");
+                NS_TEST_EXPECT_MSG_EQ(tgtRlc->receivedFirstPayloadBytes[1],
+                                      0x25U,
+                                      "[1C-wrap] SN 2 payload marker");
+            }
+        }
+    }
+
+    /**
+     * Part 2 (Sub-cases 2A-2D): NrNtnF1UProxy::SwitchDuBearer() recovers unacknowledged AM DRB
+     * SDUs from NrPdcp::m_amUnconfirmedTxSdus even under default DiscardTimer == 0.
+     */
+    void RunF1USwitchDuBearerRecoversAmUnconfirmedSdus()
+    {
+        // --- Sub-case 2A: End-to-end 18-bit NrNtnRlcAm + NrNtnF1UProxy + default DiscardTimer=0
+        // with unacknowledged AM SDUs already delivered to source DU1 (not in-flight on F1-U) ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            constexpr uint32_t kAckedPreHo = 5U;
+            constexpr uint32_t kUnackedAtDu1 = 4U;
+            constexpr uint32_t kPostHoFresh = 2U;
+            constexpr uint32_t kTotalExpected = kAckedPreHo + kUnackedAtDu1 + kPostHoFresh;
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            F1AmLoopbackMacSapProvider ueMac;
+            MockCuPdcpSapUser cuUser;
+            RecordingTaggedPdcpSapUser ueUser;
+
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrPdcp> uePdcp = CreateObject<NrPdcp>();
+            Ptr<NrNtnRlcAm> du1Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> du2Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                ueMac.CancelPending();
+                du1Mac.peer = nullptr;
+                du2Mac.peer = nullptr;
+                ueMac.peer = nullptr;
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (uePdcp)
+                {
+                    uePdcp->SetNrPdcpSapUser(nullptr);
+                    uePdcp->SetNrRlcSapProvider(nullptr);
+                    uePdcp->Dispose();
+                    uePdcp = nullptr;
+                }
+                for (auto* rlc : {&du1Rlc, &ueRlc, &du2Rlc})
+                {
+                    if (*rlc)
+                    {
+                        (*rlc)->SetNrMacSapProvider(nullptr);
+                        (*rlc)->SetNrRlcSapUser(nullptr);
+                        (*rlc)->Dispose();
+                        *rlc = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            // Default DiscardTimer == 0 (m_txSduBuffer stays empty) + AM DRB enabled.
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            cuPdcp->SetAmDrb(true);
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            uePdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            uePdcp->SetAttribute("EnableReordering", BooleanValue(true));
+            uePdcp->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(100)));
+            uePdcp->SetRnti(1);
+            uePdcp->SetLcId(3);
+            uePdcp->SetNrPdcpSapUser(&ueUser);
+
+            for (Ptr<NrNtnRlcAm> rlc : {du1Rlc, ueRlc, du2Rlc})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+                rlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(600)));
+                rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(100)));
+                rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(10)));
+                rlc->SetAttribute("PollPdu", UintegerValue(16));
+                rlc->SetAttribute("PollByte", UintegerValue(1000000));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            ueRlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+
+            du1Mac.peer = ueRlc->GetNrMacSapUser();
+            du2Mac.peer = ueRlc->GetNrMacSapUser();
+            ueMac.peer = du1Rlc->GetNrMacSapUser();
+            du1Mac.delay = MilliSeconds(5);
+            du2Mac.delay = MilliSeconds(5);
+            ueMac.delay = MilliSeconds(5);
+
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+            ueRlc->SetNrMacSapProvider(&ueMac);
+            ueRlc->SetNrRlcSapUser(uePdcp->GetNrRlcSapUser());
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(5));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Phase 1: Deliver and AM-ACK SN 0..4 over DU1.
+            Simulator::Schedule(MilliSeconds(1), [cuPdcp]() {
+                for (uint32_t i = 0; i < kAckedPreHo; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateTaggedSeqSdu(i, 0x11, 32),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(8), [du1Rlc]() {
+                for (uint32_t i = 0; i < kAckedPreHo; ++i)
+                {
+                    NrMacSapUser::TxOpportunityParameters opp{64, 0, 0, 0, 1, 3};
+                    du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(20), [ueRlc]() {
+                NrMacSapUser::TxOpportunityParameters opp{64, 0, 0, 0, 1, 3};
+                ueRlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+            });
+
+            // Phase 2: Drop DU1 air link; send SN 5..8 at t=40 ms so they ALREADY ARRIVE at DU1
+            // at t=45 ms (not in-flight on F1-U) and are lost on the air link before switch.
+            uint32_t du1TxAckAt38Ms = 0U;
+            Simulator::Schedule(MilliSeconds(38), [&]() {
+                du1TxAckAt38Ms = du1Rlc->GetTxNextAck();
+                du1Mac.dropAll = true;
+            });
+
+            Simulator::Schedule(MilliSeconds(40), [cuPdcp]() {
+                for (uint32_t i = 0; i < kUnackedAtDu1; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateTaggedSeqSdu(kAckedPreHo + i, 0x22, 32),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(48), [du1Rlc]() {
+                for (uint32_t i = 0; i < kUnackedAtDu1; ++i)
+                {
+                    NrMacSapUser::TxOpportunityParameters opp{64, 0, 0, 0, 1, 3};
+                    du1Rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+                }
+            });
+
+            // Phase 3: Intra-CU Inter-DU handover at t=60 ms (WITHOUT calling ReestablishAmDrb).
+            uint32_t du1TxNextAtSwitch = 0U;
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                du1TxNextAtSwitch = du1Rlc->GetTxNext();
+                ueMac.peer = du2Rlc->GetNrMacSapUser();
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(5)),
+                                    7,
+                                    3);
+                cuPdcp->SetRnti(7);
+            });
+
+            Simulator::Schedule(MilliSeconds(65), [cuPdcp]() {
+                for (uint32_t i = 0; i < kPostHoFresh; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateTaggedSeqSdu(kAckedPreHo + kUnackedAtDu1 + i, 0x33, 32),
+                        7,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(75), [du2Rlc]() {
+                for (uint32_t i = 0; i < kTotalExpected; ++i)
+                {
+                    NrMacSapUser::TxOpportunityParameters opp{64, 0, 0, 0, 7, 3};
+                    du2Rlc->GetNrMacSapUser()->NotifyTxOpportunity(opp);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                du1TxAckAt38Ms,
+                kAckedPreHo,
+                "[2A-18b] Precondition: DU1 must ACK all 5 pre-HO SDUs before air drop");
+            NS_TEST_EXPECT_MSG_EQ(
+                du1TxNextAtSwitch,
+                kAckedPreHo + kUnackedAtDu1,
+                "[2A-18b] Precondition: SN 5..8 must already be delivered to DU1 before switch");
+            NS_TEST_EXPECT_MSG_EQ(
+                f1u->GetStats().forwardedTxSduCount,
+                kUnackedAtDu1,
+                "[2A-18b] SwitchDuBearer must recover all 4 unacknowledged AM SDUs (SN 5..8) "
+                "from m_amUnconfirmedTxSdus even when DiscardTimer=0");
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->GetTxNext(),
+                kUnackedAtDu1 + kPostHoFresh,
+                "[2A-18b] Target DU2 must transmit 4 recovered AM SDUs + 2 post-HO SDUs");
+            NS_TEST_EXPECT_MSG_EQ(cuPdcp->GetStatus().txSn,
+                                  kTotalExpected,
+                                  "[2A-18b] CU PDCP TX_NEXT must advance monotonically to 11");
+            NS_TEST_EXPECT_MSG_EQ(
+                ueUser.records.size(),
+                kTotalExpected,
+                "[2A-18b] UE NrPdcp must receive all 11 unique SDUs with zero loss across "
+                "Intra-CU Inter-DU handover under DiscardTimer=0");
+            if (ueUser.records.size() == kTotalExpected)
+            {
+                for (uint32_t i = 0; i < kTotalExpected; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(ueUser.records[i].seq, i, "[2A-18b] UE seq order");
+                    const uint8_t expTag =
+                        (i < kAckedPreHo) ? 0x11 : ((i < kAckedPreHo + kUnackedAtDu1) ? 0x22 : 0x33);
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueUser.records[i].tag),
+                                          static_cast<uint32_t>(expTag),
+                                          "[2A-18b] UE phase tag");
+                }
+            }
+        }
+        {
+            // 2A-12b: 12-bit SN header compatibility with SetAmDrb(true) and DiscardTimer=0.
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<AmAckCapableMockDuRlc> du1Rlc = CreateObject<AmAckCapableMockDuRlc>(12);
+            Ptr<InspectingMockDuRlc> du2Rlc = CreateObject<InspectingMockDuRlc>(12);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (du1Rlc)
+                {
+                    du1Rlc->SetNrRlcSapUser(nullptr);
+                    du1Rlc->Dispose();
+                    du1Rlc = nullptr;
+                }
+                if (du2Rlc)
+                {
+                    du2Rlc->SetNrRlcSapUser(nullptr);
+                    du2Rlc->Dispose();
+                    du2Rlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(12));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            cuPdcp->SetAmDrb(true);
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(4));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 3U; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(120U + i, static_cast<uint8_t>(0x31 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // Confirm SN 0 at t=12 ms (arrives CU at t=16 ms); SN 1..2 remain unconfirmed at DU1.
+            Simulator::Schedule(MilliSeconds(12), [du1Rlc]() {
+                if (!du1Rlc->capturedPdus.empty())
+                {
+                    du1Rlc->EmitTxPduDelivered(du1Rlc->capturedPdus[0]);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(25), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(6)),
+                                    19,
+                                    5);
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->rxCount,
+                2U,
+                "[2A-12b] 12-bit AM DRB SwitchDuBearer under DiscardTimer=0 must recover SN 1..2");
+            if (du2Rlc->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSnLengths[0], 12U, "[2A-12b] 12-bit header");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedPduSizes[0], 123U, "[2A-12b] 2B hdr + 121B");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedPduSizes[1], 124U, "[2A-12b] 2B hdr + 122B");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[0], 1U, "[2A-12b] Recovered SN 1");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[1], 2U, "[2A-12b] Recovered SN 2");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedFirstPayloadBytes[0], 0x32U, "[2A-12b] SN 1");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedFirstPayloadBytes[1], 0x33U, "[2A-12b] SN 2");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedRntis[0], 19U, "[2A-12b] Target RNTI");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedLcids[0], 5U, "[2A-12b] Target LCID");
+            }
+        }
+
+        // --- Sub-case 2B: SwitchDuBearer() with DiscardTimer=0 + SetAmDrb(true) + out-of-order
+        // confirmed AM SDUs pinned behind an unconfirmed SDU ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<AmAckCapableMockDuRlc> du1Rlc = CreateObject<AmAckCapableMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (du1Rlc)
+                {
+                    du1Rlc->SetNrRlcSapUser(nullptr);
+                    du1Rlc->Dispose();
+                    du1Rlc = nullptr;
+                }
+                if (du2Rlc)
+                {
+                    du2Rlc->SetNrRlcSapUser(nullptr);
+                    du2Rlc->Dispose();
+                    du2Rlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            cuPdcp->SetAmDrb(true);
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(5));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Send SN 0..5 at t=5 ms -> all 6 arrive at DU1 at t=10 ms.
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 6U; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(100U + i, static_cast<uint8_t>(0x11 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // At t=15 ms: confirm SN 0, 2, 3, 5 out-of-order (arrives CU at t=20 ms);
+            // SN 1 and SN 4 stay unconfirmed, pinning confirmed SN 2, 3, 5 in m_amUnconfirmedTxSdus.
+            Simulator::Schedule(MilliSeconds(15), [du1Rlc]() {
+                if (du1Rlc->capturedPdus.size() == 6U)
+                {
+                    for (uint32_t idx : {0U, 2U, 3U, 5U})
+                    {
+                        du1Rlc->EmitTxPduDelivered(du1Rlc->capturedPdus[idx]);
+                    }
+                }
+            });
+
+            // At t=30 ms: SwitchDuBearer must forward ONLY unconfirmed SN 1 and SN 4.
+            Simulator::Schedule(MilliSeconds(30), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(5)),
+                                    15,
+                                    4);
+            });
+
+            Simulator::Stop(MilliSeconds(70));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                f1u->GetStats().forwardedTxSduCount,
+                2U,
+                "[2B] SwitchDuBearer must count only the 2 genuinely unconfirmed AM SDUs");
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->rxCount,
+                2U,
+                "[2B] SwitchDuBearer must recover SN {1, 4} and skip confirmed SN {2, 3, 5} "
+                "pinned behind SN 1");
+            if (du2Rlc->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[0], 1U, "[2B] Recovered SN 1");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[1], 4U, "[2B] Recovered SN 4");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedPayloadSizes[0], 101U, "[2B] SN 1 size");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedPayloadSizes[1], 104U, "[2B] SN 4 size");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedFirstPayloadBytes[0], 0x12U, "[2B] SN 1 tag");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedFirstPayloadBytes[1], 0x15U, "[2B] SN 4 tag");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedRntis[0], 15U, "[2B] Target RNTI");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedLcids[0], 4U, "[2B] Target LCID");
+            }
+        }
+
+        // --- Sub-case 2C: Deduplication across m_amUnconfirmedTxSdus + salvagedInFlight +
+        // m_cuPacingQueue under DiscardTimer=0 + DDDS enabled, plus chained DU1 -> DU2 -> DU3 ---
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<AmAckCapableMockDuRlc> du1Rlc = CreateObject<AmAckCapableMockDuRlc>(18);
+            Ptr<AmAckCapableMockDuRlc> du2Rlc = CreateObject<AmAckCapableMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du3Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (du1Rlc)
+                {
+                    du1Rlc->SetNrRlcSapUser(nullptr);
+                    du1Rlc->Dispose();
+                    du1Rlc = nullptr;
+                }
+                if (du2Rlc)
+                {
+                    du2Rlc->SetNrRlcSapUser(nullptr);
+                    du2Rlc->Dispose();
+                    du2Rlc = nullptr;
+                }
+                if (du3Rlc)
+                {
+                    du3Rlc->SetNrRlcSapUser(nullptr);
+                    du3Rlc->Dispose();
+                    du3Rlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            cuPdcp->SetAmDrb(true);
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(true));
+            f1u->SetAttribute("DuDesiredBufferBytes", UintegerValue(2500));
+            f1u->SetAttribute("DuDrainBytesPerReport", UintegerValue(2500));
+            f1u->SetAttribute("DddsReportInterval", TimeValue(MilliSeconds(10)));
+            f1u->SetFixedOneWayDelay(MilliSeconds(15));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Wave 1 (t=5 ms): SN 0 and SN 1 arrive at DU1 at t=20 ms.
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 2U; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000U, static_cast<uint8_t>(0x21 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // At t=22 ms: DU1 confirms SN 0 only (reaches CU at t=37 ms); SN 1 stays unconfirmed.
+            Simulator::Schedule(MilliSeconds(22), [du1Rlc]() {
+                if (!du1Rlc->capturedPdus.empty())
+                {
+                    du1Rlc->EmitTxPduDelivered(du1Rlc->capturedPdus[0]);
+                }
+            });
+
+            // Wave 2 (t=40 ms, after DDDS credit cleared at t=25 ms): SN 2..3 are in flight on
+            // CU->DU1 (due t=55 ms) and SN 4 is queued in m_cuPacingQueue.
+            Simulator::Schedule(MilliSeconds(40), [cuPdcp]() {
+                for (uint32_t i = 2U; i < 5U; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(1000U, static_cast<uint8_t>(0x21 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // Switch 1 (DU1 -> DU2) at t=45 ms: merges SN 1 (m_amUnconfirmedTxSdus only),
+            // SN 2..3 (in-flight + m_amUnconfirmedTxSdus), SN 4 (pacing queue + AM unconfirmed).
+            uint32_t du1CountAtSwitch1 = 0U;
+            uint32_t pacingBytesAtSwitch1 = 0U;
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                du1CountAtSwitch1 = du1Rlc->rxCount;
+                pacingBytesAtSwitch1 = f1u->GetCuPacingQueueBytes();
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(5)),
+                                    22,
+                                    4);
+            });
+
+            // At t=90 ms (after DDDS drains SN 1..4 to DU2): DU2 confirms SN 1 and SN 2 only
+            // (reaches CU at t=95 ms); SN 3 and SN 4 remain unconfirmed on DU2.
+            uint32_t du2CountBeforeSwitch2 = 0U;
+            std::vector<uint32_t> du2SnsBeforeSwitch2;
+            Simulator::Schedule(MilliSeconds(90), [&]() {
+                du2CountBeforeSwitch2 = du2Rlc->rxCount;
+                du2SnsBeforeSwitch2 = du2Rlc->receivedSns;
+                if (du2Rlc->capturedPdus.size() >= 2U)
+                {
+                    du2Rlc->EmitTxPduDelivered(du2Rlc->capturedPdus[0]);
+                    du2Rlc->EmitTxPduDelivered(du2Rlc->capturedPdus[1]);
+                }
+            });
+
+            // Switch 2 (DU2 -> DU3) at t=110 ms: must recover remaining unconfirmed SN 3..4.
+            Simulator::Schedule(MilliSeconds(110), [f1u, du3Rlc]() {
+                f1u->SwitchDuBearer(du3Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(5)),
+                                    33,
+                                    5);
+            });
+
+            Simulator::Stop(MilliSeconds(160));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                du1CountAtSwitch1,
+                2U,
+                "[2C] Precondition: only Wave 1 (SN 0..1) reached DU1 before Switch 1");
+            NS_TEST_EXPECT_MSG_EQ(
+                du1Rlc->rxCount,
+                2U,
+                "[2C] Cancelled in-flight Wave 2 (SN 2..3) must never reach old DU1");
+            NS_TEST_EXPECT_MSG_GT(
+                pacingBytesAtSwitch1,
+                0U,
+                "[2C] Precondition: SN 4 must be waiting in m_cuPacingQueue at Switch 1");
+            NS_TEST_EXPECT_MSG_EQ(
+                du2CountBeforeSwitch2,
+                4U,
+                "[2C] Switch 1 must deliver SN 1..4 exactly once to DU2 with zero duplicates "
+                "across m_amUnconfirmedTxSdus, salvaged in-flight, and m_cuPacingQueue");
+            if (du2SnsBeforeSwitch2.size() == 4U)
+            {
+                for (uint32_t i = 0; i < 4U; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(du2SnsBeforeSwitch2[i],
+                                          1U + i,
+                                          "[2C] DU2 ascending SN order 1..4");
+                    NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedFirstPayloadBytes[i],
+                                          static_cast<uint8_t>(0x22 + i),
+                                          "[2C] DU2 payload marker");
+                    NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedRntis[i], 22U, "[2C] DU2 RNTI");
+                    NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedLcids[i], 4U, "[2C] DU2 LCID");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                du3Rlc->rxCount,
+                2U,
+                "[2C] Chained Switch 2 (DU2 -> DU3) must still recover unconfirmed SN 3..4 "
+                "(Switch 1 must not discard m_amUnconfirmedTxSdus before DU2 confirms)");
+            if (du3Rlc->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du3Rlc->receivedSns[0], 3U, "[2C] DU3 recovered SN 3");
+                NS_TEST_EXPECT_MSG_EQ(du3Rlc->receivedSns[1], 4U, "[2C] DU3 recovered SN 4");
+                NS_TEST_EXPECT_MSG_EQ(du3Rlc->receivedRntis[0], 33U, "[2C] DU3 RNTI");
+                NS_TEST_EXPECT_MSG_EQ(du3Rlc->receivedLcids[0], 5U, "[2C] DU3 LCID");
+            }
+        }
+
+        // --- Sub-case 2D: Boundary guards for SwitchDuBearer() AM recovery (DiscardTimer > 0
+        // expiry & dedup, 12-bit wrap-around, and 18-bit half-modulus eviction) ---
+        {
+            // 2D-i: SetAmDrb(true) + DiscardTimer=100 ms: skip confirmed & expired, dedup buffers.
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<AmAckCapableMockDuRlc> du1Rlc = CreateObject<AmAckCapableMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du3Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (du1Rlc)
+                {
+                    du1Rlc->SetNrRlcSapUser(nullptr);
+                    du1Rlc->Dispose();
+                    du1Rlc = nullptr;
+                }
+                for (auto* rlc : {&du2Rlc, &du3Rlc})
+                {
+                    if (*rlc)
+                    {
+                        (*rlc)->SetNrRlcSapUser(nullptr);
+                        (*rlc)->Dispose();
+                        *rlc = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(MilliSeconds(100)));
+            cuPdcp->SetAmDrb(true);
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(4));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // SN 0..1 sent at t=10 ms (expire at t=110 ms).
+            Simulator::Schedule(MilliSeconds(10), [cuPdcp]() {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p0{CreateMarkedSdu(80, 0x11), 1, 3};
+                NrPdcpSapProvider::TransmitPdcpSduParameters p1{CreateMarkedSdu(81, 0x12), 1, 3};
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p0);
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p1);
+            });
+
+            // Confirm SN 1 out-of-order at t=20 ms (arrives CU at t=24 ms) while SN 0 stays unacked.
+            Simulator::Schedule(MilliSeconds(20), [du1Rlc]() {
+                if (du1Rlc->capturedPdus.size() >= 2U)
+                {
+                    du1Rlc->EmitTxPduDelivered(du1Rlc->capturedPdus[1]);
+                }
+            });
+
+            // SN 2 sent at t=70 ms (expires at t=170 ms) -> arrives DU1 at t=74 ms.
+            Simulator::Schedule(MilliSeconds(70), [cuPdcp]() {
+                NrPdcpSapProvider::TransmitPdcpSduParameters p2{CreateMarkedSdu(82, 0x13), 1, 3};
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p2);
+            });
+
+            // Switch 1 at t=85 ms (before t=110 ms expiry): must recover SN 0 and SN 2 once each,
+            // skipping confirmed SN 1 (no duplication between m_txSduBuffer & AM deque).
+            Simulator::Schedule(MilliSeconds(85), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(4)),
+                                    10,
+                                    3);
+            });
+
+            // Switch 2 at t=125 ms (after SN 0 expired at t=110 ms): must recover ONLY SN 2.
+            Simulator::Schedule(MilliSeconds(125), [f1u, du3Rlc]() {
+                f1u->SwitchDuBearer(du3Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(4)),
+                                    11,
+                                    3);
+            });
+
+            Simulator::Stop(MilliSeconds(160));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->rxCount,
+                2U,
+                "[2D-i] Pre-expiry SwitchDuBearer with DiscardTimer>0 + SetAmDrb(true) must "
+                "recover only unconfirmed SN {0, 2} with zero buffer duplication");
+            if (du2Rlc->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[0], 0U, "[2D-i] DU2 SN 0");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[1], 2U, "[2D-i] DU2 SN 2");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                du3Rlc->rxCount,
+                1U,
+                "[2D-i] Post-expiry SwitchDuBearer must omit expired SN 0 and recover only SN 2");
+            if (du3Rlc->receivedSns.size() == 1U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du3Rlc->receivedSns[0], 2U, "[2D-i] DU3 SN 2");
+            }
+        }
+        {
+            // 2D-ii: 12-bit SN wrap-around (4094..2) under DiscardTimer=0 + SetAmDrb(true).
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<AmAckCapableMockDuRlc> du1Rlc = CreateObject<AmAckCapableMockDuRlc>(12);
+            Ptr<InspectingMockDuRlc> du2Rlc = CreateObject<InspectingMockDuRlc>(12);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (du1Rlc)
+                {
+                    du1Rlc->SetNrRlcSapUser(nullptr);
+                    du1Rlc->Dispose();
+                    du1Rlc = nullptr;
+                }
+                if (du2Rlc)
+                {
+                    du2Rlc->SetNrRlcSapUser(nullptr);
+                    du2Rlc->Dispose();
+                    du2Rlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(12));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            cuPdcp->SetAmDrb(true);
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+            cuPdcp->SetStatus(NrPdcp::Status{4094U, 0U});
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(4));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 5U; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(60U + i, static_cast<uint8_t>(0x31 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            // Confirm SN 4095 (idx 1) and SN 1 (idx 3); leave SN 4094, 0, 2 unconfirmed.
+            Simulator::Schedule(MilliSeconds(15), [du1Rlc]() {
+                if (du1Rlc->capturedPdus.size() == 5U)
+                {
+                    du1Rlc->EmitTxPduDelivered(du1Rlc->capturedPdus[1]);
+                    du1Rlc->EmitTxPduDelivered(du1Rlc->capturedPdus[3]);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(30), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(4)),
+                                    25,
+                                    4);
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->rxCount,
+                3U,
+                "[2D-ii] 12-bit wrap-around SwitchDuBearer must recover unconfirmed SN {4094, 0, 2}");
+            if (du2Rlc->receivedSns.size() == 3U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[0], 4094U, "[2D-ii] Wrap SN 4094");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[1], 0U, "[2D-ii] Wrap SN 0");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[2], 2U, "[2D-ii] Wrap SN 2");
+            }
+        }
+        {
+            // 2D-iii: 18-bit half-modulus eviction guard under DiscardTimer=0 + SetAmDrb(true).
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            constexpr uint32_t kJumpSn = 200000U;
+            MockCuPdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<InspectingMockDuRlc> du1Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<InspectingMockDuRlc> du2Rlc = CreateObject<InspectingMockDuRlc>(18);
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (auto* rlc : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlc)
+                    {
+                        (*rlc)->SetNrRlcSapUser(nullptr);
+                        (*rlc)->Dispose();
+                        *rlc = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetAttribute("DiscardTimer", TimeValue(Seconds(0)));
+            cuPdcp->SetAmDrb(true);
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(4));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(5), [cuPdcp]() {
+                for (uint32_t i = 0; i < 3U; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(50, 0x11),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+                cuPdcp->SetStatus(NrPdcp::Status{kJumpSn, 0U});
+                for (uint32_t i = 0; i < 2U; ++i)
+                {
+                    NrPdcpSapProvider::TransmitPdcpSduParameters p{
+                        CreateMarkedSdu(60U + i, static_cast<uint8_t>(0x21 + i)),
+                        1,
+                        3};
+                    cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(p);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(20), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(4)),
+                                    17,
+                                    4);
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                du2Rlc->rxCount,
+                2U,
+                "[2D-iii] 18-bit AM SwitchDuBearer must exclude ancient SN 0..2 outside half-mod "
+                "and recover only SN 200000..200001");
+            if (du2Rlc->receivedSns.size() == 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[0], kJumpSn, "[2D-iii] SN 200000");
+                NS_TEST_EXPECT_MSG_EQ(du2Rlc->receivedSns[1], kJumpSn + 1U, "[2D-iii] SN 200001");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunReestablishAmDrbSkipsConfirmedSdus();
+        RunF1USwitchDuBearerRecoversAmUnconfirmedSdus();
+    }
+};
+
 class NrNtnF1SplitTestSuite : public TestSuite
 {
   public:
@@ -8076,6 +9587,7 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrNtnF1SplitManagerUeReleaseAndReuseTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1SplitManagerHandoverInAndHighRntiTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1SplitManagerDisposeAndDestructorTestCase(), Duration::QUICK);
+        AddTestCase(new NrPdcpAmReestablishAndF1UAmRecoveryTestCase(), Duration::QUICK);
     }
 };
 
