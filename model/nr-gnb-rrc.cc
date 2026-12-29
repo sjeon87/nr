@@ -3846,9 +3846,9 @@ NrGnbRrc::AddUeMeasReportConfig(NrRrcSap::ReportConfigEutra config)
 }
 
 void
-NrGnbRrc::AddNeighbourMeasFrequency(uint32_t arfcn, uint8_t dlBandwidth)
+NrGnbRrc::AddNeighbourMeasFrequency(uint32_t arfcn, uint16_t dlBandwidth)
 {
-    NS_LOG_FUNCTION(this << arfcn << +dlBandwidth);
+    NS_LOG_FUNCTION(this << arfcn << dlBandwidth);
     NS_ASSERT_MSG(!m_configured, "AddNeighbourMeasFrequency must be called before ConfigureCell()");
 
     // Ignore duplicates (a neighbour frequency may be registered more than once).
