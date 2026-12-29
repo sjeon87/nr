@@ -30742,6 +30742,1122 @@ class NrNtnSpectrumPhyHoRlfResyncAbortTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify fixes for M0 regressions in NrSpectrumPhy (3GPP TS 38.211 Sec. 4.3.2,
+ *        TS 38.213 Sec. 4.2):
+ *        (1) BindPendingTbToActiveRx() must not discard legitimate UL PUSCH or RACH Msg3
+ *            ExpectedTbs beyond 1 normal CP on non-TA terrestrial links (mu = 0..3 with
+ *            ConstantSpeedPropagationDelayModel and default MaxTaResidualTolerance = 0) or
+ *            NTN links before RAR TA / with GNSS error > 1 CP;
+ *        (2) StartRxSrsInternal() must drop out-of-tolerance SRS overlaps when
+ *            rem > m_maxTaResidualTolerance (both on direct arrival and on deferred wake-up
+ *            when another UE's RX starts) across RX_DATA, RX_UL_CTRL, and RX_UL_SRS instead
+ *            of falling through to NS_FATAL_ERROR.
+ */
+class NrNtnSpectrumPhyUlTbCpAndSrsOverlapTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnSpectrumPhyUlTbCpAndSrsOverlapTestCase()
+        : TestCase("Verify UL ExpectedTb binding beyond 1 CP on non-TA and pre-RAR-TA links "
+                   "and StartRxSrsInternal out-of-tolerance overlap drop (TS 38.211 Sec. 4.3.2, "
+                   "TS 38.213 Sec. 4.2)")
+    {
+    }
+
+  private:
+    static constexpr int64_t SYM_NS_MU0 = 71428; ///< OFDM symbol duration at mu = 0 (1 ms / 14)
+    static constexpr int64_t SYM_NS_MU2 = 17857; ///< OFDM symbol duration at mu = 2 (250 us / 14)
+
+    /**
+     * Compute normal OFDM cyclic prefix duration per 3GPP TS 38.211 Sec. 4.3.2.
+     *
+     * @param mu NR numerology (0..6).
+     * @return Normal cyclic prefix duration (4687.5 / 2^mu ns).
+     */
+    static Time NormalCpDuration(uint8_t mu)
+    {
+        return Seconds(144.0 / (2048.0 * 15000.0 * static_cast<double>(1U << mu)));
+    }
+
+    /**
+     * Find the UL DATA DCI for @p rnti inside a SlotAllocInfo, or nullptr if absent.
+     *
+     * @param alloc Scheduled SlotAllocInfo.
+     * @param rnti Target UE RNTI.
+     * @return Matching UL DATA DCI or nullptr.
+     */
+    static std::shared_ptr<DciInfoElementTdma> FindUlDataDci(const SlotAllocInfo& alloc,
+                                                             uint16_t rnti)
+    {
+        for (const auto& v : alloc.m_varTtiAllocInfo)
+        {
+            if (v.m_dci && v.m_dci->m_format == DciInfoElementTdma::UL &&
+                v.m_dci->m_type == DciInfoElementTdma::DATA && v.m_dci->m_rnti == rnti)
+            {
+                return v.m_dci;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * Sub-test 1: Component-level NrGnbPhy + NrSpectrumPhy verification across mu = 0, 1, 2, 3
+     * with default MaxTaResidualTolerance = 0 and ConstantSpeedPropagationDelayModel at
+     * terrestrial distances strictly exceeding the 1-CP cutoffs (1405.3 m at mu = 0, 702.6 m at
+     * mu = 1, 351.3 m at mu = 2, 175.6 m at mu = 3). Verifies both UL PUSCH and RACH Msg3 bind
+     * ExpectedTb, decode cleanly, emit UL HARQ ACK, emit accurately stamped UL CQI, and drive
+     * real NrMacSchedulerTdmaRR UL MCS adaptation.
+     */
+    void RunNonTaUlExpectedTbBindingAcrossNumerologiesCheck()
+    {
+        struct CaseSpec
+        {
+            const char* label;
+            uint8_t mu;
+            double distM;
+            bool enableMimo;
+            bool isMsg3;
+            bool attachSched;
+        };
+
+        const std::array<CaseSpec, 7> cases = {{
+            {"1a(mu=0,2000m,SISO,PUSCH)", 0, 2000.0, false, false, false},
+            {"1b(mu=0,10000m,MIMO,PUSCH+Sched)", 0, 10000.0, true, false, true},
+            {"1c(mu=1,1000m,MIMO,PUSCH)", 1, 1000.0, true, false, false},
+            {"1d(mu=2,500m,SISO,PUSCH)", 2, 500.0, false, false, false},
+            {"1e(mu=3,300m,MIMO,PUSCH)", 3, 300.0, true, false, false},
+            {"1f(mu=2,500m,MIMO,MSG3)", 2, 500.0, true, true, false},
+            {"1g(mu=3,300m,SISO,MSG3)", 3, 300.0, false, true, false},
+        }};
+
+        const auto allRbs = GnbUlCqiPhyRig::AllRbs();
+
+        for (const auto& c : cases)
+        {
+            GnbUlCqiPhyRig rig(c.mu, Time(0), c.enableMimo, false, c.attachSched);
+
+            TimeValue configuredTol;
+            rig.gnbSpecPhy->GetAttribute("MaxTaResidualTolerance", configuredTol);
+            NS_TEST_ASSERT_MSG_EQ(configuredTol.Get(),
+                                  Time(0),
+                                  c.label << ": test requires default MaxTaResidualTolerance = 0");
+
+            auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+            rig.channel->SetPropagationDelayModel(delayModel);
+            rig.gnbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+            rig.ueMob->SetPosition(Vector(c.distM, 0.0, 1.5));
+
+            const Time propDelay = delayModel->GetDelay(rig.ueMob, rig.gnbMob);
+            const Time normalCp = NormalCpDuration(c.mu);
+            const Time slotPeriod = rig.gnbPhy->GetSlotPeriod();
+            const Time symPeriod = rig.gnbPhy->GetSymbolPeriod();
+            NS_TEST_ASSERT_MSG_GT(propDelay,
+                                  normalCp,
+                                  c.label << ": test distance must exceed 1 normal CP");
+            NS_TEST_ASSERT_MSG_LT(propDelay,
+                                  symPeriod,
+                                  c.label << ": test distance must remain within 1 OFDM symbol");
+
+            uint8_t numSym = c.isMsg3 ? 12u : 13u;
+            uint32_t tbSize = GnbUlCqiPhyRig::TB_SIZE;
+            constexpr double HIGH_LIN_SINR = 316.227766; // +25 dB
+            uint8_t adaptedMcs = 0;
+
+            if (c.attachSched)
+            {
+                rig.RegisterSchedulerUe(1);
+                const SlotAllocInfo slot1Alloc = rig.TriggerSchedulerUlSlot(1, {1}, 25);
+                const auto dci1 = FindUlDataDci(slot1Alloc, 1);
+                NS_TEST_ASSERT_MSG_NE(dci1, nullptr, c.label << ": scheduler must grant slot 1");
+                NS_TEST_ASSERT_MSG_EQ(static_cast<uint32_t>(dci1->m_mcs),
+                                      0u,
+                                      c.label << ": initial UL MCS must start at MCS 0");
+                numSym = dci1->m_numSym;
+                tbSize = dci1->m_tbSize;
+                rig.StartGnbSlotLoop();
+                rig.ScheduleInstallSlotAlloc(1, slot1Alloc);
+            }
+            else
+            {
+                auto dci = std::make_shared<DciInfoElementTdma>(
+                    1,
+                    DciInfoElementTdma::UL,
+                    0,
+                    numSym,
+                    GnbUlCqiPhyRig::DEFAULT_MCS,
+                    1,
+                    nullptr,
+                    tbSize,
+                    1,
+                    0,
+                    c.isMsg3 ? DciInfoElementTdma::MSG3 : DciInfoElementTdma::DATA,
+                    0,
+                    0);
+                dci->m_harqProcess = 0;
+                dci->m_rbgBitmask = GnbUlCqiPhyRig::MakeRbgBitmask(allRbs);
+                rig.StartGnbSlotLoop();
+                rig.ScheduleUlSlotAlloc(1, {dci});
+            }
+
+            const Time txTime = slotPeriod * 1 + NanoSeconds(1);
+            const Time arrTime = txTime + propDelay;
+            const Time dataDur = symPeriod * numSym - NanoSeconds(2);
+            auto rxParams = rig.MakeUlDataParams(1, allRbs, HIGH_LIN_SINR, dataDur, tbSize);
+            rxParams->txTime = txTime;
+            rig.ScheduleRx(arrTime, rxParams);
+
+            if (c.attachSched)
+            {
+                Simulator::Schedule(slotPeriod * 2 + MicroSeconds(50), [&]() {
+                    const SlotAllocInfo slot3Alloc = rig.TriggerSchedulerUlSlot(3, {1}, 25);
+                    if (const auto dci3 = FindUlDataDci(slot3Alloc, 1))
+                    {
+                        adaptedMcs = dci3->m_mcs;
+                    }
+                });
+            }
+
+            Simulator::Stop(slotPeriod * 5);
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.decodedByRnti[1],
+                1u,
+                c.label << ": UL TB beyond 1 normal CP on non-TA link must bind and decode");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.CountUlHarq(true),
+                1u,
+                c.label << ": UL TB beyond 1 normal CP must emit UL HARQ ACK");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.CountUlHarq(false),
+                0u,
+                c.label << ": UL TB beyond 1 normal CP must not emit UL HARQ NACK");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.phySapUser.m_reports.size(),
+                1u,
+                c.label << ": UL TB beyond 1 normal CP must emit 1 UL CQI report");
+            if (!rig.phySapUser.m_reports.empty())
+            {
+                const auto& rep = rig.phySapUser.m_reports[0].params;
+                NS_TEST_EXPECT_MSG_EQ(rep.m_sfnSf,
+                                      rig.MakeSfn(1),
+                                      c.label << ": UL CQI must stamp slot 1");
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(rep.m_symStart),
+                    0u,
+                    c.label << ": UL CQI must stamp symStart 0 (not UlCtrl symStart 13)");
+            }
+            if (c.attachSched)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    static_cast<uint32_t>(adaptedMcs),
+                    15u,
+                    c.label << ": real NrMacSchedulerTdmaRR UL MCS must adapt upward from MCS 0 "
+                               "(got MCS "
+                            << static_cast<uint32_t>(adaptedMcs) << ")");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2: Full-stack E2E terrestrial NR FDD without TA (UseIdealRrc = false Real RRC,
+     * ConstantSpeedPropagationDelayModel, default MaxTaResidualTolerance = 0) beyond the 1-CP
+     * distance cutoffs for mu = 0 (2000 m > 1405.3 m) and mu = 2 (500 m > 351.3 m). Verifies
+     * RACH Msg3 completes RRC attach, UL PUSCH UDP packets are delivered, and UL CQI adapts
+     * UL MCS upward from initial MCS 0.
+     */
+    void RunTerrestrialNonTaE2eRealRrcRachMsg3AndPuschCheck()
+    {
+        struct TerrestrialCase
+        {
+            const char* label;
+            uint8_t mu;
+            double distM;
+            double dlFreqHz;
+            double ulFreqHz;
+            double bwHz;
+            Time appStart;
+            Time simStop;
+        };
+
+        const std::array<TerrestrialCase, 2> cases = {{
+            {"2a(terrestrial-mu0-2000m-RealRrc)",
+             0,
+             2000.0,
+             2.185e9,
+             1.995e9,
+             10e6,
+             MilliSeconds(150),
+             MilliSeconds(350)},
+            {"2b(terrestrial-mu2-500m-RealRrc)",
+             2,
+             500.0,
+             3.55e9,
+             3.45e9,
+             20e6,
+             MilliSeconds(100),
+             MilliSeconds(220)},
+        }};
+
+        for (const auto& c : cases)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            struct AuditState
+            {
+                Time dataWindowStart{Seconds(0)};
+                uint8_t maxUlMcs{0};
+                uint32_t gnbUlTbCount{0};
+            } audit;
+            audit.dataWindowStart = c.appStart;
+
+            NtnTaSimulatorCleanupGuard cleanup;
+
+            NodeContainer gnbNodes;
+            gnbNodes.Create(1);
+            Ptr<ConstantPositionMobilityModel> gnbMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            gnbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+            gnbNodes.Get(0)->AggregateObject(gnbMob);
+
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<ConstantPositionMobilityModel> ueMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(c.distM, 0.0, 1.5));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+                CreateObject<ConstantSpeedPropagationDelayModel>();
+            const Time propDelay = delayModel->GetDelay(ueMob, gnbMob);
+            NS_TEST_ASSERT_MSG_GT(propDelay,
+                                  NormalCpDuration(c.mu),
+                                  c.label << ": terrestrial UE must exceed 1 normal CP");
+
+            CcBwpCreator ccBwpCreator;
+            OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(c.dlFreqHz, c.bwHz, 1));
+            OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(c.ulFreqHz, c.bwHz, 1));
+
+            Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+            channelHelper->ConfigureFactories("UMa", "LOS", "ThreeGpp");
+            channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+            channelHelper->SetPropagationDelayModel(delayModel);
+            channelHelper->AssignChannelsToBands({bandDl, bandUl});
+            BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+            Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+            epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+            Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+            bfHelper->SetAttribute("BeamformingMethod",
+                                   TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+            Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+            nrHelper->SetEpcHelper(epcHelper);
+            nrHelper->SetBeamformingHelper(bfHelper);
+            nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+            nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+            nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+            nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+            nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+            nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(14));
+            nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(false));
+            nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(0));
+            nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots", BooleanValue(false));
+            Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(200000));
+
+            nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+            nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+            nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+            nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+            nrHelper->SetGnbAntennaAttribute(
+                "AntennaElement",
+                PointerValue(
+                    CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(5.0))));
+
+            nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+            nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+            nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+            nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+            nrHelper->SetUeAntennaAttribute(
+                "AntennaElement",
+                PointerValue(
+                    CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(5.0))));
+
+            NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(gnbNodes, allBwps);
+            NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+            Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+            Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+            gnbDlPhy->SetAttribute("Numerology", UintegerValue(c.mu));
+            gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+            gnbDlPhy->SetTxPower(46.0);
+
+            gnbUlPhy->SetAttribute("Numerology", UintegerValue(c.mu));
+            gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+
+            // Keep default MaxTaResidualTolerance = 0 and no NrNtnTimingAdvance (terrestrial NR).
+            TimeValue ulTol;
+            gnbUlPhy->GetSpectrumPhy()->GetAttribute("MaxTaResidualTolerance", ulTol);
+            NS_TEST_ASSERT_MSG_EQ(ulTol.Get(),
+                                  Time(0),
+                                  c.label << ": gNB UL must keep default MaxTaResidualTolerance=0");
+
+            Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+            Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+            ueDlPhy->SetTxPower(23.0);
+            ueUlPhy->SetTxPower(23.0);
+            NS_TEST_ASSERT_MSG_EQ(ueUlPhy->GetNtnTimingAdvance(),
+                                  nullptr,
+                                  c.label << ": terrestrial UE must not attach NrNtnTimingAdvance");
+
+            auto [remoteHost, remoteHostAddr] =
+                epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+            InternetStackHelper internet;
+            internet.Install(ueNodes);
+            epcHelper->AssignUeIpv4Address(ueDevs);
+            nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+            Ptr<NrGnbMac> gnbUlMac = NrHelper::GetGnbMac(gnbDevs.Get(0), 1);
+            gnbUlMac->TraceConnectWithoutContext(
+                "UlScheduling",
+                MakeBoundCallback(
+                    +[](AuditState* st, NrSchedulingCallbackInfo info) {
+                        if (Simulator::Now() >= st->dataWindowStart && info.m_mcs > st->maxUlMcs)
+                        {
+                            st->maxUlMcs = info.m_mcs;
+                        }
+                    },
+                    &audit));
+            gnbUlPhy->GetSpectrumPhy()->TraceConnectWithoutContext(
+                "RxPacketTraceGnb",
+                MakeBoundCallback(
+                    +[](AuditState* st, RxPacketTraceParams params) {
+                        if (!params.m_corrupt)
+                        {
+                            ++st->gnbUlTbCount;
+                        }
+                    },
+                    &audit));
+
+            constexpr uint32_t numPackets = 20;
+            constexpr uint32_t pktSize = 1000;
+            PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                    InetSocketAddress(Ipv4Address::GetAny(), 5400));
+            ApplicationContainer serverApps = ulSink.Install(remoteHost);
+            UdpClientHelper ulClient(remoteHostAddr, 5400);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+            ulClient.SetAttribute("PacketSize", UintegerValue(pktSize));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(3)));
+            ApplicationContainer clientApps = ulClient.Install(ueNodes.Get(0));
+
+            serverApps.Start(MilliSeconds(10));
+            clientApps.Start(c.appStart);
+            serverApps.Stop(c.simStop);
+            clientApps.Stop(c.simStop - MilliSeconds(20));
+
+            Simulator::Stop(c.simStop);
+            Simulator::Run();
+
+            Ptr<NrUeRrc> ueRrc = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc();
+            NS_TEST_EXPECT_MSG_EQ(
+                ueRrc->GetState(),
+                NrUeRrc::CONNECTED_NORMALLY,
+                c.label << ": Real RRC RACH Msg3 beyond 1 CP must succeed without UL blackout");
+            NS_TEST_EXPECT_MSG_NE(ueRrc->GetRnti(),
+                                  0u,
+                                  c.label << ": UE must hold non-zero RNTI after RACH Msg3");
+
+            const uint64_t ulRx = DynamicCast<PacketSink>(serverApps.Get(0))->GetTotalRx();
+            const uint64_t minExpected = static_cast<uint64_t>(numPackets) * pktSize * 8 / 10;
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulRx,
+                minExpected,
+                c.label << ": terrestrial UL PUSCH beyond 1 CP must deliver >= 80% UDP bytes "
+                           "(got "
+                        << ulRx << " B)");
+            NS_TEST_EXPECT_MSG_GT(
+                audit.gnbUlTbCount,
+                5u,
+                c.label << ": gNB must decode UL TBs beyond 1 CP (got " << audit.gnbUlTbCount
+                        << ")");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                static_cast<uint32_t>(audit.maxUlMcs),
+                10u,
+                c.label << ": UL CQI must drive UL MCS adaptation above initial MCS 0 (got "
+                        << static_cast<uint32_t>(audit.maxUlMcs) << ")");
+        }
+    }
+
+    /**
+     * Sub-test 3: Full-stack E2E 600 km LEO NTN FDD with Real RRC (UseIdealRrc = false),
+     * ConstantSpeedPropagationDelayModel, default MaxTaResidualTolerance = 0, and uncompensated
+     * GNSS/ephemeris range error producing +6.67 us positive residual TA (> 4.6875 us normal CP
+     * at mu = 0) before any RAR TA command. Verifies RACH Msg3 attaches cleanly, UL PUSCH UDP
+     * packets are delivered, and UL CQI adapts UL MCS upward from initial MCS 0.
+     */
+    void RunNtnGnssErrorBeyondCpDefaultToleranceE2eCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        struct AuditState
+        {
+            Time dataWindowStart{Seconds(0)};
+            uint8_t maxUlMcs{0};
+            uint32_t gnbUlTbCount{0};
+        } audit;
+
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        // Inject 1000 m ephemeris/GNSS range underestimate -> +6.671 us positive residual TA
+        // (> 4.6875 us normal CP at mu = 0, well inside 1 OFDM symbol = 71.43 us).
+        const Vector trueSatEcef = satMob->GetGeocentricPosition();
+        const Vector ueEcef = ueMob->GetGeocentricPosition();
+        const Vector diffVec = trueSatEcef - ueEcef;
+        const double diffLen = diffVec.GetLength();
+        const Vector shiftedSatEcef(trueSatEcef.x - 1000.0 * diffVec.x / diffLen,
+                                    trueSatEcef.y - 1000.0 * diffVec.y / diffLen,
+                                    trueSatEcef.z - 1000.0 * diffVec.z / diffLen);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        const Time maxRtt = delayModel->GetDelay(satMob, ueMob) * 2;
+        const Time slotPeriod = MilliSeconds(1);
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(14));
+        nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(false));
+        nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(0));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffsetSlots + 32));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots", BooleanValue(false));
+
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(maxRtt + MilliSeconds(20)));
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(200000));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(maxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(maxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(maxRtt * 3 + MilliSeconds(200)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+
+        // Keep default MaxTaResidualTolerance = 0 on gNB UL spectrum PHY.
+        TimeValue ulTol;
+        gnbUlPhy->GetSpectrumPhy()->GetAttribute("MaxTaResidualTolerance", ulTol);
+        NS_TEST_ASSERT_MSG_EQ(ulTol.Get(),
+                              Time(0),
+                              "3 (NTN GNSS > 1 CP): gNB UL must keep default "
+                              "MaxTaResidualTolerance = 0");
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(false));
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        NrNtnEphemerisState eph;
+        eph.positionEcef = shiftedSatEcef;
+        eph.velocityEcef = Vector(0.0, 0.0, 0.0);
+        eph.epochTime = Seconds(0);
+        eph.validityDuration = Seconds(60.0);
+        ta->SetEphemeris(eph);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        const Time residualTa = ta->GetResidualTaError(Seconds(0));
+        NS_TEST_ASSERT_MSG_GT(residualTa,
+                              NormalCpDuration(0),
+                              "3 (NTN GNSS > 1 CP): residual TA must strictly exceed 1 normal CP");
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        const Time appStart = MilliSeconds(350);
+        const Time simStop = MilliSeconds(700);
+        audit.dataWindowStart = appStart;
+
+        Ptr<NrGnbMac> gnbUlMac = NrHelper::GetGnbMac(gnbDevs.Get(0), 1);
+        gnbUlMac->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeBoundCallback(
+                +[](AuditState* st, NrSchedulingCallbackInfo info) {
+                    if (Simulator::Now() >= st->dataWindowStart && info.m_mcs > st->maxUlMcs)
+                    {
+                        st->maxUlMcs = info.m_mcs;
+                    }
+                },
+                &audit));
+        gnbUlPhy->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceGnb",
+            MakeBoundCallback(
+                +[](AuditState* st, RxPacketTraceParams params) {
+                    if (!params.m_corrupt)
+                    {
+                        ++st->gnbUlTbCount;
+                    }
+                },
+                &audit));
+
+        constexpr uint32_t numPackets = 20;
+        constexpr uint32_t pktSize = 1000;
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), 5500));
+        ApplicationContainer serverApps = ulSink.Install(remoteHost);
+        UdpClientHelper ulClient(remoteHostAddr, 5500);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+        ulClient.SetAttribute("PacketSize", UintegerValue(pktSize));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+        ApplicationContainer clientApps = ulClient.Install(ueNodes.Get(0));
+
+        serverApps.Start(MilliSeconds(50));
+        clientApps.Start(appStart);
+        serverApps.Stop(simStop);
+        clientApps.Stop(simStop - MilliSeconds(80));
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        Ptr<NrUeRrc> ueRrc = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc();
+        NS_TEST_EXPECT_MSG_EQ(
+            ueRrc->GetState(),
+            NrUeRrc::CONNECTED_NORMALLY,
+            "3 (NTN GNSS > 1 CP): Real RRC RACH Msg3 before RAR TA must succeed without blackout");
+        NS_TEST_EXPECT_MSG_NE(ueRrc->GetRnti(),
+                              0u,
+                              "3 (NTN GNSS > 1 CP): UE must hold non-zero RNTI after RACH Msg3");
+
+        const uint64_t ulRx = DynamicCast<PacketSink>(serverApps.Get(0))->GetTotalRx();
+        const uint64_t minExpected = static_cast<uint64_t>(numPackets) * pktSize * 8 / 10;
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ulRx,
+            minExpected,
+            "3 (NTN GNSS > 1 CP): UL PUSCH must deliver >= 80% UDP bytes (got " << ulRx << " B)");
+        NS_TEST_EXPECT_MSG_GT(
+            audit.gnbUlTbCount,
+            5u,
+            "3 (NTN GNSS > 1 CP): gNB must decode UL TBs (got " << audit.gnbUlTbCount << ")");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(audit.maxUlMcs),
+            10u,
+            "3 (NTN GNSS > 1 CP): UL CQI must adapt UL MCS above initial MCS 0 (got "
+                << static_cast<uint32_t>(audit.maxUlMcs) << ")");
+    }
+
+    /**
+     * Sub-test 4: Verify StartRxSrsInternal() drops out-of-tolerance SRS overlaps when
+     * MaxTaResidualTolerance > 0 and rem > m_maxTaResidualTolerance (instead of returning false
+     * from tryDeferSrs() and crashing via NS_FATAL_ERROR), covering:
+     *  - Direct arrival during RX_DATA (4a), RX_UL_CTRL (4b), and RX_UL_SRS (4c);
+     *  - Deferred wake-up (isDeferred = true) when another UE's RX starts before wake-up in
+     *    RX_DATA (4d), RX_UL_CTRL (4e), and RX_UL_SRS (4f).
+     * Each sub-case runs under fork isolation so NS_FATAL_ERROR on Red fails cleanly.
+     */
+    void RunStartRxSrsOutOfToleranceDropCheck()
+    {
+        const auto allRbs = GnbUlTaDeferralRig::AllRbs();
+        const std::vector<int> dataRbs{0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<int> srsRbs{8, 9};
+        const std::vector<int> lowRbs{0, 1, 2, 3, 4};
+        const std::vector<int> highRbs{5, 6, 7, 8, 9};
+        const Time t0 = MilliSeconds(1);
+        const Time tNext = MilliSeconds(2);
+
+        // 4a: Direct arrival during RX_DATA with rem = 204.28 us > 50 us tolerance.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [&](std::string* err) -> bool {
+                    GnbUlTaDeferralRig rig(2, MicroSeconds(50), true);
+                    const Time oneSym = NanoSeconds(SYM_NS_MU2);
+                    const Time dataDur = NanoSeconds(12 * SYM_NS_MU2);
+
+                    rig.ScheduleArmUlExpectedTb(t0, 1, dataRbs, 0, 0, 12, 1);
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlDataParams(1, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur));
+                    rig.ScheduleRx(
+                        t0 + MicroSeconds(10),
+                        rig.MakeUlSrsParams(srsRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Schedule(tNext - MicroSeconds(10),
+                                        [&rig]() { rig.gnbRxPhy->AddExpectedSrsRnti(3); });
+                    rig.ScheduleRx(
+                        tNext,
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (rig.decodedByRnti[1] != 1u || rig.CountUlHarq(true) != 1u)
+                    {
+                        *err = "4a: active RX_DATA UE 1 must decode and UL HARQ ACK cleanly";
+                        return false;
+                    }
+                    if (rig.dataSinrReports.size() != 1u)
+                    {
+                        *err = "4a: expected 1 UL DATA SINR report";
+                        return false;
+                    }
+                    for (int rb : dataRbs)
+                    {
+                        const double v = rig.dataSinrReports[0].sinr->ValuesAt(rb);
+                        if (!std::isfinite(v) || std::abs(v - GnbUlTaDeferralRig::HIGH_SNR_PSD) > 1e-2)
+                        {
+                            *err = "4a: active UL DATA SINR on disjoint RBs was corrupted";
+                            return false;
+                        }
+                    }
+                    if (rig.rxSrsCtrlCount != 1u || rig.srsSinrReports.size() != 1u)
+                    {
+                        *err = "4a: out-of-tolerance SRS must be dropped and follow-up SRS must "
+                               "succeed";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[0].time != tNext + oneSym ||
+                        std::abs(rig.srsSinrReports[0].avgSinr - GnbUlTaDeferralRig::HIGH_SNR_PSD) >
+                            1e-2)
+                    {
+                        *err = "4a: follow-up SRS report timing or SINR mismatch";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "4a (StartRxSrs direct arrival during RX_DATA, rem > tol): " << outcome);
+        }
+
+        // 4b: Direct arrival during RX_UL_CTRL with rem = 66.43 us > 50 us tolerance (mu = 0).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [&](std::string* err) -> bool {
+                    GnbUlTaDeferralRig rig(0, MicroSeconds(50), false);
+                    const Time oneSym = NanoSeconds(SYM_NS_MU0);
+
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+                    rig.ScheduleRx(
+                        t0 + MicroSeconds(5),
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Schedule(tNext - MicroSeconds(10),
+                                        [&rig]() { rig.gnbRxPhy->AddExpectedSrsRnti(3); });
+                    rig.ScheduleRx(
+                        tNext,
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (rig.rxCtrlCount != 1u)
+                    {
+                        *err = "4b: active RX_UL_CTRL must complete cleanly";
+                        return false;
+                    }
+                    if (rig.rxSrsCtrlCount != 1u || rig.srsSinrReports.size() != 1u)
+                    {
+                        *err = "4b: out-of-tolerance SRS during RX_UL_CTRL must be dropped and "
+                               "follow-up SRS must succeed";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[0].time != tNext + oneSym ||
+                        std::abs(rig.srsSinrReports[0].avgSinr - GnbUlTaDeferralRig::HIGH_SNR_PSD) >
+                            1e-2)
+                    {
+                        *err = "4b: follow-up SRS report timing or SINR mismatch";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "4b (StartRxSrs direct arrival during RX_UL_CTRL, rem > tol): " << outcome);
+        }
+
+        // 4c: Direct arrival during RX_UL_SRS with rem = 66.43 us > 50 us tolerance (mu = 0).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [&](std::string* err) -> bool {
+                    GnbUlTaDeferralRig rig(0, MicroSeconds(50), false);
+                    const Time oneSym = NanoSeconds(SYM_NS_MU0);
+
+                    rig.gnbRxPhy->AddExpectedSrsRnti(1);
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlSrsParams(lowRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+                    rig.ScheduleRx(
+                        t0 + MicroSeconds(5),
+                        rig.MakeUlSrsParams(highRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Schedule(tNext - MicroSeconds(10),
+                                        [&rig]() { rig.gnbRxPhy->AddExpectedSrsRnti(3); });
+                    rig.ScheduleRx(
+                        tNext,
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (rig.rxSrsCtrlCount != 2u || rig.srsSinrReports.size() != 2u)
+                    {
+                        *err = "4c: active UE 1 SRS and follow-up UE 3 SRS must complete while "
+                               "out-of-tolerance UE 2 SRS is dropped";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[0].time != t0 + oneSym ||
+                        !std::isfinite(rig.srsSinrReports[0].avgSinr) ||
+                        rig.srsSinrReports[0].avgSinr <= 0.0)
+                    {
+                        *err = "4c: active UE 1 SRS report timing or SINR invalid";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[1].time != tNext + oneSym ||
+                        std::abs(rig.srsSinrReports[1].avgSinr - GnbUlTaDeferralRig::HIGH_SNR_PSD) >
+                            1e-2)
+                    {
+                        *err = "4c: follow-up UE 3 SRS report timing or SINR mismatch";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "4c (StartRxSrs direct arrival during RX_UL_SRS, rem > tol): " << outcome);
+        }
+
+        // 4d: Deferred wake-up (isDeferred = true) hitting another UE's RX_DATA (rem = 214.28 us).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [&](std::string* err) -> bool {
+                    GnbUlTaDeferralRig rig(2, MicroSeconds(50), true);
+                    const Time oneSym = NanoSeconds(SYM_NS_MU2);
+                    const Time fourSym = NanoSeconds(4 * SYM_NS_MU2);
+                    const Time dataDur = NanoSeconds(12 * SYM_NS_MU2);
+
+                    auto ue3Data =
+                        rig.MakeUlDataParams(3, dataRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, dataDur);
+                    bool ue3Started = false;
+                    rig.onNonSrsCtrlRx = [&rig, &dataRbs, ue3Data, &ue3Started]() {
+                        if (!ue3Started)
+                        {
+                            ue3Started = true;
+                            // Fires at t0 + oneSym after EndRxCtrl -> IDLE and 1 ns BEFORE
+                            // deferred UE 2 StartRxSrsInternal wakes at t0 + oneSym + 1 ns.
+                            Simulator::ScheduleNow([&rig, &dataRbs, ue3Data]() {
+                                rig.ArmUlExpectedTb(3, dataRbs, 0, 1, 12, 1);
+                                rig.gnbRxPhy->StartRx(ue3Data);
+                            });
+                        }
+                    };
+
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlSrsParams(srsRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, fourSym));
+
+                    Simulator::Schedule(tNext - MicroSeconds(10),
+                                        [&rig]() { rig.gnbRxPhy->AddExpectedSrsRnti(4); });
+                    rig.ScheduleRx(
+                        tNext,
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (rig.rxCtrlCount != 1u || rig.decodedByRnti[3] != 1u ||
+                        rig.CountUlHarq(true) != 1u)
+                    {
+                        *err = "4d: UE 1 CTRL and UE 3 RX_DATA must complete and decode cleanly";
+                        return false;
+                    }
+                    if (rig.dataSinrReports.size() != 1u)
+                    {
+                        *err = "4d: expected 1 UE 3 UL DATA SINR report";
+                        return false;
+                    }
+                    for (int rb : dataRbs)
+                    {
+                        const double v = rig.dataSinrReports[0].sinr->ValuesAt(rb);
+                        if (!std::isfinite(v) ||
+                            std::abs(v - GnbUlTaDeferralRig::HIGH_SNR_PSD) > 1e-2)
+                        {
+                            *err = "4d: UE 3 UL DATA SINR on disjoint RBs was corrupted";
+                            return false;
+                        }
+                    }
+                    if (rig.rxSrsCtrlCount != 1u || rig.srsSinrReports.size() != 1u)
+                    {
+                        *err = "4d: deferred UE 2 SRS waking into RX_DATA must be dropped and "
+                               "follow-up UE 4 SRS must succeed";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[0].time != tNext + oneSym ||
+                        std::abs(rig.srsSinrReports[0].avgSinr - GnbUlTaDeferralRig::HIGH_SNR_PSD) >
+                            1e-2)
+                    {
+                        *err = "4d: follow-up UE 4 SRS report timing or SINR mismatch";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "4d (StartRxSrs deferred wake-up into RX_DATA, rem > tol): " << outcome);
+        }
+
+        // 4e: Deferred wake-up (isDeferred = true) hitting another UE's RX_UL_CTRL (rem = 71.4 us).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [&](std::string* err) -> bool {
+                    GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+                    const Time oneSym = NanoSeconds(SYM_NS_MU2);
+                    const Time fourSym = NanoSeconds(4 * SYM_NS_MU2);
+
+                    auto ue3Ctrl =
+                        rig.MakeUlCtrlParams(3, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, fourSym);
+                    bool ue3Started = false;
+                    rig.onNonSrsCtrlRx = [&rig, ue3Ctrl, &ue3Started]() {
+                        if (!ue3Started)
+                        {
+                            ue3Started = true;
+                            Simulator::ScheduleNow(&NrSpectrumPhy::StartRx, rig.gnbRxPhy, ue3Ctrl);
+                        }
+                    };
+
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, fourSym));
+
+                    Simulator::Schedule(tNext - MicroSeconds(10),
+                                        [&rig]() { rig.gnbRxPhy->AddExpectedSrsRnti(4); });
+                    rig.ScheduleRx(
+                        tNext,
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (rig.rxCtrlCount != 2u)
+                    {
+                        *err = "4e: both UE 1 and UE 3 UL CTRL receptions must complete cleanly";
+                        return false;
+                    }
+                    if (rig.rxSrsCtrlCount != 1u || rig.srsSinrReports.size() != 1u)
+                    {
+                        *err = "4e: deferred UE 2 SRS waking into RX_UL_CTRL must be dropped and "
+                               "follow-up UE 4 SRS must succeed";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[0].time != tNext + oneSym ||
+                        std::abs(rig.srsSinrReports[0].avgSinr - GnbUlTaDeferralRig::HIGH_SNR_PSD) >
+                            1e-2)
+                    {
+                        *err = "4e: follow-up UE 4 SRS report timing or SINR mismatch";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "4e (StartRxSrs deferred wake-up into RX_UL_CTRL, rem > tol): " << outcome);
+        }
+
+        // 4f: Deferred wake-up (isDeferred = true) hitting another UE's RX_UL_SRS (rem = 71.4 us).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [&](std::string* err) -> bool {
+                    GnbUlTaDeferralRig rig(2, MicroSeconds(50), false);
+                    const Time oneSym = NanoSeconds(SYM_NS_MU2);
+                    const Time fourSym = NanoSeconds(4 * SYM_NS_MU2);
+
+                    auto ue3Srs =
+                        rig.MakeUlSrsParams(lowRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, fourSym);
+                    bool ue3Started = false;
+                    rig.onNonSrsCtrlRx = [&rig, ue3Srs, &ue3Started]() {
+                        if (!ue3Started)
+                        {
+                            ue3Started = true;
+                            Simulator::ScheduleNow([&rig, ue3Srs]() {
+                                rig.gnbRxPhy->AddExpectedSrsRnti(3);
+                                rig.gnbRxPhy->StartRx(ue3Srs);
+                            });
+                        }
+                    };
+
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlCtrlParams(1, allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+                    rig.ScheduleRx(
+                        t0,
+                        rig.MakeUlSrsParams(highRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, fourSym));
+
+                    Simulator::Schedule(tNext - MicroSeconds(10),
+                                        [&rig]() { rig.gnbRxPhy->AddExpectedSrsRnti(4); });
+                    rig.ScheduleRx(
+                        tNext,
+                        rig.MakeUlSrsParams(allRbs, GnbUlTaDeferralRig::HIGH_SNR_PSD, oneSym));
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (rig.rxCtrlCount != 1u)
+                    {
+                        *err = "4f: UE 1 UL CTRL must complete cleanly";
+                        return false;
+                    }
+                    if (rig.rxSrsCtrlCount != 2u || rig.srsSinrReports.size() != 2u)
+                    {
+                        *err = "4f: UE 3 SRS and follow-up UE 4 SRS must complete while deferred "
+                               "UE 2 SRS waking into RX_UL_SRS is dropped";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[0].rnti != 3u ||
+                        !std::isfinite(rig.srsSinrReports[0].avgSinr) ||
+                        rig.srsSinrReports[0].avgSinr <= 0.0)
+                    {
+                        *err = "4f: UE 3 SRS SINR report invalid";
+                        return false;
+                    }
+                    if (rig.srsSinrReports[1].time != tNext + oneSym ||
+                        std::abs(rig.srsSinrReports[1].avgSinr - GnbUlTaDeferralRig::HIGH_SNR_PSD) >
+                            1e-2)
+                    {
+                        *err = "4f: follow-up UE 4 SRS report timing or SINR mismatch";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "4f (StartRxSrs deferred wake-up into RX_UL_SRS, rem > tol): " << outcome);
+        }
+    }
+
+    void DoRun() override
+    {
+        RunNonTaUlExpectedTbBindingAcrossNumerologiesCheck();
+        RunTerrestrialNonTaE2eRealRrcRachMsg3AndPuschCheck();
+        RunNtnGnssErrorBeyondCpDefaultToleranceE2eCheck();
+        RunStartRxSrsOutOfToleranceDropCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -30834,6 +31950,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnSchedHarqTimeoutAndTbGenIdTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbMacFddUlBeamRefreshTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSpectrumPhyHoRlfResyncAbortTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSpectrumPhyUlTbCpAndSrsOverlapTestCase(), Duration::QUICK);
     }
 };
 
