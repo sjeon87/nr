@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "ns3/aerospace-satellite-attitude.h"
 #include "ns3/aerospace-sgp4-mobility-model.h"
 #include "ns3/applications-module.h"
 #include "ns3/bandwidth-part-gnb.h"
+#include "ns3/constant-position-mobility-model.h"
 #include "ns3/core-module.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
+#include "ns3/internet-stack-helper.h"
+#include "ns3/nr-epc-mme-application.h"
 #include "ns3/nr-epc-ue-nas.h"
 #include "ns3/nr-gnb-mac.h"
 #include "ns3/nr-gnb-net-device.h"
@@ -31,9 +35,11 @@
 #include "ns3/nr-rrc-protocol-ideal.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/nr-rrc-protocol-real-ue.h"
+#include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/test.h"
+#include "ns3/uniform-planar-array.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +51,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace ns3;
@@ -9568,6 +9575,949 @@ class NrPdcpAmReestablishAndF1UAmRecoveryTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Recorded MME Attach trace event for multi-EPC isolation verification.
+ */
+struct MmeAttachEvent
+{
+    uint64_t imsi{0};     ///< Attached UE IMSI
+    uint16_t cellId{0};   ///< Serving cell ID
+    bool roaming{false};  ///< True if UE attached as roaming subscriber
+};
+
+/**
+ * @ingroup tests
+ * @brief Append an MME Attach trace notification to an observation log.
+ *
+ * @param log Destination event vector.
+ * @param imsi UE IMSI.
+ * @param cellId Serving cell ID.
+ * @param roaming Roaming indicator.
+ */
+void
+RecordMmeAttachEvent(std::vector<MmeAttachEvent>* log,
+                     uint64_t imsi,
+                     uint16_t cellId,
+                     bool roaming)
+{
+    if (log)
+    {
+        log->push_back(MmeAttachEvent{imsi, cellId, roaming});
+    }
+}
+
+/**
+ * @ingroup tests
+ * @brief Check whether an MME Attach log contains an entry for a given IMSI and optional cell ID.
+ *
+ * @param log MME Attach event log.
+ * @param imsi Expected UE IMSI.
+ * @param cellId Expected serving cell ID (0 to match any cell ID).
+ * @return True if a matching Attach record exists.
+ */
+bool
+HasMmeAttachForImsi(const std::vector<MmeAttachEvent>& log, uint64_t imsi, uint16_t cellId = 0)
+{
+    for (const auto& ev : log)
+    {
+        if (ev.imsi == imsi && (cellId == 0 || ev.cellId == cellId))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @ingroup tests
+ * @brief Reconstruct a UniformPlanarArray GCS boresight unit vector from its bearing and downtilt.
+ *
+ * Matches 3GPP TR 38.901 Eq. 7.1-4 and AerospaceSatelliteAttitude::ComputeGcsPointingAngles().
+ *
+ * @param upa UniformPlanarArray whose boresight direction is queried.
+ * @return Unit boresight vector in ECEF GCS coordinates.
+ */
+Vector
+GetUpaBoresightEcef(Ptr<const UniformPlanarArray> upa)
+{
+    const double alpha = upa->GetAlpha();
+    const double beta = upa->GetBeta();
+    return Vector(std::cos(alpha) * std::cos(beta),
+                  std::sin(alpha) * std::cos(beta),
+                  -std::sin(beta));
+}
+
+/**
+ * @ingroup tests
+ * @brief Compute off-boresight pointing angle [deg] of a satellite gNB CC toward a target ECEF.
+ *
+ * @param gnb Satellite gNB NetDevice.
+ * @param cc Component carrier index.
+ * @param targetEcef Target position in ECEF [m].
+ * @return Off-boresight angle in degrees, or 180.0 if mobility/antenna is missing.
+ */
+double
+ComputeGnbOffBoresightDeg(Ptr<NrGnbNetDevice> gnb, uint32_t cc, const Vector& targetEcef)
+{
+    if (!gnb || !gnb->GetNode() || cc >= gnb->GetCcMapSize() || !gnb->GetPhy(cc) ||
+        !gnb->GetPhy(cc)->GetSpectrumPhy())
+    {
+        return 180.0;
+    }
+    Ptr<MobilityModel> satMob = gnb->GetNode()->GetObject<MobilityModel>();
+    Ptr<UniformPlanarArray> upa =
+        DynamicCast<UniformPlanarArray>(gnb->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
+    if (!satMob || !upa)
+    {
+        return 180.0;
+    }
+    const Vector satPos = aerospace::GetEcefPosition(satMob);
+    const Vector boresight = GetUpaBoresightEcef(upa);
+    return AerospaceSatelliteAttitude::ComputeOffBoresightAngleRad(satPos, boresight, targetEcef) *
+           (180.0 / M_PI);
+}
+
+/**
+ * @ingroup tests
+ * @brief Verify two NrNtnHelper defects (3GPP TS 38.413 and 3GPP TR 38.821 Sec. 6.1.1):
+ *        (1) InstallScenario() must bind REGENERATIVE_FULL_GNB S1-AP delay proxies to
+ *            res.epcHelper->GetMmeApplication() rather than scanning global NodeList::Begin(),
+ *            preventing m_gnbInfoMap[1] overwrite and Network 2 blackout in multi-EPC scenarios
+ *            (TN+NTN coexistence [1A] and multi-constellation NTN+NTN [1B]);
+ *        (2) PointAntennasLoop() must steer each satellite's directional dish toward its own
+ *            served/visible UEs rather than a single global ueCentroid across all UEs, preventing
+ *            ~45 deg off-boresight sidelobe blackout in multi-satellite Ka-band constellations
+ *            (horizon-separated [2A], mutually visible overlapping [2B], and pre-attach,
+ *            multi-UE centroid, idle-satellite visible-UE fallback, and dynamic tracking [2C]).
+ */
+class NrNtnHelperMultiEpcMmeAndPerSatPointingTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnHelperMultiEpcMmeAndPerSatPointingTestCase()
+        : TestCase("NrNtnHelper REGENERATIVE_FULL_GNB multi-EPC MME binding and PointAntennasLoop "
+                   "per-satellite served and visible UE dish pointing")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-test 1A: Terrestrial NR (EPC #1, MME #1) coexisting with REGENERATIVE_FULL_GNB
+     *        NTN (EPC #2, MME #2). Both networks must attach on their own MME and deliver
+     *        bidirectional DL and UL UDP traffic.
+     */
+    void RunTnNtnCoexistenceTest()
+    {
+        // Declare trace logs before the RAII cleanup guard so Simulator::Destroy() tears down
+        // all MME trace sources before these vectors go out of scope.
+        std::vector<MmeAttachEvent> tnAttaches;
+        std::vector<MmeAttachEvent> ntnAttaches;
+
+        ScopedLambdaCleanupGuard cleanup([]() {
+            Simulator::Destroy();
+            Config::Reset();
+        });
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+        Config::SetDefault("ns3::ThreeGppPropagationLossModel::ShadowingEnabled",
+                           BooleanValue(false));
+
+        // --- Network 1: Terrestrial NR (EPC #1, UeIpv4Network = 7.0.0.0, MME #1 first) ---
+        NodeContainer tnGnbNodes;
+        tnGnbNodes.Create(1);
+        NodeContainer tnUeNodes;
+        tnUeNodes.Create(1);
+
+        Ptr<ConstantPositionMobilityModel> tnGnbMob =
+            CreateObject<ConstantPositionMobilityModel>();
+        tnGnbMob->SetPosition(Vector(0.0, 0.0, 10.0));
+        tnGnbNodes.Get(0)->AggregateObject(tnGnbMob);
+
+        Ptr<ConstantPositionMobilityModel> tnUeMob =
+            CreateObject<ConstantPositionMobilityModel>();
+        tnUeMob->SetPosition(Vector(50.0, 0.0, 1.5));
+        tnUeNodes.Get(0)->AggregateObject(tnUeMob);
+
+        Ptr<NrPointToPointEpcHelper> tnEpc = CreateObject<NrPointToPointEpcHelper>();
+        auto [tnRemoteHost, tnRemoteHostAddr] =
+            tnEpc->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+
+        Ptr<IdealBeamformingHelper> tnBf = CreateObject<IdealBeamformingHelper>();
+        tnBf->SetAttribute("BeamformingMethod",
+                           TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> tnNrHelper = CreateObject<NrHelper>();
+        tnNrHelper->SetEpcHelper(tnEpc);
+        tnNrHelper->SetBeamformingHelper(tnBf);
+        tnNrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        tnNrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        tnNrHelper->SetGnbPhyAttribute("TxPower", DoubleValue(40.0));
+
+        auto tnBwps = tnNrHelper->CreateBandwidthParts({{3.5e9, 10.0e6, 1}}, "UMa", "LOS");
+        NetDeviceContainer tnGnbDevs = tnNrHelper->InstallGnbDevice(tnGnbNodes, tnBwps.second);
+        NetDeviceContainer tnUeDevs = tnNrHelper->InstallUeDevice(tnUeNodes, tnBwps.second);
+
+        InternetStackHelper tnInternet;
+        tnInternet.Install(tnUeNodes);
+        Ipv4InterfaceContainer tnUeIfaces = tnEpc->AssignUeIpv4Address(tnUeDevs);
+        tnNrHelper->AttachToGnb(tnUeDevs.Get(0), tnGnbDevs.Get(0));
+
+        Ptr<NrGnbNetDevice> tnGnb = DynamicCast<NrGnbNetDevice>(tnGnbDevs.Get(0));
+        Ptr<NrUeNetDevice> tnUe = DynamicCast<NrUeNetDevice>(tnUeDevs.Get(0));
+        Ptr<NrEpcMmeApplication> tnMme = tnEpc->GetMmeApplication();
+        NS_TEST_ASSERT_MSG_NE(tnGnb, nullptr, "[1A] TN gNB device must exist");
+        NS_TEST_ASSERT_MSG_NE(tnUe, nullptr, "[1A] TN UE device must exist");
+        NS_TEST_ASSERT_MSG_NE(tnMme, nullptr, "[1A] TN MME application must exist");
+        NS_TEST_ASSERT_MSG_EQ(tnGnb->GetCellId(),
+                              1U,
+                              "[1A] TN gNB must hold cellId 1 in Network 1 MME");
+
+        // --- Network 2: REGENERATIVE_FULL_GNB NTN (EPC #2, UeIpv4Network = 8.0.0.0, MME #2) ---
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ntnUeNodes;
+        ntnUeNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ntnUeMob = CreateObject<GeocentricEcefMobilityModel>();
+        ntnUeMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ntnUeNodes.Get(0)->AggregateObject(ntnUeMob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+        gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gwMob);
+
+        Config::SetDefault("ns3::NrNoBackhaulEpcHelper::UeIpv4Network",
+                           Ipv4AddressValue("8.0.0.0"));
+        Ptr<NrNtnHelper> ntnHelper = CreateObject<NrNtnHelper>();
+        ntnHelper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        ntnHelper->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        ntnHelper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        ntnHelper->SetExtraLinkMarginDb(10.0);
+        ntnHelper->SetUseIdealRrc(false);
+
+        NrNtnScenarioResult ntnRes =
+            ntnHelper->InstallScenario(satNodes, ntnUeNodes, gwNodes, true);
+        Config::SetDefault("ns3::NrNoBackhaulEpcHelper::UeIpv4Network",
+                           Ipv4AddressValue("7.0.0.0"));
+
+        Ptr<NrGnbNetDevice> ntnGnb = DynamicCast<NrGnbNetDevice>(ntnRes.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ntnUe = DynamicCast<NrUeNetDevice>(ntnRes.ueDevs.Get(0));
+        Ptr<NrEpcMmeApplication> ntnMme = ntnRes.epcHelper->GetMmeApplication();
+        NS_TEST_ASSERT_MSG_NE(ntnGnb, nullptr, "[1A] NTN gNB device must exist");
+        NS_TEST_ASSERT_MSG_NE(ntnUe, nullptr, "[1A] NTN UE device must exist");
+        NS_TEST_ASSERT_MSG_NE(ntnMme, nullptr, "[1A] NTN MME application must exist");
+        NS_TEST_ASSERT_MSG_NE(ntnMme, tnMme, "[1A] TN and NTN EPCs must have distinct MMEs");
+        NS_TEST_ASSERT_MSG_EQ(ntnGnb->GetCellId(),
+                              1U,
+                              "[1A] NTN gNB uses cellId 1 (colliding with TN m_gnbInfoMap[1] if "
+                              "misbound)");
+        NS_TEST_ASSERT_MSG_EQ(ntnRes.s1apProxies.size(),
+                              1U,
+                              "[1A] REGENERATIVE_FULL_GNB must install 1 S1-AP delay proxy");
+
+        tnMme->TraceConnectWithoutContext("Attach",
+                                          MakeBoundCallback(&RecordMmeAttachEvent, &tnAttaches));
+        ntnMme->TraceConnectWithoutContext("Attach",
+                                           MakeBoundCallback(&RecordMmeAttachEvent, &ntnAttaches));
+
+        // Bidirectional DL + UL UDP traffic on Network 1 (TN) and Network 2 (NTN)
+        constexpr uint16_t kTnDlPort = 9601;
+        constexpr uint16_t kTnUlPort = 9602;
+        constexpr uint16_t kNtnDlPort = 9611;
+        constexpr uint16_t kNtnUlPort = 9612;
+
+        PacketSinkHelper tnDlSinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), kTnDlPort));
+        PacketSinkHelper tnUlSinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), kTnUlPort));
+        PacketSinkHelper ntnDlSinkHelper("ns3::UdpSocketFactory",
+                                         InetSocketAddress(Ipv4Address::GetAny(), kNtnDlPort));
+        PacketSinkHelper ntnUlSinkHelper("ns3::UdpSocketFactory",
+                                         InetSocketAddress(Ipv4Address::GetAny(), kNtnUlPort));
+
+        ApplicationContainer tnDlSink = tnDlSinkHelper.Install(tnUeNodes.Get(0));
+        ApplicationContainer tnUlSink = tnUlSinkHelper.Install(tnRemoteHost);
+        ApplicationContainer ntnDlSink = ntnDlSinkHelper.Install(ntnUeNodes.Get(0));
+        ApplicationContainer ntnUlSink = ntnUlSinkHelper.Install(ntnRes.remoteHost);
+        for (auto* apps : {&tnDlSink, &tnUlSink, &ntnDlSink, &ntnUlSink})
+        {
+            apps->Start(Seconds(0.05));
+            apps->Stop(Seconds(0.95));
+        }
+
+        auto installClient = [](Ptr<Node> src, Ipv4Address dstAddr, uint16_t port) {
+            UdpClientHelper client(dstAddr, port);
+            client.SetAttribute("MaxPackets", UintegerValue(30));
+            client.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            client.SetAttribute("PacketSize", UintegerValue(300));
+            ApplicationContainer apps = client.Install(src);
+            apps.Start(Seconds(0.30));
+            apps.Stop(Seconds(0.85));
+        };
+        installClient(tnRemoteHost, tnUeIfaces.GetAddress(0), kTnDlPort);
+        installClient(tnUeNodes.Get(0), tnRemoteHostAddr, kTnUlPort);
+        installClient(ntnRes.remoteHost, ntnRes.ueIpIfaces.GetAddress(0), kNtnDlPort);
+        installClient(ntnUeNodes.Get(0), ntnRes.remoteHostAddr, kNtnUlPort);
+
+        Simulator::Stop(Seconds(0.95));
+        Simulator::Run();
+
+        const uint64_t tnUeImsi = tnUe->GetImsi();
+        const uint64_t ntnUeImsi = ntnUe->GetImsi();
+        const uint64_t tnDlRx = DynamicCast<PacketSink>(tnDlSink.Get(0))->GetTotalRx();
+        const uint64_t tnUlRx = DynamicCast<PacketSink>(tnUlSink.Get(0))->GetTotalRx();
+        const uint64_t ntnDlRx = DynamicCast<PacketSink>(ntnDlSink.Get(0))->GetTotalRx();
+        const uint64_t ntnUlRx = DynamicCast<PacketSink>(ntnUlSink.Get(0))->GetTotalRx();
+        Ptr<NrNtnS1apDelayProxy> ntnProxy = ntnRes.s1apProxies[0];
+
+        NS_TEST_EXPECT_MSG_EQ(
+            HasMmeAttachForImsi(tnAttaches, tnUeImsi, tnGnb->GetCellId()),
+            true,
+            "[1A] Network 1 (TN) MME must attach TN UE on TN gNB cellId 1");
+        NS_TEST_EXPECT_MSG_EQ(
+            HasMmeAttachForImsi(tnAttaches, ntnUeImsi),
+            false,
+            "[1A] Network 1 (TN) MME must never receive Attach for Network 2 (NTN) UE");
+        NS_TEST_EXPECT_MSG_EQ(
+            HasMmeAttachForImsi(ntnAttaches, ntnUeImsi, ntnGnb->GetCellId()),
+            true,
+            "[1A] Network 2 (NTN) MME must attach NTN UE on NTN gNB cellId 1");
+        NS_TEST_EXPECT_MSG_EQ(
+            HasMmeAttachForImsi(ntnAttaches, tnUeImsi),
+            false,
+            "[1A] Network 2 (NTN) MME must never receive Attach for Network 1 (TN) UE");
+        NS_TEST_EXPECT_MSG_GT(
+            ntnProxy->GetUplinkS1apCount(),
+            0U,
+            "[1A] NTN S1-AP delay proxy must forward uplink S1-AP messages to NTN MME");
+        NS_TEST_EXPECT_MSG_GT(
+            ntnProxy->GetDownlinkS1apCount(),
+            0U,
+            "[1A] NTN S1-AP delay proxy must forward downlink S1-AP responses from NTN MME");
+        NS_TEST_EXPECT_MSG_GT(
+            ntnProxy->GetLastObservedDelay(),
+            MilliSeconds(1),
+            "[1A] NTN S1-AP proxy must observe physical 600 km feeder one-way delay (~2 ms)");
+        NS_TEST_EXPECT_MSG_GT(
+            tnDlRx,
+            1500U,
+            "[1A] Network 1 (TN) DL connectivity must not be broken by Network 2 S1-AP proxy");
+        NS_TEST_EXPECT_MSG_GT(
+            tnUlRx,
+            1500U,
+            "[1A] Network 1 (TN) UL connectivity must not be broken by Network 2 S1-AP proxy");
+        NS_TEST_EXPECT_MSG_GT(
+            ntnDlRx,
+            1500U,
+            "[1A] Network 2 (NTN) REGENERATIVE_FULL_GNB UE must achieve DL connectivity");
+        NS_TEST_EXPECT_MSG_GT(
+            ntnUlRx,
+            1500U,
+            "[1A] Network 2 (NTN) REGENERATIVE_FULL_GNB UE must achieve UL connectivity");
+    }
+
+    /**
+     * @brief Sub-test 1B: Multi-constellation coexistence with two independent
+     *        REGENERATIVE_FULL_GNB NrNtnHelper networks (EPC #1 and EPC #2). Both constellations
+     *        must bind their S1-AP delay proxies to their own MME and deliver DL + UL traffic.
+     */
+    void RunMultiConstellationNtnTest()
+    {
+        std::vector<MmeAttachEvent> mme1Attaches;
+        std::vector<MmeAttachEvent> mme2Attaches;
+
+        ScopedLambdaCleanupGuard cleanup([]() {
+            Simulator::Destroy();
+            Config::Reset();
+        });
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        auto buildConstellationNodes = [](double lonDeg) {
+            NodeContainer sats;
+            sats.Create(1);
+            Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+            satMob->SetGeographicPosition(Vector(0.0, lonDeg, 600000.0));
+            sats.Get(0)->AggregateObject(satMob);
+
+            NodeContainer ues;
+            ues.Create(1);
+            Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+            ueMob->SetGeographicPosition(Vector(0.0, lonDeg, 0.0));
+            ues.Get(0)->AggregateObject(ueMob);
+
+            NodeContainer gws;
+            gws.Create(1);
+            Ptr<GeocentricEcefMobilityModel> gwMob = CreateObject<GeocentricEcefMobilityModel>();
+            gwMob->SetGeographicPosition(Vector(0.0, lonDeg, 0.0));
+            gws.Get(0)->AggregateObject(gwMob);
+
+            return std::make_tuple(sats, ues, gws);
+        };
+
+        auto [sat1, ue1, gw1] = buildConstellationNodes(0.0);
+        auto [sat2, ue2, gw2] = buildConstellationNodes(40.0);
+
+        Config::SetDefault("ns3::NrNoBackhaulEpcHelper::UeIpv4Network",
+                           Ipv4AddressValue("7.0.0.0"));
+        Ptr<NrNtnHelper> helper1 = CreateObject<NrNtnHelper>();
+        helper1->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper1->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper1->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        helper1->SetExtraLinkMarginDb(10.0);
+        helper1->SetUseIdealRrc(false);
+        NrNtnScenarioResult res1 = helper1->InstallScenario(sat1, ue1, gw1, true);
+
+        Config::SetDefault("ns3::NrNoBackhaulEpcHelper::UeIpv4Network",
+                           Ipv4AddressValue("8.0.0.0"));
+        Ptr<NrNtnHelper> helper2 = CreateObject<NrNtnHelper>();
+        helper2->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper2->SetTerminalPreset(NrNtnTerminalPresetId::HANDHELD_SBAND_FDD);
+        helper2->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        helper2->SetExtraLinkMarginDb(10.0);
+        helper2->SetUseIdealRrc(false);
+        NrNtnScenarioResult res2 = helper2->InstallScenario(sat2, ue2, gw2, true);
+        Config::SetDefault("ns3::NrNoBackhaulEpcHelper::UeIpv4Network",
+                           Ipv4AddressValue("7.0.0.0"));
+
+        Ptr<NrEpcMmeApplication> mme1 = res1.epcHelper->GetMmeApplication();
+        Ptr<NrEpcMmeApplication> mme2 = res2.epcHelper->GetMmeApplication();
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res1.gnbDevs.Get(0));
+        Ptr<NrGnbNetDevice> gnb2 = DynamicCast<NrGnbNetDevice>(res2.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev1 = DynamicCast<NrUeNetDevice>(res1.ueDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev2 = DynamicCast<NrUeNetDevice>(res2.ueDevs.Get(0));
+
+        NS_TEST_ASSERT_MSG_NE(mme1, nullptr, "[1B] Constellation 1 MME must exist");
+        NS_TEST_ASSERT_MSG_NE(mme2, nullptr, "[1B] Constellation 2 MME must exist");
+        NS_TEST_ASSERT_MSG_NE(mme1, mme2, "[1B] Constellations must have distinct MMEs");
+        NS_TEST_ASSERT_MSG_EQ(res1.s1apProxies.size(),
+                              1U,
+                              "[1B] Constellation 1 must install 1 S1-AP delay proxy");
+        NS_TEST_ASSERT_MSG_EQ(res2.s1apProxies.size(),
+                              1U,
+                              "[1B] Constellation 2 must install 1 S1-AP delay proxy");
+        NS_TEST_ASSERT_MSG_EQ(gnb1->GetCellId(), 1U, "[1B] Constellation 1 gNB has cellId 1");
+        NS_TEST_ASSERT_MSG_EQ(gnb2->GetCellId(), 1U, "[1B] Constellation 2 gNB has cellId 1");
+
+        mme1->TraceConnectWithoutContext("Attach",
+                                         MakeBoundCallback(&RecordMmeAttachEvent, &mme1Attaches));
+        mme2->TraceConnectWithoutContext("Attach",
+                                         MakeBoundCallback(&RecordMmeAttachEvent, &mme2Attaches));
+
+        constexpr uint16_t kC1DlPort = 9621;
+        constexpr uint16_t kC1UlPort = 9622;
+        constexpr uint16_t kC2DlPort = 9631;
+        constexpr uint16_t kC2UlPort = 9632;
+
+        PacketSinkHelper c1DlSinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), kC1DlPort));
+        PacketSinkHelper c1UlSinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), kC1UlPort));
+        PacketSinkHelper c2DlSinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), kC2DlPort));
+        PacketSinkHelper c2UlSinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), kC2UlPort));
+
+        ApplicationContainer c1DlSink = c1DlSinkHelper.Install(ue1.Get(0));
+        ApplicationContainer c1UlSink = c1UlSinkHelper.Install(res1.remoteHost);
+        ApplicationContainer c2DlSink = c2DlSinkHelper.Install(ue2.Get(0));
+        ApplicationContainer c2UlSink = c2UlSinkHelper.Install(res2.remoteHost);
+        for (auto* apps : {&c1DlSink, &c1UlSink, &c2DlSink, &c2UlSink})
+        {
+            apps->Start(Seconds(0.05));
+            apps->Stop(Seconds(0.95));
+        }
+
+        auto installClient = [](Ptr<Node> src, Ipv4Address dstAddr, uint16_t port) {
+            UdpClientHelper client(dstAddr, port);
+            client.SetAttribute("MaxPackets", UintegerValue(30));
+            client.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            client.SetAttribute("PacketSize", UintegerValue(300));
+            ApplicationContainer apps = client.Install(src);
+            apps.Start(Seconds(0.30));
+            apps.Stop(Seconds(0.85));
+        };
+        installClient(res1.remoteHost, res1.ueIpIfaces.GetAddress(0), kC1DlPort);
+        installClient(ue1.Get(0), res1.remoteHostAddr, kC1UlPort);
+        installClient(res2.remoteHost, res2.ueIpIfaces.GetAddress(0), kC2DlPort);
+        installClient(ue2.Get(0), res2.remoteHostAddr, kC2UlPort);
+
+        Simulator::Stop(Seconds(0.95));
+        Simulator::Run();
+
+        const uint64_t imsi1 = ueDev1->GetImsi();
+        const uint64_t imsi2 = ueDev2->GetImsi();
+        const uint64_t c1DlRx = DynamicCast<PacketSink>(c1DlSink.Get(0))->GetTotalRx();
+        const uint64_t c1UlRx = DynamicCast<PacketSink>(c1UlSink.Get(0))->GetTotalRx();
+        const uint64_t c2DlRx = DynamicCast<PacketSink>(c2DlSink.Get(0))->GetTotalRx();
+        const uint64_t c2UlRx = DynamicCast<PacketSink>(c2UlSink.Get(0))->GetTotalRx();
+
+        NS_TEST_EXPECT_MSG_EQ(HasMmeAttachForImsi(mme1Attaches, imsi1, gnb1->GetCellId()),
+                              true,
+                              "[1B] Constellation 1 MME must attach Constellation 1 UE");
+        NS_TEST_EXPECT_MSG_EQ(HasMmeAttachForImsi(mme1Attaches, imsi2),
+                              false,
+                              "[1B] Constellation 1 MME must not attach Constellation 2 UE");
+        NS_TEST_EXPECT_MSG_EQ(HasMmeAttachForImsi(mme2Attaches, imsi2, gnb2->GetCellId()),
+                              true,
+                              "[1B] Constellation 2 MME must attach Constellation 2 UE");
+        NS_TEST_EXPECT_MSG_EQ(HasMmeAttachForImsi(mme2Attaches, imsi1),
+                              false,
+                              "[1B] Constellation 2 MME must not attach Constellation 1 UE");
+        NS_TEST_EXPECT_MSG_GT(
+            res1.s1apProxies[0]->GetUplinkS1apCount(),
+            0U,
+            "[1B] Constellation 1 S1-AP proxy must forward UL messages to MME 1");
+        NS_TEST_EXPECT_MSG_GT(
+            res1.s1apProxies[0]->GetDownlinkS1apCount(),
+            0U,
+            "[1B] Constellation 1 S1-AP proxy must still receive DL responses from MME 1 "
+            "(m_gnbInfoMap[1] must not be overwritten by Constellation 2)");
+        NS_TEST_EXPECT_MSG_GT(
+            res2.s1apProxies[0]->GetUplinkS1apCount(),
+            0U,
+            "[1B] Constellation 2 S1-AP proxy must forward UL messages to MME 2");
+        NS_TEST_EXPECT_MSG_GT(
+            res2.s1apProxies[0]->GetDownlinkS1apCount(),
+            0U,
+            "[1B] Constellation 2 S1-AP proxy must receive DL responses from MME 2");
+        NS_TEST_EXPECT_MSG_GT(c1DlRx,
+                              1500U,
+                              "[1B] Constellation 1 UE must preserve DL connectivity");
+        NS_TEST_EXPECT_MSG_GT(c1UlRx,
+                              1500U,
+                              "[1B] Constellation 1 UE must preserve UL connectivity");
+        NS_TEST_EXPECT_MSG_GT(c2DlRx,
+                              1500U,
+                              "[1B] Constellation 2 UE must achieve DL connectivity");
+        NS_TEST_EXPECT_MSG_GT(c2UlRx,
+                              1500U,
+                              "[1B] Constellation 2 UE must achieve UL connectivity");
+    }
+
+    /**
+     * @brief Run a 2-satellite, 2-UE Ka-band VSAT constellation at @p satSeparationDeg longitude
+     *        spacing, asserting per-satellite boresight accuracy on both DL and UL CCs as well as
+     *        live bidirectional DL and UL UDP delivery for both UEs.
+     *
+     * @param tag Diagnostic prefix for test assertions.
+     * @param satSeparationDeg Longitude separation [deg] between Sat 0 / UE 0 and Sat 1 / UE 1.
+     * @param expectMutualVisibility True if each UE must also be visible (>= 10 deg elev) to the
+     *        non-serving satellite.
+     */
+    void RunTwoSatKaBandConstellationTest(const std::string& tag,
+                                          double satSeparationDeg,
+                                          bool expectMutualVisibility)
+    {
+        ScopedLambdaCleanupGuard cleanup([]() {
+            Simulator::Destroy();
+            Config::Reset();
+        });
+
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NodeContainer satNodes;
+        satNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> sat0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(sat0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        sat1Mob->SetGeographicPosition(Vector(0.0, satSeparationDeg, 600000.0));
+        satNodes.Get(1)->AggregateObject(sat1Mob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> ue0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> ue1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue1Mob->SetGeographicPosition(Vector(0.0, satSeparationDeg, 0.0));
+        ueNodes.Get(1)->AggregateObject(ue1Mob);
+
+        NodeContainer gwNodes;
+        gwNodes.Create(2);
+        Ptr<GeocentricEcefMobilityModel> gw0Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        gwNodes.Get(0)->AggregateObject(gw0Mob);
+
+        Ptr<GeocentricEcefMobilityModel> gw1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        gw1Mob->SetGeographicPosition(Vector(0.0, satSeparationDeg, 0.0));
+        gwNodes.Get(1)->AggregateObject(gw1Mob);
+
+        const Vector ue0Ecef = aerospace::GetEcefPosition(ue0Mob);
+        const Vector ue1Ecef = aerospace::GetEcefPosition(ue1Mob);
+        const Vector sat0Ecef = aerospace::GetEcefPosition(sat0Mob);
+        const Vector sat1Ecef = aerospace::GetEcefPosition(sat1Mob);
+        const double crossElDeg =
+            AerospaceSatelliteAttitude::ComputeElevationAngleDeg(ue0Ecef, sat1Ecef);
+        if (expectMutualVisibility)
+        {
+            NS_TEST_ASSERT_MSG_GT(
+                crossElDeg,
+                15.0,
+                tag << " Overlapping constellation requires both UEs mutually visible (>15 deg)");
+        }
+        else
+        {
+            NS_TEST_ASSERT_MSG_LT(
+                crossElDeg,
+                0.0,
+                tag << " Horizon-separated constellation requires cross-satellite elev < 0 deg");
+        }
+
+        // Verify the global centroid would indeed cause large off-boresight pointing loss
+        const Vector globalCentroid(0.5 * (ue0Ecef.x + ue1Ecef.x),
+                                    0.5 * (ue0Ecef.y + ue1Ecef.y),
+                                    0.5 * (ue0Ecef.z + ue1Ecef.z));
+        const Vector toGlobalCentroid(globalCentroid.x - sat0Ecef.x,
+                                      globalCentroid.y - sat0Ecef.y,
+                                      globalCentroid.z - sat0Ecef.z);
+        const double globalCentroidErrDeg =
+            AerospaceSatelliteAttitude::ComputeOffBoresightAngleRad(sat0Ecef,
+                                                                    toGlobalCentroid,
+                                                                    ue0Ecef) *
+            (180.0 / M_PI);
+        NS_TEST_ASSERT_MSG_GT(
+            globalCentroidErrDeg,
+            40.0,
+            tag << " Geometry must expose >40 deg off-boresight error under global ueCentroid");
+
+        Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+        helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+        helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_LEO);
+        helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+        helper->SetExtraLinkMarginDb(0.0);
+        helper->SetUseIdealRrc(false);
+        helper->SetAntennaTrackingInterval(MilliSeconds(100));
+
+        NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+        NS_TEST_ASSERT_MSG_NE(gnb0, nullptr, tag << " Sat 0 gNB must exist");
+        NS_TEST_ASSERT_MSG_NE(gnb1, nullptr, tag << " Sat 1 gNB must exist");
+        NS_TEST_ASSERT_MSG_EQ(gnb0->GetCcMapSize(), 2U, tag << " Sat 0 must have DL+UL CCs");
+        NS_TEST_ASSERT_MSG_EQ(gnb1->GetCcMapSize(), 2U, tag << " Sat 1 must have DL+UL CCs");
+
+        // Verify immediate per-satellite boresight pointing at t = 0 on both DL (CC 0) & UL (CC 1)
+        for (uint32_t cc = 0; cc < 2U; ++cc)
+        {
+            const double err0 = ComputeGnbOffBoresightDeg(gnb0, cc, ue0Ecef);
+            const double err1 = ComputeGnbOffBoresightDeg(gnb1, cc, ue1Ecef);
+            NS_TEST_EXPECT_MSG_LT(err0,
+                                  1.0,
+                                  tag << " t=0 Sat 0 CC " << cc
+                                      << " must point toward its served UE 0 (<1 deg, got "
+                                      << err0 << " deg)");
+            NS_TEST_EXPECT_MSG_LT(err1,
+                                  1.0,
+                                  tag << " t=0 Sat 1 CC " << cc
+                                      << " must point toward its served UE 1 (<1 deg, got "
+                                      << err1 << " deg)");
+        }
+
+        // Bidirectional Ka-band DL + UL UDP traffic for both UE 0 and UE 1
+        constexpr uint16_t kUe0DlPort = 9640;
+        constexpr uint16_t kUe1DlPort = 9641;
+        constexpr uint16_t kUe0UlPort = 9642;
+        constexpr uint16_t kUe1UlPort = 9643;
+
+        PacketSinkHelper dl0SinkHelper("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), kUe0DlPort));
+        PacketSinkHelper dl1SinkHelper("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), kUe1DlPort));
+        PacketSinkHelper ul0SinkHelper("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), kUe0UlPort));
+        PacketSinkHelper ul1SinkHelper("ns3::UdpSocketFactory",
+                                       InetSocketAddress(Ipv4Address::GetAny(), kUe1UlPort));
+
+        ApplicationContainer dl0Sink = dl0SinkHelper.Install(ueNodes.Get(0));
+        ApplicationContainer dl1Sink = dl1SinkHelper.Install(ueNodes.Get(1));
+        ApplicationContainer ul0Sink = ul0SinkHelper.Install(res.remoteHost);
+        ApplicationContainer ul1Sink = ul1SinkHelper.Install(res.remoteHost);
+        for (auto* apps : {&dl0Sink, &dl1Sink, &ul0Sink, &ul1Sink})
+        {
+            apps->Start(Seconds(0.05));
+            apps->Stop(Seconds(0.95));
+        }
+
+        auto installClient = [](Ptr<Node> src, Ipv4Address dstAddr, uint16_t port) {
+            UdpClientHelper client(dstAddr, port);
+            client.SetAttribute("MaxPackets", UintegerValue(30));
+            client.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+            client.SetAttribute("PacketSize", UintegerValue(300));
+            ApplicationContainer apps = client.Install(src);
+            apps.Start(Seconds(0.30));
+            apps.Stop(Seconds(0.80));
+        };
+        installClient(res.remoteHost, res.ueIpIfaces.GetAddress(0), kUe0DlPort);
+        installClient(res.remoteHost, res.ueIpIfaces.GetAddress(1), kUe1DlPort);
+        installClient(ueNodes.Get(0), res.remoteHostAddr, kUe0UlPort);
+        installClient(ueNodes.Get(1), res.remoteHostAddr, kUe1UlPort);
+
+        Simulator::Stop(Seconds(0.95));
+        Simulator::Run();
+
+        // Verify boresight pointing remains locked per-satellite after periodic tracking ticks
+        for (uint32_t cc = 0; cc < 2U; ++cc)
+        {
+            const double err0 = ComputeGnbOffBoresightDeg(gnb0, cc, ue0Ecef);
+            const double err1 = ComputeGnbOffBoresightDeg(gnb1, cc, ue1Ecef);
+            NS_TEST_EXPECT_MSG_LT(err0,
+                                  1.0,
+                                  tag << " Post-tracking Sat 0 CC " << cc
+                                      << " must stay aimed at served UE 0 (<1 deg, got " << err0
+                                      << " deg)");
+            NS_TEST_EXPECT_MSG_LT(err1,
+                                  1.0,
+                                  tag << " Post-tracking Sat 1 CC " << cc
+                                      << " must stay aimed at served UE 1 (<1 deg, got " << err1
+                                      << " deg)");
+        }
+
+        const uint64_t ue0DlRx = DynamicCast<PacketSink>(dl0Sink.Get(0))->GetTotalRx();
+        const uint64_t ue1DlRx = DynamicCast<PacketSink>(dl1Sink.Get(0))->GetTotalRx();
+        const uint64_t ue0UlRx = DynamicCast<PacketSink>(ul0Sink.Get(0))->GetTotalRx();
+        const uint64_t ue1UlRx = DynamicCast<PacketSink>(ul1Sink.Get(0))->GetTotalRx();
+
+        NS_TEST_EXPECT_MSG_GT(
+            ue0DlRx,
+            1500U,
+            tag << " Ka-band Sat 0 must deliver live DL traffic to UE 0 without sidelobe blackout");
+        NS_TEST_EXPECT_MSG_GT(
+            ue0UlRx,
+            1500U,
+            tag << " Ka-band Sat 0 must receive live UL traffic from UE 0 without sidelobe "
+                   "blackout");
+        NS_TEST_EXPECT_MSG_GT(
+            ue1DlRx,
+            1500U,
+            tag << " Ka-band Sat 1 must deliver live DL traffic to UE 1 without sidelobe blackout");
+        NS_TEST_EXPECT_MSG_GT(
+            ue1UlRx,
+            1500U,
+            tag << " Ka-band Sat 1 must receive live UL traffic from UE 1 without sidelobe "
+                   "blackout");
+    }
+
+    /**
+     * @brief Sub-test 2C: Verify pre-attach (attachUes = false) pointing, multi-UE per-satellite
+     *        centroiding, idle-satellite visible-UE fallback, and periodic dynamic re-tracking.
+     */
+    void RunMultiUeFallbackAndDynamicTrackingTest()
+    {
+        // Part i: Pre-attach (attachUes = false, servingCellId == 0) overlapping 2-sat setup
+        {
+            ScopedLambdaCleanupGuard cleanup([]() {
+                Simulator::Destroy();
+                Config::Reset();
+            });
+
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(2);
+            Ptr<GeocentricEcefMobilityModel> sat0Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+            satNodes.Get(0)->AggregateObject(sat0Mob);
+            Ptr<GeocentricEcefMobilityModel> sat1Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            sat1Mob->SetGeographicPosition(Vector(0.0, 11.0, 600000.0));
+            satNodes.Get(1)->AggregateObject(sat1Mob);
+
+            NodeContainer ueNodes;
+            ueNodes.Create(2);
+            Ptr<GeocentricEcefMobilityModel> ue0Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+            ueNodes.Get(0)->AggregateObject(ue0Mob);
+            Ptr<GeocentricEcefMobilityModel> ue1Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            ue1Mob->SetGeographicPosition(Vector(0.0, 11.0, 0.0));
+            ueNodes.Get(1)->AggregateObject(ue1Mob);
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_LEO);
+            helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+
+            NrNtnScenarioResult res =
+                helper->InstallScenario(satNodes, ueNodes, NodeContainer(), false);
+            Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+            const Vector ue0Ecef = aerospace::GetEcefPosition(ue0Mob);
+            const Vector ue1Ecef = aerospace::GetEcefPosition(ue1Mob);
+
+            for (uint32_t cc = 0; cc < 2U; ++cc)
+            {
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb0, cc, ue0Ecef),
+                    1.0,
+                    "[2C-i] Pre-attach Sat 0 CC " << cc
+                                                  << " must point toward highest-elevation UE 0");
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb1, cc, ue1Ecef),
+                    1.0,
+                    "[2C-i] Pre-attach Sat 1 CC " << cc
+                                                  << " must point toward highest-elevation UE 1");
+            }
+        }
+
+        // Part ii: 3-sat, 3-UE multi-UE centroid + idle-sat visible-UE fallback + dynamic tracking
+        {
+            ScopedLambdaCleanupGuard cleanup([]() {
+                Simulator::Destroy();
+                Config::Reset();
+            });
+
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            NodeContainer satNodes;
+            satNodes.Create(3);
+            Ptr<GeocentricEcefMobilityModel> sat0Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            sat0Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+            satNodes.Get(0)->AggregateObject(sat0Mob);
+
+            Ptr<GeocentricEcefMobilityModel> sat1Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            sat1Mob->SetGeographicPosition(Vector(0.0, 26.0, 600000.0));
+            satNodes.Get(1)->AggregateObject(sat1Mob);
+
+            // Sat 2 is an idle neighbor (0 served UEs): UE 1 is visible (~28.7 deg elev),
+            // whereas UE 0a/0b are below horizon (< 0 deg elev).
+            Ptr<GeocentricEcefMobilityModel> sat2Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            sat2Mob->SetGeographicPosition(Vector(0.0, 34.0, 600000.0));
+            satNodes.Get(2)->AggregateObject(sat2Mob);
+
+            NodeContainer ueNodes;
+            ueNodes.Create(3);
+            Ptr<GeocentricEcefMobilityModel> ue0aMob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            ue0aMob->SetGeographicPosition(Vector(0.05, 0.0, 0.0));
+            ueNodes.Get(0)->AggregateObject(ue0aMob);
+
+            Ptr<GeocentricEcefMobilityModel> ue0bMob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            ue0bMob->SetGeographicPosition(Vector(-0.05, 0.0, 0.0));
+            ueNodes.Get(1)->AggregateObject(ue0bMob);
+
+            Ptr<GeocentricEcefMobilityModel> ue1Mob =
+                CreateObject<GeocentricEcefMobilityModel>();
+            ue1Mob->SetGeographicPosition(Vector(0.0, 26.0, 0.0));
+            ueNodes.Get(2)->AggregateObject(ue1Mob);
+
+            NodeContainer gwNodes;
+            gwNodes.Create(3);
+            const double gwLons[3] = {0.0, 26.0, 34.0};
+            for (uint32_t g = 0; g < 3U; ++g)
+            {
+                Ptr<GeocentricEcefMobilityModel> gwMob =
+                    CreateObject<GeocentricEcefMobilityModel>();
+                gwMob->SetGeographicPosition(Vector(0.0, gwLons[g], 0.0));
+                gwNodes.Get(g)->AggregateObject(gwMob);
+            }
+
+            Ptr<NrNtnHelper> helper = CreateObject<NrNtnHelper>();
+            helper->SetOrbitPreset(NrNtnOrbitPresetId::LEO_600);
+            helper->SetTerminalPreset(NrNtnTerminalPresetId::VSAT_KABAND_LEO);
+            helper->SetPayloadType(NrNtnPayloadType::REGENERATIVE_FULL_GNB);
+            helper->SetAntennaTrackingInterval(MilliSeconds(50));
+
+            NrNtnScenarioResult res = helper->InstallScenario(satNodes, ueNodes, gwNodes, true);
+            Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(1));
+            Ptr<NrGnbNetDevice> gnb2 = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(2));
+
+            const Vector ue0aEcef = aerospace::GetEcefPosition(ue0aMob);
+            const Vector ue0bEcef = aerospace::GetEcefPosition(ue0bMob);
+            const Vector sat0ServedCentroid(0.5 * (ue0aEcef.x + ue0bEcef.x),
+                                            0.5 * (ue0aEcef.y + ue0bEcef.y),
+                                            0.5 * (ue0aEcef.z + ue0bEcef.z));
+            const Vector ue1InitEcef = aerospace::GetEcefPosition(ue1Mob);
+
+            for (uint32_t cc = 0; cc < 2U; ++cc)
+            {
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb0, cc, sat0ServedCentroid),
+                    0.5,
+                    "[2C-ii] t=0 Sat 0 CC " << cc
+                                            << " must aim at centroid of its two served UEs");
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb1, cc, ue1InitEcef),
+                    0.5,
+                    "[2C-ii] t=0 Sat 1 CC " << cc << " must aim at its served UE 1");
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb2, cc, ue1InitEcef),
+                    1.0,
+                    "[2C-ii] t=0 idle Sat 2 CC " << cc
+                                                 << " must fall back to its visible UE 1");
+            }
+
+            // Move UE 1 north by 1.5 deg (~167 km, ~15.5 deg angle shift at 600 km) while keeping
+            // it served by Sat 1 (~74 deg elev) and visible to Sat 2 (~28 deg elev).
+            Simulator::Schedule(MilliSeconds(120), [ue1Mob]() {
+                ue1Mob->SetGeographicPosition(Vector(1.5, 26.0, 0.0));
+            });
+
+            Simulator::Stop(MilliSeconds(230));
+            Simulator::Run();
+
+            const Vector ue1MovedEcef = aerospace::GetEcefPosition(ue1Mob);
+            for (uint32_t cc = 0; cc < 2U; ++cc)
+            {
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb0, cc, sat0ServedCentroid),
+                    0.5,
+                    "[2C-ii] t=230ms Sat 0 CC " << cc
+                                                << " must remain aimed at its served UEs "
+                                                   "(unaffected by UE 1 motion)");
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb1, cc, ue1MovedEcef),
+                    1.0,
+                    "[2C-ii] t=230ms Sat 1 CC " << cc
+                                                << " must dynamically re-track moved served UE 1");
+                NS_TEST_EXPECT_MSG_LT(
+                    ComputeGnbOffBoresightDeg(gnb2, cc, ue1MovedEcef),
+                    1.0,
+                    "[2C-ii] t=230ms idle Sat 2 CC " << cc
+                                                     << " must dynamically re-track visible UE 1");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunTnNtnCoexistenceTest();
+        RunMultiConstellationNtnTest();
+        RunTwoSatKaBandConstellationTest("[2A]", 26.0, false);
+        RunTwoSatKaBandConstellationTest("[2B]", 11.0, true);
+        RunMultiUeFallbackAndDynamicTrackingTest();
+    }
+};
+
 class NrNtnF1SplitTestSuite : public TestSuite
 {
   public:
@@ -9588,6 +10538,7 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrNtnF1SplitManagerHandoverInAndHighRntiTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1SplitManagerDisposeAndDestructorTestCase(), Duration::QUICK);
         AddTestCase(new NrPdcpAmReestablishAndF1UAmRecoveryTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnHelperMultiEpcMmeAndPerSatPointingTestCase(), Duration::QUICK);
     }
 };
 
