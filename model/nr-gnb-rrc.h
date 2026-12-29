@@ -597,13 +597,21 @@ class NR_EXPORT NrUeManager : public Object
 
   private:
     /**
-     * Add a new NrDataRadioBearerInfo structure to the NrUeManager
+     * Add a new NrDataRadioBearerInfo structure to the NrUeManager.
      *
-     * @param radioBearerInfo
+     * When @p requestedDrbid is non-zero (3GPP TS 38.423 Sec. 9.1.1.1 / TS 38.300
+     * Sec. 9.2.3.2), the bearer is registered at that exact DRBID so the QFI-to-DRBID
+     * bijection is preserved across non-contiguous QoS flow releases, handovers, CHO,
+     * and context resets. When @p requestedDrbid is 0 (non-EPC radio-only mode), the
+     * next free non-reserved DRBID is allocated sequentially.
+     *
+     * @param radioBearerInfo The data radio bearer info to register.
+     * @param requestedDrbid Explicit DRBID to assign, or 0 for sequential allocation.
      *
      * @return the id of the newly added data radio bearer structure
      */
-    uint8_t AddDataRadioBearerInfo(Ptr<NrDataRadioBearerInfo> radioBearerInfo);
+    uint8_t AddDataRadioBearerInfo(Ptr<NrDataRadioBearerInfo> radioBearerInfo,
+                                   uint8_t requestedDrbid = 0);
 
     /**
      * @param drbid the Data Radio Bearer id

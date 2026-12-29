@@ -516,10 +516,23 @@ NrUeManager::SetupDataRadioBearer(NrQosFlow flow,
                                   uint32_t gtpTeid,
                                   Ipv4Address transportLayerAddress)
 {
-    NS_LOG_FUNCTION(this << (uint32_t)m_rnti);
+    NS_LOG_FUNCTION(this << (uint32_t)m_rnti << (uint32_t)qfi);
 
     Ptr<NrDataRadioBearerInfo> drbInfo = CreateObject<NrDataRadioBearerInfo>();
-    uint8_t drbid = AddDataRadioBearerInfo(drbInfo);
+    // 3GPP TS 38.423 Sec. 9.1.1.1 / TS 38.300 Sec. 9.2.3.2: when an explicit QFI is
+    // provided (S1/NGAP setup, reactive handover, CHO, or post-RLF context reset),
+    // derive DRBID directly from qfi rather than allocating sequentially so gaps left
+    // by released QoS flows do not shift surviving bearers onto mismatched DRBIDs/LCIDs.
+    constexpr uint8_t MAX_DRB_ID = 32;
+    uint8_t requestedDrbid = 0;
+    if (qfi != 0)
+    {
+        NS_ABORT_MSG_IF(qfi == 2 || qfi > MAX_DRB_ID - 2,
+                        "Invalid QFI " << (uint32_t)qfi << " for RNTI " << m_rnti
+                                       << " (expected 1 or 3..30)");
+        requestedDrbid = nr::Qfi2Drbid(qfi);
+    }
+    uint8_t drbid = AddDataRadioBearerInfo(drbInfo, requestedDrbid);
     uint8_t lcid = nr::Drbid2Lcid(drbid);
     uint8_t qosFlowId = nr::Drbid2Qfi(drbid);
     NS_ASSERT_MSG(qfi == 0 || qosFlowId == qfi,
@@ -2687,15 +2700,38 @@ NrUeManager::BuildHoCancelMsg()
 }
 
 uint8_t
-NrUeManager::AddDataRadioBearerInfo(Ptr<NrDataRadioBearerInfo> drbInfo)
+NrUeManager::AddDataRadioBearerInfo(Ptr<NrDataRadioBearerInfo> drbInfo, uint8_t requestedDrbid)
 {
-    NS_LOG_FUNCTION(this);
-    const uint8_t MAX_DRB_ID = 32;
-    for (int drbid = (m_lastAllocatedDrbid + 1) % MAX_DRB_ID; drbid != m_lastAllocatedDrbid;
-         drbid = (drbid + 1) % MAX_DRB_ID)
+    NS_LOG_FUNCTION(this << (uint32_t)requestedDrbid);
+    constexpr uint8_t MAX_DRB_ID = 32;
+    if (requestedDrbid != 0)
     {
-        // Skip DRBID 0 (not allowed), 1-2 (reserved), 4 (reserved for sidelink)
-        if (drbid != 0 && drbid != 1 && drbid != 2 && drbid != 4)
+        // Reject DRBID 1-2 (reserved for SRBs), 4 (reserved for sidelink), or out-of-range IDs.
+        NS_ABORT_MSG_IF(requestedDrbid == 1 || requestedDrbid == 2 || requestedDrbid == 4 ||
+                            requestedDrbid > MAX_DRB_ID,
+                        "Invalid DRBID " << (uint32_t)requestedDrbid << " requested for RNTI "
+                                         << m_rnti);
+        NS_ABORT_MSG_IF(m_drbMap.find(requestedDrbid) != m_drbMap.end(),
+                        "DRBID " << (uint32_t)requestedDrbid << " already allocated for RNTI "
+                                 << m_rnti);
+        m_drbMap.insert(std::pair<uint8_t, Ptr<NrDataRadioBearerInfo>>(requestedDrbid, drbInfo));
+        drbInfo->m_drbIdentity = requestedDrbid;
+        if (requestedDrbid > m_lastAllocatedDrbid)
+        {
+            m_lastAllocatedDrbid = requestedDrbid;
+        }
+        NS_LOG_DEBUG("Allocated requested DRBID " << (uint32_t)requestedDrbid << " (LCID "
+                                                  << (uint32_t)requestedDrbid << ") for RNTI "
+                                                  << m_rnti);
+        return requestedDrbid;
+    }
+
+    for (uint8_t step = 1; step <= MAX_DRB_ID; ++step)
+    {
+        const uint8_t drbid =
+            static_cast<uint8_t>(((m_lastAllocatedDrbid + step - 1) % MAX_DRB_ID) + 1);
+        // Skip DRBID 1-2 (reserved for SRBs), 4 (reserved for sidelink)
+        if (drbid != 1 && drbid != 2 && drbid != 4)
         {
             if (m_drbMap.find(drbid) == m_drbMap.end())
             {
