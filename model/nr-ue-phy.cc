@@ -530,6 +530,15 @@ NrUePhy::RegisterToGnb(uint16_t cellId)
 {
     NS_LOG_FUNCTION(this);
 
+    if (GetCellId() != cellId)
+    {
+        m_receptionEnabled = false;
+        m_sendDataChannelsEvent.Cancel();
+        if (m_spectrumPhy)
+        {
+            m_spectrumPhy->AbortActiveRxTx();
+        }
+    }
     InitializeMessageList();
     DoSetCellId(cellId);
 }
@@ -2019,6 +2028,7 @@ NrUePhy::DoResetHarq()
     m_harqIdToK1Map.clear();
     m_sendDataChannelsEvent.Cancel();
     m_packetBurstMap.clear();
+    m_receptionEnabled = false;
     if (m_rnti != 0)
     {
         ClearRntiSlotAllocInfo(m_rnti);
@@ -2074,6 +2084,10 @@ NrUePhy::DoReset()
     // control messages queued for the slots ahead (e.g. HARQ feedback) are
     // dropped. Their UL carrier may no longer be the one of this PHY.
     m_rnti = 0;
+    if (m_spectrumPhy)
+    {
+        m_spectrumPhy->SetRnti(0);
+    }
     InitializeMessageList();
 }
 
@@ -2116,6 +2130,15 @@ void
 NrUePhy::DoSynchronizeWithGnb(uint16_t cellId)
 {
     NS_LOG_FUNCTION(this << cellId);
+    if (GetCellId() != cellId)
+    {
+        m_receptionEnabled = false;
+        m_sendDataChannelsEvent.Cancel();
+        if (m_spectrumPhy)
+        {
+            m_spectrumPhy->AbortActiveRxTx();
+        }
+    }
     DoSetCellId(cellId);
     ResetCsiMeasurements();
     DoSetInitialBandwidth();
@@ -3266,6 +3289,10 @@ NrUePhy::ResyncNtnSlotTimeline()
     m_currSlotAllocInfo.m_varTtiAllocInfo.clear();
     m_receptionEnabled = false;
     m_tryToPerformLbt = false;
+    if (m_spectrumPhy)
+    {
+        m_spectrumPhy->AbortActiveRxTx();
+    }
     PurgeStaleSlotAllocInfo();
 
     const Time now = Simulator::Now();

@@ -131,6 +131,30 @@ NrInterferenceBase::EndRx()
 }
 
 void
+NrInterferenceBase::AbortRx()
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_receiving)
+    {
+        return;
+    }
+    m_receiving = false;
+    m_rxSignal = nullptr;
+    for (auto& cp : m_rsPowerChunkProcessorList)
+    {
+        cp->Start();
+    }
+    for (auto& cp : m_interfChunkProcessorList)
+    {
+        cp->Start();
+    }
+    for (auto& cp : m_sinrChunkProcessorList)
+    {
+        cp->Start();
+    }
+}
+
+void
 NrInterferenceBase::AddSignal(Ptr<const SpectrumValue> spd, const Time duration)
 {
     NS_LOG_FUNCTION(this << *spd << duration);

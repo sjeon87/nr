@@ -43,8 +43,11 @@
 #include "ns3/nr-mimo-matrices.h"
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-timing-advance.h"
+#include "ns3/nr-pdcp.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
+#include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-radio-bearer-tag.h"
+#include "ns3/nr-rlc.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-spectrum-signal-parameters.h"
 #include "ns3/nr-spectrum-value-helper.h"
@@ -59,6 +62,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -66,7 +70,14 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#define NR_NTN_TIMING_SYNC_HAS_FORK 1
+#endif
 
 namespace ns3
 {
@@ -27890,6 +27901,2847 @@ class NrNtnGnbMacFddUlBeamRefreshTestCase : public TestCase
     }
 };
 
+/**
+ * @brief Probe subclass of NrSpectrumPhy exposing protected GetState() for state-machine checks.
+ */
+class InspectableAbortNrSpectrumPhy : public NrSpectrumPhy
+{
+  public:
+    /**
+     * @brief Read protected NrSpectrumPhy::m_state.
+     *
+     * @return Current NrSpectrumPhy::State value.
+     */
+    State GetCurrentState() const
+    {
+        return GetState();
+    }
+};
+
+/**
+ * @brief Execute @p fn in an isolated forked child process (on POSIX) so NS_FATAL_ERROR or
+ *        NS_ASSERT aborts are reported as clean test failures instead of aborting test-runner.
+ *
+ * @param fn Test body taking an optional failure-detail string and returning true on pass.
+ * @param outcome Human-readable termination summary populated on return.
+ * @return True if @p fn completed without crashing and returned true.
+ */
+bool
+RunIsolatedSpectrumAbortCheck(const std::function<bool(std::string*)>& fn, std::string* outcome)
+{
+#ifdef NR_NTN_TIMING_SYNC_HAS_FORK
+    std::cout.flush();
+    std::cerr.flush();
+    std::clog.flush();
+    std::fflush(nullptr);
+    int pipeFd[2] = {-1, -1};
+    if (pipe(pipeFd) != 0)
+    {
+        *outcome = "pipe failed";
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(pipeFd[0]);
+        close(pipeFd[1]);
+        *outcome = "fork failed";
+        return false;
+    }
+    if (pid == 0)
+    {
+        close(pipeFd[0]);
+        std::string childErr;
+        const bool ok = fn(&childErr);
+        if (!ok && !childErr.empty())
+        {
+            [[maybe_unused]] const ssize_t written =
+                write(pipeFd[1], childErr.data(), childErr.size());
+        }
+        close(pipeFd[1]);
+        _exit(ok ? 0 : 2);
+    }
+    close(pipeFd[1]);
+    std::string childMsg;
+    char buf[256];
+    ssize_t nRead = 0;
+    while ((nRead = read(pipeFd[0], buf, sizeof(buf))) > 0)
+    {
+        childMsg.append(buf, static_cast<std::size_t>(nRead));
+    }
+    close(pipeFd[0]);
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid)
+    {
+        *outcome = "waitpid failed";
+        return false;
+    }
+    std::ostringstream oss;
+    if (WIFEXITED(status))
+    {
+        if (WEXITSTATUS(status) == 0)
+        {
+            *outcome = "ok";
+            return true;
+        }
+        oss << "exited with status " << WEXITSTATUS(status);
+        if (!childMsg.empty())
+        {
+            oss << ": " << childMsg;
+        }
+        *outcome = oss.str();
+        return false;
+    }
+    if (WIFSIGNALED(status))
+    {
+        oss << "terminated by signal " << WTERMSIG(status);
+    }
+    else
+    {
+        oss << "terminated abnormally";
+    }
+    *outcome = oss.str();
+    return false;
+#else
+    std::string err;
+    const bool ok = fn(&err);
+    *outcome = ok ? "ok" : (err.empty() ? "check returned false" : err);
+    return ok;
+#endif
+}
+
+/**
+ * @brief Minimal NrUePhySapUser recording SlotIndication invocations with an optional hook.
+ */
+class AbortTestUePhySapUser : public NrUePhySapUser
+{
+  public:
+    void ReceivePhyPdu(Ptr<Packet>) override
+    {
+    }
+
+    void ReceiveControlMessage(Ptr<NrControlMessage>) override
+    {
+    }
+
+    void SlotIndication(SfnSf s) override
+    {
+        slotCount++;
+        if (onSlotIndication)
+        {
+            onSlotIndication(s);
+        }
+    }
+
+    uint8_t GetNumHarqProcess() const override
+    {
+        return 16;
+    }
+
+    uint32_t slotCount{0};                       ///< Number of received slot indications
+    std::function<void(SfnSf)> onSlotIndication; ///< Optional per-slot callback
+};
+
+/**
+ * @brief Minimal no-op NrUeCphySapUser for direct NrUePhy + NrSpectrumPhy tests.
+ */
+class AbortTestUeCphySapUser : public NrUeCphySapUser
+{
+  public:
+    void RecvMasterInformationBlock(uint16_t,
+                                    uint32_t,
+                                    NrRrcSap::MasterInformationBlock) override
+    {
+    }
+
+    void RecvSystemInformationBlockType1(uint16_t,
+                                         uint32_t,
+                                         NrRrcSap::SystemInformationBlockType1) override
+    {
+    }
+
+    void ReportUeMeasurements(UeMeasurementsParameters) override
+    {
+    }
+
+    void NotifyOutOfSync() override
+    {
+    }
+
+    void NotifyInSync() override
+    {
+    }
+
+    void ResetSyncIndicationCounter() override
+    {
+    }
+};
+
+/**
+ * @brief Minimal no-op NrUeRrcSapUser for standalone NrUeRrc lifecycle tests.
+ */
+class AbortTestUeRrcSapUser : public NrUeRrcSapUser
+{
+  public:
+    void Setup(SetupParameters) override
+    {
+    }
+
+    void SendRrcConnectionRequest(RrcConnectionRequest) override
+    {
+    }
+
+    void SendRrcConnectionSetupCompleted(RrcConnectionSetupCompleted) override
+    {
+    }
+
+    void SendRrcConnectionReconfigurationCompleted(RrcConnectionReconfigurationCompleted) override
+    {
+    }
+
+    void SendRrcConnectionReestablishmentRequest(RrcConnectionReestablishmentRequest) override
+    {
+    }
+
+    void SendRrcConnectionReestablishmentComplete(RrcConnectionReestablishmentComplete) override
+    {
+    }
+
+    void SendMeasurementReport(MeasurementReport) override
+    {
+    }
+
+    void SendIdealUeContextRemoveRequest(uint16_t) override
+    {
+    }
+
+    void SendIdealBwpSwitchIndication(uint16_t, uint8_t) override
+    {
+    }
+};
+
+/**
+ * @brief Minimal NrGnbNetDevice subclass holding a target cell ID for NrUeRrc retargeting.
+ */
+class AbortTestStubGnbNetDevice : public NrGnbNetDevice
+{
+  protected:
+    void DoInitialize() override
+    {
+    }
+
+    void DoDispose() override
+    {
+        NrNetDevice::DoDispose();
+    }
+};
+
+/**
+ * @brief RAII test rig pairing a real NrUePhy and InspectableAbortNrSpectrumPhy with optional
+ *        NTN Timing Advance and dual-satellite mobility models.
+ */
+struct SpectrumPhyAbortUeRig
+{
+    static constexpr uint16_t SRC_CELL_ID = 1;       ///< Initial source serving cell ID
+    static constexpr uint16_t TGT_CELL_ID = 2;       ///< Target cell ID after HO/RLF/reselection
+    static constexpr uint16_t UE_RNTI = 10;          ///< Initial UE C-RNTI
+    static constexpr uint8_t LCID = 3;               ///< Logical channel ID for NrRadioBearerTag
+    static constexpr uint32_t TB_SIZE = 256;         ///< DL/UL transport block size in bytes
+    static constexpr uint8_t MCS = 4;                ///< Robust MCS for deterministic ACK
+    static constexpr double SRC_SNR_LIN = 10.0;      ///< Source-cell linear SNR over noise
+    static constexpr double TGT_SNR_LIN = 10000.0;   ///< High target-cell SNR (> +29 dB even with
+                                                     ///< residual source-cell interference)
+
+    // Stack SAP mocks declared before ns-3 objects so ~SpectrumPhyAbortUeRig() detaches and
+    // disposes all ns-3 objects before these mocks destruct.
+    AbortTestUePhySapUser phySapUser;   ///< MAC-side PHY SAP user mock
+    AbortTestUeCphySapUser cphySapUser; ///< RRC-side CPHY SAP user mock
+
+    Ptr<Node> ueNode;                                   ///< Owning UE node
+    Ptr<ConstantPositionMobilityModel> ueMob;           ///< UE mobility model
+    Ptr<ConstantPositionMobilityModel> satAMob;         ///< Source satellite / gNB mobility model
+    Ptr<ConstantPositionMobilityModel> satBMob;         ///< Target satellite mobility model
+    Ptr<ConstantSpeedPropagationDelayModel> delayModel; ///< Propagation delay model
+    Ptr<NrNtnTimingAdvance> ntnTa;                      ///< Optional NTN TA manager
+    Ptr<MultiModelSpectrumChannel> channel;             ///< Spectrum channel
+    Ptr<NrUeNetDevice> ueDev;                           ///< UE NetDevice
+    Ptr<BwpManagerUe> bwpMgr;                           ///< UE BWP manager
+    Ptr<BandwidthPartUe> bwp0;                          ///< Single BWP container
+    Ptr<NrUeMac> dummyMac;                              ///< Minimal UE MAC for BandwidthPartUe
+    Ptr<NrAmc> dlAmc;                                   ///< DL AMC instance
+    Ptr<NrUePhy> uePhy;                                 ///< Real NrUePhy under test
+    Ptr<InspectableAbortNrSpectrumPhy> ueSpecPhy;       ///< Probe NrSpectrumPhy under test
+    Ptr<NrSpectrumPhy> gnbTxStubPhy;                    ///< Stub gNB TX spectrum PHY handle
+    Ptr<NrGnbPhy> gnbTxStubModel;                       ///< Stub gNB TX NrPhy handle
+    Ptr<NrAlwaysOnAccessManager> cam;                   ///< Always-on channel access manager
+    Ptr<NrChunkProcessor> dataSinrProc;                 ///< Data SISO chunk processor
+    Ptr<NrChunkProcessor> dlCtrlSinrProc;               ///< DL CTRL SISO chunk processor
+    Ptr<NrMimoChunkProcessor> dataMimoProc;             ///< Data MIMO chunk processor
+    Ptr<NrMimoChunkProcessor> csiRsMimoProc;            ///< CSI-RS MIMO chunk processor
+
+    uint32_t deliveredPackets{0};          ///< Count of decoded DL data packets
+    std::vector<uint32_t> deliveredSizes;  ///< Sizes of delivered DL data packets
+    uint32_t dlHarqAckCount{0};            ///< Count of DL HARQ ACK feedbacks
+    uint32_t dlHarqNackCount{0};           ///< Count of DL HARQ NACK feedbacks
+    uint32_t rxDataTraceCount{0};          ///< Count of NrSpectrumPhy::RxDataTrace events
+    uint32_t txCtrlTraceCount{0};          ///< Count of NrSpectrumPhy::TxCtrlTrace events
+    uint32_t txDataTraceCount{0};          ///< Count of NrSpectrumPhy::TxDataTrace events
+    uint32_t csiRsChunkBatchCount{0};      ///< Count of CSI-RS MIMO chunk evaluations
+    std::vector<Time> rxCtrlTimes;         ///< Timestamps of received DL CTRL deliveries
+    std::vector<uint32_t> rxMibSfns;       ///< System frame numbers of received MIB messages
+    std::vector<uint32_t> txRachRapIds;    ///< Transmitted RACH preamble IDs
+    std::vector<Time> txRachTimes;         ///< Timestamps of transmitted RACH preambles
+
+    /**
+     * @brief Construct and wire the UE PHY + NrSpectrumPhy rig.
+     *
+     * @param pattern TDD/FDD slot pattern (e.g. "F|F|...", "UL|UL|...", "DL|DL|...").
+     * @param mu Initial numerology.
+     * @param enableNtnTa If true, attach NrNtnTimingAdvance with Sat A and Sat B delays.
+     * @param satAOneWay Initial Sat A one-way propagation delay (used when @p enableNtnTa is true).
+     * @param satBOneWay Target Sat B one-way propagation delay (used when @p enableNtnTa is true).
+     * @param initialRnti Initial RNTI configured on UE PHY and SpectrumPhy.
+     */
+    SpectrumPhyAbortUeRig(const std::string& pattern = "F|F|F|F|F|F|F|F|F|F|",
+                          uint8_t mu = 0,
+                          bool enableNtnTa = false,
+                          Time satAOneWay = MilliSeconds(5),
+                          Time satBOneWay = MicroSeconds(2970),
+                          uint16_t initialRnti = UE_RNTI)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        ueNode = CreateObject<Node>();
+        ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(ueMob);
+
+        satAMob = CreateObject<ConstantPositionMobilityModel>();
+        satAMob->SetPosition(
+            Vector(0.0, 0.0, satAOneWay.GetSeconds() * nr_ntn::SPEED_OF_LIGHT_MPS));
+
+        satBMob = CreateObject<ConstantPositionMobilityModel>();
+        satBMob->SetPosition(
+            Vector(0.0, 0.0, satBOneWay.GetSeconds() * nr_ntn::SPEED_OF_LIGHT_MPS));
+
+        delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        cam = CreateObject<NrAlwaysOnAccessManager>();
+
+        bwpMgr = CreateObject<BwpManagerUe>();
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetImsi(1);
+        ueDev->SetNode(ueNode);
+        ueDev->SetAttribute("NrUeComponentCarrierManager", PointerValue(bwpMgr));
+
+        dlAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+
+        uePhy = CreateObject<NrUePhy>();
+        uePhy->SetBwpId(0);
+        uePhy->SetDevice(ueDev);
+        uePhy->SetDlAmc(dlAmc);
+        uePhy->SetRbOverhead(0.0);
+        uePhy->InstallCentralFrequency(2.185e9);
+        uePhy->SetNumerology(mu);
+        uePhy->SetPattern(pattern);
+        uePhy->SetNumRbPerRbg(1);
+        uePhy->SetTxPower(23.0);
+        uePhy->SetDlCtrlSyms(1);
+        uePhy->SetUlCtrlSyms(1);
+        uePhy->SetPhySapUser(&phySapUser);
+        uePhy->SetUeCphySapUser(&cphySapUser);
+        uePhy->SetCam(cam);
+
+        ueSpecPhy = CreateObject<InspectableAbortNrSpectrumPhy>();
+        ueSpecPhy->SetIsGnb(false);
+        ueSpecPhy->InstallPhy(uePhy);
+        ueSpecPhy->SetDevice(ueDev);
+        ueSpecPhy->SetMobility(ueMob);
+        ueSpecPhy->SetChannel(channel);
+        ueSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+        ueSpecPhy->SetDataErrorModelEnabled(true);
+        ueSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        ueSpecPhy->AssignStreams(1);
+        cam->SetNrSpectrumPhy(ueSpecPhy);
+        uePhy->InstallSpectrumPhy(ueSpecPhy);
+
+        dummyMac = CreateObject<NrUeMac>();
+        bwp0 = CreateObject<BandwidthPartUe>();
+        bwp0->SetPhy(uePhy);
+        bwp0->SetMac(dummyMac);
+        ueDev->SetCcMap({{0, bwp0}});
+
+        if (enableNtnTa)
+        {
+            ntnTa = CreateObject<NrNtnTimingAdvance>();
+            ntnTa->SetAttribute("UseIdealOpenLoopTa", BooleanValue(true));
+            ntnTa->SetUeMobility(ueMob);
+            ntnTa->SetSatelliteMobility(satAMob);
+            ntnTa->SetPropagationDelayModel(delayModel);
+            uePhy->SetNtnTimingAdvance(ntnTa);
+        }
+
+        gnbTxStubModel = CreateObject<NrGnbPhy>();
+        gnbTxStubModel->DoSetCellId(SRC_CELL_ID);
+        gnbTxStubPhy = CreateObject<NrSpectrumPhy>();
+        gnbTxStubPhy->SetIsGnb(true);
+        gnbTxStubPhy->InstallPhy(gnbTxStubModel);
+        gnbTxStubPhy->SetMobility(satAMob);
+        gnbTxStubPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+        dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, ueSpecPhy));
+        ueSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        dlCtrlSinrProc = Create<NrChunkProcessor>();
+        ueSpecPhy->AddDlCtrlSinrChunkProcessor(dlCtrlSinrProc);
+
+        dataMimoProc = Create<NrMimoChunkProcessor>();
+        dataMimoProc->AddCallback(
+            MakeCallback(&NrSpectrumPhy::UpdateMimoSinrPerceived, ueSpecPhy));
+        ueSpecPhy->AddDataMimoChunkProcessor(dataMimoProc);
+
+        csiRsMimoProc = Create<NrMimoChunkProcessor>();
+        csiRsMimoProc->AddCallback(MimoSignalChunksCb(
+            [this](const std::vector<MimoSignalChunk>&) { ++csiRsChunkBatchCount; }));
+        ueSpecPhy->AddCsiRsMimoChunkProcessor(csiRsMimoProc);
+
+        ueSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](SpectrumPhyAbortUeRig* rig, const Ptr<Packet>& p) {
+                ++rig->deliveredPackets;
+                rig->deliveredSizes.push_back(p ? p->GetSize() : 0u);
+            },
+            this));
+
+        ueSpecPhy->SetPhyRxCtrlEndOkCallback(
+            [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                for (const auto& msg : msgs)
+                {
+                    rxCtrlTimes.push_back(Simulator::Now());
+                    if (auto mib = DynamicCast<NrMibMessage>(msg))
+                    {
+                        rxMibSfns.push_back(mib->GetMib().systemFrameNumber);
+                    }
+                }
+            });
+
+        ueSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](SpectrumPhyAbortUeRig* rig, const DlHarqInfo& info) {
+                if (info.m_harqStatus == DlHarqInfo::ACK)
+                {
+                    ++rig->dlHarqAckCount;
+                }
+                else
+                {
+                    ++rig->dlHarqNackCount;
+                }
+            },
+            this));
+
+        ueSpecPhy->TraceConnectWithoutContext(
+            "RxDataTrace",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    const SfnSf&,
+                    Ptr<const SpectrumValue>,
+                    const Time&,
+                    uint16_t,
+                    uint16_t) { ++(*cnt); },
+                &rxDataTraceCount));
+
+        ueSpecPhy->TraceConnectWithoutContext(
+            "TxCtrlTrace",
+            MakeBoundCallback(+[](uint32_t* cnt, Time) { ++(*cnt); }, &txCtrlTraceCount));
+
+        ueSpecPhy->TraceConnectWithoutContext(
+            "TxDataTrace",
+            MakeBoundCallback(+[](uint32_t* cnt, Time) { ++(*cnt); }, &txDataTraceCount));
+
+        uePhy->TraceConnectWithoutContext(
+            "UePhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](SpectrumPhyAbortUeRig* rig,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (auto rach = DynamicCast<const NrRachPreambleMessage>(msg))
+                    {
+                        rig->txRachRapIds.push_back(rach->GetRapId());
+                        rig->txRachTimes.push_back(Simulator::Now());
+                    }
+                },
+                this));
+
+        uePhy->RegisterToGnb(SRC_CELL_ID);
+        uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(SRC_CELL_ID);
+        if (initialRnti != 0)
+        {
+            uePhy->GetUeCphySapProvider()->SetRnti(initialRnti);
+        }
+    }
+
+    /**
+     * @brief RAII destructor: detaches callbacks, disposes ns-3 objects, and destroys the
+     *        simulator before stack mocks unwind.
+     */
+    ~SpectrumPhyAbortUeRig()
+    {
+        phySapUser.onSlotIndication = nullptr;
+        if (ueSpecPhy)
+        {
+            ueSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            ueSpecPhy->SetPhyRxCtrlEndOkCallback(nullptr);
+            ueSpecPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            ueSpecPhy->SetDevice(nullptr);
+            ueSpecPhy->Dispose();
+            ueSpecPhy = nullptr;
+        }
+        if (uePhy)
+        {
+            uePhy->SetPhySapUser(nullptr);
+            uePhy->SetUeCphySapUser(nullptr);
+            uePhy->SetDevice(nullptr);
+            uePhy->Dispose();
+            uePhy = nullptr;
+        }
+        if (gnbTxStubPhy)
+        {
+            gnbTxStubPhy->Dispose();
+            gnbTxStubPhy = nullptr;
+        }
+        if (gnbTxStubModel)
+        {
+            gnbTxStubModel->Dispose();
+            gnbTxStubModel = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (bwpMgr)
+        {
+            bwpMgr->Dispose();
+            bwpMgr = nullptr;
+        }
+        if (cam)
+        {
+            cam->Dispose();
+            cam = nullptr;
+        }
+        if (ueNode)
+        {
+            ueNode->Dispose();
+            ueNode = nullptr;
+        }
+        dummyMac = nullptr;
+        bwp0 = nullptr;
+        ntnTa = nullptr;
+        delayModel = nullptr;
+        dataSinrProc = nullptr;
+        dlCtrlSinrProc = nullptr;
+        dataMimoProc = nullptr;
+        csiRsMimoProc = nullptr;
+        dlAmc = nullptr;
+        channel = nullptr;
+        ueMob = nullptr;
+        satAMob = nullptr;
+        satBMob = nullptr;
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    SpectrumPhyAbortUeRig(const SpectrumPhyAbortUeRig&) = delete;
+    SpectrumPhyAbortUeRig& operator=(const SpectrumPhyAbortUeRig&) = delete;
+
+    /**
+     * @brief Build a 1x1xN flat channel matrix matching a per-RB PSD value.
+     *
+     * @param numRbs Number of resource blocks.
+     * @param psdVal Linear received PSD value per RB.
+     * @return Allocated Complex3DVector channel matrix.
+     */
+    static Ptr<MatrixBasedChannelModel::Complex3DVector> MakeFlatChannelMatrix(uint32_t numRbs,
+                                                                               double psdVal)
+    {
+        auto chan = Create<MatrixBasedChannelModel::Complex3DVector>(1, 1, numRbs);
+        const std::complex<double> h(std::sqrt(psdVal), 0.0);
+        for (uint32_t rb = 0; rb < numRbs; ++rb)
+        {
+            chan->Elem(0, 0, rb) = h;
+        }
+        return chan;
+    }
+
+    /**
+     * @brief Compute linear per-RB noise PSD currently configured on uePhy.
+     *
+     * @return Noise PSD per RB.
+     */
+    double CurrentNoisePerRb() const
+    {
+        return NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(uePhy->GetNoiseFigure(),
+                                                                      uePhy->GetSpectrumModel())
+            ->ValuesAt(0);
+    }
+
+    /**
+     * @brief Create a DL DATA signal matching uePhy's active SpectrumModel.
+     *
+     * @param cellId Originating cell ID.
+     * @param rnti Target UE RNTI.
+     * @param snrMultiplier Linear ratio of signal PSD to noise PSD.
+     * @param duration Signal duration.
+     * @param pktSize Packet payload size in bytes.
+     * @return Allocated NrSpectrumSignalParametersDataFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDataFrame> MakeDlData(uint16_t cellId,
+                                                        uint16_t rnti,
+                                                        double snrMultiplier,
+                                                        Time duration,
+                                                        uint32_t pktSize = TB_SIZE) const
+    {
+        Ptr<const SpectrumModel> sm = uePhy->GetSpectrumModel();
+        const double psdVal = snrMultiplier * CurrentNoisePerRb();
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = duration;
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix = MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->rnti = rnti;
+
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(pktSize);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, pktSize));
+        pb->AddPacket(pkt);
+        params->packetBurst = pb;
+        return params;
+    }
+
+    /**
+     * @brief Create a DL CTRL signal carrying a NrMibMessage with a distinct SFN marker.
+     *
+     * @param cellId Originating cell ID.
+     * @param snrMultiplier Linear ratio of signal PSD to noise PSD.
+     * @param duration Signal duration.
+     * @param mibSfn System frame number marker placed in MIB.
+     * @return Allocated NrSpectrumSignalParametersDlCtrlFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDlCtrlFrame> MakeDlCtrl(uint16_t cellId,
+                                                          double snrMultiplier,
+                                                          Time duration,
+                                                          uint32_t mibSfn) const
+    {
+        Ptr<const SpectrumModel> sm = uePhy->GetSpectrumModel();
+        const double psdVal = snrMultiplier * CurrentNoisePerRb();
+
+        auto params = Create<NrSpectrumSignalParametersDlCtrlFrame>();
+        params->duration = duration;
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix = MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->pss = false;
+
+        Ptr<NrMibMessage> mibMsg = Create<NrMibMessage>();
+        NrRrcSap::MasterInformationBlock mib{};
+        mib.systemFrameNumber = mibSfn;
+        mibMsg->SetMib(mib);
+        params->ctrlMsgList.push_back(mibMsg);
+        return params;
+    }
+
+    /**
+     * @brief Create a DL CSI-RS signal matching uePhy's active SpectrumModel.
+     *
+     * @param cellId Originating cell ID.
+     * @param rnti Target UE RNTI.
+     * @param snrMultiplier Linear ratio of signal PSD to noise PSD.
+     * @return Allocated NrSpectrumSignalParametersCsiRs.
+     */
+    Ptr<NrSpectrumSignalParametersCsiRs> MakeCsiRs(uint16_t cellId,
+                                                   uint16_t rnti,
+                                                   double snrMultiplier) const
+    {
+        Ptr<const SpectrumModel> sm = uePhy->GetSpectrumModel();
+        const double psdVal = snrMultiplier * CurrentNoisePerRb();
+
+        auto params = Create<NrSpectrumSignalParametersCsiRs>();
+        params->duration = NanoSeconds(1);
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix = MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->rnti = rnti;
+        params->beamId = 0;
+        return params;
+    }
+
+    /**
+     * @brief Arm an expected DL transport block for @p rnti across all active RBs.
+     *
+     * @param rnti UE RNTI.
+     * @param harqId HARQ process ID.
+     * @param slotIdx Slot index for SfnSf tagging.
+     * @param tbSize Transport block size in bytes.
+     */
+    void ArmDlTb(uint16_t rnti, uint8_t harqId, uint32_t slotIdx, uint32_t tbSize = TB_SIZE)
+    {
+        const uint32_t numRbs = uePhy->GetRbNum();
+        std::vector<int> rbBitmap(numRbs);
+        std::iota(rbBitmap.begin(), rbBitmap.end(), 0);
+        ExpectedTb tb(1,
+                      tbSize,
+                      MCS,
+                      1,
+                      rnti,
+                      rbBitmap,
+                      harqId,
+                      0,
+                      true,
+                      1,
+                      12,
+                      SfnSf(slotIdx / 10,
+                            static_cast<uint8_t>(slotIdx % 10),
+                            0,
+                            static_cast<uint8_t>(uePhy->GetNumerology())),
+                      false);
+        ueSpecPhy->AddExpectedTb(tb);
+    }
+
+    /**
+     * @brief Schedule a PUSCH UL DATA grant and matching MAC PDU on uePhy for @p targetSfn.
+     *
+     * @param targetSfn Target UL slot SfnSf.
+     * @param rnti UE RNTI.
+     * @param symStart Starting OFDM symbol index.
+     * @param numSym Number of OFDM symbols.
+     */
+    void InstallUlDataGrant(const SfnSf& targetSfn, uint16_t rnti, uint8_t symStart, uint8_t numSym)
+    {
+        std::vector<bool> rbgBitmask(uePhy->GetRbNum(), true);
+        auto dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                        DciInfoElementTdma::UL,
+                                                        symStart,
+                                                        numSym,
+                                                        MCS,
+                                                        1,
+                                                        nullptr,
+                                                        TB_SIZE,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        0);
+        dci->m_rbgBitmask = rbgBitmask;
+        SlotAllocInfo slotAlloc(targetSfn);
+        slotAlloc.m_type = SlotAllocInfo::UL;
+        slotAlloc.m_varTtiAllocInfo.emplace_back(dci);
+        uePhy->GetPhySapProvider()->SetSlotAllocInfo(slotAlloc);
+
+        Ptr<Packet> pkt = Create<Packet>(TB_SIZE);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, TB_SIZE));
+        uePhy->GetPhySapProvider()->SendMacPdu(pkt, targetSfn, symStart, rnti);
+    }
+};
+
+/**
+ * @brief RAII test rig wiring real NrUeRrc + NrUeMac + NrUePhy + InspectableAbortNrSpectrumPhy
+ *        for end-to-end RRC RLF and Handover spectrum-abort verification.
+ */
+struct RrcAbortLifecycleRig
+{
+    static constexpr uint16_t SRC_CELL_ID = 1;     ///< Source serving cell ID
+    static constexpr uint16_t TGT_CELL_ID = 2;     ///< Target serving cell ID
+    static constexpr uint16_t INITIAL_RNTI = 1;    ///< Initial C-RNTI on source cell
+    static constexpr uint64_t UE_IMSI = 1;         ///< UE IMSI
+    static constexpr uint8_t LCID = 3;             ///< Logical channel ID for NrRadioBearerTag
+    static constexpr uint32_t TB_SIZE = 256;       ///< DL transport block size in bytes
+    static constexpr double SRC_SNR_LIN = 10.0;    ///< Source-cell linear SNR over noise
+    static constexpr double TGT_SNR_LIN = 10000.0; ///< High target-cell SNR over noise
+
+    AbortTestUeRrcSapUser rrcSapUser; ///< Stack RRC SAP user mock (detached in destructor)
+
+    Ptr<Node> ueNode;                               ///< UE node
+    Ptr<Node> srcGnbNode;                           ///< Source gNB stub node
+    Ptr<Node> tgtGnbNode;                           ///< Target gNB stub node
+    Ptr<AbortTestStubGnbNetDevice> srcGnbDev;       ///< Source gNB stub device
+    Ptr<AbortTestStubGnbNetDevice> tgtGnbDev;       ///< Target gNB stub device
+    Ptr<ConstantPositionMobilityModel> mob;         ///< UE mobility model
+    Ptr<ConstantPositionMobilityModel> gnbMob;      ///< gNB stub mobility model
+    Ptr<MultiModelSpectrumChannel> channel;         ///< Spectrum channel
+    Ptr<NrUeNetDevice> ueDev;                               ///< UE NetDevice
+    Ptr<BwpManagerUe> ccm;                                  ///< UE component carrier manager
+    Ptr<NrUeRrc> rrc;                                       ///< Real NrUeRrc under test
+    Ptr<NrEpcUeNas> nas;                                    ///< Real NrEpcUeNas
+    std::vector<Ptr<BandwidthPartUe>> bwps;                 ///< UE BWP containers
+    std::vector<Ptr<NrUeMac>> ueMacs;                       ///< Real NrUeMac per BWP
+    std::vector<Ptr<NrUePhy>> uePhys;                       ///< Real NrUePhy per BWP
+    std::vector<Ptr<InspectableAbortNrSpectrumPhy>> ueSpecPhys; ///< Probe NrSpectrumPhy per BWP
+    std::vector<Ptr<NrAlwaysOnAccessManager>> cams;         ///< CAM per BWP
+    std::vector<Ptr<NrChunkProcessor>> dataSinrProcs;       ///< Data SISO chunk processor per BWP
+    std::vector<Ptr<NrChunkProcessor>> dlCtrlSinrProcs;     ///< DL CTRL chunk processor per BWP
+    std::vector<Ptr<NrMimoChunkProcessor>> dataMimoProcs;   ///< Data MIMO chunk processor per BWP
+    std::vector<Ptr<NrMimoChunkProcessor>> csiRsMimoProcs;  ///< CSI-RS chunk processor per BWP
+    std::vector<uint32_t> arfcns;                           ///< Carrier ARFCN per BWP
+    Ptr<NrSpectrumPhy> gnbTxStubPhy;                        ///< Stub gNB TX spectrum PHY
+    Ptr<NrGnbPhy> gnbTxStubModel;                           ///< Stub gNB TX NrPhy
+
+    uint32_t nextSlotIdx{0};            ///< Next simulation slot index for AdvanceSlots()
+    uint32_t rlfCount{0};               ///< Count of RadioLinkFailure trace events
+    uint32_t deliveredPackets{0};       ///< Count of delivered DL data packets
+    uint32_t dlHarqCount{0};            ///< Count of emitted DL HARQ feedbacks
+    uint32_t rxDataTraceCount{0};       ///< Count of NrSpectrumPhy::RxDataTrace events
+    uint32_t csiRsChunkBatchCount{0};   ///< Count of CSI-RS MIMO chunk evaluations
+    uint32_t txCtrlTraceCount{0};       ///< Count of NrSpectrumPhy::TxCtrlTrace events
+    std::vector<uint32_t> rxMibSfns;    ///< SFN values of delivered DL CTRL MIBs
+    std::vector<uint32_t> txRachRapIds; ///< Transmitted RACH preamble IDs
+
+    /**
+     * @brief Construct and wire the standalone NrUeRrc + NrUeMac + NrUePhy + NrSpectrumPhy rig.
+     *
+     * @param useRrcReestablishment Value of NrUeRrc::UseRrcReestablishment.
+     * @param enableRachLessHo Value of NrUeRrc::EnableRachLessHandover.
+     * @param numBwps Number of TDD BWPs (1 or 2; BWP 0 at 2.0 GHz, BWP 1 at 3.5 GHz).
+     */
+    RrcAbortLifecycleRig(bool useRrcReestablishment, bool enableRachLessHo, uint8_t numBwps = 1)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        ueNode = CreateObject<Node>();
+        srcGnbNode = CreateObject<Node>();
+        tgtGnbNode = CreateObject<Node>();
+
+        srcGnbDev = CreateObject<AbortTestStubGnbNetDevice>();
+        srcGnbDev->SetCellId(SRC_CELL_ID);
+        srcGnbNode->AddDevice(srcGnbDev);
+
+        tgtGnbDev = CreateObject<AbortTestStubGnbNetDevice>();
+        tgtGnbDev->SetCellId(TGT_CELL_ID);
+        tgtGnbNode->AddDevice(tgtGnbDev);
+
+        mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(mob);
+
+        gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(0.0, 0.0, 1000.0));
+
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        ccm = CreateObject<BwpManagerUe>();
+        rrc = CreateObject<NrUeRrc>();
+        nas = CreateObject<NrEpcUeNas>();
+
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(ueNode);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(rrc));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(nas));
+        ueDev->SetAttribute("NrUeComponentCarrierManager", PointerValue(ccm));
+        ueNode->AddDevice(ueDev);
+
+        gnbTxStubModel = CreateObject<NrGnbPhy>();
+        gnbTxStubModel->DoSetCellId(SRC_CELL_ID);
+        gnbTxStubPhy = CreateObject<NrSpectrumPhy>();
+        gnbTxStubPhy->SetIsGnb(true);
+        gnbTxStubPhy->InstallPhy(gnbTxStubModel);
+        gnbTxStubPhy->SetMobility(gnbMob);
+        gnbTxStubPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+
+        std::map<uint8_t, Ptr<BandwidthPartUe>> ccMap;
+        const std::array<double, 2> freqsHz = {2.0e9, 3.5e9};
+        for (uint8_t i = 0; i < numBwps; ++i)
+        {
+            auto cam = CreateObject<NrAlwaysOnAccessManager>();
+            auto specPhy = CreateObject<InspectableAbortNrSpectrumPhy>();
+            auto phy = CreateObject<NrUePhy>();
+            auto mac = CreateObject<NrUeMac>();
+
+            specPhy->SetIsGnb(false);
+            specPhy->InstallPhy(phy);
+            specPhy->SetDevice(ueDev);
+            specPhy->SetMobility(mob);
+            specPhy->SetChannel(channel);
+            specPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+            specPhy->SetDataErrorModelEnabled(true);
+            specPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+            specPhy->AssignStreams(1 + i);
+            cam->SetNrSpectrumPhy(specPhy);
+
+            phy->InstallSpectrumPhy(specPhy);
+            phy->SetDevice(ueDev);
+            phy->SetBwpId(i);
+            phy->SetRbOverhead(0.0);
+            phy->InstallCentralFrequency(freqsHz[i % freqsHz.size()]);
+            phy->SetNumerology(0);
+            phy->GetUeCphySapProvider()->SetDlBandwidth(50);
+            phy->SetNumRbPerRbg(1);
+            phy->SetTxPower(23.0);
+            phy->SetPattern("F|F|F|F|F|F|F|F|F|F|");
+            phy->SetDlCtrlSyms(1);
+            phy->SetUlCtrlSyms(1);
+            phy->SetDlAmc(CreateObject<NrAmc>());
+            phy->SetCam(cam);
+            const uint32_t arfcn = phy->GetUeCphySapProvider()->GetArfcn();
+
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(phy->GetPhySapProvider());
+            phy->SetPhySapUser(mac->GetPhySapUser());
+
+            auto bwp = CreateObject<BandwidthPartUe>();
+            bwp->SetPhy(phy);
+            bwp->SetMac(mac);
+            ccMap[i] = bwp;
+
+            auto dataSinrProc = Create<NrChunkProcessor>();
+            dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, specPhy));
+            specPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+            auto dlCtrlSinrProc = Create<NrChunkProcessor>();
+            specPhy->AddDlCtrlSinrChunkProcessor(dlCtrlSinrProc);
+
+            auto dataMimoProc = Create<NrMimoChunkProcessor>();
+            dataMimoProc->AddCallback(
+                MakeCallback(&NrSpectrumPhy::UpdateMimoSinrPerceived, specPhy));
+            specPhy->AddDataMimoChunkProcessor(dataMimoProc);
+
+            auto csiRsMimoProc = Create<NrMimoChunkProcessor>();
+            csiRsMimoProc->AddCallback(MimoSignalChunksCb(
+                [this](const std::vector<MimoSignalChunk>&) { ++csiRsChunkBatchCount; }));
+            specPhy->AddCsiRsMimoChunkProcessor(csiRsMimoProc);
+
+            specPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+                +[](uint32_t* cnt, const Ptr<Packet>&) { ++(*cnt); },
+                &deliveredPackets));
+            specPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+                +[](uint32_t* cnt, const DlHarqInfo&) { ++(*cnt); },
+                &dlHarqCount));
+            specPhy->SetPhyRxCtrlEndOkCallback(
+                [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                    for (const auto& msg : msgs)
+                    {
+                        if (auto mib = DynamicCast<NrMibMessage>(msg))
+                        {
+                            rxMibSfns.push_back(mib->GetMib().systemFrameNumber);
+                        }
+                    }
+                });
+
+            specPhy->TraceConnectWithoutContext(
+                "RxDataTrace",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        const SfnSf&,
+                        Ptr<const SpectrumValue>,
+                        const Time&,
+                        uint16_t,
+                        uint16_t) { ++(*cnt); },
+                    &rxDataTraceCount));
+            specPhy->TraceConnectWithoutContext(
+                "TxCtrlTrace",
+                MakeBoundCallback(+[](uint32_t* cnt, Time) { ++(*cnt); }, &txCtrlTraceCount));
+            phy->TraceConnectWithoutContext(
+                "UePhyTxedCtrlMsgsTrace",
+                MakeBoundCallback(
+                    +[](std::vector<uint32_t>* out,
+                        SfnSf,
+                        uint16_t,
+                        uint16_t,
+                        uint8_t,
+                        Ptr<const NrControlMessage> msg) {
+                        if (auto rach = DynamicCast<const NrRachPreambleMessage>(msg))
+                        {
+                            out->push_back(rach->GetRapId());
+                        }
+                    },
+                    &txRachRapIds));
+
+            cams.push_back(cam);
+            ueSpecPhys.push_back(specPhy);
+            uePhys.push_back(phy);
+            ueMacs.push_back(mac);
+            bwps.push_back(bwp);
+            arfcns.push_back(arfcn);
+            dataSinrProcs.push_back(dataSinrProc);
+            dlCtrlSinrProcs.push_back(dlCtrlSinrProc);
+            dataMimoProcs.push_back(dataMimoProc);
+            csiRsMimoProcs.push_back(csiRsMimoProc);
+        }
+        ueDev->SetCcMap(ccMap);
+
+        ccm->SetNrCcmRrcSapUser(rrc->GetNrCcmRrcSapUser());
+        ccm->SetNumberOfComponentCarriers(numBwps);
+        for (uint8_t i = 0; i < numBwps; ++i)
+        {
+            ccm->SetComponentCarrierMacSapProviders(i, ueMacs[i]->GetUeMacSapProvider());
+        }
+
+        rrc->SetAttribute("UseRrcReestablishment", BooleanValue(useRrcReestablishment));
+        rrc->SetAttribute("EnableRachLessHandover", BooleanValue(enableRachLessHo));
+        rrc->SetAttribute("T300", TimeValue(MilliSeconds(100)));
+        rrc->SetAttribute("T310", TimeValue(MilliSeconds(5)));
+        rrc->SetAttribute("N310", UintegerValue(1));
+        rrc->SetUseRlcSm(false);
+        rrc->InitializeSap();
+        rrc->SetNrCcmRrcSapProvider(ccm->GetNrCcmRrcSapProvider());
+        rrc->SetNrMacSapProvider(ccm->GetNrMacSapProvider());
+        for (uint8_t i = 0; i < numBwps; ++i)
+        {
+            rrc->SetNrUeCphySapProvider(uePhys[i]->GetUeCphySapProvider(), i);
+            uePhys[i]->SetUeCphySapUser(rrc->GetNrUeCphySapUser(i));
+            rrc->SetNrUeCmacSapProvider(ueMacs[i]->GetUeCmacSapProvider(), i);
+            ueMacs[i]->SetUeCmacSapUser(rrc->GetNrUeCmacSapUser(i));
+        }
+        rrc->SetNrUeRrcSapUser(&rrcSapUser);
+        rrc->SetAsSapUser(nas->GetAsSapUser());
+        rrc->SetImsi(UE_IMSI);
+        rrc->InitializeSrb0();
+
+        nas->SetImsi(UE_IMSI);
+        nas->SetAsSapProvider(rrc->GetAsSapProvider());
+
+        rrc->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(
+                +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) { ++(*cnt); },
+                &rlfCount));
+
+        for (uint8_t i = 0; i < numBwps; ++i)
+        {
+            uePhys[i]->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+        }
+        Simulator::Stop(MicroSeconds(10));
+        Simulator::Run();
+    }
+
+    /**
+     * @brief RAII destructor disposing RRC bearers, RRC, NAS, CCM, MAC, PHY, and SpectrumPhy.
+     */
+    ~RrcAbortLifecycleRig()
+    {
+        if (rrc)
+        {
+            ObjectMapValue drbMapVal;
+            rrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+            for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+            {
+                if (auto info = DynamicCast<NrDataRadioBearerInfo>(it->second))
+                {
+                    if (info->m_rlc)
+                    {
+                        info->m_rlc->Dispose();
+                    }
+                    if (info->m_pdcp)
+                    {
+                        info->m_pdcp->Dispose();
+                    }
+                }
+            }
+            PointerValue srb1Val;
+            rrc->GetAttribute("Srb1", srb1Val);
+            if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+            {
+                if (srb1->m_rlc)
+                {
+                    srb1->m_rlc->Dispose();
+                }
+                if (srb1->m_pdcp)
+                {
+                    srb1->m_pdcp->Dispose();
+                }
+            }
+            PointerValue srb0Val;
+            rrc->GetAttribute("Srb0", srb0Val);
+            if (auto srb0 = srb0Val.Get<NrSignalingRadioBearerInfo>())
+            {
+                if (srb0->m_rlc)
+                {
+                    srb0->m_rlc->Dispose();
+                }
+            }
+        }
+        for (auto& specPhy : ueSpecPhys)
+        {
+            if (specPhy)
+            {
+                specPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+                specPhy->SetPhyRxCtrlEndOkCallback(nullptr);
+                specPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+                specPhy->SetDevice(nullptr);
+                specPhy->Dispose();
+                specPhy = nullptr;
+            }
+        }
+        for (auto& phy : uePhys)
+        {
+            if (phy)
+            {
+                phy->SetPhySapUser(nullptr);
+                phy->SetUeCphySapUser(nullptr);
+                phy->SetDevice(nullptr);
+                phy->Dispose();
+                phy = nullptr;
+            }
+        }
+        if (gnbTxStubPhy)
+        {
+            gnbTxStubPhy->Dispose();
+            gnbTxStubPhy = nullptr;
+        }
+        if (gnbTxStubModel)
+        {
+            gnbTxStubModel->Dispose();
+            gnbTxStubModel = nullptr;
+        }
+        if (nas)
+        {
+            nas->Dispose();
+            nas = nullptr;
+        }
+        if (rrc)
+        {
+            rrc->Dispose();
+            rrc = nullptr;
+        }
+        if (ccm)
+        {
+            ccm->Dispose();
+            ccm = nullptr;
+        }
+        for (auto& mac : ueMacs)
+        {
+            if (mac)
+            {
+                mac->Dispose();
+                mac = nullptr;
+            }
+        }
+        if (ueDev)
+        {
+            ueDev->SetTargetGnb(nullptr);
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (srcGnbDev)
+        {
+            srcGnbDev->Dispose();
+            srcGnbDev = nullptr;
+        }
+        if (tgtGnbDev)
+        {
+            tgtGnbDev->Dispose();
+            tgtGnbDev = nullptr;
+        }
+        for (auto& cam : cams)
+        {
+            if (cam)
+            {
+                cam->Dispose();
+                cam = nullptr;
+            }
+        }
+        if (ueNode)
+        {
+            ueNode->Dispose();
+            ueNode = nullptr;
+        }
+        if (srcGnbNode)
+        {
+            srcGnbNode->Dispose();
+            srcGnbNode = nullptr;
+        }
+        if (tgtGnbNode)
+        {
+            tgtGnbNode->Dispose();
+            tgtGnbNode = nullptr;
+        }
+        bwps.clear();
+        ueMacs.clear();
+        uePhys.clear();
+        ueSpecPhys.clear();
+        cams.clear();
+        dataSinrProcs.clear();
+        dlCtrlSinrProcs.clear();
+        dataMimoProcs.clear();
+        csiRsMimoProcs.clear();
+        channel = nullptr;
+        mob = nullptr;
+        gnbMob = nullptr;
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    RrcAbortLifecycleRig(const RrcAbortLifecycleRig&) = delete;
+    RrcAbortLifecycleRig& operator=(const RrcAbortLifecycleRig&) = delete;
+
+    /**
+     * @brief Advance simulation by @p numSlots 1 ms slots, pausing 10 us into the target slot.
+     *
+     * @param numSlots Number of 1 ms slots to advance.
+     */
+    void AdvanceSlots(uint32_t numSlots)
+    {
+        nextSlotIdx += numSlots;
+        const Time target = MilliSeconds(nextSlotIdx) + MicroSeconds(10);
+        if (target > Simulator::Now())
+        {
+            Simulator::Stop(target - Simulator::Now());
+            Simulator::Run();
+        }
+    }
+
+    /**
+     * @brief Build a valid SIB2 SystemInformation payload for @p cellId on @p bwpIdx.
+     *
+     * @param cellId Originating cell ID.
+     * @param bwpIdx BWP index whose ARFCN is placed in SIB2.
+     * @return Populated SystemInformation structure.
+     */
+    NrRrcSap::SystemInformation MakeSib2(uint16_t cellId, uint8_t bwpIdx = 0) const
+    {
+        NrRrcSap::SystemInformation si{};
+        si.cellId = cellId;
+        si.haveSib2 = true;
+        si.sib2.freqInfo.ulCarrierFreq = arfcns.at(bwpIdx);
+        si.sib2.freqInfo.ulBandwidth = 50;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles = 50;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax = 10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.raResponseWindowSize =
+            10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 3;
+        si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 0;
+        return si;
+    }
+
+    /**
+     * @brief Connect the UE RRC to @p cellId on @p bwpIdx with @p rnti and complete RRC setup.
+     *
+     * @param cellId Cell ID to connect to.
+     * @param rnti C-RNTI assigned via RAR.
+     * @param bwpIdx BWP index to connect on.
+     */
+    void ConnectToCell(uint16_t cellId, uint16_t rnti, uint8_t bwpIdx = 0)
+    {
+        const uint32_t arfcn = arfcns.at(bwpIdx);
+        nas->Connect(cellId, arfcn);
+
+        NrRrcSap::MasterInformationBlock mib{};
+        mib.dlBandwidth = 50;
+        mib.numerology = 0;
+        rrc->GetNrUeCphySapUser(bwpIdx)->RecvMasterInformationBlock(cellId, arfcn, mib);
+
+        rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(MakeSib2(cellId, bwpIdx));
+        AdvanceSlots(2);
+
+        Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+        rarMsg->SetRaRnti(1);
+        auto msg3Dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                            DciInfoElementTdma::UL,
+                                                            11,
+                                                            2,
+                                                            10,
+                                                            1,
+                                                            nullptr,
+                                                            64,
+                                                            1,
+                                                            0,
+                                                            DciInfoElementTdma::MSG3,
+                                                            0,
+                                                            0);
+        msg3Dci->m_rbgBitmask.assign(uePhys.at(bwpIdx)->GetRbNum(), true);
+        for (uint16_t pid = 0; pid < 255; ++pid)
+        {
+            NrRarMessage::Rar rar{};
+            rar.rapId = static_cast<uint8_t>(pid);
+            rar.rarPayload.raPreambleId = static_cast<uint8_t>(pid);
+            rar.rarPayload.k2Delay = 1;
+            rar.rarPayload.ulMsg3Dci = msg3Dci;
+            rarMsg->AddRar(rar);
+        }
+        ueMacs.at(bwpIdx)->GetPhySapUser()->ReceiveControlMessage(rarMsg);
+        AdvanceSlots(2);
+
+        NrRrcSap::RrcConnectionSetup setup{};
+        setup.rrcTransactionIdentifier = 0;
+        NrRrcSap::SrbToAddMod srb1{};
+        srb1.srbIdentity = 1;
+        srb1.logicalChannelConfig.priority = 1;
+        srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        srb1.logicalChannelConfig.prioritizedBitRateKbps = 65535;
+        srb1.logicalChannelConfig.bucketSizeDurationMs = 65535;
+        srb1.logicalChannelConfig.logicalChannelGroup = 0;
+        setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+        rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        AdvanceSlots(1);
+    }
+
+    /**
+     * @brief Build a DL DATA signal matching uePhys[bwpIdx]'s active SpectrumModel.
+     *
+     * @param cellId Originating cell ID.
+     * @param rnti Target UE RNTI.
+     * @param snrMultiplier Linear SNR multiplier over thermal noise.
+     * @param duration Signal duration.
+     * @param bwpIdx BWP index.
+     * @return Allocated NrSpectrumSignalParametersDataFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDataFrame> MakeDlData(uint16_t cellId,
+                                                        uint16_t rnti,
+                                                        double snrMultiplier,
+                                                        Time duration,
+                                                        uint8_t bwpIdx = 0) const
+    {
+        Ptr<const SpectrumModel> sm = uePhys.at(bwpIdx)->GetSpectrumModel();
+        const double noiseVal =
+            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(
+                uePhys.at(bwpIdx)->GetNoiseFigure(),
+                sm)
+                ->ValuesAt(0);
+        const double psdVal = snrMultiplier * noiseVal;
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = duration;
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix =
+            SpectrumPhyAbortUeRig::MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->rnti = rnti;
+
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(TB_SIZE);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, TB_SIZE));
+        pb->AddPacket(pkt);
+        params->packetBurst = pb;
+        return params;
+    }
+
+    /**
+     * @brief Build a DL CTRL signal carrying a NrMibMessage with a distinct SFN marker.
+     *
+     * @param cellId Originating cell ID.
+     * @param snrMultiplier Linear SNR multiplier over thermal noise.
+     * @param duration Signal duration.
+     * @param mibSfn SFN marker placed in MIB.
+     * @param bwpIdx BWP index.
+     * @return Allocated NrSpectrumSignalParametersDlCtrlFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDlCtrlFrame> MakeDlCtrl(uint16_t cellId,
+                                                          double snrMultiplier,
+                                                          Time duration,
+                                                          uint32_t mibSfn,
+                                                          uint8_t bwpIdx = 0) const
+    {
+        Ptr<const SpectrumModel> sm = uePhys.at(bwpIdx)->GetSpectrumModel();
+        const double noiseVal =
+            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(
+                uePhys.at(bwpIdx)->GetNoiseFigure(),
+                sm)
+                ->ValuesAt(0);
+        const double psdVal = snrMultiplier * noiseVal;
+
+        auto params = Create<NrSpectrumSignalParametersDlCtrlFrame>();
+        params->duration = duration;
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix =
+            SpectrumPhyAbortUeRig::MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->pss = false;
+
+        Ptr<NrMibMessage> mibMsg = Create<NrMibMessage>();
+        NrRrcSap::MasterInformationBlock mib{};
+        mib.systemFrameNumber = mibSfn;
+        mibMsg->SetMib(mib);
+        params->ctrlMsgList.push_back(mibMsg);
+        return params;
+    }
+
+    /**
+     * @brief Build a DL CSI-RS signal matching uePhys[bwpIdx]'s active SpectrumModel.
+     *
+     * @param cellId Originating cell ID.
+     * @param rnti Target UE RNTI.
+     * @param snrMultiplier Linear SNR multiplier over thermal noise.
+     * @param bwpIdx BWP index.
+     * @return Allocated NrSpectrumSignalParametersCsiRs.
+     */
+    Ptr<NrSpectrumSignalParametersCsiRs> MakeCsiRs(uint16_t cellId,
+                                                   uint16_t rnti,
+                                                   double snrMultiplier,
+                                                   uint8_t bwpIdx = 0) const
+    {
+        Ptr<const SpectrumModel> sm = uePhys.at(bwpIdx)->GetSpectrumModel();
+        const double noiseVal =
+            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(
+                uePhys.at(bwpIdx)->GetNoiseFigure(),
+                sm)
+                ->ValuesAt(0);
+        const double psdVal = snrMultiplier * noiseVal;
+
+        auto params = Create<NrSpectrumSignalParametersCsiRs>();
+        params->duration = NanoSeconds(1);
+        params->txPhy = gnbTxStubPhy;
+        params->psd = Create<SpectrumValue>(sm);
+        *params->psd = psdVal;
+        params->spectrumChannelMatrix =
+            SpectrumPhyAbortUeRig::MakeFlatChannelMatrix(sm->GetNumBands(), psdVal);
+        params->cellId = cellId;
+        params->rnti = rnti;
+        params->beamId = 0;
+        return params;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.5.5.2, Sec. 5.3.10.3, and TS 38.213 Sec. 4.1
+ *        NrSpectrumPhy in-flight RX/TX abortion across HO/CHO/RLF/cell-reselection/NTN resync
+ *        and RNTI=0 synchronization in NrUePhy::DoReset():
+ *        (1) NrSpectrumPhy::ResetHarq() aborts active RX_DATA and RX_DL_CTRL, cancels pending
+ *            m_endRxDataEvent/m_endRxCtrlEvent, and resets m_state to IDLE so incoming
+ *            target-cell DL CTRL or DL DATA never crashes with NS_FATAL_ERROR("Cannot RX CTRL
+ *            while receiving DATA." / "Cannot receive DATA while receiving CTRL.") and stale
+ *            source-cell bursts never deliver packets, HARQ feedback, or control messages.
+ *        (2) NrSpectrumPhy::SetNoisePowerSpectralDensity() (including via SynchronizeWithGnb /
+ *            SetDlBandwidth without ResetHarq) aborts active RX_DATA and RX_DL_CTRL, cancels
+ *            pending m_endRxDataEvent/m_endRxCtrlEvent, and resets m_state to IDLE across
+ *            bandwidth/cell changes.
+ *        (3) NrUePhy::ResyncNtnSlotTimeline() and NrUePhy::DoReset() abort in-flight
+ *            NrSpectrumPhy TX mid-PUSCH (cancelling pending EndTx and resetting m_state to IDLE)
+ *            so subsequent RACH UlCtrl never crashes with NS_FATAL_ERROR("Cannot TX while
+ *            already TX."), and stale EndTx never asserts afterward. Also verifies mid-RX
+ *            abortion on ResyncNtnSlotTimeline().
+ *        (4) NrUePhy::DoReset() and DoResetPhyAfterRlf() call m_spectrumPhy->SetRnti(0) so
+ *            unconnected post-RLF UEs on a new cell reject another UE's PDSCH and CSI-RS that
+ *            reuse the old RNTI and never crash with NS_FATAL_ERROR("Cannot TX while RX.") on
+ *            TDD RACH.
+ *        (5) Real NrUeRrc lifecycle verification for RLF (UseRrcReestablishment=false ->
+ *            SynchronizeToStrongestCell -> DoReset -> Cell 2 PDSCH/CSI-RS + TDD RACH) and
+ *            RRC HO (DoRecvRrcConnectionReconfiguration mid-RX_DATA -> target Cell 2 DL CTRL).
+ */
+class NrNtnSpectrumPhyHoRlfResyncAbortTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnSpectrumPhyHoRlfResyncAbortTestCase()
+        : TestCase("Abort in-flight NrSpectrumPhy RX and TX on HO, RLF, and NTN resync and sync "
+                   "m_rnti=0 in NrUePhy::DoReset (3GPP TS 38.331 Sec. 5.3.5.5.2, Sec. 5.3.10.3, "
+                   "TS 38.213 Sec. 4.1)")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-test 1: NrSpectrumPhy::ResetHarq() aborts active RX_DATA and RX_DL_CTRL without
+     *        calling SetNoisePowerSpectralDensity(), preventing NS_FATAL_ERROR on target-cell
+     *        DL CTRL / DL DATA arrival and cancelling stale source-cell EndRx events.
+     */
+    void RunResetHarqAbortsActiveRxCheck()
+    {
+        // 1A: Active RX_DATA on Cell 1 -> retune Cell 2 + ResetHarq() -> Cell 2 DL CTRL arrives
+        // while Cell 1's original burst window is still open (m_firstRxCellId != GetCellId()).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateBefore = NrSpectrumPhy::IDLE;
+                    NrSpectrumPhy::State stateAfterReset = NrSpectrumPhy::RX_DATA;
+
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 1);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(800)));
+                    });
+                    Simulator::Schedule(MicroSeconds(1100), [&rig, &stateBefore]() {
+                        stateBefore = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    Simulator::Schedule(MicroSeconds(1200), [&rig, &stateAfterReset]() {
+                        rig.uePhy->DoSetCellId(SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                        rig.ueSpecPhy->ResetHarq();
+                        stateAfterReset = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    // Target Cell 2 DL CTRL arrives at 1.3 ms (< 1.8 ms source end time).
+                    Simulator::Schedule(MicroSeconds(1300), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(71),
+                                                              42u));
+                    });
+
+                    Simulator::Stop(MilliSeconds(3));
+                    Simulator::Run();
+
+                    if (stateBefore != NrSpectrumPhy::RX_DATA)
+                    {
+                        *err = "1A precondition failed: expected RX_DATA before ResetHarq()";
+                        return false;
+                    }
+                    if (stateAfterReset != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "1A: ResetHarq() must reset m_state from RX_DATA to IDLE";
+                        return false;
+                    }
+                    if (rig.rxMibSfns.size() != 1u || rig.rxMibSfns[0] != 42u)
+                    {
+                        *err = "1A: Target Cell 2 DL CTRL MIB (SFN=42) must be received cleanly";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 0u || rig.dlHarqAckCount != 0u ||
+                        rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "1A: Aborted Cell 1 DL DATA must deliver 0 packets and 0 HARQ";
+                        return false;
+                    }
+                    if (rig.ueSpecPhy->GetCurrentState() != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "1A: Final state must be IDLE";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 1A (RX_DATA -> ResetHarq -> target DL CTRL): " << outcome);
+        }
+
+        // 1B: Active RX_DATA on Cell 1 -> retune Cell 2 + ResetHarq() -> Cell 2 DL DATA arrives
+        // with different duration before Cell 1 end (checks both IDLE reset and NrInterference
+        // RX abort so StartRxMimo does not hit m_lastChangeTime == Now() or misalignment drop).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateAfterReset = NrSpectrumPhy::RX_DATA;
+
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 1, 200);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(800),
+                                                              200));
+                    });
+                    Simulator::Schedule(MicroSeconds(1200), [&rig, &stateAfterReset]() {
+                        rig.uePhy->DoSetCellId(SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                        rig.ueSpecPhy->ResetHarq();
+                        stateAfterReset = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    Simulator::Schedule(MicroSeconds(1300), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 2, 256);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(400),
+                                                              256));
+                    });
+
+                    Simulator::Stop(MilliSeconds(3));
+                    Simulator::Run();
+
+                    if (stateAfterReset != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "1B: ResetHarq() must reset m_state from RX_DATA to IDLE";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 1u || rig.deliveredSizes.size() != 1u ||
+                        rig.deliveredSizes[0] != 256u)
+                    {
+                        *err = "1B: Target Cell 2 DL DATA (256 B) must decode cleanly without "
+                               "misalignment drop or source delivery";
+                        return false;
+                    }
+                    if (rig.dlHarqAckCount != 1u || rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "1B: Target Cell 2 DL DATA must emit exactly 1 HARQ ACK";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 1B (RX_DATA -> ResetHarq -> target DL DATA): " << outcome);
+        }
+
+        // 1C: Active RX_DL_CTRL on Cell 1 -> retune Cell 2 + ResetHarq() -> Cell 2 DL DATA
+        // arrives before Cell 1 DL CTRL end (prevents "Cannot receive DATA while receiving CTRL.").
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateBefore = NrSpectrumPhy::IDLE;
+                    NrSpectrumPhy::State stateAfterReset = NrSpectrumPhy::RX_DL_CTRL;
+
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(200),
+                                                              7u));
+                    });
+                    Simulator::Schedule(MicroSeconds(1040), [&rig, &stateBefore]() {
+                        stateBefore = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    Simulator::Schedule(MicroSeconds(1080), [&rig, &stateAfterReset]() {
+                        rig.uePhy->DoSetCellId(SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                        rig.uePhy->GetUeCphySapProvider()->ResetHarq();
+                        stateAfterReset = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    // Target Cell 2 DL DATA arrives at 1.10 ms (< 1.20 ms source CTRL end).
+                    Simulator::Schedule(MicroSeconds(1100), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 2, 256);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(400),
+                                                              256));
+                    });
+
+                    Simulator::Stop(MilliSeconds(3));
+                    Simulator::Run();
+
+                    if (stateBefore != NrSpectrumPhy::RX_DL_CTRL)
+                    {
+                        *err = "1C precondition failed: expected RX_DL_CTRL before ResetHarq()";
+                        return false;
+                    }
+                    if (stateAfterReset != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "1C: ResetHarq() must reset m_state from RX_DL_CTRL to IDLE";
+                        return false;
+                    }
+                    if (!rig.rxMibSfns.empty())
+                    {
+                        *err = "1C: Aborted Cell 1 DL CTRL must not deliver stale MIB";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 1u || rig.dlHarqAckCount != 1u)
+                    {
+                        *err = "1C: Target Cell 2 DL DATA must decode and emit 1 HARQ ACK";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 1C (RX_DL_CTRL -> ResetHarq -> target DL DATA): " << outcome);
+        }
+
+        // 1D: Active RX_DL_CTRL on Cell 1 -> retune Cell 2 + ResetHarq() -> Cell 2 DL CTRL
+        // arrives before Cell 1 DL CTRL end (prevents "Cannot RX DL CTRL while already receiving
+        // DL CTRL." and NrInterferenceCtrl m_lastChangeTime assert).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateAfterReset = NrSpectrumPhy::RX_DL_CTRL;
+
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(200),
+                                                              7u));
+                    });
+                    Simulator::Schedule(MicroSeconds(1080), [&rig, &stateAfterReset]() {
+                        rig.uePhy->DoSetCellId(SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                        rig.ueSpecPhy->ResetHarq();
+                        stateAfterReset = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    Simulator::Schedule(MicroSeconds(1100), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(71),
+                                                              99u));
+                    });
+
+                    Simulator::Stop(MilliSeconds(3));
+                    Simulator::Run();
+
+                    if (stateAfterReset != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "1D: ResetHarq() must reset m_state from RX_DL_CTRL to IDLE";
+                        return false;
+                    }
+                    if (rig.rxMibSfns.size() != 1u || rig.rxMibSfns[0] != 99u)
+                    {
+                        *err = "1D: Only Target Cell 2 MIB (SFN=99) must be delivered";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 1D (RX_DL_CTRL -> ResetHarq -> target DL CTRL): " << outcome);
+        }
+
+        // 1E: Stale-event cancellation silence check: ResetHarq() mid-RX_DATA and mid-RX_DL_CTRL
+        // with no subsequent burst must cancel m_endRxDataEvent/m_endRxCtrlEvent cleanly.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateAfterDataReset = NrSpectrumPhy::RX_DATA;
+                    NrSpectrumPhy::State stateAfterCtrlReset = NrSpectrumPhy::RX_DL_CTRL;
+
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 1);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(800)));
+                    });
+                    Simulator::Schedule(MicroSeconds(1200), [&rig, &stateAfterDataReset]() {
+                        rig.ueSpecPhy->ResetHarq();
+                        stateAfterDataReset = rig.ueSpecPhy->GetCurrentState();
+                    });
+
+                    Simulator::Schedule(MilliSeconds(3), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(200),
+                                                              13u));
+                    });
+                    Simulator::Schedule(MicroSeconds(3080), [&rig, &stateAfterCtrlReset]() {
+                        rig.ueSpecPhy->ResetHarq();
+                        stateAfterCtrlReset = rig.ueSpecPhy->GetCurrentState();
+                    });
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (stateAfterDataReset != NrSpectrumPhy::IDLE ||
+                        stateAfterCtrlReset != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "1E: ResetHarq() must immediately transition state to IDLE";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 0u || rig.dlHarqAckCount != 0u ||
+                        rig.dlHarqNackCount != 0u || !rig.rxMibSfns.empty())
+                    {
+                        *err = "1E: Cancelled EndRx events must deliver 0 packets/HARQ/MIBs";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(ok,
+                                  true,
+                                  "Sub-test 1E (ResetHarq stale EndRx cancellation): " << outcome);
+        }
+    }
+
+    /**
+     * @brief Sub-test 2: NrSpectrumPhy::SetNoisePowerSpectralDensity() (via SynchronizeWithGnb /
+     *        SetDlBandwidth or direct call, WITHOUT ResetHarq) aborts active RX_DATA and
+     *        RX_DL_CTRL and cancels m_endRxDataEvent/m_endRxCtrlEvent across cell/BW changes.
+     */
+    void RunSetNoisePsdAbortsActiveRxCheck()
+    {
+        // 2A: Active 6-RB RX_DATA on Cell 1 -> SynchronizeWithGnb(2) + SetDlBandwidth(94) (52 RBs,
+        // invokes SetNoisePowerSpectralDensity WITHOUT ResetHarq) -> Cell 2 52-RB DL CTRL arrives
+        // before Cell 1 burst end.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateAfterBwSwitch = NrSpectrumPhy::RX_DATA;
+
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 1);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(800)));
+                    });
+                    Simulator::Schedule(MicroSeconds(1200), [&rig, &stateAfterBwSwitch]() {
+                        rig.uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(
+                            SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                        rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(94);
+                        stateAfterBwSwitch = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    Simulator::Schedule(MicroSeconds(1300), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(71),
+                                                              55u));
+                    });
+
+                    Simulator::Stop(MilliSeconds(3));
+                    Simulator::Run();
+
+                    if (stateAfterBwSwitch != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "2A: SetNoisePowerSpectralDensity() must reset RX_DATA to IDLE";
+                        return false;
+                    }
+                    if (rig.rxMibSfns.size() != 1u || rig.rxMibSfns[0] != 55u)
+                    {
+                        *err = "2A: Target Cell 2 52-RB DL CTRL (SFN=55) must be received cleanly";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 0u || rig.dlHarqAckCount != 0u ||
+                        rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "2A: Aborted Cell 1 6-RB DL DATA must deliver 0 packets and 0 HARQ";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 2A (RX_DATA -> SetNoisePsd/Sync -> target DL CTRL): " << outcome);
+        }
+
+        // 2B: Active 6-RB RX_DL_CTRL on Cell 1 -> SynchronizeWithGnb(2) + SetDlBandwidth(94)
+        // -> Target Cell 2 52-RB DL DATA arrives before Cell 1 DL CTRL end.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateAfterBwSwitch = NrSpectrumPhy::RX_DL_CTRL;
+
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(200),
+                                                              11u));
+                    });
+                    Simulator::Schedule(MicroSeconds(1080), [&rig, &stateAfterBwSwitch]() {
+                        rig.uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(
+                            SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                        rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(94);
+                        stateAfterBwSwitch = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    Simulator::Schedule(MicroSeconds(1100), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 2, 256);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(400),
+                                                              256));
+                    });
+
+                    Simulator::Stop(MilliSeconds(3));
+                    Simulator::Run();
+
+                    if (stateAfterBwSwitch != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "2B: SetNoisePowerSpectralDensity() must reset RX_DL_CTRL to IDLE";
+                        return false;
+                    }
+                    if (!rig.rxMibSfns.empty())
+                    {
+                        *err = "2B: Aborted Cell 1 DL CTRL must deliver 0 stale MIBs";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 1u || rig.dlHarqAckCount != 1u)
+                    {
+                        *err = "2B: Target Cell 2 52-RB DL DATA must decode and emit 1 HARQ ACK";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 2B (RX_DL_CTRL -> SetNoisePsd/Sync -> target DL DATA): " << outcome);
+        }
+
+        // 2C: Direct SetNoisePowerSpectralDensity() mid-RX_DATA and mid-RX_DL_CTRL (including
+        // target DL CTRL after RX_DL_CTRL and stale-event silence check without new signals).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig;
+                    NrSpectrumPhy::State stateAfterData = NrSpectrumPhy::RX_DATA;
+                    NrSpectrumPhy::State stateAfterCtrl = NrSpectrumPhy::RX_DL_CTRL;
+
+                    // Mid-RX_DATA direct SetNoisePowerSpectralDensity with no subsequent signal.
+                    Simulator::Schedule(MilliSeconds(1), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 1);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(800)));
+                    });
+                    Simulator::Schedule(MicroSeconds(1200), [&rig, &stateAfterData]() {
+                        Ptr<const SpectrumValue> noisePsd =
+                            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(
+                                rig.uePhy->GetNoiseFigure(),
+                                rig.uePhy->GetSpectrumModel());
+                        rig.ueSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+                        stateAfterData = rig.ueSpecPhy->GetCurrentState();
+                    });
+
+                    // Mid-RX_DL_CTRL direct SetNoisePowerSpectralDensity followed by target DL
+                    // CTRL before source CTRL end.
+                    Simulator::Schedule(MilliSeconds(3), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(200),
+                                                              21u));
+                    });
+                    Simulator::Schedule(MicroSeconds(3080), [&rig, &stateAfterCtrl]() {
+                        rig.uePhy->DoSetCellId(SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                        Ptr<const SpectrumValue> noisePsd =
+                            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(
+                                rig.uePhy->GetNoiseFigure(),
+                                rig.uePhy->GetSpectrumModel());
+                        rig.ueSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+                        stateAfterCtrl = rig.ueSpecPhy->GetCurrentState();
+                    });
+                    Simulator::Schedule(MicroSeconds(3100), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(71),
+                                                              77u));
+                    });
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (stateAfterData != NrSpectrumPhy::IDLE ||
+                        stateAfterCtrl != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "2C: Direct SetNoisePowerSpectralDensity() must reset state to IDLE";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 0u || rig.dlHarqAckCount != 0u ||
+                        rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "2C: Aborted RX_DATA must deliver 0 packets/HARQ";
+                        return false;
+                    }
+                    if (rig.rxMibSfns.size() != 1u || rig.rxMibSfns[0] != 77u)
+                    {
+                        *err = "2C: Only target Cell 2 MIB (SFN=77) must be delivered";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 2C (Direct SetNoisePsd RX_DATA silence + RX_DL_CTRL -> DL CTRL): "
+                    << outcome);
+        }
+    }
+
+    /**
+     * @brief Sub-test 3: NrUePhy::ResyncNtnSlotTimeline() and NrUePhy::DoReset() abort in-flight
+     *        NrSpectrumPhy TX mid-PUSCH (and RX mid-DL) so subsequent RACH UlCtrl never crashes
+     *        with NS_FATAL_ERROR("Cannot TX while already TX.") and stale EndTx never asserts.
+     */
+    void RunResyncAndResetAbortActiveTxRxCheck()
+    {
+        // 3A: Same-numerology (mu = 0) NTN UL-only FDD BWP: 14-sym PUSCH active over
+        // [10.000 ms, ~11.000 ms]. At t = 10.020 ms, switch Sat A (Tp = 5.000 ms, ulOffset =
+        // -5.000 ms) -> Sat B (Tp = 2.970 ms, ulOffset = -2.970 ms) and invoke
+        // ResyncNtnSlotTimeline() WITHOUT DoReset(), then send RACH preamble. Target slot 13
+        // starts at t = 10.030 ms and fires RACH UlCtrl at sym 13 (~10.958 ms < 11.000 ms).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|",
+                                              0,
+                                              true /* enableNtnTa */,
+                                              MilliSeconds(5),
+                                              MicroSeconds(2970));
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18); // 10 RBs
+
+                    bool wasTxBeforeResync = false;
+                    bool isTxAfterResync = true;
+                    NrSpectrumPhy::State stateAfterResync = NrSpectrumPhy::TX;
+                    bool puschScheduled = false;
+
+                    // Start UL slot loop at slot 5 (t = 0 ms on ulOffset = -5 ms).
+                    rig.uePhy->ScheduleStartEventLoop(rig.ueNode->GetId(), 0, 5, 0);
+
+                    // Install a 14-sym PUSCH grant for slot 15 (frame 1, subframe 5, slot 0),
+                    // which starts at t = 10.000 ms and ends at ~11.000 ms.
+                    rig.phySapUser.onSlotIndication = [&rig, &puschScheduled](SfnSf s) {
+                        if (!puschScheduled && s.Normalize() == 14u)
+                        {
+                            puschScheduled = true;
+                            rig.InstallUlDataGrant(SfnSf(1, 5, 0, 0),
+                                                   SpectrumPhyAbortUeRig::UE_RNTI,
+                                                   0,
+                                                   14);
+                        }
+                    };
+
+                    // At t = 10.020 ms (mid-PUSCH): verify TX, switch Sat B, resync, send RACH.
+                    Simulator::Schedule(
+                        MilliSeconds(10) + MicroSeconds(20),
+                        [&rig, &wasTxBeforeResync, &isTxAfterResync, &stateAfterResync]() {
+                            wasTxBeforeResync = rig.ueSpecPhy->IsTransmitting() &&
+                                                (rig.ueSpecPhy->GetCurrentState() ==
+                                                 NrSpectrumPhy::TX);
+                            rig.ntnTa->SetSatelliteMobility(rig.satBMob);
+                            rig.ntnTa->ResetClosedLoopTa();
+                            rig.uePhy->ResyncNtnSlotTimeline();
+                            isTxAfterResync = rig.ueSpecPhy->IsTransmitting();
+                            stateAfterResync = rig.ueSpecPhy->GetCurrentState();
+                            rig.uePhy->GetPhySapProvider()->SendRachPreamble(
+                                5,
+                                SpectrumPhyAbortUeRig::UE_RNTI);
+                        });
+
+                    // Run well past the old PUSCH's original ~11.000 ms EndTx timestamp.
+                    Simulator::Stop(MilliSeconds(13));
+                    Simulator::Run();
+
+                    if (!wasTxBeforeResync)
+                    {
+                        *err = "3A precondition failed: NrSpectrumPhy must be in TX mid-PUSCH "
+                               "at t=10.020 ms";
+                        return false;
+                    }
+                    if (isTxAfterResync || stateAfterResync != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "3A: ResyncNtnSlotTimeline() must abort in-flight TX and reset "
+                               "m_state to IDLE immediately";
+                        return false;
+                    }
+                    if (rig.txRachRapIds.size() != 1u || rig.txRachRapIds[0] != 5u)
+                    {
+                        *err = "3A: RACH preamble (rapId=5) must transmit cleanly after resync";
+                        return false;
+                    }
+                    if (rig.txRachTimes.empty() || rig.txRachTimes[0] >= MilliSeconds(11))
+                    {
+                        *err = "3A precondition failed: RACH UlCtrl must execute strictly before "
+                               "the old PUSCH's 11.000 ms EndTx window";
+                        return false;
+                    }
+                    if (rig.ueSpecPhy->GetCurrentState() != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "3A: Final state past old EndTx must be IDLE";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 3A (ResyncNtnSlotTimeline mid-PUSCH -> RACH UlCtrl mu=0): " << outcome);
+        }
+
+        // 3B: Inter-numerology (mu = 0 -> mu = 1) HO mid-standard-12-sym-PUSCH:
+        // Source mu = 0 TDD slot runs PUSCH [10.071 ms, 10.928 ms]. At t = 10.120 ms, HO resets
+        // PHY, switches to mu = 1 (500 us slot, Tp_B = 2.800 ms -> target slot at 10.300 ms),
+        // calls ResyncNtnSlotTimeline(), and sends RACH preamble -> UlCtrl fires at ~10.764 ms
+        // (< 10.928 ms old PUSCH end).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig("F|F|F|F|F|F|F|F|F|F|",
+                                              0,
+                                              true /* enableNtnTa */,
+                                              MilliSeconds(5),
+                                              MicroSeconds(2800));
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18);
+
+                    bool wasTxBeforeHo = false;
+                    bool isTxAfterHo = true;
+                    bool puschScheduled = false;
+
+                    // TDD BWP uses DL timeline: slot n starts at n * 1 ms + Tp_A (5 ms).
+                    // Slot 5 starts at t = 10.000 ms -> PUSCH sym 1..12 runs [10.071, 10.928 ms].
+                    rig.uePhy->ScheduleStartEventLoop(rig.ueNode->GetId(), 0, 0, 0);
+                    rig.phySapUser.onSlotIndication = [&rig, &puschScheduled](SfnSf s) {
+                        if (!puschScheduled && s.Normalize() == 4u)
+                        {
+                            puschScheduled = true;
+                            rig.InstallUlDataGrant(SfnSf(0, 5, 0, 0),
+                                                   SpectrumPhyAbortUeRig::UE_RNTI,
+                                                   1,
+                                                   12);
+                        }
+                    };
+
+                    Simulator::Schedule(
+                        MilliSeconds(10) + MicroSeconds(120),
+                        [&rig, &wasTxBeforeHo, &isTxAfterHo]() {
+                            wasTxBeforeHo = rig.ueSpecPhy->IsTransmitting();
+                            rig.uePhy->GetUeCphySapProvider()->Reset();
+                            rig.uePhy->GetUeCphySapProvider()->SetNumerology(1);
+                            rig.uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(
+                                SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                            rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18);
+                            rig.uePhy->GetUeCphySapProvider()->SetRnti(11);
+                            rig.ntnTa->SetSatelliteMobility(rig.satBMob);
+                            rig.ntnTa->ResetClosedLoopTa();
+                            rig.uePhy->ResyncNtnSlotTimeline();
+                            isTxAfterHo = rig.ueSpecPhy->IsTransmitting();
+                            rig.uePhy->GetPhySapProvider()->SendRachPreamble(9, 11);
+                        });
+
+                    Simulator::Stop(MilliSeconds(13));
+                    Simulator::Run();
+
+                    if (!wasTxBeforeHo)
+                    {
+                        *err = "3B precondition failed: expected active PUSCH TX at t=10.120 ms";
+                        return false;
+                    }
+                    if (isTxAfterHo)
+                    {
+                        *err = "3B: HO Reset + ResyncNtnSlotTimeline must clear IsTransmitting()";
+                        return false;
+                    }
+                    if (rig.txRachRapIds.size() != 1u || rig.txRachRapIds[0] != 9u)
+                    {
+                        *err = "3B: Target mu=1 RACH preamble (rapId=9) must transmit cleanly";
+                        return false;
+                    }
+                    if (rig.txRachTimes.empty() ||
+                        rig.txRachTimes[0] >= MilliSeconds(10) + MicroSeconds(928))
+                    {
+                        *err = "3B precondition failed: target RACH UlCtrl must run strictly "
+                               "before old PUSCH end (10.928 ms)";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 3B (HO mu=0->mu=1 mid-PUSCH -> RACH UlCtrl): " << outcome);
+        }
+
+        // 3C: Terrestrial (non-NTN) NrUePhy::DoReset() mid-PUSCH: verifies DoReset() aborts
+        // active TX without NTN TA so immediate target-cell DL CTRL and RACH UlCtrl before the
+        // old PUSCH end succeed cleanly, and stale EndTx never fires later.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig("F|F|F|F|F|F|F|F|F|F|", 0, false /* no NTN TA */);
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18);
+
+                    bool wasTxBeforeReset = false;
+                    bool isTxAfterReset = true;
+                    NrSpectrumPhy::State stateAfterReset = NrSpectrumPhy::TX;
+                    bool puschScheduled = false;
+
+                    rig.uePhy->ScheduleStartEventLoop(rig.ueNode->GetId(), 0, 0, 0);
+                    rig.phySapUser.onSlotIndication = [&rig, &puschScheduled](SfnSf s) {
+                        if (!puschScheduled && s.Normalize() == 0u)
+                        {
+                            puschScheduled = true;
+                            rig.InstallUlDataGrant(SfnSf(0, 1, 0, 0),
+                                                   SpectrumPhyAbortUeRig::UE_RNTI,
+                                                   1,
+                                                   12);
+                        }
+                    };
+
+                    // Slot 1 PUSCH runs [1.071 ms, 1.928 ms]. Reset at t = 1.120 ms.
+                    Simulator::Schedule(
+                        MilliSeconds(1) + MicroSeconds(120),
+                        [&rig, &wasTxBeforeReset, &isTxAfterReset, &stateAfterReset]() {
+                            wasTxBeforeReset = rig.ueSpecPhy->IsTransmitting();
+                            rig.uePhy->GetUeCphySapProvider()->Reset();
+                            isTxAfterReset = rig.ueSpecPhy->IsTransmitting();
+                            stateAfterReset = rig.ueSpecPhy->GetCurrentState();
+                            rig.uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(
+                                SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                            rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18);
+                        });
+
+                    // Target Cell 2 DL CTRL arrives at 1.200 ms (< 1.928 ms old PUSCH end).
+                    Simulator::Schedule(MilliSeconds(1) + MicroSeconds(200), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(71),
+                                                              61u));
+                    });
+
+                    // Target RACH UlCtrl transmitted at 1.350 ms (< 1.928 ms old PUSCH end).
+                    Simulator::Schedule(MilliSeconds(1) + MicroSeconds(350), [&rig]() {
+                        Ptr<SpectrumValue> txPsd = Create<SpectrumValue>(
+                            rig.uePhy->GetSpectrumModel());
+                        *txPsd = 1e-6;
+                        rig.ueSpecPhy->SetTxPowerSpectralDensity(txPsd);
+                        Ptr<NrRachPreambleMessage> rach = Create<NrRachPreambleMessage>();
+                        rach->SetRapId(4);
+                        std::list<Ptr<NrControlMessage>> msgs{rach};
+                        rig.ueSpecPhy->StartTxUlControlFrames(msgs, MicroSeconds(71));
+                    });
+
+                    Simulator::Stop(MilliSeconds(4));
+                    Simulator::Run();
+
+                    if (!wasTxBeforeReset)
+                    {
+                        *err = "3C precondition failed: expected active PUSCH TX at t=1.120 ms";
+                        return false;
+                    }
+                    if (isTxAfterReset || stateAfterReset != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "3C: NrUePhy::DoReset() must abort in-flight TX to IDLE";
+                        return false;
+                    }
+                    if (rig.rxMibSfns.size() != 1u || rig.rxMibSfns[0] != 61u)
+                    {
+                        *err = "3C: Target Cell 2 DL CTRL after DoReset mid-PUSCH must succeed";
+                        return false;
+                    }
+                    if (rig.txCtrlTraceCount != 1u)
+                    {
+                        *err = "3C: Target RACH UlCtrl after DoReset mid-PUSCH must transmit";
+                        return false;
+                    }
+                    if (rig.ueSpecPhy->GetCurrentState() != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "3C: Final state past old 1.928 ms EndTx must be IDLE";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 3C (Terrestrial DoReset mid-PUSCH -> DL CTRL & RACH UlCtrl): "
+                    << outcome);
+        }
+
+        // 3D: ResyncNtnSlotTimeline() mid-RX_DATA and mid-RX_DL_CTRL (without DoReset) aborts
+        // active RX so newly aligned target-timeline DL CTRL / DL DATA never crashes.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|",
+                                              0,
+                                              true /* enableNtnTa */,
+                                              MilliSeconds(5),
+                                              MicroSeconds(2970));
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18);
+                    rig.uePhy->ScheduleStartEventLoop(rig.ueNode->GetId(), 0, 0, 0);
+
+                    NrSpectrumPhy::State stateAfterDataResync = NrSpectrumPhy::RX_DATA;
+                    NrSpectrumPhy::State stateAfterCtrlResync = NrSpectrumPhy::RX_DL_CTRL;
+
+                    // Mid-RX_DATA -> ResyncNtnSlotTimeline() -> target DL CTRL before old end.
+                    Simulator::Schedule(MilliSeconds(6), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 0, 1);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(800)));
+                    });
+                    Simulator::Schedule(MilliSeconds(6) + MicroSeconds(120),
+                                        [&rig, &stateAfterDataResync]() {
+                                            rig.ntnTa->SetSatelliteMobility(rig.satBMob);
+                                            rig.uePhy->DoSetCellId(
+                                                SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                                            rig.uePhy->ResyncNtnSlotTimeline();
+                                            stateAfterDataResync =
+                                                rig.ueSpecPhy->GetCurrentState();
+                                        });
+                    Simulator::Schedule(MilliSeconds(6) + MicroSeconds(200), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(71),
+                                                              81u));
+                    });
+
+                    // Mid-RX_DL_CTRL -> ResyncNtnSlotTimeline() -> target DL DATA before old end.
+                    Simulator::Schedule(MilliSeconds(8), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlCtrl(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::SRC_SNR_LIN,
+                                                              MicroSeconds(200),
+                                                              82u));
+                    });
+                    Simulator::Schedule(MilliSeconds(8) + MicroSeconds(60),
+                                        [&rig, &stateAfterCtrlResync]() {
+                                            rig.ntnTa->SetSatelliteMobility(rig.satAMob);
+                                            rig.uePhy->DoSetCellId(
+                                                SpectrumPhyAbortUeRig::SRC_CELL_ID);
+                                            rig.uePhy->ResyncNtnSlotTimeline();
+                                            stateAfterCtrlResync =
+                                                rig.ueSpecPhy->GetCurrentState();
+                                        });
+                    Simulator::Schedule(MilliSeconds(8) + MicroSeconds(100), [&rig]() {
+                        rig.ArmDlTb(SpectrumPhyAbortUeRig::UE_RNTI, 1, 3, 256);
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::SRC_CELL_ID,
+                                                              SpectrumPhyAbortUeRig::UE_RNTI,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(400),
+                                                              256));
+                    });
+
+                    Simulator::Stop(MilliSeconds(10));
+                    Simulator::Run();
+
+                    if (stateAfterDataResync != NrSpectrumPhy::IDLE ||
+                        stateAfterCtrlResync != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "3D: ResyncNtnSlotTimeline() must abort in-flight RX to IDLE";
+                        return false;
+                    }
+                    if (rig.rxMibSfns.size() != 1u || rig.rxMibSfns[0] != 81u)
+                    {
+                        *err = "3D: Expected only post-resync MIB (SFN=81), not aborted SFN=82";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 1u || rig.dlHarqAckCount != 1u)
+                    {
+                        *err = "3D: Only post-resync DL DATA must decode and emit 1 HARQ ACK";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 3D (ResyncNtnSlotTimeline mid-RX_DATA & mid-RX_DL_CTRL): " << outcome);
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: NrUePhy::DoReset() and DoResetPhyAfterRlf() sync
+     *        m_spectrumPhy->SetRnti(0) so unconnected post-RLF UEs on a new cell reject another
+     *        UE's PDSCH and CSI-RS reusing the old RNTI and never crash with
+     *        NS_FATAL_ERROR("Cannot TX while RX.") on TDD RACH.
+     */
+    void RunDoResetSyncsSpectrumRntiAndProtectsTddRachCheck()
+    {
+        // 4A: Direct RNTI=0 sync check on DoReset() and DoResetPhyAfterRlf().
+        {
+            SpectrumPhyAbortUeRig rig("F|F|F|F|F|F|F|F|F|F|", 0, false, MilliSeconds(5),
+                                      MilliSeconds(5), 5u);
+            NS_TEST_ASSERT_MSG_EQ(rig.uePhy->GetRnti(),
+                                  5u,
+                                  "4A precondition: NrUePhy RNTI must be 5");
+            NS_TEST_ASSERT_MSG_EQ(rig.ueSpecPhy->GetRnti(),
+                                  5u,
+                                  "4A precondition: NrSpectrumPhy RNTI must be 5");
+
+            rig.uePhy->GetUeCphySapProvider()->Reset();
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetRnti(),
+                                  0u,
+                                  "4A: NrUePhy::DoReset() must reset NrUePhy::m_rnti to 0");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ueSpecPhy->GetRnti(),
+                0u,
+                "4A: NrUePhy::DoReset() must call m_spectrumPhy->SetRnti(0) (TS 38.331 "
+                "Sec. 5.3.10.3)");
+
+            rig.uePhy->GetUeCphySapProvider()->SetRnti(9u);
+            NS_TEST_ASSERT_MSG_EQ(rig.ueSpecPhy->GetRnti(),
+                                  9u,
+                                  "4A precondition: NrSpectrumPhy RNTI must be 9");
+            rig.uePhy->GetUeCphySapProvider()->ResetPhyAfterRlf();
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetRnti(),
+                                  0u,
+                                  "4A: DoResetPhyAfterRlf() must reset NrUePhy::m_rnti to 0");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ueSpecPhy->GetRnti(),
+                0u,
+                "4A: DoResetPhyAfterRlf() must sync NrSpectrumPhy::m_rnti to 0");
+        }
+
+        // 4B: Post-RLF unconnected TDD UE on Cell 2 (old RNTI = 1 cleared by DoReset() WITHOUT
+        // external SetRnti(0)): another UE on Cell 2 holds RNTI = 1 and receives CSI-RS + PDSCH
+        // overlapping our UE's TDD RACH UlCtrl at sym 13. Also tests PDSCH for RNTI = 2 to confirm
+        // m_hasRnti stays true (SetRnti(0), not clearing m_hasRnti).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    SpectrumPhyAbortUeRig rig("F|F|F|F|F|F|F|F|F|F|", 0, false, MilliSeconds(5),
+                                              MilliSeconds(5), 1u /* old RNTI = 1 */);
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18); // 10 RBs
+
+                    // RLF + cell reselection onto Cell 2 without external SetRnti(0).
+                    rig.uePhy->GetUeCphySapProvider()->ResetPhyAfterRlf();
+                    rig.uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(
+                        SpectrumPhyAbortUeRig::TGT_CELL_ID);
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(18);
+
+                    const uint16_t specRntiAfterReset = rig.ueSpecPhy->GetRnti();
+                    NrSpectrumPhy::State stateDuringOtherPdsch = NrSpectrumPhy::RX_DATA;
+
+                    rig.uePhy->ScheduleStartEventLoop(rig.ueNode->GetId(), 0, 0, 0);
+
+                    // Queue TDD RACH preamble in Slot 2 so UlCtrl transmits at t = 2.92857 ms.
+                    rig.phySapUser.onSlotIndication = [&rig](SfnSf s) {
+                        if (s.Normalize() == 2u)
+                        {
+                            rig.uePhy->GetPhySapProvider()->SendRachPreamble(3, 0);
+                        }
+                    };
+
+                    // In Slot 2: Cell 2 transmits CSI-RS (rnti=1) at 2.001 ms and PDSCH (rnti=1)
+                    // over [2.071 ms, 2.990 ms], overlapping our UE's TDD RACH UlCtrl at 2.928 ms.
+                    Simulator::Schedule(MilliSeconds(2) + MicroSeconds(1), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeCsiRs(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                             1u,
+                                                             SpectrumPhyAbortUeRig::TGT_SNR_LIN));
+                    });
+                    Simulator::Schedule(MilliSeconds(2) + MicroSeconds(71), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              1u,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(919)));
+                    });
+                    Simulator::Schedule(MilliSeconds(2) + MicroSeconds(500),
+                                        [&rig, &stateDuringOtherPdsch]() {
+                                            stateDuringOtherPdsch =
+                                                rig.ueSpecPhy->GetCurrentState();
+                                        });
+
+                    // In Slot 3: Cell 2 transmits PDSCH for RNTI = 2 (guards against clearing
+                    // m_hasRnti = false, which would wildcard-accept every UE's PDSCH).
+                    Simulator::Schedule(MilliSeconds(3) + MicroSeconds(71), [&rig]() {
+                        rig.ueSpecPhy->StartRx(rig.MakeDlData(SpectrumPhyAbortUeRig::TGT_CELL_ID,
+                                                              2u,
+                                                              SpectrumPhyAbortUeRig::TGT_SNR_LIN,
+                                                              MicroSeconds(400)));
+                    });
+
+                    Simulator::Stop(MilliSeconds(5));
+                    Simulator::Run();
+
+                    if (specRntiAfterReset != 0u)
+                    {
+                        *err = "4B: NrSpectrumPhy RNTI must be 0 after ResetPhyAfterRlf()";
+                        return false;
+                    }
+                    if (rig.csiRsChunkBatchCount != 0u)
+                    {
+                        *err = "4B: Post-RLF unconnected UE must reject another UE's CSI-RS "
+                               "reusing old RNTI=1";
+                        return false;
+                    }
+                    if (rig.rxDataTraceCount != 0u ||
+                        stateDuringOtherPdsch != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "4B: Post-RLF unconnected UE must reject another UE's PDSCH "
+                               "(RNTI=1 and RNTI=2) and stay IDLE";
+                        return false;
+                    }
+                    if (rig.txRachRapIds.size() != 1u || rig.txRachRapIds[0] != 3u ||
+                        rig.txCtrlTraceCount != 1u)
+                    {
+                        *err = "4B: TDD RACH preamble (rapId=3) must transmit cleanly without "
+                               "Cannot TX while RX crash";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 4B (Post-RLF unconnected TDD UE rejects PDSCH/CSI-RS & sends RACH): "
+                    << outcome);
+        }
+    }
+
+    /**
+     * @brief Sub-test 5: Real NrUeRrc lifecycle verification:
+     *        (5A) RLF with UseRrcReestablishment=false -> IDLE_CELL_SEARCH ->
+     *             SynchronizeToStrongestCell() (calls NrUePhy::DoReset without SetRnti(0)) ->
+     *             Cell 2 PDSCH/CSI-RS for old RNTI=1 rejected + TDD RACH succeeds cleanly.
+     *        (5B) RRC HO (DoRecvRrcConnectionReconfiguration with mobilityControlInfo) arriving
+     *             mid-RX_DATA -> Target Cell 2 DL CTRL arriving before Cell 1 burst end succeeds
+     *             cleanly with 0 stale Cell 1 packets/HARQ.
+     */
+    void RunRealUeRrcLifecycleCheck()
+    {
+        // 5A: Real 2-BWP inter-frequency NrUeRrc lifecycle: connect on Cell 2 (BWP 1, RNTI=1),
+        // HO to Cell 1 (BWP 0, RNTI=2), suffer RLF on Cell 1 (LeaveConnectedMode calls
+        // ResetPhyAfterRlf() on all BWPs, then SetRnti(0) only on primary BWP 0), and reselect
+        // back to Cell 2 on BWP 1 via SynchronizeToStrongestCell() (calls DoReset() on BWP 1
+        // without SetRnti(0)). Without m_spectrumPhy->SetRnti(0) in NrUePhy::DoReset(), BWP 1's
+        // NrSpectrumPhy keeps stale RNTI=1, accepts another UE's CSI-RS/PDSCH on Cell 2, and
+        // crashes with NS_FATAL_ERROR("Cannot TX while RX.") on TDD RACH.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    RrcAbortLifecycleRig rig(false /* UseRrcReestablishment */,
+                                             true /* RACH-less first HO */,
+                                             2 /* 2 BWPs */);
+                    // Connect on Cell 2 (BWP 1, arfcn1) with RNTI = 1.
+                    rig.ConnectToCell(RrcAbortLifecycleRig::TGT_CELL_ID,
+                                      RrcAbortLifecycleRig::INITIAL_RNTI,
+                                      1u);
+
+                    if (rig.rrc->GetState() != NrUeRrc::CONNECTED_NORMALLY ||
+                        rig.ueSpecPhys[1]->GetRnti() != RrcAbortLifecycleRig::INITIAL_RNTI)
+                    {
+                        *err = "5A precondition failed: UE must connect on Cell 2 BWP 1 (RNTI=1)";
+                        return false;
+                    }
+
+                    // Inter-frequency HO from Cell 2 (BWP 1) -> Cell 1 (BWP 0, RNTI=2).
+                    NrRrcSap::RrcConnectionReconfiguration ho{};
+                    ho.rrcTransactionIdentifier = 1;
+                    ho.haveMobilityControlInfo = true;
+                    ho.mobilityControlInfo.targetPhysCellId = RrcAbortLifecycleRig::SRC_CELL_ID;
+                    ho.mobilityControlInfo.newUeIdentity = 2u;
+                    ho.mobilityControlInfo.haveCarrierFreq = true;
+                    ho.mobilityControlInfo.carrierFreq.dlCarrierFreq = rig.arfcns[0];
+                    ho.mobilityControlInfo.carrierFreq.ulCarrierFreq = rig.arfcns[0];
+                    ho.mobilityControlInfo.haveCarrierBandwidth = true;
+                    ho.mobilityControlInfo.carrierBandwidth.dlBandwidth = 50;
+                    ho.mobilityControlInfo.carrierBandwidth.ulBandwidth = 50;
+                    ho.mobilityControlInfo.haveRachConfigDedicated = true;
+                    ho.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 1;
+                    ho.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+                    ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+                        .numberOfRaPreambles = 50;
+                    ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon
+                        .raSupervisionInfo.preambleTransMax = 10;
+                    ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon
+                        .raSupervisionInfo.raResponseWindowSize = 10;
+                    ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+                        .connEstFailCount = 3;
+                    ho.mobilityControlInfo.haveServingCellConfigCommon = true;
+                    ho.mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+                    ho.mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+                    ho.mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+                    ho.mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+                    ho.mobilityControlInfo.servingCellConfigCommon.tddPattern =
+                        "F|F|F|F|F|F|F|F|F|F|";
+                    ho.mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+                    ho.haveRadioResourceConfigDedicated = true;
+                    NrRrcSap::SrbToAddMod srb1{};
+                    srb1.srbIdentity = 1;
+                    srb1.logicalChannelConfig.priority = 1;
+                    srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+                    srb1.logicalChannelConfig.prioritizedBitRateKbps = 65535;
+                    srb1.logicalChannelConfig.bucketSizeDurationMs = 65535;
+                    srb1.logicalChannelConfig.logicalChannelGroup = 0;
+                    ho.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+
+                    rig.rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(ho);
+                    rig.AdvanceSlots(2);
+                    if (rig.rrc->GetState() != NrUeRrc::CONNECTED_NORMALLY ||
+                        rig.uePhys[0]->GetCellId() != RrcAbortLifecycleRig::SRC_CELL_ID)
+                    {
+                        *err = "5A precondition failed: UE must HO to Cell 1 on BWP 0";
+                        return false;
+                    }
+
+                    // Trigger RLF on Cell 1 (BWP 0, primary) -> LeaveConnectedMode calls
+                    // ResetPhyAfterRlf() on BWP 0 & BWP 1, then SetRnti(0) only on primary BWP 0.
+                    rig.rrc->GetNrUeCphySapUser(0)->NotifyOutOfSync();
+                    rig.AdvanceSlots(7);
+                    if (rig.rlfCount == 0u || rig.rrc->GetState() != NrUeRrc::IDLE_CELL_SEARCH)
+                    {
+                        *err = "5A precondition failed: RLF must transition to IDLE_CELL_SEARCH";
+                        return false;
+                    }
+
+                    // Report Cell 2 on BWP 1 -> SynchronizeToStrongestCell() calls DoReset() and
+                    // SynchronizeWithGnb(2, arfcn1) on BWP 1 without SetRnti(0).
+                    NrUeCphySapUser::UeMeasurementsParameters meas{};
+                    meas.m_componentCarrierId = 1;
+                    NrUeCphySapUser::UeMeasurementsElement el{};
+                    el.m_cellId = RrcAbortLifecycleRig::TGT_CELL_ID;
+                    el.m_rsrp = -70.0;
+                    el.m_rsrq = -5.0;
+                    meas.m_ueMeasurementsList.push_back(el);
+                    rig.rrc->GetNrUeCphySapUser(1)->ReportUeMeasurements(meas);
+
+                    const uint16_t specRntiAfterResel = rig.ueSpecPhys[1]->GetRnti();
+                    if (rig.uePhys[1]->GetCellId() != RrcAbortLifecycleRig::TGT_CELL_ID ||
+                        rig.uePhys[1]->GetRnti() != 0u)
+                    {
+                        *err = "5A precondition failed: BWP 1 PHY must sync to Cell 2 with rnti=0";
+                        return false;
+                    }
+
+                    // Complete Cell 2 MIB + SIB1 + SIB2 on BWP 1 so UE initiates TDD RACH while
+                    // still unconnected (RNTI = 0).
+                    NrRrcSap::MasterInformationBlock mib{};
+                    mib.dlBandwidth = 50;
+                    mib.numerology = 0;
+                    rig.rrc->GetNrUeCphySapUser(1)->RecvMasterInformationBlock(
+                        RrcAbortLifecycleRig::TGT_CELL_ID,
+                        rig.arfcns[1],
+                        mib);
+
+                    NrRrcSap::SystemInformationBlockType1 sib1{};
+                    sib1.cellAccessRelatedInfo.cellIdentity = RrcAbortLifecycleRig::TGT_CELL_ID;
+                    sib1.cellAccessRelatedInfo.csgIndication = false;
+                    sib1.cellAccessRelatedInfo.plmnIdentityInfo.plmnIdentity = 0;
+                    sib1.cellSelectionInfo.qRxLevMin = -70;
+                    sib1.servingCellConfigCommon.dlCtrlSymsNum = 1;
+                    sib1.servingCellConfigCommon.ulCtrlSymsNum = 1;
+                    sib1.servingCellConfigCommon.symbolsPerSlot = 14;
+                    sib1.servingCellConfigCommon.numerology = 0;
+                    sib1.servingCellConfigCommon.tddPattern = "F|F|F|F|F|F|F|F|F|F|";
+                    sib1.servingCellConfigCommon.rbgSize = 1;
+                    rig.rrc->GetNrUeCphySapUser(1)->RecvSystemInformationBlockType1(
+                        RrcAbortLifecycleRig::TGT_CELL_ID,
+                        rig.arfcns[1],
+                        sib1);
+
+                    rig.rxDataTraceCount = 0;
+                    rig.csiRsChunkBatchCount = 0;
+                    rig.txRachRapIds.clear();
+
+                    rig.nas->Connect(RrcAbortLifecycleRig::TGT_CELL_ID, rig.arfcns[1]);
+                    rig.rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(
+                        rig.MakeSib2(RrcAbortLifecycleRig::TGT_CELL_ID, 1u));
+
+                    // Next slot on BWP 1: another UE on Cell 2 holding old RNTI = 1 receives
+                    // CSI-RS + PDSCH overlapping our UE's TDD RACH UlCtrl at sym 13.
+                    const Time nextSlot = MilliSeconds(rig.nextSlotIdx + 1);
+                    Simulator::Schedule(nextSlot + MicroSeconds(1) - Simulator::Now(), [&rig]() {
+                        rig.ueSpecPhys[1]->StartRx(
+                            rig.MakeCsiRs(RrcAbortLifecycleRig::TGT_CELL_ID,
+                                          RrcAbortLifecycleRig::INITIAL_RNTI,
+                                          RrcAbortLifecycleRig::TGT_SNR_LIN,
+                                          1u));
+                    });
+                    Simulator::Schedule(nextSlot + MicroSeconds(71) - Simulator::Now(), [&rig]() {
+                        rig.ueSpecPhys[1]->StartRx(
+                            rig.MakeDlData(RrcAbortLifecycleRig::TGT_CELL_ID,
+                                           RrcAbortLifecycleRig::INITIAL_RNTI,
+                                           RrcAbortLifecycleRig::TGT_SNR_LIN,
+                                           MicroSeconds(919),
+                                           1u));
+                    });
+
+                    rig.AdvanceSlots(3);
+
+                    if (specRntiAfterResel != 0u)
+                    {
+                        *err = "5A: NrUePhy::DoReset() on BWP 1 must sync NrSpectrumPhy::m_rnti "
+                               "to 0 across RLF and inter-frequency reselection";
+                        return false;
+                    }
+                    if (rig.csiRsChunkBatchCount != 0u)
+                    {
+                        *err = "5A: Post-RLF UE on Cell 2 BWP 1 must not accept RNTI=1 CSI-RS";
+                        return false;
+                    }
+                    if (rig.rxDataTraceCount != 0u)
+                    {
+                        *err = "5A: Post-RLF UE on Cell 2 BWP 1 must not accept RNTI=1 PDSCH";
+                        return false;
+                    }
+                    if (rig.txRachRapIds.empty())
+                    {
+                        *err = "5A: Post-RLF UE must transmit TDD RACH preamble on Cell 2 cleanly";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 5A (Real 2-BWP NrUeRrc RLF + inter-freq reselection -> TDD RACH): "
+                    << outcome);
+        }
+
+        // 5B: Real NrUeRrc HO (DoRecvRrcConnectionReconfiguration) mid-RX_DATA -> Target Cell 2
+        // DL CTRL arrives strictly before source Cell 1 burst ends.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    RrcAbortLifecycleRig rig(true, false /* real CFRA RACH HO */, 1);
+                    rig.ConnectToCell(RrcAbortLifecycleRig::SRC_CELL_ID, 10u, 0u);
+                    if (rig.rrc->GetState() != NrUeRrc::CONNECTED_NORMALLY)
+                    {
+                        *err = "5B precondition failed: UE must be CONNECTED_NORMALLY";
+                        return false;
+                    }
+
+                    rig.deliveredPackets = 0;
+                    rig.dlHarqCount = 0;
+                    rig.rxMibSfns.clear();
+
+                    const Time t0 = MilliSeconds(rig.nextSlotIdx + 1) + MicroSeconds(71);
+                    NrSpectrumPhy::State stateBeforeHo = NrSpectrumPhy::IDLE;
+                    NrSpectrumPhy::State stateAfterHo = NrSpectrumPhy::RX_DATA;
+
+                    // Source Cell 1 DL DATA active over [t0, t0 + 800 us].
+                    Simulator::Schedule(t0 - Simulator::Now(), [&rig]() {
+                        std::vector<int> rbBitmap(rig.uePhys[0]->GetRbNum());
+                        std::iota(rbBitmap.begin(), rbBitmap.end(), 0);
+                        rig.ueSpecPhys[0]->AddExpectedTb(ExpectedTb(1,
+                                                                    RrcAbortLifecycleRig::TB_SIZE,
+                                                                    4,
+                                                                    1,
+                                                                    10u,
+                                                                    rbBitmap,
+                                                                    0,
+                                                                    0,
+                                                                    true,
+                                                                    1,
+                                                                    12,
+                                                                    SfnSf(0, 1, 0, 0),
+                                                                    false));
+                        rig.ueSpecPhys[0]->StartRx(
+                            rig.MakeDlData(RrcAbortLifecycleRig::SRC_CELL_ID,
+                                           10u,
+                                           RrcAbortLifecycleRig::SRC_SNR_LIN,
+                                           MicroSeconds(800),
+                                           0u));
+                    });
+                    Simulator::Schedule(t0 + MicroSeconds(50) - Simulator::Now(),
+                                        [&rig, &stateBeforeHo]() {
+                                            stateBeforeHo = rig.ueSpecPhys[0]->GetCurrentState();
+                                        });
+
+                    // Deliver HO RRCReconfiguration mid-RX_DATA at t0 + 100 us.
+                    Simulator::Schedule(t0 + MicroSeconds(100) - Simulator::Now(), [&rig]() {
+                        NrRrcSap::RrcConnectionReconfiguration ho{};
+                        ho.rrcTransactionIdentifier = 1;
+                        ho.haveMobilityControlInfo = true;
+                        ho.mobilityControlInfo.targetPhysCellId =
+                            RrcAbortLifecycleRig::TGT_CELL_ID;
+                        ho.mobilityControlInfo.newUeIdentity = 11u;
+                        ho.mobilityControlInfo.haveCarrierFreq = true;
+                        ho.mobilityControlInfo.carrierFreq.dlCarrierFreq = rig.arfcns[0];
+                        ho.mobilityControlInfo.carrierFreq.ulCarrierFreq = rig.arfcns[0];
+                        ho.mobilityControlInfo.haveCarrierBandwidth = true;
+                        ho.mobilityControlInfo.carrierBandwidth.dlBandwidth = 50;
+                        ho.mobilityControlInfo.carrierBandwidth.ulBandwidth = 50;
+                        ho.mobilityControlInfo.haveRachConfigDedicated = true;
+                        ho.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 1;
+                        ho.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+                        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon
+                            .preambleInfo.numberOfRaPreambles = 50;
+                        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon
+                            .raSupervisionInfo.preambleTransMax = 10;
+                        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon
+                            .raSupervisionInfo.raResponseWindowSize = 10;
+                        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon
+                            .txFailParam.connEstFailCount = 3;
+                        ho.mobilityControlInfo.haveServingCellConfigCommon = true;
+                        ho.mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+                        ho.mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+                        ho.mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+                        ho.mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+                        ho.mobilityControlInfo.servingCellConfigCommon.tddPattern =
+                            "F|F|F|F|F|F|F|F|F|F|";
+                        ho.mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+
+                        ho.haveRadioResourceConfigDedicated = true;
+                        NrRrcSap::SrbToAddMod srb1{};
+                        srb1.srbIdentity = 1;
+                        srb1.logicalChannelConfig.priority = 1;
+                        srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+                        srb1.logicalChannelConfig.prioritizedBitRateKbps = 65535;
+                        srb1.logicalChannelConfig.bucketSizeDurationMs = 65535;
+                        srb1.logicalChannelConfig.logicalChannelGroup = 0;
+                        ho.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+
+                        rig.rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(ho);
+                    });
+                    Simulator::Schedule(t0 + MicroSeconds(150) - Simulator::Now(),
+                                        [&rig, &stateAfterHo]() {
+                                            stateAfterHo = rig.ueSpecPhys[0]->GetCurrentState();
+                                        });
+
+                    // Target Cell 2 DL CTRL arrives at t0 + 200 us (< t0 + 800 us source end).
+                    Simulator::Schedule(t0 + MicroSeconds(200) - Simulator::Now(), [&rig]() {
+                        rig.ueSpecPhys[0]->StartRx(
+                            rig.MakeDlCtrl(RrcAbortLifecycleRig::TGT_CELL_ID,
+                                           RrcAbortLifecycleRig::TGT_SNR_LIN,
+                                           MicroSeconds(71),
+                                           108u,
+                                           0u));
+                    });
+
+                    rig.AdvanceSlots(4);
+
+                    if (stateBeforeHo != NrSpectrumPhy::RX_DATA)
+                    {
+                        *err = "5B precondition failed: expected RX_DATA before HO command";
+                        return false;
+                    }
+                    if (stateAfterHo != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "5B: RRC HO must abort active RX_DATA and reset state to IDLE";
+                        return false;
+                    }
+                    if (rig.rxMibSfns.size() != 1u || rig.rxMibSfns[0] != 108u)
+                    {
+                        *err = "5B: Target Cell 2 DL CTRL (SFN=108) after HO must be received";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 0u || rig.dlHarqCount != 0u)
+                    {
+                        *err = "5B: Aborted source Cell 1 DL DATA must deliver 0 packets/HARQ";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 5B (Real NrUeRrc HO mid-RX_DATA -> target DL CTRL): " << outcome);
+        }
+    }
+
+    void DoRun() override
+    {
+        RunResetHarqAbortsActiveRxCheck();
+        RunSetNoisePsdAbortsActiveRxCheck();
+        RunResyncAndResetAbortActiveTxRxCheck();
+        RunDoResetSyncsSpectrumRntiAndProtectsTddRachCheck();
+        RunRealUeRrcLifecycleCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -27981,6 +30833,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnUeMacRachCounterResetAndHarqFlushTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSchedHarqTimeoutAndTbGenIdTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbMacFddUlBeamRefreshTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSpectrumPhyHoRlfResyncAbortTestCase(), Duration::QUICK);
     }
 };
 

@@ -85,6 +85,15 @@ class NR_EXPORT NrInterferenceBase : public Object
     virtual void EndRx();
 
     /**
+     * @brief Abort an in-progress RX attempt without invoking chunk-processor End() callbacks.
+     *
+     * Clears the active reception state and resets chunk processors while preserving
+     * m_allSignals and m_allSignalsList so in-flight RF bursts remain tracked as
+     * out-of-cell interference until their scheduled subtraction.
+     */
+    virtual void AbortRx();
+
+    /**
      * notify that a new signal is being perceived in the medium. This
      * method is to be called for all incoming signal, regardless of
      * whether they're useful signals or interferers.

@@ -266,6 +266,20 @@ NrInterference::EndRx()
 }
 
 void
+NrInterference::AbortRx()
+{
+    NS_LOG_FUNCTION(this);
+    NrInterferenceBase::AbortRx();
+    m_usingMimoRx = false;
+    m_rxSignalsMimo.clear();
+    m_rxWindowSignalsMimo.clear();
+    for (auto& cp : m_mimoChunkProcessors)
+    {
+        cp->Start();
+    }
+}
+
+void
 NrInterference::ConditionallyEvaluateChunk()
 {
     NS_LOG_FUNCTION(this);
