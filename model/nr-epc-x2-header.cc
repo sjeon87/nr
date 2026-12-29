@@ -1180,6 +1180,7 @@ NrEpcX2LoadInformationHeader::Deserialize(Buffer::Iterator start)
 
     m_headerLength = 0;
     m_numberOfIes = 0;
+    m_cellInformationList.clear();
 
     i.ReadNtohU16();
     i.ReadU8();
@@ -1259,7 +1260,8 @@ NrEpcX2LoadInformationHeader::SetCellInformationList(
     std::vector<NrEpcX2Sap::CellInformationItem> cellInformationList)
 {
     m_cellInformationList = cellInformationList;
-    m_headerLength += 2;
+    // Fixed 6-byte prefix: IE id (2B) + criticality (1B) + length (1B) + item count (2B).
+    m_headerLength = 6;
 
     std::vector<NrEpcX2Sap::CellInformationItem>::size_type sz = m_cellInformationList.size();
     for (int j = 0; j < (int)sz; j++)
