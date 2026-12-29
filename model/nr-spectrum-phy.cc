@@ -91,6 +91,23 @@ NrSpectrumPhy::DoDispose()
     {
         Simulator::Cancel(m_endRxSrsEvent);
     }
+    if (m_endRxCsiRsEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxCsiRsEvent);
+    }
+    if (m_checkCsiImEvent.IsPending())
+    {
+        Simulator::Cancel(m_checkCsiImEvent);
+    }
+    if (m_endRxCsiImEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxCsiImEvent);
+    }
+    m_endRxCsiRsEvent = EventId();
+    m_checkCsiImEvent = EventId();
+    m_endRxCsiImEvent = EventId();
+    m_activeCsiRsSignal = nullptr;
+    m_activeCsiImSignal = nullptr;
     for (auto& ev : m_deferredRxEvents)
     {
         if (ev.IsPending())
@@ -630,13 +647,16 @@ NrSpectrumPhy::SetNoisePowerSpectralDensity(const Ptr<const SpectrumValue>& nois
         m_rxSpectrumModel && (m_rxSpectrumModel != noisePsd->GetSpectrumModel());
 
     AbortActiveRx();
+    // m_interferenceData->SetNoisePowerSpectralDensity() calls EraseEvents(), clearing all
+    // CCA energy history; cancel any pending CCA-idle timer unconditionally (including while TX
+    // entered from CCA_BUSY) so a subsequent EndTx() -> MaybeCcaBusy() cannot abort.
+    if (m_checkIfIsIdleEvent.IsPending())
+    {
+        m_checkIfIsIdleEvent.Cancel();
+    }
+    m_busyTimeEnds = Seconds(0);
     if (m_state == CCA_BUSY)
     {
-        if (m_checkIfIsIdleEvent.IsPending())
-        {
-            m_checkIfIsIdleEvent.Cancel();
-        }
-        m_busyTimeEnds = Seconds(0);
         ChangeState(IDLE, Seconds(0));
     }
     if (spectrumModelChanged)
@@ -1469,6 +1489,24 @@ NrSpectrumPhy::AbortActiveRx()
     }
     m_endRxSrsEvent = EventId();
 
+    if (m_endRxCsiRsEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxCsiRsEvent);
+    }
+    m_endRxCsiRsEvent = EventId();
+
+    if (m_checkCsiImEvent.IsPending())
+    {
+        Simulator::Cancel(m_checkCsiImEvent);
+    }
+    m_checkCsiImEvent = EventId();
+
+    if (m_endRxCsiImEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxCsiImEvent);
+    }
+    m_endRxCsiImEvent = EventId();
+
     for (auto& ev : m_deferredRxEvents)
     {
         if (ev.IsPending())
@@ -1493,11 +1531,21 @@ NrSpectrumPhy::AbortActiveRx()
     if (m_interferenceCsiRs)
     {
         m_interferenceCsiRs->AbortRx();
+        if (m_activeCsiRsSignal)
+        {
+            m_interferenceCsiRs->EndSignalMimoEarly(m_activeCsiRsSignal);
+        }
     }
+    m_activeCsiRsSignal = nullptr;
     if (m_interferenceCsiIm)
     {
         m_interferenceCsiIm->AbortRx();
+        if (m_activeCsiImSignal)
+        {
+            m_interferenceCsiIm->EndSignalMimoEarly(m_activeCsiImSignal);
+        }
     }
+    m_activeCsiImSignal = nullptr;
 
     m_rxPacketBurstList.clear();
     m_rxControlMessageList.clear();
@@ -3725,20 +3773,36 @@ NrSpectrumPhy::StartRxCsiRs(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsPar
     // A UE without an RNTI (not connected yet) is not the target of any CSI-RS
     if (m_rnti != 0 && csiRsParams->rnti == m_rnti)
     {
+        if (m_endRxCsiRsEvent.IsPending())
+        {
+            Simulator::Cancel(m_endRxCsiRsEvent);
+            m_interferenceCsiRs->AbortRx();
+            if (m_activeCsiRsSignal)
+            {
+                m_interferenceCsiRs->EndSignalMimoEarly(m_activeCsiRsSignal);
+            }
+        }
+        if (m_checkCsiImEvent.IsPending())
+        {
+            Simulator::Cancel(m_checkCsiImEvent);
+        }
+        m_activeCsiRsSignal = csiRsParams;
         // add this signal to all the signals
         m_interferenceCsiRs->AddSignalMimo(csiRsParams, csiRsParams->duration);
         // declare the start of the reception of the CSI-RS signal
         m_interferenceCsiRs->StartRxMimo(csiRsParams);
         // declare the end of the reception of the CSI-RS signal
-        Simulator::Schedule(csiRsParams->duration, &NrInterference::EndRx, m_interferenceCsiRs);
+        m_endRxCsiRsEvent =
+            Simulator::Schedule(csiRsParams->duration, &NrInterference::EndRx, m_interferenceCsiRs);
 
         // Check after the DL control, which tells whether the UE is scheduled in
         // this slot; with a propagation delay, the CSI-RS sent at the end of the
         // DL control arrives after the control ended on the UE timeline
-        Simulator::Schedule(std::max(m_ctrlEndTime - Simulator::Now(), Time(0)) + NanoSeconds(2),
-                            &NrSpectrumPhy::CheckIfCsiImNeeded,
-                            this,
-                            csiRsParams);
+        m_checkCsiImEvent = Simulator::Schedule(
+            std::max(m_ctrlEndTime - Simulator::Now(), Time(0)) + NanoSeconds(2),
+            &NrSpectrumPhy::CheckIfCsiImNeeded,
+            this,
+            csiRsParams);
     }
 }
 
@@ -3746,6 +3810,7 @@ void
 NrSpectrumPhy::CheckIfCsiImNeeded(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsParams)
 {
     NS_LOG_FUNCTION(this);
+    m_checkCsiImEvent = EventId();
 
     // The UE may have changed its bandwidth, and so its spectrum model, since it received
     // the CSI-RS, for example when it connects to a cell; that CSI-RS is then stale
@@ -3787,10 +3852,19 @@ NrSpectrumPhy::CheckIfCsiImNeeded(const Ptr<NrSpectrumSignalParametersCsiRs>& cs
 }
 
 void
-NrSpectrumPhy::ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams) const
+NrSpectrumPhy::ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams)
 {
     NS_LOG_FUNCTION(this);
     NS_ASSERT(m_interferenceCsiIm);
+    if (m_endRxCsiImEvent.IsPending())
+    {
+        Simulator::Cancel(m_endRxCsiImEvent);
+        m_interferenceCsiIm->AbortRx();
+        if (m_activeCsiImSignal)
+        {
+            m_interferenceCsiIm->EndSignalMimoEarly(m_activeCsiImSignal);
+        }
+    }
     // add fake signal to trigger NrInterference calculation for the duration of the fake CSI-IM
     // signal, simulating device wake-up triggered by CSI-RS for interference measurement of channel
     Ptr<SpectrumSignalParameters> fakeCsiImSignal = Create<SpectrumSignalParameters>();
@@ -3798,11 +3872,14 @@ NrSpectrumPhy::ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams) const
         m_phy->GetSymbolPeriod() * (DynamicCast<NrUePhy>(m_phy))->GetCsiImDuration();
     fakeCsiImSignal->psd = csiRsParams->psd;
     fakeCsiImSignal->spectrumChannelMatrix = csiRsParams->spectrumChannelMatrix;
+    m_activeCsiImSignal = fakeCsiImSignal;
     m_interferenceCsiIm->AddSignalMimo(fakeCsiImSignal, fakeCsiImSignal->duration);
     m_interferenceCsiIm->StartRxMimo(fakeCsiImSignal);
     // schedule NrInterference event when CSI-IM ends to calculate pass the CSI-IM interference
     // to the corresponding callback function
-    Simulator::Schedule(fakeCsiImSignal->duration, &NrInterference::EndRx, m_interferenceCsiIm);
+    m_endRxCsiImEvent = Simulator::Schedule(fakeCsiImSignal->duration,
+                                            &NrInterference::EndRx,
+                                            m_interferenceCsiIm);
 }
 
 bool

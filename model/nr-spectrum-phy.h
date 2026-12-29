@@ -1023,8 +1023,10 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     /**
      * @brief Schedule CsiIm period on the CSI-IM instance of the NrInterference to measure the
      * interference.
+     *
+     * @param csiRsParams CSI-RS signal parameters used to seed the CSI-IM window.
      */
-    void ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams) const;
+    void ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams);
     /**
      * @return Whether this UE has scheduled DL DATA in this slot
      */
@@ -1196,8 +1198,15 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     EventId m_endRxDataEvent;                  ///< Pending scheduled EndRxData event
     EventId m_endRxCtrlEvent;                  ///< Pending scheduled EndRxCtrl event
     EventId m_endRxSrsEvent;                   ///< Pending scheduled EndRxSrs event
+    EventId m_endRxCsiRsEvent;                 ///< Pending scheduled EndRx event for CSI-RS
+    EventId m_checkCsiImEvent;                 ///< Pending scheduled CheckIfCsiImNeeded event
+    EventId m_endRxCsiImEvent;                 ///< Pending scheduled EndRx event for CSI-IM
     std::vector<EventId> m_deferredRxEvents;   ///< Pending TA-tolerance deferred RX events
     std::vector<EventId> m_endTxEvents;        ///< Pending scheduled EndTx events
+    Ptr<const SpectrumSignalParameters>
+        m_activeCsiRsSignal; ///< Active CSI-RS signal registered on m_interferenceCsiRs
+    Ptr<const SpectrumSignalParameters>
+        m_activeCsiImSignal; ///< Active fake CSI-IM signal registered on m_interferenceCsiIm
     std::vector<ActiveRxDataSignal>
         m_activeRxDataSignals; ///< Accepted signals currently received in RX_DATA
     std::vector<Ptr<const SpectrumSignalParameters>>

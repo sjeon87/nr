@@ -530,6 +530,15 @@ NrUePhy::RegisterToGnb(uint16_t cellId)
 {
     NS_LOG_FUNCTION(this);
 
+    if (GetCellId() != cellId)
+    {
+        m_receptionEnabled = false;
+        m_sendDataChannelsEvent.Cancel();
+        if (m_spectrumPhy)
+        {
+            m_spectrumPhy->AbortActiveRxTx();
+        }
+    }
     InitializeMessageList();
     DoSetCellId(cellId);
 }
@@ -2121,6 +2130,15 @@ void
 NrUePhy::DoSynchronizeWithGnb(uint16_t cellId)
 {
     NS_LOG_FUNCTION(this << cellId);
+    if (GetCellId() != cellId)
+    {
+        m_receptionEnabled = false;
+        m_sendDataChannelsEvent.Cancel();
+        if (m_spectrumPhy)
+        {
+            m_spectrumPhy->AbortActiveRxTx();
+        }
+    }
     DoSetCellId(cellId);
     ResetCsiMeasurements();
     DoSetInitialBandwidth();
