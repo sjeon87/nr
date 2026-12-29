@@ -123,11 +123,16 @@ class NR_EXPORT NrNtnKpiCollector : public Object
 
   private:
     void PeriodicSample();
+    /**
+     * @brief Disconnect handover trace callbacks from all connected UE RRC objects.
+     */
+    void DisconnectHandoverTraces();
     void OnUeHandoverStart(uint64_t imsi, uint16_t cellId, uint16_t rnti, uint16_t targetCellId);
     void OnUeHandoverEndOk(uint64_t imsi, uint16_t cellId, uint16_t rnti);
 
     NetDeviceContainer m_gnbDevs;
     NetDeviceContainer m_ueDevs;
+    std::vector<Ptr<Object>> m_connectedUeRrcs; ///< UE RRCs with connected handover traces
     std::map<uint16_t, Ptr<const MobilityModel>> m_cellToSatMob;
     std::map<uint16_t, Ptr<NrNtnTransparentRelay>> m_cellToRelay;
     Ptr<NrNtnDopplerModel> m_dopplerModel;
