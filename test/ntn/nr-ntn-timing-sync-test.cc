@@ -31858,6 +31858,615 @@ class NrNtnSpectrumPhyUlTbCpAndSrsOverlapTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify NrNtnTimingAdvance::GetTotalTa preserves 2-hop transparent feeder-link RTT
+ *        when GnssErrorStdMeters > 0 before first SIB19 and after ClearTaCommonInfo(), while
+ *        still applying realized GNSS timing bias and SIB19 common TA per 3GPP TS 38.213 Sec. 4.2
+ *        and TS 38.133 NTN UL timing accuracy.
+ */
+class NrNtnTransparentGnssErrorTwoHopTaTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnTransparentGnssErrorTwoHopTaTestCase()
+        : TestCase("Verify 2-hop transparent TA preserves feeder RTT when GnssErrorStdMeters > 0 "
+                   "before SIB19 and after ClearTaCommonInfo")
+    {
+    }
+
+  private:
+    /**
+     * @brief Symmetric 2-hop transparent propagation delay model (service link + fixed feeder-link
+     *        one-way delay) with zero dependency on contrib/aerospace.
+     */
+    class SymmetricTwoHopFeederDelayModel : public PropagationDelayModel
+    {
+      public:
+        /**
+         * Constructor.
+         *
+         * @param feederOneWayDelay One-way feeder-link plus transponder propagation delay.
+         */
+        explicit SymmetricTwoHopFeederDelayModel(Time feederOneWayDelay)
+            : m_feederOneWayDelay(feederOneWayDelay)
+        {
+        }
+
+        Time GetDelay(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const override
+        {
+            const double dService = a->GetDistanceFrom(b);
+            return Seconds(dService / nr_ntn::SPEED_OF_LIGHT_MPS) + m_feederOneWayDelay;
+        }
+
+      private:
+        int64_t DoAssignStreams(int64_t) override
+        {
+            return 0;
+        }
+
+        Time m_feederOneWayDelay; ///< One-way feeder-link plus transponder delay
+    };
+
+    /**
+     * @brief Sub-test 1: Pre-SIB19 transparent 2-hop TA across LEO (4 ms feeder RTT) and GEO
+     *        (260 ms feeder RTT) with GnssErrorStdMeters > 0 and UseIdealOpenLoopTa = true.
+     */
+    void RunPreSib19TransparentTwoHopCheck()
+    {
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        struct OrbitCase
+        {
+            const char* label;
+            double altitudeM;
+            Time feederOneWay;
+        };
+        const std::array<OrbitCase, 2> cases = {{
+            {"LEO-600km-4ms-feeder-RTT", 600000.0, MilliSeconds(2)},
+            {"GEO-35786km-260ms-feeder-RTT", 35786000.0, MilliSeconds(130)},
+        }};
+
+        constexpr double kGnssStdM = 10.0;
+        constexpr double kTolSec = 3e-9;
+        const double kMaxGnssBoundSec = 10.0 * (2.0 * kGnssStdM / nr_ntn::SPEED_OF_LIGHT_MPS);
+        const Time now = Seconds(0.0);
+
+        for (const auto& c : cases)
+        {
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            Ptr<ConstantPositionMobilityModel> ueMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(6371000.0, 0.0, 0.0));
+            Ptr<ConstantPositionMobilityModel> satMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            satMob->SetPosition(Vector(6371000.0 + c.altitudeM, 0.0, 0.0));
+
+            Ptr<SymmetricTwoHopFeederDelayModel> delayModel =
+                CreateObject<SymmetricTwoHopFeederDelayModel>(c.feederOneWay);
+
+            Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+            ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(true));
+            ta->SetAttribute("GnssErrorStdMeters", DoubleValue(kGnssStdM));
+            ta->AssignStreams(101);
+            ta->SetUeMobility(ueMob);
+            ta->SetSatelliteMobility(satMob);
+            ta->SetPropagationDelayModel(delayModel);
+
+            NS_TEST_ASSERT_MSG_EQ(ta->HasEphemeris(),
+                                  false,
+                                  c.label << ": ephemeris must be unloaded before first SIB19");
+            NS_TEST_ASSERT_MSG_EQ(ta->GetCommonTa(now),
+                                  Time(0),
+                                  c.label << ": common TA must be zero before first SIB19");
+
+            const double serviceRttSec = 2.0 * c.altitudeM / nr_ntn::SPEED_OF_LIGHT_MPS;
+            const double trueTwoHopRttSec = (ta->GetTrueOneWayDelay() * 2).GetSeconds();
+            const double feederRttSec = trueTwoHopRttSec - serviceRttSec;
+            NS_TEST_ASSERT_MSG_EQ_TOL(feederRttSec,
+                                      (c.feederOneWay * 2).GetSeconds(),
+                                      kTolSec,
+                                      c.label << ": delay model feeder RTT setup mismatch");
+
+            const double totalTaSec = ta->GetTotalTa(now).GetSeconds();
+            const double ueTaSec = ta->GetUeSpecificTa(now).GetSeconds();
+            const double residualSec = ta->GetResidualTaError(now).GetSeconds();
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                totalTaSec,
+                feederRttSec + ueTaSec,
+                kTolSec,
+                c.label << ": pre-SIB19 GetTotalTa with GnssErrorStdMeters > 0 must preserve "
+                           "2-hop feeder RTT instead of dropping it");
+            NS_TEST_EXPECT_MSG_LT(
+                std::abs(residualSec),
+                kMaxGnssBoundSec,
+                c.label << ": pre-SIB19 residual TA error must stay within GNSS accuracy bound "
+                           "rather than dropping 4-270 ms feeder RTT");
+
+            // Closed-loop N_TA (RAR + MAC CE) and N_TA_offset must compose on top of 2-hop TA.
+            ta->SetNTaOffsetTc(25600u);
+            ta->ApplyRarTaCommand(20, 0);
+            ta->ApplyMacCeTaCommand(41, 0); // +10 -> total +30 steps at mu = 0
+            const double closedLoopSec = 30.0 * 16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS;
+            const double taOffsetSec = 25600.0 * NrNtnTimingAdvance::NR_TC_SECONDS;
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ta->GetTotalTa(now).GetSeconds(),
+                feederRttSec + ueTaSec + closedLoopSec + taOffsetSec,
+                kTolSec,
+                c.label << ": pre-SIB19 2-hop TA must include closed-loop N_TA and N_TA_offset");
+
+            ta->ResetClosedLoopTa();
+            ta->SetNTaOffsetTc(0u);
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ta->GetTotalTa(now).GetSeconds(),
+                feederRttSec + ueTaSec,
+                kTolSec,
+                c.label << ": resetting closed-loop TA and N_TA_offset must restore 2-hop TA");
+        }
+    }
+
+    /**
+     * @brief Sub-test 2: Transparent 2-hop SIB19 lifecycle with GnssErrorStdMeters = 100 m:
+     *        pre-SIB19 -> SetEphemeris() alone -> SetTaCommonInfo() with drift ->
+     *        ClearTaCommonInfo() alone -> ClearEphemeris().
+     */
+    void RunSib19LifecycleAndClearTaCommonCheck()
+    {
+        NtnTaSimulatorCleanupGuard cleanup;
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        constexpr double kAltM = 600000.0;
+        constexpr double kGnssStdM = 100.0;
+        constexpr double kTolSec = 3e-9;
+        const Time feederOneWay = MilliSeconds(5); // 10 ms feeder RTT
+        const Time t0 = Seconds(0.0);
+        const Time t1 = Seconds(2.0);
+        const double kMaxGnssBoundSec = 10.0 * (2.0 * kGnssStdM / nr_ntn::SPEED_OF_LIGHT_MPS);
+
+        Ptr<ConstantPositionMobilityModel> ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(6371000.0, 0.0, 0.0));
+        Ptr<ConstantPositionMobilityModel> satMob = CreateObject<ConstantPositionMobilityModel>();
+        satMob->SetPosition(Vector(6371000.0 + kAltM, 0.0, 0.0));
+        Ptr<SymmetricTwoHopFeederDelayModel> delayModel =
+            CreateObject<SymmetricTwoHopFeederDelayModel>(feederOneWay);
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(true));
+        ta->SetAttribute("GnssErrorStdMeters", DoubleValue(kGnssStdM));
+        ta->AssignStreams(7);
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+
+        const double serviceRttSec = 2.0 * kAltM / nr_ntn::SPEED_OF_LIGHT_MPS;
+        const double trueTwoHopRttSec = (ta->GetTrueOneWayDelay() * 2).GetSeconds();
+        const double feederRttSec = trueTwoHopRttSec - serviceRttSec;
+
+        // 2a: Pre-SIB19 (no ephemeris, no taCommon).
+        const double preSibTotalSec = ta->GetTotalTa(t0).GetSeconds();
+        const double preSibUeSec = ta->GetUeSpecificTa(t0).GetSeconds();
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            preSibTotalSec,
+            feederRttSec + preSibUeSec,
+            kTolSec,
+            "2a (pre-SIB19): GetTotalTa must include 10 ms feeder RTT with GnssErrorStdMeters > 0");
+        NS_TEST_EXPECT_MSG_LT(
+            std::abs(ta->GetResidualTaError(t0).GetSeconds()),
+            kMaxGnssBoundSec,
+            "2a (pre-SIB19): residual TA must not drop 10 ms feeder RTT");
+
+        // 2b: SetEphemeris() called while m_taCommon is still zero (realizes non-zero GNSS bias).
+        NrNtnEphemerisState eph;
+        eph.positionEcef = satMob->GetPosition();
+        eph.velocityEcef = Vector(0.0, 0.0, 0.0);
+        eph.epochTime = t0;
+        eph.validityDuration = Seconds(60.0);
+        ta->SetEphemeris(eph);
+
+        const double ueWithEphSec = ta->GetUeSpecificTa(t0).GetSeconds();
+        const double gnssBiasSec = ueWithEphSec - serviceRttSec;
+        NS_TEST_ASSERT_MSG_GT(
+            std::abs(gnssBiasSec),
+            1e-8,
+            "2b: SetEphemeris() with GnssErrorStdMeters=100 m must realize non-zero GNSS bias");
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ta->GetTotalTa(t0).GetSeconds(),
+            trueTwoHopRttSec + gnssBiasSec,
+            kTolSec,
+            "2b (SetEphemeris, taCommon=0): GetTotalTa must preserve 2-hop feeder RTT and apply "
+            "realized GNSS timing bias");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ta->GetResidualTaError(t0).GetSeconds(),
+            -gnssBiasSec,
+            kTolSec,
+            "2b (SetEphemeris, taCommon=0): residual TA must equal negative realized GNSS bias");
+
+        // 2c: SetTaCommonInfo() with deliberate SIB19 common TA + drift + driftVariant.
+        // General TS 38.213 Sec. 4.2 path must use SIB19 common TA (not override with delayModel).
+        NrNtnTaCommonInfo commonInfo;
+        commonInfo.taCommonSec = 0.012;
+        commonInfo.taCommonDriftSecPerSec = 1.0e-5;
+        commonInfo.taCommonDriftVariant = 2.0e-6;
+        commonInfo.epochTime = t0;
+        ta->SetTaCommonInfo(commonInfo);
+
+        const double expectedCommonT1Sec = 0.012 + 1.0e-5 * 2.0 + 0.5 * 2.0e-6 * 4.0;
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ta->GetCommonTa(t1).GetSeconds(),
+            expectedCommonT1Sec,
+            kTolSec,
+            "2c (SIB19 active): GetCommonTa(t1) must evaluate quadratic drift");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ta->GetTotalTa(t1).GetSeconds(),
+            expectedCommonT1Sec + serviceRttSec + gnssBiasSec,
+            kTolSec,
+            "2c (SIB19 active): GetTotalTa must follow SIB19 common TA + UE-specific TA");
+
+        // 2d: ClearTaCommonInfo() ONLY (ephemeris and non-zero m_cachedGnssErrSec remain loaded).
+        ta->ClearTaCommonInfo();
+        NS_TEST_ASSERT_MSG_EQ(ta->GetCommonTa(t1),
+                              Time(0),
+                              "2d: ClearTaCommonInfo() must zero common TA");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ta->GetTotalTa(t1).GetSeconds(),
+            trueTwoHopRttSec + gnssBiasSec,
+            kTolSec,
+            "2d (after ClearTaCommonInfo alone): GetTotalTa must restore 2-hop feeder RTT and "
+            "preserve realized GNSS timing bias");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ta->GetResidualTaError(t1).GetSeconds(),
+            -gnssBiasSec,
+            kTolSec,
+            "2d (after ClearTaCommonInfo alone): residual TA must equal negative GNSS bias");
+
+        // Verify N_TA + N_TA_offset still compose after ClearTaCommonInfo().
+        ta->SetNTaOffsetTc(13792u);
+        ta->ApplyRarTaCommand(10, 1);
+        const double rarMu1Sec = 10.0 * 16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS / 2.0;
+        const double offset13792Sec = 13792.0 * NrNtnTimingAdvance::NR_TC_SECONDS;
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ta->GetTotalTa(t1).GetSeconds(),
+            trueTwoHopRttSec + gnssBiasSec + rarMu1Sec + offset13792Sec,
+            kTolSec,
+            "2d (after ClearTaCommonInfo): N_TA and N_TA_offset must compose with 2-hop TA and "
+            "GNSS bias");
+        ta->ResetClosedLoopTa();
+        ta->SetNTaOffsetTc(0u);
+
+        // 2e: ClearEphemeris() after ClearTaCommonInfo() (exact NrUeRrc non-SIB19 HO sequence).
+        ta->ClearEphemeris();
+        NS_TEST_ASSERT_MSG_EQ(ta->HasEphemeris(),
+                              false,
+                              "2e: ClearEphemeris() must mark ephemeris unloaded");
+        const double postClearTotalSec = ta->GetTotalTa(t1).GetSeconds();
+        const double postClearUeSec = ta->GetUeSpecificTa(t1).GetSeconds();
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            postClearTotalSec,
+            feederRttSec + postClearUeSec,
+            kTolSec,
+            "2e (after ClearTaCommonInfo + ClearEphemeris): GetTotalTa must still preserve 2-hop "
+            "feeder RTT when GnssErrorStdMeters > 0");
+        NS_TEST_EXPECT_MSG_LT(
+            std::abs(ta->GetResidualTaError(t1).GetSeconds()),
+            kMaxGnssBoundSec,
+            "2e (after ClearTaCommonInfo + ClearEphemeris): residual TA must remain bounded by "
+            "GNSS error rather than dropping 10 ms feeder RTT");
+    }
+
+    /**
+     * @brief Sub-test 3: Verify 1-hop regenerative mode still applies realized GNSS bias when
+     *        UseIdealOpenLoopTa = true and taCommon = 0, and UseIdealOpenLoopTa = false still
+     *        uses ephemeris prediction instead of the ideal delay-model shortcut.
+     */
+    void RunRegenerativeGnssBiasAndNonIdealGuardCheck()
+    {
+        NtnTaSimulatorCleanupGuard cleanup;
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        constexpr double kAltM = 600000.0;
+        constexpr double kGnssStdM = 100.0;
+        constexpr double kTolSec = 3e-9;
+        const Time t0 = Seconds(0.0);
+
+        Ptr<ConstantPositionMobilityModel> ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(6371000.0, 0.0, 0.0));
+        Ptr<ConstantPositionMobilityModel> satMob = CreateObject<ConstantPositionMobilityModel>();
+        satMob->SetPosition(Vector(6371000.0 + kAltM, 0.0, 0.0));
+        const double serviceRttSec = 2.0 * kAltM / nr_ntn::SPEED_OF_LIGHT_MPS;
+
+        // 3a: 1-hop regenerative (ConstantSpeedPropagationDelayModel), UseIdealOpenLoopTa = true.
+        {
+            Ptr<ConstantSpeedPropagationDelayModel> oneHopDelay =
+                CreateObject<ConstantSpeedPropagationDelayModel>();
+            Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+            ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(true));
+            ta->SetAttribute("GnssErrorStdMeters", DoubleValue(kGnssStdM));
+            ta->AssignStreams(7);
+            ta->SetUeMobility(ueMob);
+            ta->SetSatelliteMobility(satMob);
+            ta->SetPropagationDelayModel(oneHopDelay);
+
+            NrNtnEphemerisState eph;
+            eph.positionEcef = satMob->GetPosition();
+            eph.velocityEcef = Vector(0.0, 0.0, 0.0);
+            eph.epochTime = t0;
+            eph.validityDuration = Seconds(60.0);
+            ta->SetEphemeris(eph);
+
+            const double gnssBiasSec = ta->GetUeSpecificTa(t0).GetSeconds() - serviceRttSec;
+            NS_TEST_ASSERT_MSG_GT(
+                std::abs(gnssBiasSec),
+                1e-8,
+                "3a: 1-hop SetEphemeris() with GnssErrorStdMeters=100 m must draw non-zero bias");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ta->GetTotalTa(t0).GetSeconds(),
+                serviceRttSec + gnssBiasSec,
+                kTolSec,
+                "3a (1-hop regenerative, UseIdealOpenLoopTa=true): GetTotalTa must still apply "
+                "realized GNSS timing bias");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ta->GetResidualTaError(t0).GetSeconds(),
+                -gnssBiasSec,
+                kTolSec,
+                "3a (1-hop regenerative, UseIdealOpenLoopTa=true): residual TA must equal "
+                "negative realized GNSS bias (must not be silenced to zero)");
+        }
+
+        // 3b: 2-hop delay model with UseIdealOpenLoopTa = false must NOT use ideal 2-hop shortcut.
+        {
+            Ptr<SymmetricTwoHopFeederDelayModel> twoHopDelay =
+                CreateObject<SymmetricTwoHopFeederDelayModel>(MilliSeconds(5));
+            Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+            ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(false));
+            ta->SetAttribute("GnssErrorStdMeters", DoubleValue(kGnssStdM));
+            ta->AssignStreams(7);
+            ta->SetUeMobility(ueMob);
+            ta->SetSatelliteMobility(satMob);
+            ta->SetPropagationDelayModel(twoHopDelay);
+
+            NrNtnEphemerisState shiftedEph;
+            shiftedEph.positionEcef = Vector(6371000.0 + kAltM + 1000.0, 0.0, 0.0);
+            shiftedEph.velocityEcef = Vector(0.0, 0.0, 0.0);
+            shiftedEph.epochTime = t0;
+            shiftedEph.validityDuration = Seconds(60.0);
+            ta->SetEphemeris(shiftedEph);
+
+            const double ueTaSec = ta->GetUeSpecificTa(t0).GetSeconds();
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ta->GetTotalTa(t0).GetSeconds(),
+                ueTaSec,
+                kTolSec,
+                "3b (UseIdealOpenLoopTa=false, taCommon=0): GetTotalTa must use ephemeris-based "
+                "GetCommonTa + GetUeSpecificTa rather than ideal 2-hop delay model");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: Full-stack E2E Transparent 2-hop LEO FDD with Real RRC
+     *        (UseIdealRrc = false), UseIdealOpenLoopTa = true, NO SIB19 yet, and gNB UL
+     *        MaxTaResidualTolerance = 4700 ns (~1 normal CP at mu = 0). Verifies RACH Msg3
+     *        attach and bidirectional UDP transfer succeed for both baseline (0 m) and
+     *        non-zero GnssErrorStdMeters (10 m) when the 10 ms feeder-link RTT is preserved
+     *        in GetTotalTa().
+     *
+     * @param gnssErrorStdM 1-sigma UE GNSS range error standard deviation in meters.
+     */
+    void RunTransparentTwoHopPreSib19GnssErrorE2eCheck(double gnssErrorStdM)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        const Time feederOneWay = MilliSeconds(5); // 10 ms feeder-link RTT
+        Ptr<SymmetricTwoHopFeederDelayModel> delayModel =
+            CreateObject<SymmetricTwoHopFeederDelayModel>(feederOneWay);
+
+        const Time maxRtt = delayModel->GetDelay(satMob, ueMob) * 2;
+        const Time slotPeriod = MilliSeconds(1);
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 10e6, 1));
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(14));
+        nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(14));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffsetSlots + 32));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots", BooleanValue(false));
+
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(maxRtt + MilliSeconds(20)));
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(200000));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(maxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(maxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(maxRtt * 3 + MilliSeconds(200)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                 TimeValue(NanoSeconds(4700)));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(true));
+        ta->SetAttribute("GnssErrorStdMeters", DoubleValue(gnssErrorStdM));
+        ta->AssignStreams(101);
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        Ipv4InterfaceContainer ueIpIfaces = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        const Time appStart = MilliSeconds(300);
+        const Time simStop = MilliSeconds(550);
+        constexpr uint32_t numPackets = 10;
+        constexpr uint32_t pktSize = 500;
+
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), 5600));
+        ApplicationContainer ulSinkApps = ulSink.Install(remoteHost);
+        UdpClientHelper ulClient(remoteHostAddr, 5600);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+        ulClient.SetAttribute("PacketSize", UintegerValue(pktSize));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        ApplicationContainer ulClientApps = ulClient.Install(ueNodes.Get(0));
+
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), 5601));
+        ApplicationContainer dlSinkApps = dlSink.Install(ueNodes.Get(0));
+        UdpClientHelper dlClient(ueIpIfaces.GetAddress(0), 5601);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+        dlClient.SetAttribute("PacketSize", UintegerValue(pktSize));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        ApplicationContainer dlClientApps = dlClient.Install(remoteHost);
+
+        ulSinkApps.Start(MilliSeconds(50));
+        ulSinkApps.Stop(simStop);
+        ulClientApps.Start(appStart);
+        ulClientApps.Stop(simStop - MilliSeconds(60));
+
+        dlSinkApps.Start(MilliSeconds(50));
+        dlSinkApps.Stop(simStop);
+        dlClientApps.Start(appStart);
+        dlClientApps.Stop(simStop - MilliSeconds(60));
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        Ptr<NrUeRrc> ueRrc = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc();
+        NS_TEST_EXPECT_MSG_EQ(
+            ueRrc->GetState(),
+            NrUeRrc::CONNECTED_NORMALLY,
+            "4 (Transparent 2-hop E2E, GnssErrorStdMeters="
+                << gnssErrorStdM
+                << " m, pre-SIB19): Real RRC RACH must complete without dropping 10 ms feeder RTT");
+        NS_TEST_EXPECT_MSG_NE(
+            ueRrc->GetRnti(),
+            0u,
+            "4 (Transparent 2-hop E2E, GnssErrorStdMeters="
+                << gnssErrorStdM << " m, pre-SIB19): UE must hold non-zero RNTI after RACH");
+
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t minExpected = static_cast<uint64_t>(numPackets) * pktSize * 8 / 10;
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ulRx,
+            minExpected,
+            "4 (Transparent 2-hop E2E, GnssErrorStdMeters="
+                << gnssErrorStdM << " m, pre-SIB19): UL UDP must deliver >= 80% bytes (got " << ulRx
+                << " B)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            dlRx,
+            minExpected,
+            "4 (Transparent 2-hop E2E, GnssErrorStdMeters="
+                << gnssErrorStdM << " m, pre-SIB19): DL UDP must deliver >= 80% bytes (got " << dlRx
+                << " B)");
+    }
+
+    void DoRun() override
+    {
+        RunPreSib19TransparentTwoHopCheck();
+        RunSib19LifecycleAndClearTaCommonCheck();
+        RunRegenerativeGnssBiasAndNonIdealGuardCheck();
+        RunTransparentTwoHopPreSib19GnssErrorE2eCheck(0.0);
+        RunTransparentTwoHopPreSib19GnssErrorE2eCheck(10.0);
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -31951,6 +32560,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnGnbMacFddUlBeamRefreshTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSpectrumPhyHoRlfResyncAbortTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSpectrumPhyUlTbCpAndSrsOverlapTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnTransparentGnssErrorTwoHopTaTestCase(), Duration::QUICK);
     }
 };
 

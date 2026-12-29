@@ -29,7 +29,8 @@ NrNtnTimingAdvance::GetTypeId()
             .AddAttribute("GnssErrorStdMeters",
                           "Standard deviation of UE GNSS position error in meters (0 = ideal TA).",
                           DoubleValue(0.0),
-                          MakeDoubleAccessor(&NrNtnTimingAdvance::m_gnssErrorStdM),
+                          MakeDoubleAccessor(&NrNtnTimingAdvance::SetGnssErrorStdMeters,
+                                             &NrNtnTimingAdvance::GetGnssErrorStdMeters),
                           MakeDoubleChecker<double>(0.0))
             .AddAttribute("UseIdealOpenLoopTa",
                           "If true, open-loop TA reads exact live satellite/delay geometry when "
@@ -111,10 +112,12 @@ NrNtnTimingAdvance::SetEphemeris(const NrNtnEphemerisState& ephemeris)
     {
         const double errM = m_rng->GetValue(0.0, m_gnssErrorStdM * m_gnssErrorStdM);
         m_cachedGnssErrSec = 2.0 * errM / nr_ntn::SPEED_OF_LIGHT_MPS;
+        m_hasSampledGnssErr = true;
     }
     else
     {
         m_cachedGnssErrSec = 0.0;
+        m_hasSampledGnssErr = false;
     }
 }
 
@@ -125,6 +128,7 @@ NrNtnTimingAdvance::ClearEphemeris()
     m_ephemeris = NrNtnEphemerisState{};
     m_hasEphemeris = false;
     m_cachedGnssErrSec = 0.0;
+    m_hasSampledGnssErr = false;
 }
 
 bool
@@ -176,6 +180,26 @@ NrNtnTimingAdvance::ApplyMacCeTaCommand(uint8_t taCommand6Bit, uint8_t numerolog
     const double stepSec = 16.0 * 64.0 * NR_TC_SECONDS / static_cast<double>(1U << numerology);
     const int32_t signedDelta = static_cast<int32_t>(taCommand6Bit & 0x3F) - 31;
     m_closedLoopTaSec += static_cast<double>(signedDelta) * stepSec;
+}
+
+void
+NrNtnTimingAdvance::SetGnssErrorStdMeters(double stdM)
+{
+    NS_LOG_FUNCTION(this << stdM);
+    NS_ABORT_MSG_IF(stdM < 0.0 || !std::isfinite(stdM),
+                    "GnssErrorStdMeters must be finite and non-negative");
+    if (stdM != m_gnssErrorStdM)
+    {
+        m_gnssErrorStdM = stdM;
+        m_cachedGnssErrSec = 0.0;
+        m_hasSampledGnssErr = false;
+    }
+}
+
+double
+NrNtnTimingAdvance::GetGnssErrorStdMeters() const
+{
+    return m_gnssErrorStdM;
 }
 
 void
@@ -365,6 +389,22 @@ NrNtnTimingAdvance::GetRetardedOneWayDelay(Time txTime) const
     return tp0;
 }
 
+double
+NrNtnTimingAdvance::GetGnssTimingBiasSec() const
+{
+    if (m_gnssErrorStdM <= 0.0)
+    {
+        return 0.0;
+    }
+    if (!m_hasSampledGnssErr)
+    {
+        const double errM = m_rng->GetValue(0.0, m_gnssErrorStdM * m_gnssErrorStdM);
+        m_cachedGnssErrSec = 2.0 * errM / nr_ntn::SPEED_OF_LIGHT_MPS;
+        m_hasSampledGnssErr = true;
+    }
+    return m_cachedGnssErrSec;
+}
+
 Time
 NrNtnTimingAdvance::GetUeSpecificTa(Time now) const
 {
@@ -383,7 +423,7 @@ NrNtnTimingAdvance::GetUeSpecificTa(Time now) const
     {
         distM = CalculateDistance(uePos, nr_ntn::GetEcefPosition(m_satMob));
     }
-    double taUeSec = (2.0 * distM / nr_ntn::SPEED_OF_LIGHT_MPS) + m_cachedGnssErrSec;
+    double taUeSec = (2.0 * distM / nr_ntn::SPEED_OF_LIGHT_MPS) + GetGnssTimingBiasSec();
     return Seconds(std::max(0.0, taUeSec));
 }
 
@@ -397,13 +437,15 @@ Time
 NrNtnTimingAdvance::GetTotalTa(Time now) const
 {
     const double taOffsetSec = static_cast<double>(m_nTaOffsetTc) * NR_TC_SECONDS;
-    if (m_useIdealOpenLoopTa && m_delayModel && m_taCommon.taCommonSec == 0.0 &&
-        m_taCommon.taCommonDriftSecPerSec == 0.0 && m_taCommon.taCommonDriftVariant == 0.0 &&
-        m_gnssErrorStdM == 0.0)
+    if (m_useIdealOpenLoopTa && m_delayModel && m_ueMob && m_satMob &&
+        m_taCommon.taCommonSec == 0.0 && m_taCommon.taCommonDriftSecPerSec == 0.0 &&
+        m_taCommon.taCommonDriftVariant == 0.0)
     {
-        // Ideal mode with arbitrary 1-hop or 2-hop propagation delay model
-        const double totalSec =
-            (GetTrueOneWayDelay() * 2).GetSeconds() + m_closedLoopTaSec + taOffsetSec;
+        // Ideal mode with arbitrary 1-hop or 2-hop propagation delay model (pre-SIB19 or after
+        // ClearTaCommonInfo): preserve feeder-link RTT while applying realized GNSS timing bias
+        // per 3GPP TS 38.213 Sec. 4.2 and TS 38.133.
+        const double totalSec = (GetTrueOneWayDelay() * 2).GetSeconds() + GetGnssTimingBiasSec() +
+                                m_closedLoopTaSec + taOffsetSec;
         return Seconds(std::max(0.0, totalSec));
     }
     // TS 38.213 Sec. 4.2: T_TA = (N_TA + N_TA_adj_common + N_TA_adj_UE + N_TA_offset) * Tc
