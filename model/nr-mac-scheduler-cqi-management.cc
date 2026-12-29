@@ -154,17 +154,15 @@ NrMacSchedulerCQIManagement::DlCqiReported(const DlCqiInfo& info,
             rbgsPerSb <<= 1;
         }
 
-        // Precompute MCS, spectral efficiency and SINR, which can be used later to determine which
-        // MCS we should use for a given set of allocated RBGs
+        // Precompute per-layer MCS, spectral efficiency, and estimated linear SINR per subband.
+        // Per 3GPP TS 38.214 Sec. 5.2.2.1, CQI spectral efficiency is already per-layer, so the
+        // inverted linear SINR is directly per-layer and must not be divided by m_ri.
         size_t sb = 0;
         for (auto sbCqi : ueInfo->m_dlCqi.m_sbCqi)
         {
             auto mcs = m_getAmcDl()->GetMcsFromCqi(sbCqi);
             auto specEff = m_getAmcDl()->GetSpectralEfficiencyForCqi(sbCqi);
             auto sinr = m_getAmcDl()->GetSinrFromSpectralEfficiency(specEff);
-
-            // Divide estimated SINR by the rank number, to get the equivalent at rank 1
-            sinr /= info.m_ri;
 
             // We don't need double precision for this
             ueInfo->m_dlSbMcsInfo[sb] = {sbCqi, mcs, (float)specEff, (float)sinr};

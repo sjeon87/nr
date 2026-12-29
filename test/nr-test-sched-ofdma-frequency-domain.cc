@@ -4,9 +4,12 @@
 
 #include "ns3/boolean.h"
 #include "ns3/config.h"
+#include "ns3/matrix-array.h"
 #include "ns3/nr-eesm-ir-t1.h"
+#include "ns3/nr-eesm-ir-t2.h"
 #include "ns3/nr-lte-mi-error-model.h"
 #include "ns3/nr-mac-sched-sap.h"
+#include "ns3/nr-mac-scheduler-cqi-management.h"
 #include "ns3/nr-mac-scheduler-ofdma-pf.h"
 #include "ns3/nr-mac-scheduler-ofdma-qos.h"
 #include "ns3/nr-mac-scheduler-ofdma-rr.h"
@@ -1900,6 +1903,547 @@ NrSchedOfdmaDivZeroAndQosTestCase::DoRun()
     RunLowMcsSmallAllocQosChecks();
 }
 
+namespace
+{
+
+/**
+ * @brief RAII helper owning a standalone NrAmc, NrMacSchedulerCQIManagement, and
+ *        NrMacSchedulerUeInfo for direct DlCqiReported / GetDlMcs testing.
+ */
+struct DirectDlCqiAvgSinrRig
+{
+    Ptr<NrAmc> amc;                        ///< DL AMC instance under test
+    NrMacSchedulerCQIManagement cqiMgmt;   ///< CQI management unit under test
+    std::shared_ptr<NrMacSchedulerUeInfo> ueInfo; ///< Scheduler UE representation
+
+    /**
+     * @brief Construct the direct CQI test rig for a given error model and CSI source.
+     *
+     * @param errorModelTid Error model TypeId (e.g., NrEesmIrT1 or NrEesmIrT2).
+     * @param csiSource MCS CSI source mode configured on the UE representation.
+     */
+    DirectDlCqiAvgSinrRig(const TypeId& errorModelTid,
+                          NrMacSchedulerUeInfo::McsCsiSource csiSource =
+                              NrMacSchedulerUeInfo::McsCsiSource::AVG_SINR)
+    {
+        amc = CreateObject<NrAmc>();
+        amc->SetAttribute("ErrorModelType", TypeIdValue(errorModelTid));
+        amc->SetDlMode();
+
+        cqiMgmt.InstallGetBwpIdFn([]() -> uint16_t { return 0; });
+        cqiMgmt.InstallGetCellIdFn([]() -> uint16_t { return 1; });
+        cqiMgmt.InstallGetStartMcsDlFn([]() -> uint8_t { return 0; });
+        cqiMgmt.InstallGetNrAmcDlFn([this]() -> Ptr<const NrAmc> { return amc; });
+
+        ueInfo = std::make_shared<NrMacSchedulerUeInfo>(
+            1,
+            BeamId(0, 120.0),
+            []() -> uint32_t { return 1; });
+        ueInfo->m_dlAmc = amc;
+        ueInfo->m_mcsCsiSource = csiSource;
+    }
+
+    /**
+     * @brief Dispose ns-3 objects and reset simulator state cleanly.
+     */
+    ~DirectDlCqiAvgSinrRig()
+    {
+        if (ueInfo)
+        {
+            ueInfo->m_dlAmc = nullptr;
+            ueInfo->m_dlPrecMats = nullptr;
+            ueInfo.reset();
+        }
+        if (amc)
+        {
+            amc->Dispose();
+            amc = nullptr;
+        }
+        Simulator::Destroy();
+    }
+
+    /**
+     * @brief Assign consecutive RBGs [0, count) to the UE for GetDlMcs() evaluation.
+     *
+     * @param count Number of allocated RBGs.
+     */
+    void AllocateRbgs(uint16_t count)
+    {
+        ueInfo->m_dlRBG.clear();
+        ueInfo->m_dlRBG.reserve(count);
+        for (uint16_t rbg = 0; rbg < count; ++rbg)
+        {
+            ueInfo->m_dlRBG.push_back(rbg);
+        }
+    }
+};
+
+} // namespace
+
+/**
+ * @brief Regression test verifying 3GPP TS 38.214 Sec. 5.2.2.1 per-layer subband SINR
+ *        handling in NrMacSchedulerCQIManagement::DlCqiReported(), rank invariance of
+ *        NrMacSchedulerUeInfo::GetDlMcs() under McsCsiSource::AVG_SINR, and safe handling
+ *        of default/unset or zero DlCqiInfo::m_ri.
+ */
+class NrSchedDlCqiAvgSinrRankTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrSchedDlCqiAvgSinrRankTestCase()
+        : TestCase("DL CQI AVG_SINR per-layer rank invariance and unset RI safety")
+    {
+    }
+
+  private:
+    void DoRun() override;
+
+    /**
+     * @brief Verify DlCqiInfo::m_ri defaults to rank 1 rather than 0.
+     */
+    void RunDefaultRiChecks();
+
+    /**
+     * @brief Verify DlCqiReported() stores per-layer SINR without dividing by m_ri and
+     *        GetDlMcs() under AVG_SINR is invariant across ranks 1..4 on flat and
+     *        frequency-selective channels (MCS Table 1 and Table 2).
+     */
+    void RunDirectRankInvarianceChecks();
+
+    /**
+     * @brief Verify unset (default) and explicit zero m_ri with non-empty m_sbCqis
+     *        (including CQI 0) never divide by zero, never store inf/NaN, and never
+     *        assert in NrAmc::GetMcsFromSpectralEfficiency().
+     */
+    void RunUnsetAndZeroRiSafetyChecks();
+
+    /**
+     * @brief Verify full OFDMA scheduler DL DCI MCS and TB size under McsCsiSource::AVG_SINR
+     *        across MIMO ranks 1, 2, 4 and with default/unset DlCqiInfo::m_ri.
+     */
+    void RunSchedulerEndToEndAvgSinrChecks();
+};
+
+void
+NrSchedDlCqiAvgSinrRankTestCase::RunDefaultRiChecks()
+{
+    const DlCqiInfo defaultCqi{};
+    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(defaultCqi.m_ri),
+                          1U,
+                          "DlCqiInfo::m_ri must default to rank 1 (not 0) per TS 38.214");
+}
+
+void
+NrSchedDlCqiAvgSinrRankTestCase::RunDirectRankInvarianceChecks()
+{
+    // Part A: Flat channel CQI 12 on MCS Table 1 (NrEesmIrT1) across ranks 1..4, both with
+    //         and without a precoding matrix. Per TS 38.214 Sec. 5.2.2.1, CQI spectral
+    //         efficiency is already per-layer, so stored SINR and AVG_SINR MCS must remain
+    //         rank-invariant (MCS 22, not MCS 18 at rank 2 or MCS 14 at rank 4).
+    for (bool withPrecMat : {true, false})
+    {
+        for (uint8_t rank : {uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4}})
+        {
+            DirectDlCqiAvgSinrRig rig(NrEesmIrT1::GetTypeId());
+            const std::vector<uint8_t> sbCqis = {12, 12, 12, 12};
+            const double expectedSinr =
+                rig.amc->GetSinrFromSpectralEfficiency(rig.amc->GetSpectralEfficiencyForCqi(12));
+
+            DlCqiInfo info{};
+            info.m_rnti = 1;
+            info.m_ri = rank;
+            info.m_cqiType = DlCqiInfo::SB;
+            info.m_wbCqi = 12;
+            info.m_sbCqis = sbCqis;
+            if (withPrecMat)
+            {
+                info.m_optPrecMat = Create<const ComplexMatrixArray>(4, rank, 4);
+            }
+
+            rig.cqiMgmt.DlCqiReported(info, rig.ueInfo, 100, 28, 4);
+            rig.AllocateRbgs(4);
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ueInfo->m_dlSbMcsInfo.size(),
+                                  sbCqis.size(),
+                                  "Expected one SbMcsInfo entry per subband");
+            if (withPrecMat)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rig.ueInfo->m_dlRank),
+                                      static_cast<uint32_t>(rank),
+                                      "m_dlRank must match reported m_ri when precoding matrix "
+                                      "is present");
+            }
+            for (std::size_t sb = 0; sb < sbCqis.size(); ++sb)
+            {
+                const float storedSinr = rig.ueInfo->m_dlSbMcsInfo[sb].sinr;
+                NS_TEST_EXPECT_MSG_EQ(std::isfinite(storedSinr),
+                                      true,
+                                      "Stored subband SINR must be finite at rank " << +rank);
+                NS_TEST_EXPECT_MSG_EQ_TOL(static_cast<double>(storedSinr),
+                                          expectedSinr,
+                                          1e-4 * expectedSinr,
+                                          "Stored subband SINR must be per-layer (not divided by "
+                                          "m_ri="
+                                              << +rank << ", withPrecMat=" << withPrecMat << ")");
+            }
+
+            const uint8_t mcs = rig.ueInfo->GetDlMcs();
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(mcs),
+                                  22U,
+                                  "Flat CQI 12 AVG_SINR MCS on Table 1 must stay 22 at rank "
+                                      << +rank << " (withPrecMat=" << withPrecMat << ")");
+        }
+    }
+
+    // Part B: Frequency-selective subbands on Table 1 ({8, 14, 8, 14} -> AVG_SINR MCS 23,
+    //         distinct from AVG_MCS 19 and AVG_SPEC_EFF 20) and Table 2 ({6, 13, 6, 13} ->
+    //         AVG_SINR MCS 19) across ranks 1..4.
+    /**
+     * @brief Frequency-selective subband CQI scenario parameters.
+     */
+    struct SelectiveCase
+    {
+        TypeId errorModelTid;        ///< Error model TypeId for DL AMC
+        std::vector<uint8_t> sbCqis; ///< Per-subband CQI values
+        int8_t maxDlMcs;             ///< Maximum DL MCS for the selected MCS table
+        uint8_t expectedAvgSinrMcs;  ///< Expected rank-invariant AVG_SINR MCS
+        const char* label;           ///< Human-readable case label
+    };
+
+    const std::vector<SelectiveCase> selectiveCases = {
+        {NrEesmIrT1::GetTypeId(), {8, 14, 8, 14}, 28, 23, "Table1 {8,14,8,14}"},
+        {NrEesmIrT2::GetTypeId(), {6, 13, 6, 13}, 27, 19, "Table2 {6,13,6,13}"},
+    };
+
+    for (const auto& tc : selectiveCases)
+    {
+        for (uint8_t rank : {uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4}})
+        {
+            DirectDlCqiAvgSinrRig rig(tc.errorModelTid);
+            DlCqiInfo info{};
+            info.m_rnti = 1;
+            info.m_ri = rank;
+            info.m_cqiType = DlCqiInfo::SB;
+            info.m_wbCqi = tc.sbCqis.front();
+            info.m_sbCqis = tc.sbCqis;
+            info.m_optPrecMat = Create<const ComplexMatrixArray>(4, rank, tc.sbCqis.size());
+
+            rig.cqiMgmt.DlCqiReported(info,
+                                      rig.ueInfo,
+                                      100,
+                                      tc.maxDlMcs,
+                                      static_cast<uint16_t>(tc.sbCqis.size()));
+            rig.AllocateRbgs(static_cast<uint16_t>(tc.sbCqis.size()));
+
+            for (std::size_t sb = 0; sb < tc.sbCqis.size(); ++sb)
+            {
+                const double expectedSinr = rig.amc->GetSinrFromSpectralEfficiency(
+                    rig.amc->GetSpectralEfficiencyForCqi(tc.sbCqis[sb]));
+                NS_TEST_EXPECT_MSG_EQ_TOL(static_cast<double>(rig.ueInfo->m_dlSbMcsInfo[sb].sinr),
+                                          expectedSinr,
+                                          1e-4 * expectedSinr,
+                                          tc.label << " sb=" << sb << " rank=" << +rank
+                                                   << " must store per-layer SINR");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rig.ueInfo->GetDlMcs()),
+                                  static_cast<uint32_t>(tc.expectedAvgSinrMcs),
+                                  tc.label << " AVG_SINR MCS must be rank-invariant at rank "
+                                           << +rank);
+        }
+    }
+
+    // Sanity check: AVG_MCS and AVG_SPEC_EFF on Table 1 {8, 14, 8, 14} at rank 4 remain distinct
+    // from AVG_SINR (19 and 20 vs 23).
+    {
+        DirectDlCqiAvgSinrRig rig(NrEesmIrT1::GetTypeId(),
+                                  NrMacSchedulerUeInfo::McsCsiSource::AVG_MCS);
+        DlCqiInfo info{};
+        info.m_rnti = 1;
+        info.m_ri = 4;
+        info.m_cqiType = DlCqiInfo::SB;
+        info.m_wbCqi = 11;
+        info.m_sbCqis = {8, 14, 8, 14};
+        info.m_optPrecMat = Create<const ComplexMatrixArray>(4, 4, 4);
+        rig.cqiMgmt.DlCqiReported(info, rig.ueInfo, 100, 28, 4);
+        rig.AllocateRbgs(4);
+
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rig.ueInfo->GetDlMcs()),
+                              19U,
+                              "AVG_MCS for Table 1 {8,14,8,14} at rank 4 expected 19");
+        rig.ueInfo->m_mcsCsiSource = NrMacSchedulerUeInfo::McsCsiSource::AVG_SPEC_EFF;
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rig.ueInfo->GetDlMcs()),
+                              20U,
+                              "AVG_SPEC_EFF for Table 1 {8,14,8,14} at rank 4 expected 20");
+    }
+}
+
+void
+NrSchedDlCqiAvgSinrRankTestCase::RunUnsetAndZeroRiSafetyChecks()
+{
+    /**
+     * @brief Unset or explicit zero RI test scenario parameters.
+     */
+    struct RiCase
+    {
+        bool setExplicitZero;        ///< True to explicitly assign m_ri = 0; false leaves default
+        std::vector<uint8_t> sbCqis; ///< Per-subband CQI values
+        uint8_t expectedMcs;         ///< Expected AVG_SINR MCS
+        const char* label;           ///< Human-readable case label
+    };
+
+    const std::vector<RiCase> cases = {
+        {false, {12, 12, 12, 12}, 22, "unset m_ri with CQI 12"},
+        {false, {0, 0, 0, 0}, 0, "unset m_ri with CQI 0"},
+        {false, {0, 12, 0, 12}, 18, "unset m_ri with mixed {0,12,0,12}"},
+        {true, {12, 12, 12, 12}, 22, "explicit m_ri=0 with CQI 12"},
+        {true, {0, 0, 0, 0}, 0, "explicit m_ri=0 with CQI 0"},
+        {true, {0, 12, 0, 12}, 18, "explicit m_ri=0 with mixed {0,12,0,12}"},
+    };
+
+    for (const auto& tc : cases)
+    {
+        std::string outcome;
+        const bool ok = RunIsolatedOfdmaCheck(
+            [&tc](std::string* err) {
+                DirectDlCqiAvgSinrRig rig(NrEesmIrT1::GetTypeId());
+                DlCqiInfo info{};
+                info.m_rnti = 1;
+                if (tc.setExplicitZero)
+                {
+                    info.m_ri = 0;
+                }
+                info.m_cqiType = DlCqiInfo::SB;
+                info.m_wbCqi = tc.sbCqis.back();
+                info.m_sbCqis = tc.sbCqis;
+
+                rig.cqiMgmt.DlCqiReported(info,
+                                          rig.ueInfo,
+                                          100,
+                                          28,
+                                          static_cast<uint16_t>(tc.sbCqis.size()));
+                rig.AllocateRbgs(static_cast<uint16_t>(tc.sbCqis.size()));
+
+                const uint8_t mcs = rig.ueInfo->GetDlMcs();
+                if (mcs != tc.expectedMcs)
+                {
+                    std::ostringstream oss;
+                    oss << "GetDlMcs()=" << +mcs << " expected=" << +tc.expectedMcs;
+                    *err = oss.str();
+                    return false;
+                }
+                if (rig.ueInfo->m_dlSbMcsInfo.size() != tc.sbCqis.size())
+                {
+                    *err = "unexpected m_dlSbMcsInfo size";
+                    return false;
+                }
+                for (std::size_t sb = 0; sb < tc.sbCqis.size(); ++sb)
+                {
+                    const float storedSinr = rig.ueInfo->m_dlSbMcsInfo[sb].sinr;
+                    const double expectedSinr = rig.amc->GetSinrFromSpectralEfficiency(
+                        rig.amc->GetSpectralEfficiencyForCqi(tc.sbCqis[sb]));
+                    const double tol = std::max(1e-6, 1e-4 * expectedSinr);
+                    if (!std::isfinite(storedSinr) ||
+                        std::fabs(static_cast<double>(storedSinr) - expectedSinr) > tol)
+                    {
+                        std::ostringstream oss;
+                        oss << "sb=" << sb << " stored sinr=" << storedSinr
+                            << " expected=" << expectedSinr;
+                        *err = oss.str();
+                        return false;
+                    }
+                }
+                return true;
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(ok,
+                              true,
+                              "AVG_SINR safety check failed (" << tc.label << "): " << outcome);
+    }
+}
+
+void
+NrSchedDlCqiAvgSinrRankTestCase::RunSchedulerEndToEndAvgSinrChecks()
+{
+    static constexpr uint16_t kBwRbgs = 10;
+    static constexpr uint32_t kNumRbPerRbg = 1;
+    static constexpr uint32_t kSymbolsPerSlot = 14;
+    static constexpr uint32_t kDlBufferBytes = 200000;
+    static constexpr uint8_t kFlatCqi = 12;
+    static constexpr uint8_t kExpectedMcs = 22;
+
+    // Part A: Full OFDMA-PF scheduling with McsCsiSource=AVG_SINR at ranks 1, 2, 4.
+    std::map<uint8_t, uint32_t> tbSizeByRank;
+    for (uint8_t rank : {uint8_t{1}, uint8_t{2}, uint8_t{4}})
+    {
+        OfdmaDivRig<NrSchedOfdmaDivProbePf> rig(kBwRbgs,
+                                                kNumRbPerRbg,
+                                                kSymbolsPerSlot,
+                                                "LOAD_BASED",
+                                                true);
+        rig.sched->SetAttribute("McsCsiSource", StringValue("AVG_SINR"));
+        rig.AddUe(1, 0, 9);
+        rig.SetDlBuffer(1, kDlBufferBytes);
+
+        DlCqiInfo cqi{};
+        cqi.m_rnti = 1;
+        cqi.m_ri = rank;
+        cqi.m_cqiType = DlCqiInfo::SB;
+        cqi.m_wbCqi = kFlatCqi;
+        cqi.m_sbCqis = std::vector<uint8_t>(kBwRbgs, kFlatCqi);
+        cqi.m_optPrecMat = Create<const ComplexMatrixArray>(4, rank, kBwRbgs);
+        NrMacSchedSapProvider::SchedDlCqiInfoReqParameters req{};
+        req.m_cqiList.push_back(cqi);
+        rig.sched->DoSchedDlCqiInfoReq(req);
+
+        const auto dcis = rig.StepDlSlot(0);
+        NS_TEST_ASSERT_MSG_EQ(dcis.size(),
+                              1U,
+                              "Expected 1 DL DATA DCI for single UE at rank " << +rank);
+        const auto& dci = dcis.front();
+        const uint32_t numAllocatedRbgs = static_cast<uint32_t>(
+            std::count(dci->m_rbgBitmask.begin(), dci->m_rbgBitmask.end(), 1));
+        const uint32_t expectedTbSize =
+            rig.dlAmc->CalculateTbSize(kExpectedMcs,
+                                       rank,
+                                       numAllocatedRbgs * kNumRbPerRbg * dci->m_numSym);
+
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dci->m_rank),
+                              static_cast<uint32_t>(rank),
+                              "Emitted DL DCI rank mismatch");
+        NS_TEST_EXPECT_MSG_EQ(numAllocatedRbgs,
+                              static_cast<uint32_t>(kBwRbgs),
+                              "Expected all RBGs allocated for saturated UE at rank " << +rank);
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dci->m_mcs),
+                              static_cast<uint32_t>(kExpectedMcs),
+                              "Scheduled AVG_SINR DL DCI MCS must stay 22 at rank " << +rank);
+        NS_TEST_EXPECT_MSG_EQ(dci->m_tbSize,
+                              expectedTbSize,
+                              "Scheduled AVG_SINR DL TB size collapsed at rank " << +rank);
+
+        auto ue = rig.sched->GetUeInfo(1);
+        NS_TEST_ASSERT_MSG_NE(ue, nullptr, "Probe scheduler must expose UE info");
+        const double expectedSinr = rig.dlAmc->GetSinrFromSpectralEfficiency(
+            rig.dlAmc->GetSpectralEfficiencyForCqi(kFlatCqi));
+        for (std::size_t sb = 0; sb < ue->m_dlSbMcsInfo.size(); ++sb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(static_cast<double>(ue->m_dlSbMcsInfo[sb].sinr),
+                                      expectedSinr,
+                                      1e-4 * expectedSinr,
+                                      "UE m_dlSbMcsInfo SINR must be per-layer at rank " << +rank);
+        }
+
+        tbSizeByRank[rank] = dci->m_tbSize;
+    }
+
+    NS_TEST_EXPECT_MSG_GT(tbSizeByRank[4],
+                          3U * tbSizeByRank[1],
+                          "Rank-4 AVG_SINR TB size must scale near 4x rank-1 (no -6 dB collapse)");
+
+    // Part B: Unset DlCqiInfo::m_ri through full OFDMA-PF scheduler with AVG_SINR.
+    {
+        OfdmaDivRig<NrSchedOfdmaDivProbePf> rig(kBwRbgs,
+                                                kNumRbPerRbg,
+                                                kSymbolsPerSlot,
+                                                "LOAD_BASED",
+                                                true);
+        rig.sched->SetAttribute("McsCsiSource", StringValue("AVG_SINR"));
+        rig.AddUe(1, 0, 9);
+        rig.SetDlBuffer(1, kDlBufferBytes);
+
+        DlCqiInfo cqi{};
+        cqi.m_rnti = 1;
+        cqi.m_cqiType = DlCqiInfo::SB;
+        cqi.m_wbCqi = kFlatCqi;
+        cqi.m_sbCqis = std::vector<uint8_t>(kBwRbgs, kFlatCqi);
+        NrMacSchedSapProvider::SchedDlCqiInfoReqParameters req{};
+        req.m_cqiList.push_back(cqi);
+        rig.sched->DoSchedDlCqiInfoReq(req);
+
+        const auto dcis = rig.StepDlSlot(0);
+        NS_TEST_ASSERT_MSG_EQ(dcis.size(),
+                              1U,
+                              "Expected 1 DL DATA DCI with unset m_ri and flat CQI 12");
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dcis.front()->m_mcs),
+                              static_cast<uint32_t>(kExpectedMcs),
+                              "Unset m_ri must not produce +inf SINR / max MCS in AVG_SINR");
+        NS_TEST_EXPECT_MSG_EQ(dcis.front()->m_tbSize,
+                              tbSizeByRank[1],
+                              "Unset m_ri must match rank-1 TB size in AVG_SINR");
+    }
+
+    // Part C: Unset DlCqiInfo::m_ri with all-zero subband CQIs through OFDMA-PF scheduler
+    //         must store finite 0.0 SINR and must not assert in GetDlMcs().
+    {
+        std::string outcome;
+        const bool ok = RunIsolatedOfdmaCheck(
+            [](std::string* err) {
+                OfdmaDivRig<NrSchedOfdmaDivProbePf> rig(kBwRbgs,
+                                                        kNumRbPerRbg,
+                                                        kSymbolsPerSlot,
+                                                        "LOAD_BASED",
+                                                        true);
+                rig.sched->SetAttribute("McsCsiSource", StringValue("AVG_SINR"));
+                rig.AddUe(1, 0, 9);
+                rig.SetDlBuffer(1, kDlBufferBytes);
+
+                DlCqiInfo cqi{};
+                cqi.m_rnti = 1;
+                cqi.m_cqiType = DlCqiInfo::SB;
+                cqi.m_wbCqi = 0;
+                cqi.m_sbCqis = std::vector<uint8_t>(kBwRbgs, 0);
+                NrMacSchedSapProvider::SchedDlCqiInfoReqParameters req{};
+                req.m_cqiList.push_back(cqi);
+                rig.sched->DoSchedDlCqiInfoReq(req);
+
+                const auto dcis = rig.StepDlSlot(0);
+                if (!dcis.empty())
+                {
+                    *err = "expected 0 DL DATA DCIs when all subband CQIs are 0";
+                    return false;
+                }
+                auto ue = rig.sched->GetUeInfo(1);
+                if (!ue || ue->m_dlSbMcsInfo.size() != kBwRbgs)
+                {
+                    *err = "missing UE m_dlSbMcsInfo for CQI 0 report";
+                    return false;
+                }
+                ue->m_dlRBG = {0};
+                const uint8_t mcs = ue->GetDlMcs();
+                if (mcs != 0)
+                {
+                    *err = "expected MCS 0 for CQI 0 with unset m_ri";
+                    return false;
+                }
+                for (std::size_t sb = 0; sb < ue->m_dlSbMcsInfo.size(); ++sb)
+                {
+                    if (!std::isfinite(ue->m_dlSbMcsInfo[sb].sinr) ||
+                        std::fabs(ue->m_dlSbMcsInfo[sb].sinr) > 1e-6f)
+                    {
+                        *err = "non-finite or non-zero SINR stored for CQI 0 with unset m_ri";
+                        return false;
+                    }
+                }
+                return true;
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(ok,
+                              true,
+                              "OFDMA-PF AVG_SINR CQI 0 with unset m_ri failed: " << outcome);
+    }
+}
+
+void
+NrSchedDlCqiAvgSinrRankTestCase::DoRun()
+{
+    RunDefaultRiChecks();
+    RunDirectRankInvarianceChecks();
+    RunUnsetAndZeroRiSafetyChecks();
+    RunSchedulerEndToEndAvgSinrChecks();
+}
+
 class NrTestSchedOfdmaFrequencyDomainSuite : public TestSuite
 {
   public:
@@ -1951,6 +2495,7 @@ class NrTestSchedOfdmaFrequencyDomainSuite : public TestSuite
                                                 {8, 1, 1, 1, 1, 1, 1, 1, 1, 1}),
                     Duration::QUICK);
         AddTestCase(new NrSchedOfdmaDivZeroAndQosTestCase(), Duration::QUICK);
+        AddTestCase(new NrSchedDlCqiAvgSinrRankTestCase(), Duration::QUICK);
     }
 };
 

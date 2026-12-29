@@ -444,7 +444,7 @@ struct NR_EXPORT DlCqiInfo
 {
     uint16_t m_rnti{0}; //!< The RNTI
     // TODO: Rename to m_rank (m_ri is set directly to the rank).
-    uint8_t m_ri{0}; //!< the rank indicator, or simply the rank number
+    uint8_t m_ri{1}; //!< Rank indicator / number of layers (default 1 per TS 38.214)
 
     // TODO: use NrMacSchedulerUeInfo::CqiInfo
     enum DlCqiType
