@@ -7,6 +7,7 @@
 #include "ns3/double.h"
 #include "ns3/enum.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
+#include "ns3/geographic-positions.h"
 #include "ns3/internet-stack-helper.h"
 #include "ns3/log.h"
 #include "ns3/multi-model-spectrum-channel.h"
@@ -84,6 +85,153 @@ FindS1uP2pChannel(Ptr<Node> satNode, Ptr<Node> sgwNode)
         }
     }
     return nullptr;
+}
+
+/**
+ * Compute the Earth-surface sub-satellite (nadir) reference location in ECEF [m] for a satellite
+ * mobility model, using the spherical Earth model shared with GeocentricEcefMobilityModel.
+ *
+ * @param satMob Satellite mobility model.
+ * @return Earth-surface reference location in ECEF [m], or (0, 0, 0) if unavailable.
+ */
+Vector
+ComputeSubSatelliteSurfaceEcef(Ptr<const MobilityModel> satMob)
+{
+    if (!satMob)
+    {
+        return Vector(0.0, 0.0, 0.0);
+    }
+    if (auto geoMob = DynamicCast<const GeocentricConstantPositionMobilityModel>(satMob))
+    {
+        const Vector geo = geoMob->GetGeographicPosition();
+        return GeographicPositions::GeographicToCartesianCoordinates(
+            geo.x,
+            geo.y,
+            0.0,
+            GeographicPositions::SPHERE);
+    }
+    const Vector satPos = aerospace::GetEcefPosition(satMob);
+    if (satPos.GetLength() <= 1e-6)
+    {
+        return Vector(0.0, 0.0, 0.0);
+    }
+    const Vector geo = GeographicPositions::CartesianToGeographicCoordinates(
+        satPos,
+        GeographicPositions::SPHERE);
+    return GeographicPositions::GeographicToCartesianCoordinates(
+        geo.x,
+        geo.y,
+        0.0,
+        GeographicPositions::SPHERE);
+}
+
+/**
+ * Compute the arithmetic centroid of a non-empty list of ECEF positions.
+ *
+ * @param positions ECEF positions [m].
+ * @return Arithmetic mean ECEF position [m], or (0, 0, 0) if empty.
+ */
+Vector
+ComputeEcefCentroid(const std::vector<Vector>& positions)
+{
+    if (positions.empty())
+    {
+        return Vector(0.0, 0.0, 0.0);
+    }
+    Vector sum(0.0, 0.0, 0.0);
+    for (const Vector& p : positions)
+    {
+        sum.x += p.x;
+        sum.y += p.y;
+        sum.z += p.z;
+    }
+    const double invN = 1.0 / static_cast<double>(positions.size());
+    return Vector(sum.x * invN, sum.y * invN, sum.z * invN);
+}
+
+/**
+ * Predict the Earth-fixed cell t-Service stop time when an orbiting SGP4 satellite drops below
+ * the minimum elevation angle as seen from a ground reference point (3GPP TS 38.331 Sec. 5.5.4.19).
+ *
+ * @param sgp4 Satellite SGP4 mobility model.
+ * @param groundRefEcef Ground reference point in ECEF [m].
+ * @param minElevDeg Minimum service elevation angle [deg].
+ * @param now Current simulation time.
+ * @return Predicted service-stop timestamp, or Time(0) if the satellite never sets within horizon.
+ */
+Time
+ComputeSatelliteServiceStopTime(Ptr<const AerospaceSgp4MobilityModel> sgp4,
+                                const Vector& groundRefEcef,
+                                double minElevDeg,
+                                Time now)
+{
+    if (!sgp4 || groundRefEcef.GetLength() <= 1e-6)
+    {
+        return Time(0);
+    }
+    const double periodSec = sgp4->GetOrbitalPeriodSeconds();
+    if (periodSec <= 0.0)
+    {
+        return Time(0);
+    }
+
+    auto elevAt = [&](double offsetSec) -> double {
+        const Vector satPos = sgp4->PropagateEcef(now + Seconds(offsetSec)).first;
+        return AerospaceSatelliteAttitude::ComputeElevationAngleDeg(groundRefEcef, satPos);
+    };
+
+    const double maxHorizonSec = std::min(periodSec, 14400.0);
+    double prevOffset = 0.0;
+    bool seenVisible = (elevAt(0.0) >= minElevDeg);
+
+    double offset = 0.0;
+    while (offset < maxHorizonSec)
+    {
+        double step = 60.0;
+        if (offset < 60.0)
+        {
+            step = 0.25;
+        }
+        else if (offset < 300.0)
+        {
+            step = 2.0;
+        }
+        else if (offset < 1800.0)
+        {
+            step = 10.0;
+        }
+
+        const double nextOffset = std::min(maxHorizonSec, offset + step);
+        const double nextEl = elevAt(nextOffset);
+
+        if (seenVisible && nextEl < minElevDeg)
+        {
+            double lo = prevOffset;
+            double hi = nextOffset;
+            for (int iter = 0; iter < 24; ++iter)
+            {
+                const double mid = 0.5 * (lo + hi);
+                if (elevAt(mid) >= minElevDeg)
+                {
+                    lo = mid;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+            return now + Seconds(hi);
+        }
+
+        if (nextEl >= minElevDeg)
+        {
+            seenVisible = true;
+        }
+        prevOffset = nextOffset;
+        offset = nextOffset;
+    }
+
+    return Time(0);
 }
 
 } // namespace
@@ -606,12 +754,38 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(rlcPollRetxTimer));
         Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer", TimeValue(rlcReorderingTimer));
     }
+    else
+    {
+        // Reset leaked 18-bit NTN RLC AM defaults across multi-scenario sweeps while preserving an
+        // explicit caller QosFlowToRlcMapping such as RLC_AM_ALWAYS (3GPP TS 38.322 Sec. 6.2.2.3).
+        TypeId::AttributeInformation rlcMapInfo;
+        if (NrGnbRrc::GetTypeId().LookupAttributeByName("QosFlowToRlcMapping", &rlcMapInfo) &&
+            rlcMapInfo.initialValue)
+        {
+            auto currentRlcMap =
+                DynamicCast<const EnumValue<NrGnbRrc::NrQosFlowToRlcMapping_t>>(
+                    rlcMapInfo.initialValue);
+            if (currentRlcMap && currentRlcMap->Get() == NrGnbRrc::RLC_NTN_AM_ALWAYS)
+            {
+                Config::SetDefault("ns3::NrGnbRrc::QosFlowToRlcMapping",
+                                   EnumValue(NrGnbRrc::RLC_SM_ALWAYS));
+            }
+        }
+        Config::SetDefault("ns3::NrUeRrc::UseNtnRlcAm", BooleanValue(false));
+    }
     if (m_terminalPreset.use18BitPdcp)
     {
         Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(18));
         Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
-        Config::SetDefault("ns3::NrPdcp::ReorderingTimer",
-                           TimeValue(std::max(MilliSeconds(100), designRtt)));
+        Config::SetDefault(
+            "ns3::NrPdcp::ReorderingTimer",
+            TimeValue(std::min(Seconds(10), std::max(MilliSeconds(100), designRtt))));
+    }
+    else
+    {
+        Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(12));
+        Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(false));
+        Config::SetDefault("ns3::NrPdcp::ReorderingTimer", TimeValue(MilliSeconds(100)));
     }
 
     res.epcHelper = CreateObject<NrPointToPointEpcHelper>();
@@ -744,10 +918,52 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     // 9. Point directional satellite & UE arrays along true ECEF LOS
     PointAntennasLoop(res.gnbDevs, res.ueDevs, m_antennaTrackInterval);
 
-    // 10. Doppler model
+    // 10. Doppler model (bind to all gNB and UE NrSpectrumPhy per 3GPP TR 38.821 Sec. 6.1.3)
     res.dopplerModel = CreateObject<NrNtnDopplerModel>();
     res.dopplerModel->SetAttribute("CarrierFrequencyHz",
                                    DoubleValue(m_terminalPreset.dlCarrierFreqHz));
+
+    Ptr<NrNtnDopplerModel> ulDopplerModel = res.dopplerModel;
+    if (std::abs(m_terminalPreset.ulCarrierFreqHz - m_terminalPreset.dlCarrierFreqHz) > 1.0)
+    {
+        ulDopplerModel = CreateObject<NrNtnDopplerModel>();
+        ulDopplerModel->SetAttribute("CarrierFrequencyHz",
+                                     DoubleValue(m_terminalPreset.ulCarrierFreqHz));
+    }
+
+    for (uint32_t g = 0; g < res.gnbDevs.GetN(); ++g)
+    {
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(g));
+        if (!gnb)
+        {
+            continue;
+        }
+        for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
+        {
+            if (gnb->GetPhy(cc) && gnb->GetPhy(cc)->GetSpectrumPhy())
+            {
+                gnb->GetPhy(cc)->GetSpectrumPhy()->SetNtnDopplerModel(
+                    (cc == 0) ? res.dopplerModel : ulDopplerModel);
+            }
+        }
+    }
+
+    for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
+    {
+        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
+        if (!ue)
+        {
+            continue;
+        }
+        for (uint32_t cc = 0; cc < ue->GetCcMapSize(); ++cc)
+        {
+            if (ue->GetPhy(cc) && ue->GetPhy(cc)->GetSpectrumPhy())
+            {
+                ue->GetPhy(cc)->GetSpectrumPhy()->SetNtnDopplerModel(
+                    (cc == 0) ? res.dopplerModel : ulDopplerModel);
+            }
+        }
+    }
 
     // 11. Payload Architecture Wiring (Transparent vs Regenerative Full vs Regenerative Split DU)
     Ptr<NrEpcMmeApplication> mmeApp;
@@ -868,31 +1084,123 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         res.ueIpIfaces = res.epcHelper->AssignUeIpv4Address(res.ueDevs);
     }
 
-    // Register X2 interfaces between adjacent satellites if CHO enabled
-    if (m_enableCho && nSats > 1)
-    {
-        res.nrHelper->AddX2Interface(satNodes);
-    }
-
+    // Pre-compute initial highest-elevation serving satellite per UE so both CHO cell contexts
+    // (Earth-fixed t-Service stop time) and UE attachment share the same geometry.
+    std::vector<uint32_t> ueBestSat(res.ueDevs.GetN(), 0);
+    std::vector<std::vector<Vector>> attachedUePositions(nSats);
+    std::vector<std::vector<Vector>> visibleUePositions(nSats);
+    std::vector<Vector> allUePositions;
+    allUePositions.reserve(res.ueDevs.GetN());
     for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
     {
-        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
         Ptr<MobilityModel> ueMob = ueNodes.Get(u)->GetObject<MobilityModel>();
         const Vector uePos = aerospace::GetEcefPosition(ueMob);
+        allUePositions.push_back(uePos);
 
-        // Pick highest-elevation satellite for initial attach
         uint32_t bestSatIdx = 0;
         double bestElev = -999.0;
         for (uint32_t s = 0; s < nSats; ++s)
         {
-            const Vector satPos = aerospace::GetEcefPosition(satNodes.Get(s)->GetObject<MobilityModel>());
+            const Vector satPos =
+                aerospace::GetEcefPosition(satNodes.Get(s)->GetObject<MobilityModel>());
             const double el = AerospaceSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPos);
+            if (el >= minElevDeg)
+            {
+                visibleUePositions[s].push_back(uePos);
+            }
             if (el > bestElev)
             {
                 bestElev = el;
                 bestSatIdx = s;
             }
         }
+        ueBestSat[u] = bestSatIdx;
+        attachedUePositions[bestSatIdx].push_back(uePos);
+    }
+    const Vector overallUeCentroid = ComputeEcefCentroid(allUePositions);
+
+    // Register X2 interfaces and CHO serving/neighbor NTN contexts on every satellite
+    // (3GPP TS 38.300 Sec. 9.2.3.4, TS 38.331 Sec. 5.3.5.13, 5.5.4.18, 5.5.4.19).
+    if (m_enableCho)
+    {
+        if (nSats > 1)
+        {
+            res.nrHelper->AddX2Interface(satNodes);
+        }
+
+        const Time now = Simulator::Now();
+        std::vector<NrNtnChoAlgorithm::CellNtnContext> cellContexts(nSats);
+        for (uint32_t s = 0; s < nSats; ++s)
+        {
+            Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(s));
+            Ptr<MobilityModel> satMob = satNodes.Get(s)->GetObject<MobilityModel>();
+            if (!gnb || !satMob)
+            {
+                continue;
+            }
+            NrNtnChoAlgorithm::CellNtnContext ctx;
+            ctx.cellId = gnb->GetCellId();
+            ctx.satMob = satMob;
+            ctx.referenceLocationEcef = ComputeSubSatelliteSurfaceEcef(satMob);
+
+            if (auto sgp4 = DynamicCast<const AerospaceSgp4MobilityModel>(satMob))
+            {
+                Vector serviceRefEcef = ctx.referenceLocationEcef;
+                if (!attachedUePositions[s].empty())
+                {
+                    serviceRefEcef = ComputeEcefCentroid(attachedUePositions[s]);
+                }
+                else if (!visibleUePositions[s].empty())
+                {
+                    serviceRefEcef = ComputeEcefCentroid(visibleUePositions[s]);
+                }
+                else if (overallUeCentroid.GetLength() > 1e-6)
+                {
+                    serviceRefEcef = overallUeCentroid;
+                }
+                ctx.tServiceStop =
+                    ComputeSatelliteServiceStopTime(sgp4, serviceRefEcef, minElevDeg, now);
+                if (ctx.tServiceStop <= Time(0) &&
+                    CalculateDistance(serviceRefEcef, ctx.referenceLocationEcef) > 1.0)
+                {
+                    ctx.tServiceStop = ComputeSatelliteServiceStopTime(sgp4,
+                                                                       ctx.referenceLocationEcef,
+                                                                       minElevDeg,
+                                                                       now);
+                }
+            }
+            cellContexts[s] = ctx;
+        }
+
+        for (uint32_t s = 0; s < nSats; ++s)
+        {
+            PointerValue pv;
+            if (!res.gnbDevs.Get(s) ||
+                !res.gnbDevs.Get(s)->GetAttributeFailSafe("NrHandoverAlgorithm", pv))
+            {
+                continue;
+            }
+            Ptr<NrNtnChoAlgorithm> choAlg = pv.Get<NrNtnChoAlgorithm>();
+            if (!choAlg || cellContexts[s].cellId == 0)
+            {
+                continue;
+            }
+            choAlg->RegisterServingCell(cellContexts[s]);
+            for (uint32_t other = 0; other < nSats; ++other)
+            {
+                if (other != s && cellContexts[other].cellId != 0)
+                {
+                    choAlg->RegisterNeighborCell(cellContexts[other]);
+                }
+            }
+        }
+    }
+
+    for (uint32_t u = 0; u < res.ueDevs.GetN(); ++u)
+    {
+        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(u));
+        Ptr<MobilityModel> ueMob = ueNodes.Get(u)->GetObject<MobilityModel>();
+        const uint32_t bestSatIdx = ueBestSat[u];
 
         Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
         ta->SetUeMobility(ueMob);
