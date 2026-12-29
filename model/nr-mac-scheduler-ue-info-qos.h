@@ -8,6 +8,8 @@
 
 #include "ns3/nr-export.h"
 
+#include <cmath>
+
 namespace ns3
 {
 /**
@@ -136,8 +138,10 @@ class NR_EXPORT NrMacSchedulerUeInfoQos : public NrMacSchedulerUeInfo
         double lQoSMetric = CalculateDlWeight(lue);
         double rQoSMetric = CalculateDlWeight(rue);
 
-        NS_ASSERT_MSG(lQoSMetric > 0, "Weight must be greater than zero");
-        NS_ASSERT_MSG(rQoSMetric > 0, "Weight must be greater than zero");
+        NS_ASSERT_MSG(std::isfinite(lQoSMetric) && lQoSMetric >= 0.0,
+                      "Weight must be finite and non-negative");
+        NS_ASSERT_MSG(std::isfinite(rQoSMetric) && rQoSMetric >= 0.0,
+                      "Weight must be finite and non-negative");
 
         return (lQoSMetric > rQoSMetric);
     }
@@ -176,7 +180,8 @@ class NR_EXPORT NrMacSchedulerUeInfoQos : public NrMacSchedulerUeInfo
                 weight += (100 - LCPtr->m_priority) *
                           std::pow(uePtr->m_potentialTputDl, uePtr->m_alpha) /
                           std::max(1E-9, uePtr->m_avgTputDl) * delayBudgetFactor;
-                NS_ASSERT_MSG(weight > 0, "Weight must be greater than zero");
+                NS_ASSERT_MSG(std::isfinite(weight) && weight >= 0.0,
+                              "Weight must be finite and non-negative");
             }
         }
         return weight;

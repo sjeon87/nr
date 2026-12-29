@@ -274,14 +274,20 @@ NrMacSchedulerOfdma::ReapStarvedUeResources(std::vector<UePtrAndBufferReq>& ueVe
                                         isDl);
         remainingRbgSet.emplace(reapedRbg);
     }
+    // Reaping the last allocated UE drops assignedResources.m_sym to 0; preserve the
+    // beam's symbol count when updating metrics so PF/QoS do not divide by zero.
+    const FTResources metricResources(
+        assignedResources.m_rbg,
+        assignedResources.m_sym > 0 ? assignedResources.m_sym : beamSym);
+
     // Update metrics
     if (isDl)
     {
-        AssignedDlResources(ue, FTResources(beamSym, beamSym), assignedResources);
+        AssignedDlResources(ue, FTResources(beamSym, beamSym), metricResources);
     }
     else
     {
-        AssignedUlResources(ue, FTResources(beamSym, beamSym), assignedResources);
+        AssignedUlResources(ue, FTResources(beamSym, beamSym), metricResources);
     }
 
     // After all resources were reaped, update statistics
@@ -289,17 +295,17 @@ NrMacSchedulerOfdma::ReapStarvedUeResources(std::vector<UePtrAndBufferReq>& ueVe
     {
         if (isDl)
         {
-            NotAssignedDlResources(uev, FTResources(beamSym, beamSym), assignedResources);
+            NotAssignedDlResources(uev, FTResources(beamSym, beamSym), metricResources);
         }
         else
         {
-            NotAssignedUlResources(uev, FTResources(beamSym, beamSym), assignedResources);
+            NotAssignedUlResources(uev, FTResources(beamSym, beamSym), metricResources);
         }
     }
 
     // Remove UE from allocation vector (it won't receive more resources in this round)
     ueVector.erase(starvedIt);
-    return true;
+    return !ueVector.empty();
 }
 
 uint32_t
@@ -415,7 +421,10 @@ NrMacSchedulerOfdma::AttemptAllocationOfCurrentResourceToUe(
                                         availableRbgs);
 
         // Update UE stats to go back to previous state
-        AssignedDlResources(*schedInfoIt, FTResources(beamSym, beamSym), assignedResources);
+        const FTResources metricResources(
+            assignedResources.m_rbg,
+            assignedResources.m_sym > 0 ? assignedResources.m_sym : beamSym);
+        AssignedDlResources(*schedInfoIt, FTResources(beamSym, beamSym), metricResources);
         return false; // Unsuccessful allocation
     }
     remainingRbgSet.erase(currentRbgPos);
@@ -500,6 +509,11 @@ NrMacSchedulerOfdma::AssignDLRBG(uint32_t symAvail, const ActiveUeMap& activeDl)
     {
         // Distribute the RBG evenly among UEs of the same beam
         uint32_t beamSym = symPerBeam.at(GetBeamId(el));
+        if (beamSym == 0)
+        {
+            NS_LOG_INFO("No available symbols for beam " << GetBeamId(el) << ", skipping");
+            continue;
+        }
         std::vector<UePtrAndBufferReq> ueVector;
         FTResources assignedResources(0, 0);
         std::vector<bool> availableRbgs = GetDlDataBitmask();
@@ -648,6 +662,11 @@ NrMacSchedulerOfdma::AssignULRBG(uint32_t symAvail, const ActiveUeMap& activeUl)
     {
         // Distribute the RBG evenly among UEs of the same beam
         uint32_t beamSym = symPerBeam.at(GetBeamId(el));
+        if (beamSym == 0)
+        {
+            NS_LOG_INFO("No available symbols for beam " << GetBeamId(el) << ", skipping");
+            continue;
+        }
         std::vector<UePtrAndBufferReq> ueVector;
         FTResources assigned(0, 0);
 
