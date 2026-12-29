@@ -82,6 +82,38 @@ RetxPduBytesForEntry(uint32_t sduSize, uint32_t retxOffset, bool is18BitSn)
     const uint32_t hdrOverhead = baseHdr + ((retxOffset == 0U) ? 0U : 2U);
     return remLen + hdrOverhead;
 }
+
+/**
+ * Compute the 3GPP TS 38.322 Sec. 5.5 header-inclusive RLC TX data volume in bytes
+ * for pending initial transmissions.
+ *
+ * Each queued SDU incurs a base RLC AM DATA PDU header (4 B for 18-bit SN, 3 B for
+ * 12-bit SN); if the head SDU is partially transmitted (offset > 0), its remaining
+ * segment incurs an additional 2 B SO field.
+ *
+ * @param txPayloadBytes Total untransmitted SDU payload bytes across the TX queue.
+ * @param txSduCount Number of pending SDUs in the TX queue.
+ * @param frontSegmented True when the head SDU has offset > 0 and requires an SO field.
+ * @param is18BitSn True for 18-bit SN (4 B base / 6 B SO header), false for 12-bit SN (3 B / 5 B).
+ * @return Header-inclusive TX queue volume in bytes, saturated to uint32_t max.
+ */
+constexpr uint32_t
+TxQueueBsrBytes(uint32_t txPayloadBytes,
+                std::size_t txSduCount,
+                bool frontSegmented,
+                bool is18BitSn)
+{
+    if (txPayloadBytes == 0U || txSduCount == 0U)
+    {
+        return 0U;
+    }
+    const uint64_t baseHdr = is18BitSn ? 4ULL : 3ULL;
+    const uint64_t soHdr = frontSegmented ? 2ULL : 0ULL;
+    const uint64_t total = static_cast<uint64_t>(txPayloadBytes) +
+                           static_cast<uint64_t>(txSduCount) * baseHdr + soHdr;
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(total, std::numeric_limits<uint32_t>::max()));
+}
 } // namespace
 
 TypeId
@@ -398,8 +430,10 @@ NrNtnRlcAm::DoDispose()
     m_bsrTimer.Cancel();
     m_maxRetxReachedEvent.Cancel();
     m_txQueue.clear();
+    m_txQueueBytes = 0;
     m_txedMap.clear();
     m_retxSnQueue.clear();
+    m_retxBytes = 0;
     m_rxMap.clear();
     m_pollRetransmitPending = false;
     m_statusTriggered = false;
@@ -469,10 +503,14 @@ NrNtnRlcAm::SendBufferStatusReport()
     {
         return;
     }
+    const bool is18 = (m_snFieldLength >= 18);
+    const bool frontSegmented = (!m_txQueue.empty() && m_txQueue.front().offset > 0U);
     NrMacSapProvider::BufferStatusReportParameters r{};
     r.rnti = m_rnti;
     r.lcid = m_lcid;
-    r.txQueueSize = m_txQueueBytes;
+    // Include RLC AM DATA PDU header overhead per queued SDU (and SO header when the
+    // head SDU is partially transmitted) per 3GPP TS 38.322 Sec. 5.5.
+    r.txQueueSize = TxQueueBsrBytes(m_txQueueBytes, m_txQueue.size(), frontSegmented, is18);
     r.txQueueHolDelay = m_txQueue.empty()
                             ? 0
                             : static_cast<uint16_t>(
@@ -481,7 +519,55 @@ NrNtnRlcAm::SendBufferStatusReport()
     // while including RLC AM header overhead for queued retransmissions (3GPP TS 38.322 Sec. 5.5).
     r.retxQueueSize = m_retxBytes;
     r.retxQueueHolDelay = 0;
-    r.statusPduSize = (m_statusTriggered && !m_statusProhibitTimer.IsPending()) ? 32 : 0;
+
+    uint16_t statusPduSize = 0U;
+    if (m_statusTriggered && !m_statusProhibitTimer.IsPending())
+    {
+        // TS 38.322 Sec. 5.5: estimate the exact STATUS PDU size (6 B fixed header + 3 B per
+        // missing or incomplete SDU in [RX_Next, RX_Highest_Status)).
+        const uint32_t span = SnDist(m_rxHighestStatus, m_rxNext);
+        uint32_t completeInRange = 0U;
+        if (span > 0U)
+        {
+            if (m_rxNext < m_rxHighestStatus)
+            {
+                for (auto it = m_rxMap.lower_bound(m_rxNext);
+                     it != m_rxMap.end() && it->first < m_rxHighestStatus;
+                     ++it)
+                {
+                    if (it->second.complete)
+                    {
+                        ++completeInRange;
+                    }
+                }
+            }
+            else
+            {
+                for (auto it = m_rxMap.lower_bound(m_rxNext); it != m_rxMap.end(); ++it)
+                {
+                    if (it->second.complete)
+                    {
+                        ++completeInRange;
+                    }
+                }
+                for (auto it = m_rxMap.begin();
+                     it != m_rxMap.end() && it->first < m_rxHighestStatus;
+                     ++it)
+                {
+                    if (it->second.complete)
+                    {
+                        ++completeInRange;
+                    }
+                }
+            }
+        }
+        const uint32_t missingCount = (span >= completeInRange) ? (span - completeInRange) : 0U;
+        const uint32_t cappedNacks = std::min<uint32_t>(missingCount, 0xFFFFU);
+        const uint64_t exactBytes = 6ULL + static_cast<uint64_t>(cappedNacks) * 3ULL;
+        statusPduSize = static_cast<uint16_t>(
+            std::min<uint64_t>(exactBytes, std::numeric_limits<uint16_t>::max()));
+    }
+    r.statusPduSize = statusPduSize;
 
     m_macSapProvider->BufferStatusReport(r);
 }
@@ -520,6 +606,15 @@ NrNtnRlcAm::SendStatusPdu(uint32_t maxBytes,
         }
         sn = (sn + 1) % mod;
     }
+
+    // TS 38.322 Sec. 5.3.4: when missing SDUs exist in [RX_Next, RX_Highest_Status) but maxBytes
+    // cannot fit even one NACK (6-8 B), do not emit a zero-progress 0-NACK ACK_SN=RX_Next STATUS
+    // PDU that would clear m_statusTriggered and arm t-StatusProhibit while suppressing NACKs.
+    if (sn != m_rxHighestStatus && sn == m_rxNext && hdr.GetNacks().empty())
+    {
+        return 0;
+    }
+
     hdr.SetAckSn(sn);
 
     Ptr<Packet> pkt = Create<Packet>();
@@ -590,8 +685,6 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
     }
 
     const bool is18 = (m_snFieldLength >= 18);
-    const uint32_t minHeader = is18 ? 6 : 5;
-    const uint32_t minDataPduBytes = minHeader + 1;
 
     // 2. Second priority (3GPP TS 38.322 Sec. 5.2.3.1): Retransmissions with byte-level
     // re-segmentation when the remaining TB room is smaller than the remaining SDU size.
@@ -615,11 +708,6 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         }
 
         const uint32_t maxRlcPdu = MaxRlcPduSizeForMacRoom(remainingMacBytes);
-        if (maxRlcPdu < minDataPduBytes)
-        {
-            break;
-        }
-
         const bool isFirstSeg = (entry.retxOffset == 0);
         const uint32_t hdrOverhead = (is18 ? 4 : 3) + (isFirstSeg ? 0 : 2);
         if (maxRlcPdu <= hdrOverhead)
@@ -738,11 +826,6 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         }
 
         const uint32_t maxRlcPdu = MaxRlcPduSizeForMacRoom(remainingMacBytes);
-        if (maxRlcPdu < minDataPduBytes)
-        {
-            break;
-        }
-
         const uint32_t remLen = totalLen - front.offset;
         const bool isFirstSeg = (front.offset == 0);
         const uint32_t hdrOverhead = (is18 ? 4 : 3) + (isFirstSeg ? 0 : 2);
@@ -1022,7 +1105,10 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         return;
     }
 
+    const uint32_t oldRxNext = m_rxNext;
+    const uint32_t oldRxHighestStatus = m_rxHighestStatus;
     RxAssemblyEntry& entry = m_rxMap[sn];
+    const bool wasComplete = entry.complete;
     if (!entry.complete)
     {
         if (hdr.GetSegmentationInfo() == NrNtnRlcAmHeader::SI_COMPLETE)
@@ -1087,6 +1173,8 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         }
     }
 
+    const bool becameComplete = (!wasComplete && entry.complete);
+
     const uint32_t mod = GetSnModulus();
     const uint32_t nextAfterSn = (sn + 1) % mod;
     if (SnDist(nextAfterSn, m_rxNext) > SnDist(m_rxNextHighest, m_rxNext))
@@ -1134,6 +1222,12 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         {
             SendBufferStatusReport();
         }
+    }
+    else if (m_statusTriggered && !m_statusProhibitTimer.IsPending() && becameComplete &&
+             (m_rxNext != oldRxNext || m_rxHighestStatus != oldRxHighestStatus ||
+              SnDist(sn, oldRxNext) < SnDist(oldRxHighestStatus, oldRxNext)))
+    {
+        SendBufferStatusReport();
     }
 }
 
