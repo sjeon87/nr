@@ -189,6 +189,16 @@ void
 NrEpcPgwApplication::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    for (auto& [key, session] : m_unstructuredSessionByUe)
+    {
+        if (session.device)
+        {
+            session.device->SetSendCallback(
+                MakeNullCallback<bool, Ptr<Packet>, const Address&, const Address&, uint16_t>());
+        }
+    }
+    m_unstructuredSessionByTeid.clear();
+    m_unstructuredSessionByUe.clear();
     m_s5uSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
     m_s5uSocket = nullptr;
     m_s5cSocket->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
@@ -764,12 +774,11 @@ NrEpcPgwApplication::RemoveUnstructuredSession(uint64_t imsi, uint8_t qfi, uint3
         return;
     }
 
-    // Drop the callback, so a late packet out of the device is not delivered onto a
-    // released tunnel. The device stays on the PGW node, which never releases it.
-    it->second.device->SetSendCallback(
-        MakeNullCallback<bool, Ptr<Packet>, const Address&, const Address&, uint16_t>());
+    // Keep the egress VirtualNetDevice callback and m_unstructuredSessionByUe entry intact
+    // (consistent with DoRecvDeleteSessionRequest) so late DL packets are safely discarded by
+    // RecvFromUnstructuredDevice once RemoveFlow clears the QFI, and re-attach/roaming reuses
+    // the egress device without dereferencing a null callback in VirtualNetDevice::Send.
     m_unstructuredSessionByTeid.erase(teid);
-    m_unstructuredSessionByUe.erase(it);
 }
 
 bool
