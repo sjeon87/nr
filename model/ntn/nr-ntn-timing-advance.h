@@ -110,6 +110,24 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     void ApplyMacCeTaCommand(uint8_t taCommand6Bit, uint8_t numerology);
 
     /**
+     * @brief Configure 1-sigma UE GNSS range estimation error standard deviation.
+     *
+     * Invalidates any previously cached GNSS timing bias when the configured value changes so
+     * resetting to 0.0 immediately restores ideal zero-bias TA and changing to a new positive
+     * standard deviation triggers a fresh lazy realization on the next TA evaluation.
+     *
+     * @param stdM Standard deviation of UE GNSS position error in meters (must be >= 0.0).
+     */
+    void SetGnssErrorStdMeters(double stdM);
+
+    /**
+     * @brief Get configured 1-sigma UE GNSS range estimation error standard deviation.
+     *
+     * @return Standard deviation of UE GNSS position error in meters.
+     */
+    double GetGnssErrorStdMeters() const;
+
+    /**
      * @brief Configure fixed timing advance offset N_TA_offset in Tc units (TS 38.213 Sec. 4.2).
      *
      * @param nTaOffsetTc Fixed timing advance offset in Tc units (e.g., 0, 13792, 25600, 39936).
@@ -205,6 +223,14 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     int64_t AssignStreams(int64_t stream);
 
   private:
+    /**
+     * @brief Return the realized round-trip GNSS timing bias, lazily sampling once when
+     *        GnssErrorStdMeters > 0 and no realization is cached yet.
+     *
+     * @return Realized round-trip GNSS timing bias in seconds (0.0 when GnssErrorStdMeters == 0).
+     */
+    double GetGnssTimingBiasSec() const;
+
     Ptr<const MobilityModel> m_ueMob;
     Ptr<const MobilityModel> m_satMob;
     Ptr<const PropagationDelayModel> m_delayModel;
@@ -216,9 +242,10 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     double m_closedLoopTaSec{0.0};    //!< Closed-loop TA adjustment [s]
     uint32_t m_nTaOffsetTc{0};        ///< Fixed N_TA_offset in Tc units (TS 38.213 Sec. 4.2)
     double m_gnssErrorStdM{0.0};      //!< 1-sigma GNSS range estimation error [m] (0 = ideal)
-    double m_cachedGnssErrSec{0.0};   //!< Realized round-trip GNSS timing bias [s]
     bool m_useIdealOpenLoopTa{true};  //!< Use live satellite distance if ephemeris not loaded
     Ptr<NormalRandomVariable> m_rng;
+    mutable double m_cachedGnssErrSec{0.0};  ///< Realized round-trip GNSS timing bias [s]
+    mutable bool m_hasSampledGnssErr{false}; ///< Whether m_cachedGnssErrSec has been realized
     mutable std::deque<std::pair<Time, Time>>
         m_delayHistory; ///< Monotonic (t, Tp(t)) samples for retarded-time evaluation
 };
