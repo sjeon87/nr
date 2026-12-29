@@ -280,11 +280,11 @@ class NR_EXPORT NrEpcMmeApplication : public Application
      */
     struct NR_EXPORT NrUeInfo : public SimpleRefCount<NrUeInfo>
     {
-        uint64_t imsi;                          ///< UE identifier
-        uint64_t mmeUeS1Id;                     ///< mmeUeS1Id
-        uint16_t gnbUeS1Id;                     ///< gnbUeS1Id
-        uint16_t cellId;                        ///< cell ID
-        uint16_t flowCounter;                   ///< flow counter
+        uint64_t imsi{0};                       ///< UE identifier
+        uint64_t mmeUeS1Id{0};                  ///< mmeUeS1Id
+        uint16_t gnbUeS1Id{0};                  ///< gnbUeS1Id
+        uint16_t cellId{0};                     ///< cell ID
+        uint16_t flowCounter{0};                ///< flow counter
         std::list<FlowInfo> flowsToBeActivated; ///< list of flows to be activated
         /// the MME of the home network of a roaming UE, nullptr for a subscriber
         NrEpcMmeApplication* home{nullptr};
@@ -298,13 +298,6 @@ class NR_EXPORT NrEpcMmeApplication : public Application
      * NrUeInfo stored by IMSI
      */
     std::map<uint64_t, Ptr<NrUeInfo>> m_ueInfoMap;
-
-    /**
-     * @brief This Function erases all contexts of flow from MME side
-     * @param ueInfo UE information pointer
-     * @param qosFlowId Flow Id which needs to be removed corresponding to UE
-     */
-    void RemoveFlow(Ptr<NrUeInfo> ueInfo, uint8_t qosFlowId);
 
     /**
      * Hold info on an gNB

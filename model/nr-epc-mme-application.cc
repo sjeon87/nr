@@ -101,6 +101,8 @@ NrEpcMmeApplication::AddUe(uint64_t imsi)
     Ptr<NrUeInfo> ueInfo = Create<NrUeInfo>();
     ueInfo->imsi = imsi;
     ueInfo->mmeUeS1Id = imsi;
+    ueInfo->gnbUeS1Id = 0;
+    ueInfo->cellId = 0;
     ueInfo->flowCounter = 0;
     m_ueInfoMap[imsi] = ueInfo;
 }
@@ -214,14 +216,20 @@ NrEpcMmeApplication::CancelLocation(uint64_t imsi)
         return;
     }
     NS_LOG_INFO("IMSI " << imsi << " is served by another network: its session is deleted");
+    // Clear the active serving association before issuing S1-AP UE Context Release Command so
+    // any synchronous E-RAB Release Indication from the released gNB is ignored rather than
+    // triggering a spurious DeleteFlowCommand alongside DeleteSessionRequest.
+    const uint16_t cellId = it->second->cellId;
+    const uint16_t gnbUeS1Id = it->second->gnbUeS1Id;
+    const uint64_t mmeUeS1Id = it->second->mmeUeS1Id;
+    it->second->cellId = 0;
+    it->second->gnbUeS1Id = 0;
     // the gNB releases the UE context (S1-AP UE Context Release Command)
-    auto gnbIt = m_gnbInfoMap.find(it->second->cellId);
+    auto gnbIt = m_gnbInfoMap.find(cellId);
     if (gnbIt != m_gnbInfoMap.end())
     {
-        gnbIt->second->s1apSapGnb->UeContextReleaseCommand(it->second->mmeUeS1Id,
-                                                           it->second->gnbUeS1Id);
+        gnbIt->second->s1apSapGnb->UeContextReleaseCommand(mmeUeS1Id, gnbUeS1Id);
     }
-    it->second->cellId = 0;
     m_cancelLocationTrace(imsi);
     NrGtpcDeleteSessionRequestMessage msg;
     msg.SetTeid(imsi);
@@ -383,15 +391,60 @@ NrEpcMmeApplication::DoErabReleaseIndication(
     auto it = m_ueInfoMap.find(imsi);
     NS_ASSERT_MSG(it != m_ueInfoMap.end(), "could not find any UE with IMSI " << imsi);
 
-    NrGtpcDeleteFlowCommandMessage msg;
+    Ptr<NrUeInfo> ueInfo = it->second;
+    // 3GPP TS 38.413 Sec. 8.2.4 / TS 36.413 Sec. 8.2.3.2: validate UE-associated S1-AP
+    // E-RAB Release Indication unconditionally against the UE's active serving association
+    // so stale post-handover, pre-path-switch, or cancelled contexts cannot tear down active flows.
+    if (ueInfo->cellId == 0 || gnbUeS1Id != ueInfo->gnbUeS1Id)
+    {
+        NS_LOG_INFO("Ignoring E-RAB Release Indication for IMSI "
+                    << imsi << " gnbUeS1Id " << gnbUeS1Id << " (active serving cellId "
+                    << ueInfo->cellId << " gnbUeS1Id " << ueInfo->gnbUeS1Id << ")");
+        return;
+    }
+
+    NrEpcS1apSapGnb* servingGnbSap = nullptr;
+    if (auto servGnbIt = m_gnbInfoMap.find(ueInfo->cellId); servGnbIt != m_gnbInfoMap.end())
+    {
+        servingGnbSap = servGnbIt->second->s1apSapGnb;
+    }
+
     std::list<NrGtpcDeleteFlowCommandMessage::FlowContext> flowContexts;
     for (auto& erab : erabToBeReleaseIndication)
     {
+        if (erab.cellId != 0)
+        {
+            bool sameGnb = (erab.cellId == ueInfo->cellId);
+            if (!sameGnb && servingGnbSap != nullptr)
+            {
+                if (auto origGnbIt = m_gnbInfoMap.find(erab.cellId);
+                    origGnbIt != m_gnbInfoMap.end())
+                {
+                    sameGnb = (origGnbIt->second->s1apSapGnb == servingGnbSap);
+                }
+            }
+            if (!sameGnb)
+            {
+                NS_LOG_INFO("Ignoring stale E-RAB Release Indication for IMSI "
+                            << imsi << " QFI " << static_cast<uint16_t>(erab.erabId)
+                            << " from cellId " << erab.cellId << " gnbUeS1Id " << gnbUeS1Id
+                            << " (active serving cellId " << ueInfo->cellId << " gnbUeS1Id "
+                            << ueInfo->gnbUeS1Id << ")");
+                continue;
+            }
+        }
         NS_LOG_DEBUG("erabId " << (uint16_t)erab.erabId);
         NrGtpcDeleteFlowCommandMessage::FlowContext flowContext;
         flowContext.m_qfi = erab.erabId;
         flowContexts.push_back(flowContext);
     }
+
+    if (flowContexts.empty())
+    {
+        return;
+    }
+
+    NrGtpcDeleteFlowCommandMessage msg;
     msg.SetFlowContexts(flowContexts);
     msg.SetTeid(imsi);
     msg.ComputeMessageLength();
@@ -400,23 +453,6 @@ NrEpcMmeApplication::DoErabReleaseIndication(
     packet->AddHeader(msg);
     NS_LOG_DEBUG("Send DeleteFlowCommand to SGW " << m_sgwS11Addr);
     m_s11Socket->SendTo(packet, 0, InetSocketAddress(m_sgwS11Addr, m_gtpcUdpPort));
-}
-
-void
-NrEpcMmeApplication::RemoveFlow(Ptr<NrUeInfo> ueInfo, uint8_t qfi)
-{
-    NS_LOG_FUNCTION(this << qfi);
-    auto bit = ueInfo->flowsToBeActivated.begin();
-    while (bit != ueInfo->flowsToBeActivated.end())
-    {
-        if (bit->qfi == qfi)
-        {
-            ueInfo->flowsToBeActivated.erase(bit);
-            ueInfo->flowCounter = ueInfo->flowCounter - 1;
-            break;
-        }
-        ++bit;
-    }
 }
 
 void
@@ -530,25 +566,23 @@ NrEpcMmeApplication::DoRecvDeleteFlowRequest(NrGtpcHeader& header, Ptr<Packet> p
     NrGtpcDeleteFlowRequestMessage msg;
     packet->RemoveHeader(msg);
 
+    // If the UE no longer has an active serving cell (e.g., CancelLocation() already deleted the
+    // session while this DeleteFlowRequest was in flight over S11/S5), ignore the stale request:
+    // flowsToBeActivated must stay intact for future re-attach or roaming UpdateLocation(), and
+    // no stale DeleteFlowResponse should be forwarded through SGW after session deletion.
+    if (it->second->cellId == 0)
+    {
+        NS_LOG_INFO("Ignoring stale DeleteFlowRequest for IMSI " << imsi
+                                                                 << " (no active serving cell)");
+        return;
+    }
+
     NrGtpcDeleteFlowResponseMessage msgOut;
 
     std::list<uint8_t> qfis;
     for (auto& qfi : msg.GetQosFlowIds())
     {
         qfis.push_back(qfi);
-        /*
-         * This condition is added to not remove flow info at MME
-         * when UE gets disconnected since the flows are only added
-         * at beginning of simulation at MME and if it is removed the
-         * flows cannot be activated again unless scheduled for
-         * addition of the flow during simulation
-         *
-         */
-        if (it->second->cellId == 0)
-        {
-            RemoveFlow(it->second,
-                       qfi); // schedules function to erase, context of de-activated flow
-        }
     }
     msgOut.SetQosFlowIds(qfis);
     msgOut.SetTeid(imsi);

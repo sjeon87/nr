@@ -258,14 +258,16 @@ class NR_EXPORT NrEpcPgwApplication : public Application
     /**
      * Process Delete Flow Command message
      * @param packet GTPv2-C Delete Flow Command message
+     * @param sgwAddr the address of the SGW that sent the message
      */
-    void DoRecvDeleteFlowCommand(Ptr<Packet> packet);
+    void DoRecvDeleteFlowCommand(Ptr<Packet> packet, Ipv4Address sgwAddr);
 
     /**
      * Process Delete Flow Response message
      * @param packet GTPv2-C Delete Flow Response message
+     * @param sgwAddr the address of the SGW that sent the message
      */
-    void DoRecvDeleteFlowResponse(Ptr<Packet> packet);
+    void DoRecvDeleteFlowResponse(Ptr<Packet> packet, Ipv4Address sgwAddr);
 
     /**
      * Process Delete Session Request message: delete all the flows of the UE, if its session is
