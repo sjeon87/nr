@@ -180,6 +180,18 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
     bool IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) const;
 
     /**
+     * @brief Deliver a scheduled SystemInformation message if the UE is still camped on or
+     *        served by the originating cell (3GPP TS 38.331 Sec. 5.2.2.2 and Sec. 5.2.2.4).
+     *
+     * @param cellId Originating cell ID.
+     * @param ueRrc Target UE RRC instance.
+     * @param msg SystemInformation message to deliver.
+     */
+    void DeliverSystemInformation(uint16_t cellId,
+                                  Ptr<NrUeRrc> ueRrc,
+                                  NrRrcSap::SystemInformation msg);
+
+    /**
      * @brief Deliver a scheduled RrcConnectionReconfiguration if the UE is still attached.
      *
      * @param rnti Expected UE RNTI at this gNB.

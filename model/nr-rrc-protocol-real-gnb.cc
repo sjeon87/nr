@@ -192,6 +192,31 @@ NrGnbRrcProtocolReal::IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) const
 }
 
 void
+NrGnbRrcProtocolReal::DeliverSystemInformation(uint16_t cellId,
+                                               Ptr<NrUeRrc> ueRrc,
+                                               NrRrcSap::SystemInformation msg)
+{
+    NS_LOG_FUNCTION(this << cellId << ueRrc);
+    if (m_gnbRrcSapUser == nullptr || !ueRrc)
+    {
+        return;
+    }
+    if (ueRrc->GetCellId() != cellId)
+    {
+        NS_LOG_INFO("NrGnbRrcProtocolReal: dropping stale SystemInformation from cell "
+                    << cellId << " for UE IMSI " << ueRrc->GetImsi() << " (now on cell "
+                    << ueRrc->GetCellId() << ")");
+        return;
+    }
+    NrUeRrcSapProvider* ueSap = ueRrc->GetNrUeRrcSapProvider();
+    if (ueSap == nullptr)
+    {
+        return;
+    }
+    ueSap->RecvSystemInformation(msg);
+}
+
+void
 NrGnbRrcProtocolReal::DeliverRrcConnectionRelease(uint16_t rnti,
                                                   NrUeRrcSapProvider* ueSap,
                                                   Ptr<NrUeRrc> ueRrc,
@@ -293,6 +318,11 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
 {
     NS_LOG_FUNCTION(this << cellId);
 
+    if (msg.cellId == 0)
+    {
+        msg.cellId = cellId;
+    }
+
     Ptr<MobilityModel> gnbMob;
     if (m_useRealAirDelayForSib2)
     {
@@ -302,7 +332,8 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
             for (uint32_t gj = 0; gj < gNode->GetNDevices(); ++gj)
             {
                 Ptr<NrGnbNetDevice> gnbDev = gNode->GetDevice(gj)->GetObject<NrGnbNetDevice>();
-                if (gnbDev && gnbDev->GetCellId() == cellId)
+                if (gnbDev && (gnbDev->GetCellId() == cellId ||
+                               (gnbDev->GetRrc() && gnbDev->GetRrc()->HasCellId(cellId))))
                 {
                     gnbMob = gNode->GetObject<MobilityModel>();
                     break;
@@ -312,7 +343,6 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
     }
 
     // walk list of all nodes to get UEs with this cellId
-    Ptr<NrUeRrc> ueRrc;
     for (auto i = NodeList::Begin(); i != NodeList::End(); ++i)
     {
         Ptr<Node> node = *i;
@@ -323,6 +353,10 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
             if (ueDev)
             {
                 Ptr<NrUeRrc> ueRrc = ueDev->GetRrc();
+                if (!ueRrc)
+                {
+                    continue;
+                }
                 NS_LOG_LOGIC("considering UE IMSI " << ueDev->GetImsi() << " that has cellId "
                                                     << ueRrc->GetCellId());
                 if (ueRrc->GetCellId() == cellId)
@@ -333,16 +367,19 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
                         Ptr<MobilityModel> ueMob = node->GetObject<MobilityModel>();
                         if (ueMob)
                         {
-                            delay = Seconds(gnbMob->GetDistanceFrom(ueMob) / nr_ntn::SPEED_OF_LIGHT_MPS);
+                            delay = Seconds(gnbMob->GetDistanceFrom(ueMob) /
+                                            nr_ntn::SPEED_OF_LIGHT_MPS);
                         }
                     }
-                    NS_LOG_LOGIC("sending SI to IMSI " << ueDev->GetImsi()
-                                                       << " with delay " << delay);
+                    NS_LOG_LOGIC("sending SI to IMSI " << ueDev->GetImsi() << " with delay "
+                                                       << delay);
 
                     Simulator::ScheduleWithContext(node->GetId(),
                                                    delay,
-                                                   &NrUeRrcSapProvider::RecvSystemInformation,
-                                                   ueRrc->GetNrUeRrcSapProvider(),
+                                                   &NrGnbRrcProtocolReal::DeliverSystemInformation,
+                                                   Ptr<NrGnbRrcProtocolReal>(this),
+                                                   cellId,
+                                                   ueRrc,
                                                    msg);
                 }
             }

@@ -1542,8 +1542,24 @@ NrUeRrc::DoRecvSystemInformation(NrRrcSap::SystemInformation msg)
     NS_LOG_FUNCTION(this << " RNTI " << m_rnti << ", primary UL " << GetPrimaryUlIndex()
                          << ", primary DL " << GetPrimaryDlIndex());
 
+    if (m_rrcSapProvider == nullptr)
+    {
+        return;
+    }
+
     if (msg.haveSib2)
     {
+        // 3GPP TS 38.331 Sec. 5.2.2.2 and Sec. 5.2.2.4: system information is
+        // cell-specific and must only be applied when it originates from the
+        // current camped/serving cell.
+        if (msg.cellId != 0 && msg.cellId != m_cellId)
+        {
+            NS_LOG_INFO(this << " IMSI " << m_imsi
+                             << " discarding SystemInformation (SIB2) from non-serving cell "
+                             << msg.cellId << " (serving cell=" << m_cellId
+                             << ", state=" << ToString(m_state) << ")");
+            return;
+        }
         switch (m_state)
         {
         case IDLE_CAMPED_NORMALLY:
