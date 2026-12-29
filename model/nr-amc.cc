@@ -16,8 +16,53 @@
 #include "ns3/object-factory.h"
 #include "ns3/uinteger.h"
 
+#include <algorithm>
+#include <utility>
+
 namespace ns3
 {
+
+namespace
+{
+
+/**
+ * @brief Extract the PRBs of a single subband from a wideband MIMO SINR matrix.
+ *
+ * Per 3GPP TS 38.214 Sec. 5.2.1.4 and 5.2.2.5, subband @p sbIndex starts at PRB
+ * @p sbIndex * @p subbandSize and spans up to @p subbandSize PRBs, clamped to the
+ * carrier bandwidth so exact-multiple bandwidths retain a full last subband and
+ * non-multiple bandwidths extract the trailing partial PRBs.
+ *
+ * @param sbIndex Zero-based subband index.
+ * @param subbandSize Configured nominal subband size in PRBs (must be > 0).
+ * @param sinrMat Wideband MIMO SINR matrix (rank x nRbs).
+ * @return Compact MIMO SINR matrix (rank x sbRbs) containing only this subband's PRBs.
+ */
+NrSinrMatrix
+ExtractSubbandSlice(size_t sbIndex, size_t subbandSize, const NrSinrMatrix& sinrMat)
+{
+    NS_ABORT_MSG_IF(subbandSize == 0, "Subband size must be greater than zero");
+    const auto rank = static_cast<uint8_t>(sinrMat.GetNumRows());
+    const size_t nRbs = sinrMat.GetNumCols();
+    const size_t startRb = sbIndex * subbandSize;
+    if (startRb >= nRbs)
+    {
+        return NrSinrMatrix(rank, 0);
+    }
+    const size_t endRb = std::min(startRb + subbandSize, nRbs);
+    const size_t sbRbs = endRb - startRb;
+    NrSinrMatrix sinrSb(rank, sbRbs);
+    for (uint8_t r = 0; r < rank; ++r)
+    {
+        for (size_t iRb = 0; iRb < sbRbs; ++iRb)
+        {
+            sinrSb(r, iRb) = sinrMat(r, startRb + iRb);
+        }
+    }
+    return sinrSb;
+}
+
+} // namespace
 
 NS_LOG_COMPONENT_DEFINE("NrAmc");
 NS_OBJECT_ENSURE_REGISTERED(NrAmc);
@@ -222,6 +267,11 @@ NrAmc::CreateCqiFeedbackSiso(const SpectrumValue& sinr, uint8_t& mcs) const
         }
 
         mcs = 0;
+        if (rbMap.empty())
+        {
+            return 0;
+        }
+
         Ptr<NrErrorModelOutput> output;
         while (mcs <= m_errorModel->GetMaxMcs())
         {
@@ -239,29 +289,18 @@ NrAmc::CreateCqiFeedbackSiso(const SpectrumValue& sinr, uint8_t& mcs) const
             mcs++;
         }
 
-        if (mcs > 0)
+        if (mcs == 0)
         {
-            mcs--;
-        }
-
-        if ((output->m_tbler > 0.1) && (mcs == 0))
-        {
+            // Even MCS 0 exceeds target BLER: report CQI 0 ("out of range") per
+            // 3GPP TS 38.214 Sec. 5.2.2.1.
             cqi = 0;
-        }
-        else if (mcs == m_errorModel->GetMaxMcs())
-        {
-            cqi = 15; // all MCSs can guarantee the 10 % of BER
         }
         else
         {
-            double s = m_errorModel->GetSpectralEfficiencyForMcs(mcs);
-            cqi = 0;
-            while ((cqi < 15) && (m_errorModel->GetSpectralEfficiencyForCqi(cqi + 1) <= s))
-            {
-                ++cqi;
-            }
+            mcs--;
+            cqi = GetWbCqiFromMcs(mcs);
         }
-        NS_LOG_DEBUG(this << "\t MCS " << (uint16_t)mcs << "-> CQI " << cqi);
+        NS_LOG_DEBUG(this << "\t MCS " << (uint16_t)mcs << "-> CQI " << +cqi);
     }
     return cqi;
 }
@@ -354,16 +393,52 @@ NrAmc::GetBer() const
 NrAmc::McsParams
 NrAmc::GetMaxMcsParams(const NrSinrMatrix& sinrMat, size_t subbandSize) const
 {
-    auto wbMcs = GetMcs(sinrMat);
-    auto wbCqi = GetWbCqiFromMcs(wbMcs);
-    auto sbMcs = GetSbMcs(subbandSize, sinrMat);
+    NS_ABORT_MSG_IF(subbandSize == 0, "Subband size must be greater than zero");
 
-    std::vector<uint8_t> sbCqis;
-    sbCqis.resize(sbMcs.size());
+    auto selectMcsAndCqi = [this](const NrSinrMatrix& mat) -> std::pair<uint8_t, uint8_t> {
+        switch (m_amcModel)
+        {
+        case ShannonModel:
+            NS_ABORT_MSG("ShannonModel is not yet supported");
+            break;
+        case ErrorModel: {
+            uint8_t mcs = 0;
+            const uint8_t maxMcs = m_errorModel->GetMaxMcs();
+            while (mcs <= maxMcs)
+            {
+                // TODO: Change target TBLER from default 0.1 when using MCS table 3
+                if (CalcTblerForMimoMatrix(mcs, mat) > 0.1)
+                {
+                    break;
+                }
+                mcs++;
+            }
+            if (mcs == 0)
+            {
+                // MCS 0 exceeds target BLER (or no active RBs): report CQI 0 ("out of range")
+                // per 3GPP TS 38.214 Sec. 5.2.2.1.
+                return {0, 0};
+            }
+            mcs--;
+            return {mcs, GetWbCqiFromMcs(mcs)};
+        }
+        default:
+            NS_ABORT_MSG("AMC model not supported");
+            break;
+        }
+        return {0, 0};
+    };
 
-    std::transform(sbMcs.begin(), sbMcs.end(), sbCqis.begin(), [&](uint8_t mcs) {
-        return GetWbCqiFromMcs(mcs);
-    });
+    const auto [wbMcs, wbCqi] = selectMcsAndCqi(sinrMat);
+
+    const auto nRbs = sinrMat.GetNumRbs();
+    const auto nSbs = (nRbs + subbandSize - 1) / subbandSize;
+    std::vector<uint8_t> sbCqis(nSbs, 0);
+    for (size_t i = 0; i < nSbs; ++i)
+    {
+        auto sinrSb = ExtractSubbandSlice(i, subbandSize, sinrMat);
+        sbCqis[i] = selectMcsAndCqi(sinrSb).second;
+    }
 
     auto tbSize = CalcTbSizeForMimoMatrix(wbMcs, sinrMat);
     return McsParams{wbMcs, wbCqi, sbCqis, tbSize};
@@ -372,14 +447,14 @@ NrAmc::GetMaxMcsParams(const NrSinrMatrix& sinrMat, size_t subbandSize) const
 std::vector<uint8_t>
 NrAmc::GetSbMcs(const size_t subbandSize, const NrSinrMatrix& sinrMat) const
 {
+    NS_ABORT_MSG_IF(subbandSize == 0, "Subband size must be greater than zero");
     auto nRbs = sinrMat.GetNumRbs();
     auto nSbs = (nRbs + subbandSize - 1) / subbandSize;
     auto sbMcs = std::vector<uint8_t>(nSbs, 0);
 
-    size_t lastSubbandSize = sinrMat.GetNumCols() % subbandSize;
     for (size_t i = 0; i < sbMcs.size(); i++)
     {
-        auto sinrSb = ExtractSbFromMat(i, i != (nSbs - 1) ? subbandSize : lastSubbandSize, sinrMat);
+        auto sinrSb = ExtractSubbandSlice(i, subbandSize, sinrMat);
         sbMcs[i] = GetMcs(sinrSb);
     }
     return sbMcs;
@@ -390,16 +465,7 @@ NrAmc::ExtractSbFromMat(const uint8_t sbIndex,
                         const size_t subbandSize,
                         const NrSinrMatrix& sinrMat) const
 {
-    const auto rank = static_cast<uint8_t>(sinrMat.GetNumRows());
-    DoubleMatrixArray sinrSb(rank, sinrMat.GetNumCols());
-    for (uint8_t r = 0; r < rank; r++)
-    {
-        for (size_t iRb = sbIndex * subbandSize; iRb < (sbIndex + 1) * subbandSize; iRb++)
-        {
-            sinrSb(r, iRb) = sinrMat(r, iRb);
-        }
-    }
-    return sinrSb;
+    return ExtractSubbandSlice(sbIndex, subbandSize, sinrMat);
 }
 
 NrSinrMatrix
@@ -463,13 +529,10 @@ NrAmc::GetMaxMcsForErrorModel(const NrSinrMatrix& sinrMat) const
 uint8_t
 NrAmc::GetWbCqiFromMcs(uint8_t mcs) const
 {
-    // Based on OSS CreateCqiFeedbackSiso
+    // Map a passing MCS (including MCS 0 when BLER <= 0.1) to CQI per 3GPP TS 38.214 Sec. 5.2.2.1.
+    // Callers report CQI 0 directly when MCS 0 fails (out of range).
     auto cqi = uint8_t{0};
-    if (mcs == 0)
-    {
-        cqi = 0;
-    }
-    else if (mcs == m_errorModel->GetMaxMcs())
+    if (mcs == m_errorModel->GetMaxMcs())
     {
         // TODO: define constant for max CQI
         cqi = 15;
@@ -477,7 +540,6 @@ NrAmc::GetWbCqiFromMcs(uint8_t mcs) const
     else
     {
         auto s = m_errorModel->GetSpectralEfficiencyForMcs(mcs);
-        cqi = 0;
         // TODO: define constant for max CQI
         while ((cqi < 15) && (m_errorModel->GetSpectralEfficiencyForCqi(cqi + 1) <= s))
         {
@@ -490,11 +552,6 @@ NrAmc::GetWbCqiFromMcs(uint8_t mcs) const
 double
 NrAmc::CalcTblerForMimoMatrix(uint8_t mcs, const NrSinrMatrix& sinrMat) const
 {
-    auto dummyRnti = uint16_t{0};
-    auto dummyCellId = uint16_t{0};
-    auto duration = Time{1.0}; // Use an arbitrary non-zero time as the chunk duration
-    auto mimoChunk = MimoSinrChunk{sinrMat, dummyRnti, dummyCellId, duration};
-    auto mimoChunks = std::vector<MimoSinrChunk>{mimoChunk};
     auto rank = sinrMat.GetRank();
 
     // Create the RB map (indices of used RBs, i.e., indices of RBs where SINR is non-zero)
@@ -502,9 +559,13 @@ NrAmc::CalcTblerForMimoMatrix(uint8_t mcs, const NrSinrMatrix& sinrMat) const
     int nRbs = static_cast<int>(sinrMat.GetNumRbs());
     for (int rbIdx = 0; rbIdx < nRbs; rbIdx++)
     {
-        if (sinrMat(0, rbIdx) != 0.0)
+        for (uint8_t r = 0; r < rank; ++r)
         {
-            rbMap.push_back(rbIdx);
+            if (sinrMat(r, rbIdx) != 0.0)
+            {
+                rbMap.push_back(rbIdx);
+                break;
+            }
         }
     }
 
@@ -513,7 +574,14 @@ NrAmc::CalcTblerForMimoMatrix(uint8_t mcs, const NrSinrMatrix& sinrMat) const
         return 1.0;
     }
 
-    auto tbSize = CalcTbSizeForMimoMatrix(mcs, sinrMat);
+    auto dummyRnti = uint16_t{0};
+    auto dummyCellId = uint16_t{0};
+    auto duration = Time{1.0}; // Use an arbitrary non-zero time as the chunk duration
+    auto mimoChunk = MimoSinrChunk{sinrMat, dummyRnti, dummyCellId, duration};
+    auto mimoChunks = std::vector<MimoSinrChunk>{mimoChunk};
+
+    auto nRbSyms = static_cast<uint32_t>(rbMap.size() * NR_AMC_NUM_SYMBOLS_DEFAULT);
+    auto tbSize = CalculateTbSize(mcs, rank, nRbSyms);
     auto dummyHistory = NrErrorModel::NrErrorModelHistory{}; // Create empty HARQ history
     auto outputOfEm = m_errorModel->GetTbDecodificationStatsMimo(mimoChunks,
                                                                  rbMap,
@@ -527,9 +595,21 @@ NrAmc::CalcTblerForMimoMatrix(uint8_t mcs, const NrSinrMatrix& sinrMat) const
 uint32_t
 NrAmc::CalcTbSizeForMimoMatrix(uint8_t mcs, const NrSinrMatrix& sinrMat) const
 {
-    auto nRbs = sinrMat.GetNumRbs();
-    auto nRbSyms = nRbs * NR_AMC_NUM_SYMBOLS_DEFAULT;
-    auto rank = sinrMat.GetRank();
+    const auto rank = sinrMat.GetRank();
+    const size_t totalRbs = sinrMat.GetNumRbs();
+    size_t nRbs = 0;
+    for (size_t rbIdx = 0; rbIdx < totalRbs; ++rbIdx)
+    {
+        for (uint8_t r = 0; r < rank; ++r)
+        {
+            if (sinrMat(r, rbIdx) != 0.0)
+            {
+                ++nRbs;
+                break;
+            }
+        }
+    }
+    auto nRbSyms = static_cast<uint32_t>(nRbs * NR_AMC_NUM_SYMBOLS_DEFAULT);
     return CalculateTbSize(mcs, rank, nRbSyms);
 }
 
