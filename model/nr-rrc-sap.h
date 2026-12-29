@@ -765,8 +765,9 @@ class NR_EXPORT NrRrcSap
     /// SystemInformation structure
     struct NR_EXPORT SystemInformation
     {
-        bool haveSib2;                    ///< have SIB2?
+        bool haveSib2{false};             ///< have SIB2?
         SystemInformationBlockType2 sib2; ///< SIB2
+        uint16_t cellId{0};               ///< Originating cell ID (0 if unspecified)
     };
 
     /// AsConfig structure

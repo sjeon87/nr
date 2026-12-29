@@ -41,8 +41,10 @@
 #include "ns3/nr-rlc-tm.h"
 #include "ns3/nr-rlc-um.h"
 #include "ns3/nr-rrc-header.h"
+#include "ns3/nr-rrc-protocol-ideal.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/nr-rrc-sap.h"
+#include "ns3/nr-ue-mac.h"
 #include "ns3/nr-ue-net-device.h"
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
@@ -14342,6 +14344,1622 @@ class NrNtnHoLeavingPrepFailureReleaseTestCase : public TestCase
 
 /**
  * @ingroup tests
+ * @brief Spy UE CPHY SAP provider recording uplink frequency/bandwidth, reference signal
+ *        power, and DL bandwidth reconfigurations for cross-cell SIB2 guard verification.
+ */
+class SpySib2UeCphySapProvider : public NrUeCphySapProvider
+{
+  public:
+    /**
+     * @brief Construct spy CPHY provider tuned to @p arfcn.
+     *
+     * @param arfcn Carrier ARFCN owned by this UE BWP.
+     */
+    explicit SpySib2UeCphySapProvider(uint32_t arfcn = 100)
+        : m_arfcn(arfcn)
+    {
+    }
+
+    void Reset() override
+    {
+    }
+
+    void StartCellSearch(uint32_t arfcn) override
+    {
+        m_arfcn = arfcn;
+    }
+
+    void SynchronizeWithGnb(uint16_t cellId) override
+    {
+        m_cellId = cellId;
+    }
+
+    void SynchronizeWithGnb(uint16_t cellId, uint32_t arfcn) override
+    {
+        m_cellId = cellId;
+        m_arfcn = arfcn;
+    }
+
+    uint16_t GetCellId() override
+    {
+        return m_cellId;
+    }
+
+    uint32_t GetArfcn() override
+    {
+        return m_arfcn;
+    }
+
+    void SetNumerology(uint16_t) override
+    {
+    }
+
+    void SetDlBandwidth(uint16_t dlBandwidth) override
+    {
+        ++setDlBandwidthCount;
+        lastDlBandwidth = dlBandwidth;
+    }
+
+    void ConfigureUplink(uint32_t ulArfcn, uint16_t ulBandwidth) override
+    {
+        ++configureUplinkCount;
+        lastUlArfcn = ulArfcn;
+        lastUlBandwidth = ulBandwidth;
+        configureUplinkHistory.emplace_back(ulArfcn, ulBandwidth);
+    }
+
+    void ConfigureReferenceSignalPower(int8_t referenceSignalPower) override
+    {
+        ++configureRefSigPowerCount;
+        lastRefSigPower = referenceSignalPower;
+    }
+
+    void SetRnti(uint16_t) override
+    {
+    }
+
+    void SetTransmissionMode(uint8_t) override
+    {
+    }
+
+    void SetSrsConfigurationIndex(uint16_t) override
+    {
+    }
+
+    void SetPa(double) override
+    {
+    }
+
+    void SetRsrpFilterCoefficient(uint8_t) override
+    {
+    }
+
+    void ResetPhyAfterRlf() override
+    {
+    }
+
+    void ResetRlfParams() override
+    {
+    }
+
+    void StartInSyncDetection() override
+    {
+    }
+
+    void StartRadioLinkMonitoring() override
+    {
+    }
+
+    void StopRadioLinkMonitoring() override
+    {
+    }
+
+    Time GetLastDciTime() override
+    {
+        return Seconds(0);
+    }
+
+    void SetImsi(uint64_t) override
+    {
+    }
+
+    void SetSymbolsPerSlot(uint32_t) override
+    {
+    }
+
+    void SetPattern(std::string) override
+    {
+    }
+
+    void SetDlCtrlSyms(uint8_t) override
+    {
+    }
+
+    void SetUlCtrlSyms(uint8_t) override
+    {
+    }
+
+    void SetNumRbPerRbg(uint32_t) override
+    {
+    }
+
+    uint32_t configureUplinkCount{0};      ///< Total ConfigureUplink calls received
+    uint32_t lastUlArfcn{0};               ///< Most recent ConfigureUplink UL ARFCN
+    uint16_t lastUlBandwidth{0};           ///< Most recent ConfigureUplink UL bandwidth
+    std::vector<std::pair<uint32_t, uint16_t>>
+        configureUplinkHistory;            ///< Sequence of (ulArfcn, ulBandwidth) calls
+    uint32_t configureRefSigPowerCount{0}; ///< Total ConfigureReferenceSignalPower calls
+    int8_t lastRefSigPower{0};             ///< Most recent ConfigureReferenceSignalPower value
+    uint32_t setDlBandwidthCount{0};       ///< Total SetDlBandwidth calls received
+    uint16_t lastDlBandwidth{0};           ///< Most recent SetDlBandwidth value
+
+  private:
+    uint16_t m_cellId{0};   ///< Synchronized cell ID
+    uint32_t m_arfcn{100};  ///< Configured carrier ARFCN
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy UE CMAC SAP provider recording RACH configuration and random access starts
+ *        for cross-cell SIB2 guard verification.
+ */
+class SpySib2UeCmacSapProvider : public NrUeCmacSapProvider
+{
+  public:
+    void ConfigureRach(RachConfig rc) override
+    {
+        ++configureRachCount;
+        lastRachConfig = rc;
+    }
+
+    void StartContentionBasedRandomAccessProcedure() override
+    {
+        ++contentionRachCount;
+    }
+
+    void StartNonContentionBasedRandomAccessProcedure(uint16_t rnti, uint8_t, uint8_t) override
+    {
+        ++nonContentionRachCount;
+        lastNcRachRnti = rnti;
+    }
+
+    void AddLc(uint8_t, LogicalChannelConfig, NrMacSapUser*) override
+    {
+    }
+
+    void RemoveLc(uint8_t) override
+    {
+    }
+
+    void Reset() override
+    {
+    }
+
+    void SetRnti(uint16_t) override
+    {
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    void SetImsi(uint64_t) override
+    {
+    }
+
+    void RegisterToGnb(uint16_t cellId) override
+    {
+        lastRegisteredCellId = cellId;
+    }
+
+    uint32_t configureRachCount{0};      ///< Total ConfigureRach calls received
+    RachConfig lastRachConfig{};         ///< Most recent RACH config applied
+    uint32_t contentionRachCount{0};     ///< Contention-based RACH procedures started
+    uint32_t nonContentionRachCount{0};  ///< Non-contention RACH procedures started
+    uint16_t lastNcRachRnti{0};          ///< Most recent NC-RACH RNTI
+    uint16_t lastRegisteredCellId{0};    ///< Most recent cellId passed to RegisterToGnb
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight NrGnbNetDevice subclass that skips full PHY/MAC ConfigureCell() during
+ *        Node::Initialize() so isolated protocol SIB2 tests can register gNB cellIds in
+ *        NodeList without spectrum channels.
+ */
+class StubSib2GnbNetDevice : public NrGnbNetDevice
+{
+  public:
+    /**
+     * @brief Get the TypeId.
+     *
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::StubSib2GnbNetDevice")
+                                .SetParent<NrGnbNetDevice>()
+                                .AddConstructor<StubSib2GnbNetDevice>();
+        return tid;
+    }
+
+  protected:
+    void DoInitialize() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight NrUeNetDevice subclass that skips NAS initialization during
+ *        Node::Initialize() so isolated NrUeRrc SIB2 tests can register UE devices in NodeList
+ *        with spy PHY/MAC SAPs.
+ */
+class StubSib2UeNetDevice : public NrUeNetDevice
+{
+  public:
+    /**
+     * @brief Get the TypeId.
+     *
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::StubSib2UeNetDevice")
+                                .SetParent<NrUeNetDevice>()
+                                .AddConstructor<StubSib2UeNetDevice>();
+        return tid;
+    }
+
+  protected:
+    void DoInitialize() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight multi-BWP two-cell harness for deterministic cross-cell SIB2 delivery
+ *        tests covering NrGnbRrcProtocolReal (UseRealAirDelayForSib2=true/false),
+ *        NrGnbRrcProtocolIdeal, TDD/FDD inter-frequency HO/CHO, and RLF cell reselection.
+ *
+ * Stack-allocated SAP spies are declared before ns-3 smart pointers, and the RAII destructor
+ * explicitly disposes all devices/protocols and invokes Simulator::Destroy() before any stack
+ * spy unwinds.
+ */
+struct StaleSib2Harness
+{
+    static constexpr uint16_t kCell1 = 1;           ///< Source cell ID
+    static constexpr uint16_t kCell2 = 2;           ///< Target cell ID
+    static constexpr uint32_t kCell1DlArfcn = 100;  ///< Cell 1 DL ARFCN
+    static constexpr uint32_t kCell1UlFdd = 101;    ///< Cell 1 FDD UL ARFCN
+    static constexpr uint32_t kCell2DlArfcn = 200;  ///< Cell 2 DL ARFCN
+    static constexpr uint32_t kCell2UlFdd = 201;    ///< Cell 2 FDD UL ARFCN
+    static constexpr uint16_t kCell1UlBw = 50;      ///< Cell 1 UL bandwidth (RBs)
+    static constexpr uint16_t kCell2UlBw = 25;      ///< Cell 2 UL bandwidth (RBs)
+    static constexpr int8_t kCell1RefPwr = 30;      ///< Cell 1 referenceSignalPower (dBm)
+    static constexpr int8_t kCell2RefPwr = 18;      ///< Cell 2 referenceSignalPower (dBm)
+    static constexpr uint8_t kCell1Preambles = 52;  ///< Cell 1 numberOfRaPreambles
+    static constexpr uint8_t kCell1PtxMax = 10;     ///< Cell 1 preambleTransMax
+    static constexpr uint8_t kCell1RarWin = 10;     ///< Cell 1 raResponseWindowSize
+    static constexpr uint8_t kCell1ConnFail = 2;    ///< Cell 1 connEstFailCount
+    static constexpr uint8_t kCell2Preambles = 40;  ///< Cell 2 numberOfRaPreambles
+    static constexpr uint8_t kCell2PtxMax = 20;     ///< Cell 2 preambleTransMax
+    static constexpr uint8_t kCell2RarWin = 20;     ///< Cell 2 raResponseWindowSize
+    static constexpr uint8_t kCell2ConnFail = 3;    ///< Cell 2 connEstFailCount
+
+    /// Recorded Sib2Received trace event.
+    struct Sib2TraceRecord
+    {
+        Time time;        ///< Simulation timestamp when Sib2Received fired
+        uint16_t cellId;  ///< Serving cell ID reported by NrUeRrc
+        uint16_t rnti;    ///< UE RNTI reported by NrUeRrc
+    };
+
+    // Stack SAP spies/stubs declared FIRST so they outlive ns-3 objects during destruction.
+    std::vector<SpySib2UeCphySapProvider> cphySpies; ///< Per-BWP UE CPHY SAP spies
+    std::vector<SpySib2UeCmacSapProvider> cmacSpies; ///< Per-BWP UE CMAC SAP spies
+    MockPdcpWrapCcmRrcSapProvider ccmStub;           ///< Minimal UE CCM SAP provider
+    MockPdcpWrapMacSapProvider macStub;              ///< Minimal UE MAC SAP provider
+    RrcDispSpyUeRrcSapUser rrcUserSpy;               ///< UE RRC SAP user spy (SRB0/SRB1)
+    RrcDispSpyAsSapUser asSpy;                       ///< UE AS SAP user spy
+    StubGnbRrcSapProvider gnbProviderStub1;          ///< Cell 1 gNB RRC SAP provider stub
+    StubGnbRrcSapProvider gnbProviderStub2;          ///< Cell 2 gNB RRC SAP provider stub
+    std::vector<Sib2TraceRecord> sib2Records;        ///< Captured Sib2Received trace events
+
+    bool isIdeal{false};                             ///< True for Ideal RRC, false for Real RRC
+    bool isFdd{false};                               ///< True for 4-BWP FDD, false for 2-BWP TDD
+    uint16_t cell1DlBwp{0};                          ///< Cell 1 DL BWP index
+    uint16_t cell1UlBwp{0};                          ///< Cell 1 UL BWP index
+    uint16_t cell2DlBwp{1};                          ///< Cell 2 DL BWP index
+    uint16_t cell2UlBwp{1};                          ///< Cell 2 UL BWP index
+
+    Ptr<Node> gnbNode1;                              ///< Cell 1 gNB node (39,000 km NTN GEO)
+    Ptr<Node> gnbNode2;                              ///< Cell 2 gNB node (600 km NTN LEO)
+    Ptr<Node> ueNode;                                ///< UE node at origin
+    Ptr<NrGnbNetDevice> gnbDev1;                     ///< Cell 1 gNB NetDevice
+    Ptr<NrGnbNetDevice> gnbDev2;                     ///< Cell 2 gNB NetDevice
+    Ptr<BandwidthPartGnb> bwp1;                      ///< Cell 1 gNB BWP metadata
+    Ptr<BandwidthPartGnb> bwp2;                      ///< Cell 2 gNB BWP metadata
+    Ptr<nr::NrGnbRrcProtocolReal> protoReal1;        ///< Cell 1 Real RRC protocol (if !isIdeal)
+    Ptr<nr::NrGnbRrcProtocolReal> protoReal2;        ///< Cell 2 Real RRC protocol (if !isIdeal)
+    Ptr<NrGnbRrcProtocolIdeal> protoIdeal1;          ///< Cell 1 Ideal RRC protocol (if isIdeal)
+    Ptr<NrGnbRrcProtocolIdeal> protoIdeal2;          ///< Cell 2 Ideal RRC protocol (if isIdeal)
+    Ptr<NrUeNetDevice> ueDev;                        ///< UE NetDevice registered in NodeList
+    Ptr<NrUeRrc> ueRrc;                              ///< Real NrUeRrc under test
+
+    /**
+     * @brief Build nodes, gNB RRC protocol instances, and multi-BWP NrUeRrc.
+     *
+     * @param useIdealRrc True for NrGnbRrcProtocolIdeal, false for NrGnbRrcProtocolReal.
+     * @param useRealAirDelayForSib2 Value for NrGnbRrcProtocolReal::UseRealAirDelayForSib2.
+     * @param fddMode If true, create 4 BWPs (separate DL/UL carriers per cell); else 2 TDD BWPs.
+     */
+    void Init(bool useIdealRrc, bool useRealAirDelayForSib2, bool fddMode)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        isIdeal = useIdealRrc;
+        isFdd = fddMode;
+
+        const uint16_t numBwps = fddMode ? 4u : 2u;
+        cphySpies.clear();
+        cphySpies.reserve(numBwps);
+        cmacSpies.clear();
+        cmacSpies.resize(numBwps);
+
+        if (fddMode)
+        {
+            cell1DlBwp = 0;
+            cell1UlBwp = 1;
+            cell2DlBwp = 2;
+            cell2UlBwp = 3;
+            cphySpies.emplace_back(kCell1DlArfcn);
+            cphySpies.emplace_back(kCell1UlFdd);
+            cphySpies.emplace_back(kCell2DlArfcn);
+            cphySpies.emplace_back(kCell2UlFdd);
+        }
+        else
+        {
+            cell1DlBwp = 0;
+            cell1UlBwp = 0;
+            cell2DlBwp = 1;
+            cell2UlBwp = 1;
+            cphySpies.emplace_back(kCell1DlArfcn);
+            cphySpies.emplace_back(kCell2DlArfcn);
+        }
+
+        // Place Cell 1 at 39,000 km (~130.09 ms one-way light time) and Cell 2 at 600 km (~2 ms).
+        gnbNode1 = CreateObject<Node>();
+        gnbNode2 = CreateObject<Node>();
+        ueNode = CreateObject<Node>();
+
+        Ptr<ConstantPositionMobilityModel> mob1 = CreateObject<ConstantPositionMobilityModel>();
+        mob1->SetPosition(Vector(0.0, 0.0, 39000000.0));
+        gnbNode1->AggregateObject(mob1);
+
+        Ptr<ConstantPositionMobilityModel> mob2 = CreateObject<ConstantPositionMobilityModel>();
+        mob2->SetPosition(Vector(0.0, 0.0, 600000.0));
+        gnbNode2->AggregateObject(mob2);
+
+        Ptr<ConstantPositionMobilityModel> ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(ueMob);
+
+        auto setupGnb = [&](Ptr<Node> node,
+                            uint16_t cellId,
+                            StubGnbRrcSapProvider& provStub,
+                            Ptr<NrGnbNetDevice>& outDev,
+                            Ptr<BandwidthPartGnb>& outBwp,
+                            Ptr<nr::NrGnbRrcProtocolReal>& outReal,
+                            Ptr<NrGnbRrcProtocolIdeal>& outIdeal) {
+            outDev = CreateObject<StubSib2GnbNetDevice>();
+            outDev->SetCellId(cellId);
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            gnbRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(1);
+            outBwp = CreateObject<BandwidthPartGnb>();
+            outBwp->SetCellId(cellId);
+            outBwp->SetBwpId(0);
+            Ptr<NrGnbPhy> gnbPhy = CreateObject<NrGnbPhy>();
+            Ptr<NrGnbMac> gnbMac = CreateObject<NrGnbMac>();
+            Ptr<NrMacSchedulerTdmaRR> gnbSched = CreateObject<NrMacSchedulerTdmaRR>();
+            gnbPhy->SetPhySapUser(gnbMac->GetPhySapUser());
+            gnbMac->SetNrMacSchedSapProvider(gnbSched->GetMacSchedSapProvider());
+            gnbSched->SetMacSchedSapUser(gnbMac->GetNrMacSchedSapUser());
+            outBwp->SetPhy(gnbPhy);
+            outBwp->SetMac(gnbMac);
+            outBwp->SetNrMacScheduler(gnbSched);
+            std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap;
+            ccMap[0] = outBwp;
+            gnbRrc->ConfigureCarriers(ccMap);
+
+            if (useIdealRrc)
+            {
+                outIdeal = CreateObject<NrGnbRrcProtocolIdeal>();
+                outIdeal->SetNrGnbRrcSapProvider(&provStub);
+                gnbRrc->SetNrGnbRrcSapUser(outIdeal->GetNrGnbRrcSapUser());
+                gnbRrc->AggregateObject(outIdeal);
+            }
+            else
+            {
+                outReal = CreateObject<nr::NrGnbRrcProtocolReal>();
+                outReal->SetCellId(cellId);
+                outReal->SetAttribute("UseRealAirDelayForSib2",
+                                      BooleanValue(useRealAirDelayForSib2));
+                outReal->SetNrGnbRrcSapProvider(&provStub);
+                gnbRrc->SetNrGnbRrcSapUser(outReal->GetNrGnbRrcSapUser());
+                gnbRrc->AggregateObject(outReal);
+            }
+            outDev->SetRrc(gnbRrc);
+            outDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<BwpManagerGnb>()));
+            node->AddDevice(outDev);
+        };
+
+        setupGnb(gnbNode1, kCell1, gnbProviderStub1, gnbDev1, bwp1, protoReal1, protoIdeal1);
+        setupGnb(gnbNode2, kCell2, gnbProviderStub2, gnbDev2, bwp2, protoReal2, protoIdeal2);
+
+        ueRrc = CreateObject<NrUeRrc>();
+        ueRrc->SetUseRlcSm(false);
+        ueRrc->SetAttribute("EnableRachLessHandover", BooleanValue(false));
+        ueRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(numBwps);
+        ueRrc->InitializeSap();
+        ueRrc->SetNrCcmRrcSapProvider(&ccmStub);
+        ueRrc->SetNrMacSapProvider(&macStub);
+        for (uint16_t i = 0; i < numBwps; ++i)
+        {
+            ueRrc->SetNrUeCphySapProvider(&cphySpies[i], i);
+            ueRrc->SetNrUeCmacSapProvider(&cmacSpies[i], i);
+        }
+        rrcUserSpy.ueRrcSapProvider = ueRrc->GetNrUeRrcSapProvider();
+        ueRrc->SetNrUeRrcSapUser(&rrcUserSpy);
+        ueRrc->SetAsSapUser(&asSpy);
+        ueRrc->SetImsi(1);
+        ueRrc->InitializeSrb0();
+
+        ueDev = CreateObject<StubSib2UeNetDevice>();
+        ueDev->SetAttribute("NrUeRrc", PointerValue(ueRrc));
+        ueDev->SetImsi(1);
+        ueNode->AddDevice(ueDev);
+
+        ueRrc->TraceConnectWithoutContext(
+            "Sib2Received",
+            MakeBoundCallback(
+                +[](std::vector<Sib2TraceRecord>* out, uint64_t, uint16_t cid, uint16_t rnti) {
+                    out->push_back({Simulator::Now(), cid, rnti});
+                },
+                &sib2Records));
+    }
+
+    /**
+     * @brief Get the active gNB RRC SAP user for Cell 1 or Cell 2.
+     *
+     * @param cellId kCell1 or kCell2.
+     * @return Pointer to the corresponding NrGnbRrcSapUser.
+     */
+    NrGnbRrcSapUser* GetGnbRrcSapUser(uint16_t cellId) const
+    {
+        if (cellId == kCell1)
+        {
+            return isIdeal ? protoIdeal1->GetNrGnbRrcSapUser() : protoReal1->GetNrGnbRrcSapUser();
+        }
+        return isIdeal ? protoIdeal2->GetNrGnbRrcSapUser() : protoReal2->GetNrGnbRrcSapUser();
+    }
+
+    /**
+     * @brief Build Cell 1's SystemInformation (SIB2) with distinct UL/RACH/power parameters.
+     *
+     * @return Populated Cell 1 SystemInformation message.
+     */
+    NrRrcSap::SystemInformation MakeCell1Sib2() const
+    {
+        NrRrcSap::SystemInformation si{};
+        si.haveSib2 = true;
+        si.sib2.freqInfo.ulCarrierFreq = isFdd ? kCell1UlFdd : kCell1DlArfcn;
+        si.sib2.freqInfo.ulBandwidth = kCell1UlBw;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+            kCell1Preambles;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+            kCell1PtxMax;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.raResponseWindowSize =
+            kCell1RarWin;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount =
+            kCell1ConnFail;
+        si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = kCell1RefPwr;
+        return si;
+    }
+
+    /**
+     * @brief Build Cell 2's SystemInformation (SIB2) with distinct UL/RACH/power parameters.
+     *
+     * @return Populated Cell 2 SystemInformation message.
+     */
+    NrRrcSap::SystemInformation MakeCell2Sib2() const
+    {
+        NrRrcSap::SystemInformation si{};
+        si.haveSib2 = true;
+        si.sib2.freqInfo.ulCarrierFreq = isFdd ? kCell2UlFdd : kCell2DlArfcn;
+        si.sib2.freqInfo.ulBandwidth = kCell2UlBw;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+            kCell2Preambles;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+            kCell2PtxMax;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.raResponseWindowSize =
+            kCell2RarWin;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount =
+            kCell2ConnFail;
+        si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = kCell2RefPwr;
+        return si;
+    }
+
+    /**
+     * @brief Build an inter-frequency handover RrcConnectionReconfiguration targeting Cell 2.
+     *
+     * @return Populated handover command targeting kCell2 with Cell 2 UL and RACH config.
+     */
+    NrRrcSap::RrcConnectionReconfiguration MakeInterFreqHoToCell2() const
+    {
+        NrRrcSap::RrcConnectionReconfiguration ho{};
+        ho.rrcTransactionIdentifier = 1;
+        ho.haveMobilityControlInfo = true;
+        ho.mobilityControlInfo.targetPhysCellId = kCell2;
+        ho.mobilityControlInfo.haveCarrierFreq = true;
+        ho.mobilityControlInfo.carrierFreq.dlCarrierFreq = kCell2DlArfcn;
+        ho.mobilityControlInfo.carrierFreq.ulCarrierFreq = isFdd ? kCell2UlFdd : kCell2DlArfcn;
+        ho.mobilityControlInfo.haveCarrierBandwidth = true;
+        ho.mobilityControlInfo.carrierBandwidth.dlBandwidth = kCell2UlBw;
+        ho.mobilityControlInfo.carrierBandwidth.ulBandwidth = kCell2UlBw;
+        ho.mobilityControlInfo.newUeIdentity = 22;
+        ho.mobilityControlInfo.haveRachConfigDedicated = true;
+        ho.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 5;
+        ho.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+            .numberOfRaPreambles = kCell2Preambles;
+        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .preambleTransMax = kCell2PtxMax;
+        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .raResponseWindowSize = kCell2RarWin;
+        ho.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+            .connEstFailCount = kCell2ConnFail;
+        ho.mobilityControlInfo.haveServingCellConfigCommon = true;
+        ho.mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+        ho.mobilityControlInfo.servingCellConfigCommon.ulNumerology = 0;
+        ho.mobilityControlInfo.servingCellConfigCommon.ulCarrierFreq =
+            isFdd ? kCell2UlFdd : kCell2DlArfcn;
+        ho.mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+        ho.mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+        ho.mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+        ho.mobilityControlInfo.servingCellConfigCommon.tddPattern =
+            isFdd ? "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|" : "F|F|F|F|F|F|F|F|F|F|";
+        ho.mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+
+        ho.haveRadioResourceConfigDedicated = true;
+        NrRrcSap::SrbToAddMod srb1{};
+        srb1.srbIdentity = 1;
+        srb1.logicalChannelConfig.priority = 1;
+        srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+        srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+        srb1.logicalChannelConfig.logicalChannelGroup = 0;
+        ho.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+        return ho;
+    }
+
+    /**
+     * @brief Schedule initial attach of ueRrc to Cell 1 reaching CONNECTED_NORMALLY by t = 4 ms.
+     */
+    void ScheduleInitialAttachToCell1()
+    {
+        Simulator::Schedule(MilliSeconds(1), [this]() {
+            ueRrc->GetAsSapProvider()->ForceCampedOnGnb(kCell1, kCell1DlArfcn);
+            if (isFdd)
+            {
+                ueRrc->SetPrimaryUlIndex(cell1UlBwp);
+            }
+            ueRrc->GetAsSapProvider()->Connect();
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = kCell1UlBw;
+            mib.numerology = 0;
+            ueRrc->GetNrUeCphySapUser(cell1DlBwp)
+                ->RecvMasterInformationBlock(kCell1, kCell1DlArfcn, mib);
+
+            ueRrc->GetNrUeRrcSapProvider()->RecvSystemInformation(MakeCell1Sib2());
+        });
+
+        Simulator::Schedule(MilliSeconds(2), [this]() {
+            ueRrc->GetNrUeCmacSapUser(cell1UlBwp)->SetTemporaryCellRnti(11);
+            ueRrc->GetNrUeCmacSapUser(cell1UlBwp)->NotifyRandomAccessSuccessful();
+        });
+
+        Simulator::Schedule(MilliSeconds(3), [this]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 0;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+    }
+
+    /**
+     * @brief Synchronously trigger RLF on Cell 1 and reselect to Cell 2 into IDLE_WAIT_SIB2.
+     */
+    void ExecuteSyncRlfReselectionToCell2()
+    {
+        ueRrc->ForceRadioLinkFailure();
+
+        NrUeCphySapUser::UeMeasurementsParameters measParams{};
+        measParams.m_componentCarrierId = static_cast<uint8_t>(cell2DlBwp);
+        NrUeCphySapUser::UeMeasurementsElement elem{};
+        elem.m_cellId = kCell2;
+        elem.m_rsrp = -80.0;
+        elem.m_rsrq = -10.0;
+        measParams.m_ueMeasurementsList.push_back(elem);
+        ueRrc->GetNrUeCphySapUser(cell2DlBwp)->ReportUeMeasurements(measParams);
+
+        NrRrcSap::MasterInformationBlock mib2{};
+        mib2.dlBandwidth = kCell2UlBw;
+        mib2.numerology = 0;
+        ueRrc->GetNrUeCphySapUser(cell2DlBwp)
+            ->RecvMasterInformationBlock(kCell2, kCell2DlArfcn, mib2);
+
+        NrRrcSap::SystemInformationBlockType1 sib1{};
+        sib1.cellAccessRelatedInfo.cellIdentity = kCell2;
+        sib1.cellAccessRelatedInfo.csgIndication = false;
+        sib1.cellSelectionInfo.qRxLevMin = -70;
+        sib1.servingCellConfigCommon.numerology = 0;
+        sib1.servingCellConfigCommon.ulNumerology = 0;
+        sib1.servingCellConfigCommon.ulCarrierFreq = isFdd ? kCell2UlFdd : kCell2DlArfcn;
+        sib1.servingCellConfigCommon.symbolsPerSlot = 14;
+        sib1.servingCellConfigCommon.dlCtrlSymsNum = 1;
+        sib1.servingCellConfigCommon.ulCtrlSymsNum = 1;
+        sib1.servingCellConfigCommon.tddPattern =
+            isFdd ? "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|" : "F|F|F|F|F|F|F|F|F|F|";
+        sib1.servingCellConfigCommon.rbgSize = 1;
+        ueRrc->GetNrUeCphySapUser(cell2DlBwp)
+            ->RecvSystemInformationBlockType1(kCell2, kCell2DlArfcn, sib1);
+    }
+
+    /**
+     * @brief Count Sib2Received events recorded strictly within (@p tStart, @p tEnd].
+     *
+     * @param tStart Exclusive lower time bound.
+     * @param tEnd Inclusive upper time bound.
+     * @return Number of Sib2Received trace events in the window.
+     */
+    uint32_t CountSib2InWindow(Time tStart, Time tEnd) const
+    {
+        uint32_t count = 0;
+        for (const auto& rec : sib2Records)
+        {
+            if (rec.time > tStart && rec.time <= tEnd)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Dispose all ns-3 devices/protocols and destroy simulator before stack spies unwind.
+     */
+    ~StaleSib2Harness()
+    {
+        if (protoReal1)
+        {
+            protoReal1->SetNrGnbRrcSapProvider(nullptr);
+            protoReal1 = nullptr;
+        }
+        if (protoReal2)
+        {
+            protoReal2->SetNrGnbRrcSapProvider(nullptr);
+            protoReal2 = nullptr;
+        }
+        if (protoIdeal1)
+        {
+            protoIdeal1->SetNrGnbRrcSapProvider(nullptr);
+            protoIdeal1 = nullptr;
+        }
+        if (protoIdeal2)
+        {
+            protoIdeal2->SetNrGnbRrcSapProvider(nullptr);
+            protoIdeal2 = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        ueRrc = nullptr;
+        if (gnbDev1)
+        {
+            gnbDev1->Dispose();
+            gnbDev1 = nullptr;
+        }
+        if (gnbDev2)
+        {
+            gnbDev2->Dispose();
+            gnbDev2 = nullptr;
+        }
+        if (bwp1)
+        {
+            bwp1->Dispose();
+            bwp1 = nullptr;
+        }
+        if (bwp2)
+        {
+            bwp2->Dispose();
+            bwp2 = nullptr;
+        }
+        gnbNode1 = nullptr;
+        gnbNode2 = nullptr;
+        ueNode = nullptr;
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.2.2.2 and Sec. 5.2.2.4 delivery-time cellId validation
+ *        for delayed cross-cell SIB2 across Real RRC (UseRealAirDelayForSib2=true and false),
+ *        Ideal RRC, and NrUeRrc::DoRecvSystemInformation():
+ *        - Sub-test A: NrGnbRrcProtocolReal (UseRealAirDelayForSib2=true, ~130 ms NTN one-way
+ *          delay) + inter-frequency HO (TDD and FDD) to Cell 2; delayed Cell 1 SIB2 must not
+ *          overwrite target UL ARFCN, UL bandwidth, PHY uplink/refPower/FDD-DL-BW config, or
+ *          MAC RACH config;
+ *        - Sub-test B: NrGnbRrcProtocolReal (UseRealAirDelayForSib2=true, ~130 ms NTN delay)
+ *          + autonomous CondEventT1 inter-frequency CHO to Cell 2 (in CONNECTED_HANDOVER);
+ *          delayed Cell 1 SIB2 must not overwrite target mobilityControlInfo UL/RACH config;
+ *        - Sub-test C: NrGnbRrcProtocolReal (UseRealAirDelayForSib2=true, ~130 ms NTN delay)
+ *          + RLF cell reselection to Cell 2 (IDLE_WAIT_SIB2); delayed Cell 1 SIB2 must not
+ *          apply Cell 1 config or trigger StartConnection(), while Cell 2's subsequent SIB2
+ *          must apply Cell 2 config and start contention-based RACH;
+ *        - Sub-test D: NrGnbRrcProtocolReal (UseRealAirDelayForSib2=false, 0 ms delay)
+ *          same-timestamp HO and RLF IDLE_WAIT_SIB2 races must drop stale Cell 1 SIB2 on
+ *          delivery;
+ *        - Sub-test E: NrGnbRrcProtocolIdeal same-timestamp HO and RLF IDLE_WAIT_SIB2 races
+ *          must drop stale Cell 1 SIB2 (covering both immediate and scheduled delivery paths)
+ *          while still delivering legitimate Cell 2 SIB2;
+ *        - Sub-test F: Full-stack NrHelper inter-frequency Real RRC handover with
+ *          UseRealAirDelayForSib2=true (~130 ms source SIB2 air delay) verifying NrUeRrc
+ *          UL bandwidth and NrUeMac RACH config survive Cell 1's late-arriving SIB2.
+ */
+class NrNtnStaleCrossCellSib2GuardTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnStaleCrossCellSib2GuardTestCase()
+        : TestCase("3GPP TS 38.331 5.2.2.2 and 5.2.2.4 delivery-time cellId guard against stale "
+                   "cross-cell SIB2 in Real and Ideal RRC")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-test A: Real RRC with UseRealAirDelayForSib2=true (~130 ms NTN air delay)
+     *        and inter-frequency handover to Cell 2 (TDD or FDD).
+     *
+     * @param fddMode False for 2-BWP TDD, true for 4-BWP FDD.
+     */
+    void VerifyRealRrcDelayedSib2AfterInterFreqHo(bool fddMode)
+    {
+        const std::string tag = fddMode ? "[Sub-test A-FDD: Real ~130ms HO] "
+                                        : "[Sub-test A-TDD: Real ~130ms HO] ";
+        const uint32_t cell2UlArfcn =
+            fddMode ? StaleSib2Harness::kCell2UlFdd : StaleSib2Harness::kCell2DlArfcn;
+
+        StaleSib2Harness h;
+        h.Init(false, true, fddMode);
+        h.ScheduleInitialAttachToCell1();
+
+        bool cell1AtSend = false;
+        uint16_t cellAt60 = 0;
+        NrUeRrc::State stateAt60 = NrUeRrc::IDLE_START;
+        uint8_t ulBwAt60 = 0;
+        uint32_t ulCfgCountAt60 = 0;
+        uint32_t dlPhyUlCfgCountAt60 = 0;
+        uint32_t refPwrCountAt60 = 0;
+        uint32_t ulSetDlBwCountAt60 = 0;
+        uint32_t rachCfgCountAt60 = 0;
+
+        // t = 10 ms: Cell 1 broadcasts SIB2 while UE is on Cell 1 (~130.09 ms -> t ~ 140.09 ms).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            cell1AtSend = (h.ueRrc->GetCellId() == StaleSib2Harness::kCell1) &&
+                          (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+            h.GetGnbRrcSapUser(StaleSib2Harness::kCell1)
+                ->SendSystemInformation(StaleSib2Harness::kCell1, h.MakeCell1Sib2());
+        });
+
+        // t = 30 ms: Inter-frequency HO to Cell 2; t = 35 ms: RA completes on Cell 2.
+        Simulator::Schedule(MilliSeconds(30), [&]() {
+            h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(
+                h.MakeInterFreqHoToCell2());
+        });
+        Simulator::Schedule(MilliSeconds(35), [&]() {
+            h.ueRrc->GetNrUeCmacSapUser(h.cell2UlBwp)->NotifyRandomAccessSuccessful();
+        });
+
+        // t = 50 ms: Cell 2 sends its own SIB2 (600 km -> arrives at t ~ 52.00 ms).
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            h.GetGnbRrcSapUser(StaleSib2Harness::kCell2)
+                ->SendSystemInformation(StaleSib2Harness::kCell2, h.MakeCell2Sib2());
+        });
+
+        // t = 60 ms: Pre-arrival checkpoint confirming Cell 2 parameters are active.
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            cellAt60 = h.ueRrc->GetCellId();
+            stateAt60 = h.ueRrc->GetState();
+            ulBwAt60 = h.ueRrc->GetUlBandwidth();
+            ulCfgCountAt60 = h.cphySpies[h.cell2UlBwp].configureUplinkCount;
+            dlPhyUlCfgCountAt60 = h.cphySpies[h.cell2DlBwp].configureUplinkCount;
+            refPwrCountAt60 = h.cphySpies[h.cell2UlBwp].configureRefSigPowerCount;
+            ulSetDlBwCountAt60 = h.cphySpies[h.cell2UlBwp].setDlBandwidthCount;
+            rachCfgCountAt60 = h.cmacSpies[h.cell2UlBwp].configureRachCount;
+        });
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        const uint32_t staleSib2Count = h.CountSib2InWindow(MilliSeconds(60), MilliSeconds(200));
+        const uint32_t cell2Sib2Count = h.CountSib2InWindow(MilliSeconds(49), MilliSeconds(60));
+        const auto& ulPhy = h.cphySpies[h.cell2UlBwp];
+        const auto& dlPhy = h.cphySpies[h.cell2DlBwp];
+        const auto& ulMac = h.cmacSpies[h.cell2UlBwp];
+
+        NS_TEST_ASSERT_MSG_EQ(cell1AtSend,
+                              true,
+                              tag + "UE must be CONNECTED_NORMALLY on Cell 1 at SIB2 send time");
+        NS_TEST_ASSERT_MSG_EQ(cellAt60, StaleSib2Harness::kCell2, tag + "UE must move to Cell 2");
+        NS_TEST_ASSERT_MSG_EQ(stateAt60,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must finish HO to Cell 2 before t = 60 ms");
+        NS_TEST_ASSERT_MSG_EQ(cell2Sib2Count,
+                              1u,
+                              tag + "Legitimate Cell 2 SIB2 must be delivered before t = 60 ms");
+        NS_TEST_ASSERT_MSG_EQ(+ulBwAt60,
+                              +StaleSib2Harness::kCell2UlBw,
+                              tag + "Cell 2 UL bandwidth must be active at t = 60 ms");
+
+        NS_TEST_EXPECT_MSG_EQ(staleSib2Count,
+                              0u,
+                              tag + "Delayed Cell 1 SIB2 (~130 ms) must be dropped on delivery "
+                                    "and must not fire Sib2Received on Cell 2");
+        NS_TEST_EXPECT_MSG_EQ(+h.ueRrc->GetUlBandwidth(),
+                              +StaleSib2Harness::kCell2UlBw,
+                              tag + "Delayed Cell 1 SIB2 must not overwrite target UL bandwidth");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.configureUplinkCount,
+                              ulCfgCountAt60,
+                              tag + "Delayed Cell 1 SIB2 must not invoke ConfigureUplink on "
+                                    "Cell 2 primary UL PHY");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlArfcn,
+                              cell2UlArfcn,
+                              tag + "Cell 2 UL PHY ARFCN must not be overwritten with Cell 1");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlBandwidth,
+                              StaleSib2Harness::kCell2UlBw,
+                              tag + "Cell 2 UL PHY bandwidth must remain Cell 2's value");
+        NS_TEST_EXPECT_MSG_EQ(dlPhy.configureUplinkCount,
+                              dlPhyUlCfgCountAt60,
+                              tag + "Delayed Cell 1 SIB2 must not invoke ConfigureUplink on "
+                                    "Cell 2 primary DL PHY");
+        NS_TEST_EXPECT_MSG_EQ(dlPhy.lastUlArfcn,
+                              cell2UlArfcn,
+                              tag + "Cell 2 DL PHY UL ARFCN must remain Cell 2's value");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.configureRefSigPowerCount,
+                              refPwrCountAt60,
+                              tag + "Delayed Cell 1 SIB2 must not overwrite referenceSignalPower");
+        NS_TEST_EXPECT_MSG_EQ(+ulPhy.lastRefSigPower,
+                              +StaleSib2Harness::kCell2RefPwr,
+                              tag + "Cell 2 referenceSignalPower must remain Cell 2's value");
+        if (fddMode)
+        {
+            NS_TEST_EXPECT_MSG_EQ(ulPhy.setDlBandwidthCount,
+                                  ulSetDlBwCountAt60,
+                                  tag + "Delayed Cell 1 SIB2 must not overwrite FDD UL PHY "
+                                        "SetDlBandwidth");
+            NS_TEST_EXPECT_MSG_EQ(ulPhy.lastDlBandwidth,
+                                  StaleSib2Harness::kCell2UlBw,
+                                  tag + "FDD UL PHY SetDlBandwidth must remain Cell 2's UL BW");
+        }
+        NS_TEST_EXPECT_MSG_EQ(ulMac.configureRachCount,
+                              rachCfgCountAt60,
+                              tag + "Delayed Cell 1 SIB2 must not overwrite Cell 2 MAC RACH");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.numberOfRaPreambles,
+                              +StaleSib2Harness::kCell2Preambles,
+                              tag + "Cell 2 numberOfRaPreambles must not be overwritten");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.preambleTransMax,
+                              +StaleSib2Harness::kCell2PtxMax,
+                              tag + "Cell 2 preambleTransMax must not be overwritten");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.raResponseWindowSize,
+                              +StaleSib2Harness::kCell2RarWin,
+                              tag + "Cell 2 raResponseWindowSize must not be overwritten");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.connEstFailCount,
+                              +StaleSib2Harness::kCell2ConnFail,
+                              tag + "Cell 2 connEstFailCount must not be overwritten");
+    }
+
+    /**
+     * @brief Sub-test B: Real RRC with UseRealAirDelayForSib2=true (~130 ms NTN delay) and
+     *        autonomous CondEventT1 inter-frequency CHO to Cell 2 remaining in
+     *        CONNECTED_HANDOVER when Cell 1's delayed SIB2 arrives.
+     */
+    void VerifyRealRrcDelayedSib2DuringInterFreqCho()
+    {
+        const std::string tag = "[Sub-test B: Real ~130ms CHO CONNECTED_HANDOVER] ";
+
+        StaleSib2Harness h;
+        h.Init(false, true, false);
+        h.ScheduleInitialAttachToCell1();
+
+        bool cell1AtSend = false;
+        uint16_t cellAt60 = 0;
+        NrUeRrc::State stateAt60 = NrUeRrc::IDLE_START;
+        uint32_t ulCfgCountAt60 = 0;
+        uint32_t refPwrCountAt60 = 0;
+        uint32_t rachCfgCountAt60 = 0;
+
+        // t = 5 ms: Configure CondEventT1 CHO targeting Cell 2 at t = 40 ms.
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            NrRrcSap::RrcConnectionReconfiguration choCfg{};
+            choCfg.rrcTransactionIdentifier = 2;
+            choCfg.haveConditionalReconfiguration = true;
+            NrRrcSap::CondReconfigToAddMod item{};
+            item.condReconfigId = 1;
+            NrRrcSap::CondTriggerConfig cond{};
+            cond.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+            cond.t1Threshold = MilliSeconds(40);
+            cond.t1Duration = MilliSeconds(100);
+            cond.timeToTrigger = MilliSeconds(0);
+            item.condExecutionCond.push_back(cond);
+            item.condRrcReconfig = std::make_shared<NrRrcSap::RrcConnectionReconfiguration>(
+                h.MakeInterFreqHoToCell2());
+            choCfg.conditionalReconfiguration.condReconfigToAddModList.push_back(item);
+            h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(choCfg);
+        });
+
+        // t = 10 ms: Cell 1 broadcasts SIB2 while UE is on Cell 1 (~130.09 ms -> t ~ 140.09 ms).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            cell1AtSend = (h.ueRrc->GetCellId() == StaleSib2Harness::kCell1) &&
+                          (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+            h.GetGnbRrcSapUser(StaleSib2Harness::kCell1)
+                ->SendSystemInformation(StaleSib2Harness::kCell1, h.MakeCell1Sib2());
+        });
+
+        // t = 60 ms: CHO executed at t = 40 ms; UE is in CONNECTED_HANDOVER on Cell 2.
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            cellAt60 = h.ueRrc->GetCellId();
+            stateAt60 = h.ueRrc->GetState();
+            ulCfgCountAt60 = h.cphySpies[h.cell2UlBwp].configureUplinkCount;
+            refPwrCountAt60 = h.cphySpies[h.cell2UlBwp].configureRefSigPowerCount;
+            rachCfgCountAt60 = h.cmacSpies[h.cell2UlBwp].configureRachCount;
+        });
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        const uint32_t staleSib2Count = h.CountSib2InWindow(MilliSeconds(60), MilliSeconds(200));
+        const auto& ulPhy = h.cphySpies[h.cell2UlBwp];
+        const auto& ulMac = h.cmacSpies[h.cell2UlBwp];
+
+        NS_TEST_ASSERT_MSG_EQ(cell1AtSend,
+                              true,
+                              tag + "UE must be CONNECTED_NORMALLY on Cell 1 at SIB2 send time");
+        NS_TEST_ASSERT_MSG_EQ(cellAt60,
+                              StaleSib2Harness::kCell2,
+                              tag + "Autonomous CondEventT1 CHO must move UE to Cell 2");
+        NS_TEST_ASSERT_MSG_EQ(stateAt60,
+                              NrUeRrc::CONNECTED_HANDOVER,
+                              tag + "UE must be in CONNECTED_HANDOVER on Cell 2 at t = 60 ms");
+
+        NS_TEST_EXPECT_MSG_EQ(staleSib2Count,
+                              0u,
+                              tag + "Delayed Cell 1 SIB2 must be dropped during Cell 2 CHO");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.configureUplinkCount,
+                              ulCfgCountAt60,
+                              tag + "Delayed Cell 1 SIB2 must not overwrite CHO UL PHY config");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlArfcn,
+                              StaleSib2Harness::kCell2DlArfcn,
+                              tag + "Cell 2 CHO UL ARFCN must remain Cell 2's value");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlBandwidth,
+                              StaleSib2Harness::kCell2UlBw,
+                              tag + "Cell 2 CHO UL bandwidth must remain Cell 2's value");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.configureRefSigPowerCount,
+                              refPwrCountAt60,
+                              tag + "Delayed Cell 1 SIB2 must not apply Cell 1 refPower during "
+                                    "Cell 2 CHO");
+        NS_TEST_EXPECT_MSG_EQ(ulMac.configureRachCount,
+                              rachCfgCountAt60,
+                              tag + "Delayed Cell 1 SIB2 must not overwrite CHO MAC RACH config");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.numberOfRaPreambles,
+                              +StaleSib2Harness::kCell2Preambles,
+                              tag + "CHO MAC numberOfRaPreambles must remain Cell 2's value");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.preambleTransMax,
+                              +StaleSib2Harness::kCell2PtxMax,
+                              tag + "CHO MAC preambleTransMax must remain Cell 2's value");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.raResponseWindowSize,
+                              +StaleSib2Harness::kCell2RarWin,
+                              tag + "CHO MAC raResponseWindowSize must remain Cell 2's value");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.connEstFailCount,
+                              +StaleSib2Harness::kCell2ConnFail,
+                              tag + "CHO MAC connEstFailCount must remain Cell 2's value");
+    }
+
+    /**
+     * @brief Sub-test C: Real RRC with UseRealAirDelayForSib2=true (~130 ms NTN delay) and
+     *        RLF cell reselection to Cell 2 into IDLE_WAIT_SIB2. Delayed Cell 1 SIB2 must not
+     *        apply Cell 1 parameters or trigger StartConnection(); Cell 2's subsequent SIB2
+     *        must apply Cell 2 parameters and start contention-based RACH.
+     */
+    void VerifyRealRrcDelayedSib2AfterRlfReselectionIdleWaitSib2()
+    {
+        const std::string tag = "[Sub-test C: Real ~130ms RLF IDLE_WAIT_SIB2] ";
+
+        StaleSib2Harness h;
+        h.Init(false, true, false);
+        h.ScheduleInitialAttachToCell1();
+
+        bool cell1AtSend = false;
+        uint16_t cellAt60 = 0;
+        NrUeRrc::State stateAt60 = NrUeRrc::IDLE_START;
+        NrUeRrc::State stateAt170 = NrUeRrc::IDLE_START;
+        uint32_t contentionRachAt170 = 999;
+        uint32_t configureRachAt170 = 999;
+        uint32_t configureUlAt170 = 999;
+        uint32_t refPwrAt170 = 999;
+
+        // t = 10 ms: Cell 1 broadcasts SIB2 (~130.09 ms -> arrives at t ~ 140.09 ms).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            cell1AtSend = (h.ueRrc->GetCellId() == StaleSib2Harness::kCell1) &&
+                          (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+            h.GetGnbRrcSapUser(StaleSib2Harness::kCell1)
+                ->SendSystemInformation(StaleSib2Harness::kCell1, h.MakeCell1Sib2());
+        });
+
+        // t = 30 ms: RLF on Cell 1 -> cell reselection to Cell 2 -> IDLE_WAIT_SIB2.
+        Simulator::Schedule(MilliSeconds(30), [&]() { h.ExecuteSyncRlfReselectionToCell2(); });
+
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            cellAt60 = h.ueRrc->GetCellId();
+            stateAt60 = h.ueRrc->GetState();
+        });
+
+        // t = 170 ms: After Cell 1's delayed SIB2 (~140.09 ms), before Cell 2's SIB2 (180 ms).
+        Simulator::Schedule(MilliSeconds(170), [&]() {
+            stateAt170 = h.ueRrc->GetState();
+            contentionRachAt170 = h.cmacSpies[h.cell2UlBwp].contentionRachCount;
+            configureRachAt170 = h.cmacSpies[h.cell2UlBwp].configureRachCount;
+            configureUlAt170 = h.cphySpies[h.cell2UlBwp].configureUplinkCount;
+            refPwrAt170 = h.cphySpies[h.cell2UlBwp].configureRefSigPowerCount;
+        });
+
+        // t = 180 ms: Positive follow-up -- Cell 2 sends its own legitimate SIB2 (~2 ms delay).
+        Simulator::Schedule(MilliSeconds(180), [&]() {
+            h.GetGnbRrcSapUser(StaleSib2Harness::kCell2)
+                ->SendSystemInformation(StaleSib2Harness::kCell2, h.MakeCell2Sib2());
+        });
+
+        Simulator::Stop(MilliSeconds(220));
+        Simulator::Run();
+
+        const uint32_t staleSib2Count = h.CountSib2InWindow(MilliSeconds(60), MilliSeconds(170));
+        const uint32_t validSib2Count = h.CountSib2InWindow(MilliSeconds(170), MilliSeconds(220));
+        const auto& ulPhy = h.cphySpies[h.cell2UlBwp];
+        const auto& ulMac = h.cmacSpies[h.cell2UlBwp];
+
+        NS_TEST_ASSERT_MSG_EQ(cell1AtSend,
+                              true,
+                              tag + "UE must be CONNECTED_NORMALLY on Cell 1 at SIB2 send time");
+        NS_TEST_ASSERT_MSG_EQ(cellAt60,
+                              StaleSib2Harness::kCell2,
+                              tag + "RLF reselection must camp UE on Cell 2");
+        NS_TEST_ASSERT_MSG_EQ(stateAt60,
+                              NrUeRrc::IDLE_WAIT_SIB2,
+                              tag + "UE must be in IDLE_WAIT_SIB2 on Cell 2 at t = 60 ms");
+
+        // Negative assertions: delayed Cell 1 SIB2 must NOT apply or start connection.
+        NS_TEST_EXPECT_MSG_EQ(staleSib2Count,
+                              0u,
+                              tag + "Delayed Cell 1 SIB2 must not be accepted in IDLE_WAIT_SIB2");
+        NS_TEST_EXPECT_MSG_EQ(stateAt170,
+                              NrUeRrc::IDLE_WAIT_SIB2,
+                              tag + "Delayed Cell 1 SIB2 must not trigger StartConnection() "
+                                    "(must remain in IDLE_WAIT_SIB2 until Cell 2 SIB2 arrives)");
+        NS_TEST_EXPECT_MSG_EQ(contentionRachAt170,
+                              0u,
+                              tag + "Delayed Cell 1 SIB2 must not start contention-based RACH");
+        NS_TEST_EXPECT_MSG_EQ(configureRachAt170,
+                              0u,
+                              tag + "Delayed Cell 1 SIB2 must not configure Cell 2 MAC RACH");
+        NS_TEST_EXPECT_MSG_EQ(configureUlAt170,
+                              0u,
+                              tag + "Delayed Cell 1 SIB2 must not configure Cell 2 UL PHY");
+        NS_TEST_EXPECT_MSG_EQ(refPwrAt170,
+                              0u,
+                              tag + "Delayed Cell 1 SIB2 must not configure Cell 2 refPower");
+
+        // Positive assertions: Cell 2's own SIB2 at t = 180 ms must connect with Cell 2 config.
+        NS_TEST_EXPECT_MSG_EQ(validSib2Count,
+                              1u,
+                              tag + "Legitimate Cell 2 SIB2 must be accepted in IDLE_WAIT_SIB2");
+        NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetState(),
+                              NrUeRrc::IDLE_RANDOM_ACCESS,
+                              tag + "Legitimate Cell 2 SIB2 must trigger StartConnection() -> "
+                                    "IDLE_RANDOM_ACCESS");
+        NS_TEST_EXPECT_MSG_EQ(ulMac.contentionRachCount,
+                              1u,
+                              tag + "Exactly one contention-based RACH must start on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(ulMac.lastRegisteredCellId,
+                              StaleSib2Harness::kCell2,
+                              tag + "Contention-based RACH must target Cell 2");
+        NS_TEST_EXPECT_MSG_EQ(+h.ueRrc->GetUlBandwidth(),
+                              +StaleSib2Harness::kCell2UlBw,
+                              tag + "Cell 2 UL bandwidth must be applied on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlArfcn,
+                              StaleSib2Harness::kCell2DlArfcn,
+                              tag + "Cell 2 UL ARFCN must be applied on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlBandwidth,
+                              StaleSib2Harness::kCell2UlBw,
+                              tag + "Cell 2 UL PHY bandwidth must be applied on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(+ulPhy.lastRefSigPower,
+                              +StaleSib2Harness::kCell2RefPwr,
+                              tag + "Cell 2 referenceSignalPower must be applied on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.numberOfRaPreambles,
+                              +StaleSib2Harness::kCell2Preambles,
+                              tag + "Cell 2 numberOfRaPreambles must be applied on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.preambleTransMax,
+                              +StaleSib2Harness::kCell2PtxMax,
+                              tag + "Cell 2 preambleTransMax must be applied on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.raResponseWindowSize,
+                              +StaleSib2Harness::kCell2RarWin,
+                              tag + "Cell 2 raResponseWindowSize must be applied on Cell 2 SIB2");
+        NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.connEstFailCount,
+                              +StaleSib2Harness::kCell2ConnFail,
+                              tag + "Cell 2 connEstFailCount must be applied on Cell 2 SIB2");
+    }
+
+    /**
+     * @brief Sub-tests D (Real RRC, UseRealAirDelayForSib2=false, 0 ms delay) and E (Ideal RRC,
+     *        NrGnbRrcProtocolIdeal, 0 ms delay): same-timestamp inter-frequency HO race and
+     *        same-timestamp RLF reselection (IDLE_WAIT_SIB2) race.
+     *
+     * @param useIdealRrc True for NrGnbRrcProtocolIdeal (Sub-test E), false for
+     *                    NrGnbRrcProtocolReal with UseRealAirDelayForSib2=false (Sub-test D).
+     */
+    void VerifyZeroDelaySameTickCrossCellRaces(bool useIdealRrc)
+    {
+        // Part 1: Inter-frequency HO race at t = 20 ms.
+        // FIFO order at t = 20 ms:
+        //   1) RecvRrcConnectionReconfiguration(hoToCell2) queues DoRecvRrcConnectionReconfig (E3)
+        //   2) SendSystemInformation(cell1, sib2Cell1) runs while UE is STILL on cell1, queueing
+        //      SIB2 delivery (E4, and E5 in unfixed Ideal RRC)
+        //   3) DoRecvRrcConnectionReconfig (E3) synchronously switches UE to cell2 with cell2
+        //      config
+        //   4) Queued Cell 1 SIB2 delivery (E4/E5) runs with UE already on cell2 and must drop.
+        {
+            const std::string tag = useIdealRrc ? "[Sub-test E1: Ideal RRC same-tick HO] "
+                                                : "[Sub-test D1: Real 0ms same-tick HO] ";
+            StaleSib2Harness h;
+            h.Init(useIdealRrc, false, false);
+            h.ScheduleInitialAttachToCell1();
+
+            bool cell1AtSend = false;
+
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(
+                        h.MakeInterFreqHoToCell2());
+                });
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    cell1AtSend = (h.ueRrc->GetCellId() == StaleSib2Harness::kCell1) &&
+                                  (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+                    h.GetGnbRrcSapUser(StaleSib2Harness::kCell1)
+                        ->SendSystemInformation(StaleSib2Harness::kCell1, h.MakeCell1Sib2());
+                });
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            const uint32_t staleSib2Count =
+                h.CountSib2InWindow(MilliSeconds(19), MilliSeconds(40));
+            const auto& ulPhy = h.cphySpies[h.cell2UlBwp];
+            const auto& ulMac = h.cmacSpies[h.cell2UlBwp];
+
+            NS_TEST_ASSERT_MSG_EQ(cell1AtSend,
+                                  true,
+                                  tag + "UE must still be on Cell 1 when SendSystemInformation "
+                                        "runs so delivery-time validation is strictly exercised");
+            NS_TEST_ASSERT_MSG_EQ(h.ueRrc->GetCellId(),
+                                  StaleSib2Harness::kCell2,
+                                  tag + "UE must have switched to Cell 2 via HO");
+
+            NS_TEST_EXPECT_MSG_EQ(staleSib2Count,
+                                  0u,
+                                  tag + "Same-tick queued Cell 1 SIB2 must be dropped after HO "
+                                        "switches UE to Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlArfcn,
+                                  StaleSib2Harness::kCell2DlArfcn,
+                                  tag + "Cell 2 UL ARFCN must not be overwritten by Cell 1 SIB2");
+            NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlBandwidth,
+                                  StaleSib2Harness::kCell2UlBw,
+                                  tag + "Cell 2 UL BW must not be overwritten by Cell 1 SIB2");
+            NS_TEST_EXPECT_MSG_EQ(ulPhy.configureRefSigPowerCount,
+                                  0u,
+                                  tag + "Cell 1 referenceSignalPower must not be applied on "
+                                        "Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.numberOfRaPreambles,
+                                  +StaleSib2Harness::kCell2Preambles,
+                                  tag + "Cell 2 numberOfRaPreambles must not be overwritten");
+            NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.preambleTransMax,
+                                  +StaleSib2Harness::kCell2PtxMax,
+                                  tag + "Cell 2 preambleTransMax must not be overwritten");
+            NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.raResponseWindowSize,
+                                  +StaleSib2Harness::kCell2RarWin,
+                                  tag + "Cell 2 raResponseWindowSize must not be overwritten");
+            NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.connEstFailCount,
+                                  +StaleSib2Harness::kCell2ConnFail,
+                                  tag + "Cell 2 connEstFailCount must not be overwritten");
+        }
+
+        // Part 2: RLF cell reselection to Cell 2 (IDLE_WAIT_SIB2) race at t = 20 ms, followed
+        // by positive control Cell 2 SIB2 at t = 40 ms.
+        // FIFO order at t = 20 ms:
+        //   1) SendSystemInformation(cell1, sib2Cell1) runs while UE is STILL on cell1, queueing
+        //      SIB2 delivery (E3, and E4 in unfixed Ideal RRC)
+        //   2) ExecuteSyncRlfReselectionToCell2() synchronously moves UE to Cell 2 IDLE_WAIT_SIB2
+        //   3) Queued Cell 1 SIB2 delivery runs with UE on Cell 2 IDLE_WAIT_SIB2 and must drop.
+        {
+            const std::string tag = useIdealRrc
+                                        ? "[Sub-test E2: Ideal RRC same-tick RLF IDLE_WAIT_SIB2] "
+                                        : "[Sub-test D2: Real 0ms same-tick RLF IDLE_WAIT_SIB2] ";
+            StaleSib2Harness h;
+            h.Init(useIdealRrc, false, false);
+            h.ScheduleInitialAttachToCell1();
+
+            bool cell1AtSend = false;
+            NrUeRrc::State stateAt30 = NrUeRrc::IDLE_START;
+            uint32_t contentionRachAt30 = 999;
+            uint32_t configureRachAt30 = 999;
+            uint32_t configureUlAt30 = 999;
+            uint32_t refPwrAt30 = 999;
+
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    cell1AtSend = (h.ueRrc->GetCellId() == StaleSib2Harness::kCell1) &&
+                                  (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+                    h.GetGnbRrcSapUser(StaleSib2Harness::kCell1)
+                        ->SendSystemInformation(StaleSib2Harness::kCell1, h.MakeCell1Sib2());
+                });
+                Simulator::Schedule(MilliSeconds(5),
+                                    [&]() { h.ExecuteSyncRlfReselectionToCell2(); });
+            });
+
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                stateAt30 = h.ueRrc->GetState();
+                contentionRachAt30 = h.cmacSpies[h.cell2UlBwp].contentionRachCount;
+                configureRachAt30 = h.cmacSpies[h.cell2UlBwp].configureRachCount;
+                configureUlAt30 = h.cphySpies[h.cell2UlBwp].configureUplinkCount;
+                refPwrAt30 = h.cphySpies[h.cell2UlBwp].configureRefSigPowerCount;
+            });
+
+            // Positive control: Cell 2 sends its own SIB2 at t = 40 ms.
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                h.GetGnbRrcSapUser(StaleSib2Harness::kCell2)
+                    ->SendSystemInformation(StaleSib2Harness::kCell2, h.MakeCell2Sib2());
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            const uint32_t staleSib2Count =
+                h.CountSib2InWindow(MilliSeconds(19), MilliSeconds(30));
+            const uint32_t validSib2Count =
+                h.CountSib2InWindow(MilliSeconds(30), MilliSeconds(60));
+            const auto& ulPhy = h.cphySpies[h.cell2UlBwp];
+            const auto& ulMac = h.cmacSpies[h.cell2UlBwp];
+
+            NS_TEST_ASSERT_MSG_EQ(cell1AtSend,
+                                  true,
+                                  tag + "UE must still be on Cell 1 when SendSystemInformation "
+                                        "runs");
+            NS_TEST_EXPECT_MSG_EQ(staleSib2Count,
+                                  0u,
+                                  tag + "Same-tick queued Cell 1 SIB2 must be dropped after RLF "
+                                        "reselection to Cell 2 IDLE_WAIT_SIB2");
+            NS_TEST_EXPECT_MSG_EQ(stateAt30,
+                                  NrUeRrc::IDLE_WAIT_SIB2,
+                                  tag + "Stale Cell 1 SIB2 must not call StartConnection()");
+            NS_TEST_EXPECT_MSG_EQ(contentionRachAt30,
+                                  0u,
+                                  tag + "Stale Cell 1 SIB2 must not start contention-based RACH");
+            NS_TEST_EXPECT_MSG_EQ(configureRachAt30,
+                                  0u,
+                                  tag + "Stale Cell 1 SIB2 must not configure Cell 2 MAC RACH");
+            NS_TEST_EXPECT_MSG_EQ(configureUlAt30,
+                                  0u,
+                                  tag + "Stale Cell 1 SIB2 must not configure Cell 2 UL PHY");
+            NS_TEST_EXPECT_MSG_EQ(refPwrAt30,
+                                  0u,
+                                  tag + "Stale Cell 1 SIB2 must not apply Cell 1 refPower");
+
+            // Positive control: legitimate Cell 2 SIB2 must be accepted and start connection.
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(validSib2Count,
+                                        1u,
+                                        tag + "Legitimate Cell 2 SIB2 must be delivered and "
+                                              "accepted");
+            NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetState(),
+                                  NrUeRrc::IDLE_RANDOM_ACCESS,
+                                  tag + "Legitimate Cell 2 SIB2 must transition to "
+                                        "IDLE_RANDOM_ACCESS");
+            NS_TEST_EXPECT_MSG_EQ(ulMac.contentionRachCount,
+                                  1u,
+                                  tag + "Legitimate Cell 2 SIB2 must start contention-based RACH");
+            NS_TEST_EXPECT_MSG_EQ(+h.ueRrc->GetUlBandwidth(),
+                                  +StaleSib2Harness::kCell2UlBw,
+                                  tag + "Cell 2 UL bandwidth must be active after Cell 2 SIB2");
+            NS_TEST_EXPECT_MSG_EQ(ulPhy.lastUlArfcn,
+                                  StaleSib2Harness::kCell2DlArfcn,
+                                  tag + "Cell 2 UL ARFCN must be active after Cell 2 SIB2");
+            NS_TEST_EXPECT_MSG_EQ(+ulMac.lastRachConfig.numberOfRaPreambles,
+                                  +StaleSib2Harness::kCell2Preambles,
+                                  tag + "Cell 2 numberOfRaPreambles must be active after Cell 2 "
+                                        "SIB2");
+        }
+    }
+
+    /**
+     * @brief Sub-test F: Full-stack NrHelper Real RRC inter-frequency handover with
+     *        UseRealAirDelayForSib2=true (~130 ms source SIB2 air delay vs ~2 ms target delay).
+     *        Source Cell 1's periodic SIB2 sent at t = 256 ms lands at t ~ 386.09 ms, after the
+     *        UE has completed handover to Target Cell 2 and acquired Target Cell 2's SIB2
+     *        (t ~ 338 ms); it must not overwrite NrUeRrc UL bandwidth or NrUeMac RACH config.
+     */
+    void VerifyFullStackRealRrcInterFreqHoStaleSib2()
+    {
+        const std::string tag = "[Sub-test F: Full-stack Real RRC ~130ms inter-freq HO] ";
+
+        static constexpr uint8_t kSrcPreambles = 52;
+        static constexpr uint8_t kSrcPtxMax = 50;
+        static constexpr uint8_t kSrcRarWin = 10;
+        static constexpr uint8_t kSrcConnFail = 1;
+
+        static constexpr uint8_t kTgtPreambles = 40;
+        static constexpr uint8_t kTgtPtxMax = 20;
+        static constexpr uint8_t kTgtRarWin = 8;
+        static constexpr uint8_t kTgtConnFail = 2;
+
+        uint16_t srcCellId = 0;
+        uint16_t tgtCellId = 0;
+        uint16_t srcUlBw = 0;
+        uint16_t tgtUlBw = 0;
+        bool hoCompleted = false;
+        uint16_t cellAt355 = 0;
+        NrUeRrc::State stateAt355 = NrUeRrc::IDLE_START;
+        uint8_t bwAt355 = 0;
+        NrUeCmacSapProvider::RachConfig rachAt355{};
+        uint16_t cellAt405 = 0;
+        uint8_t bwAt405 = 0;
+        NrUeCmacSapProvider::RachConfig rachAt405{};
+        uint32_t sib2InStaleWindow = 0;
+
+        {
+            NtnChoSimCleanupGuard cleanup;
+
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            Config::SetDefault("ns3::NrGnbRrcProtocolReal::UseRealAirDelayForSib2",
+                               BooleanValue(true));
+            Config::SetDefault("ns3::NrGnbRrc::SystemInformationPeriodicity",
+                               TimeValue(MilliSeconds(80)));
+            Config::SetDefault("ns3::NrGnbRrc::HandoverDecisionDelay", TimeValue(Seconds(0)));
+            Config::SetDefault("ns3::NrGnbRrc::HandoverTriggeringDelay", TimeValue(Seconds(0)));
+            Config::SetDefault("ns3::NrGnbMac::NumberOfRaPreambles", UintegerValue(kSrcPreambles));
+            Config::SetDefault("ns3::NrGnbMac::PreambleTransMax", UintegerValue(kSrcPtxMax));
+            Config::SetDefault("ns3::NrGnbMac::RaResponseWindowSize", UintegerValue(kSrcRarWin));
+            Config::SetDefault("ns3::NrGnbMac::ConnEstFailCount", UintegerValue(kSrcConnFail));
+            Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(MilliSeconds(500)));
+            Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(5)));
+
+            Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+
+            Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+            nrHelper->SetEpcHelper(epcHelper);
+            nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+            nrHelper->SetUeAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
+            nrHelper->SetGnbAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
+
+            Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+            chHelper->ConfigurePropagationFactory(FixedRssLossModel::GetTypeId());
+            chHelper->SetPathlossAttribute("Rss", DoubleValue(-70.0));
+            Ptr<RandomPropagationDelayModel> zeroDelay =
+                CreateObject<RandomPropagationDelayModel>();
+            zeroDelay->SetAttribute("Variable",
+                                    StringValue("ns3::ConstantRandomVariable[Constant=0.0]"));
+            chHelper->SetPropagationDelayModel(zeroDelay);
+
+            CcBwpCreator ccBwpCreator;
+            OperationBandInfo band0 = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(2.8e9, 10e6, static_cast<uint8_t>(1)));
+            OperationBandInfo band1 = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(3.5e9, 5e6, static_cast<uint8_t>(1)));
+            chHelper->AssignChannelsToBands({band0, band1}, NrChannelHelper::INIT_PROPAGATION);
+            BandwidthPartInfoPtrVector bwps0 = CcBwpCreator::GetAllBwps({band0});
+            BandwidthPartInfoPtrVector bwps1 = CcBwpCreator::GetAllBwps({band1});
+            BandwidthPartInfoPtrVector ueBwps = CcBwpCreator::GetAllBwps({band0, band1});
+
+            NodeContainer gnbNodes;
+            gnbNodes.Create(2);
+            Ptr<Node> ueNode = CreateObject<Node>();
+
+            // Source gNB at 39,000 km (~130.09 ms SIB2 air delay); target gNB at 600 km (~2 ms).
+            Ptr<ConstantPositionMobilityModel> gnbMob0 =
+                CreateObject<ConstantPositionMobilityModel>();
+            gnbMob0->SetPosition(Vector(0.0, 0.0, 39000000.0));
+            gnbNodes.Get(0)->AggregateObject(gnbMob0);
+
+            Ptr<ConstantPositionMobilityModel> gnbMob1 =
+                CreateObject<ConstantPositionMobilityModel>();
+            gnbMob1->SetPosition(Vector(0.0, 0.0, 600000.0));
+            gnbNodes.Get(1)->AggregateObject(gnbMob1);
+
+            Ptr<ConstantPositionMobilityModel> ueMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ueNode->AggregateObject(ueMob);
+
+            NetDeviceContainer gnbDevs;
+            gnbDevs.Add(nrHelper->InstallGnbDevice(gnbNodes.Get(0), bwps0));
+            gnbDevs.Add(nrHelper->InstallGnbDevice(gnbNodes.Get(1), bwps1));
+            NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNode, ueBwps);
+
+            NrHelper::GetGnbPhy(gnbDevs.Get(0), 0)->SetAttribute("Numerology", UintegerValue(0));
+            NrHelper::GetGnbPhy(gnbDevs.Get(1), 0)->SetAttribute("Numerology", UintegerValue(0));
+
+            Ptr<NrGnbNetDevice> srcGnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+            Ptr<NrGnbNetDevice> tgtGnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(1));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+            Ptr<NrUeRrc> ueRrc = ueDev->GetRrc();
+
+            // Distinct target RACH configuration so any stale source SIB2 overwrite is visible.
+            Ptr<NrGnbMac> tgtMac = tgtGnbDev->GetMac(0);
+            tgtMac->SetAttribute("NumberOfRaPreambles", UintegerValue(kTgtPreambles));
+            tgtMac->SetAttribute("PreambleTransMax", UintegerValue(kTgtPtxMax));
+            tgtMac->SetAttribute("RaResponseWindowSize", UintegerValue(kTgtRarWin));
+            tgtMac->SetAttribute("ConnEstFailCount", UintegerValue(kTgtConnFail));
+
+            InternetStackHelper inetStack;
+            inetStack.Install(ueNode);
+            epcHelper->AssignUeIpv4Address(ueDevs);
+
+            nrHelper->AddX2Interface(gnbNodes);
+            nrHelper->AttachToGnb(ueDev, srcGnbDev);
+
+            srcCellId = srcGnbDev->GetCellId();
+            tgtCellId = tgtGnbDev->GetCellId();
+            srcUlBw = srcGnbDev->GetBwpUlBandwidth(0);
+            tgtUlBw = tgtGnbDev->GetBwpUlBandwidth(0);
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](bool* ok, uint64_t, uint16_t, uint16_t) { *ok = true; },
+                    &hoCompleted));
+            ueRrc->TraceConnectWithoutContext(
+                "Sib2Received",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt, uint64_t, uint16_t, uint16_t) {
+                        const Time now = Simulator::Now();
+                        if (now > MilliSeconds(355) && now <= MilliSeconds(405))
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &sib2InStaleWindow));
+
+            // Source SIB2 fires at 16, 96, 176, 256 ms (256 ms -> arrives at ~386.09 ms).
+            // Hand over at t = 280 ms while the 256 ms source SIB2 is in flight.
+            nrHelper->HandoverRequest(MilliSeconds(280), ueDev, srcGnbDev, tgtGnbDev);
+
+            // Target SIB2 fires at 336 ms -> arrives at ~338 ms. Snapshot at 355 ms and 405 ms.
+            Simulator::Schedule(MilliSeconds(355), [&, ueDev, ueRrc]() {
+                cellAt355 = ueRrc->GetCellId();
+                stateAt355 = ueRrc->GetState();
+                bwAt355 = ueRrc->GetUlBandwidth();
+                rachAt355 = ueDev->GetMac(ueRrc->GetPrimaryUlIndex())->GetRachConfig();
+            });
+            Simulator::Schedule(MilliSeconds(405), [&, ueDev, ueRrc]() {
+                cellAt405 = ueRrc->GetCellId();
+                bwAt405 = ueRrc->GetUlBandwidth();
+                rachAt405 = ueDev->GetMac(ueRrc->GetPrimaryUlIndex())->GetRachConfig();
+            });
+
+            nrHelper->AssignStreams({.assignEpc = true,
+                                     .ueNodes = NodeContainer(ueNode),
+                                     .gnbNodes = gnbNodes,
+                                     .gnbDevs = gnbDevs,
+                                     .ueDevs = ueDevs,
+                                     .gnbNodeStream = 1000,
+                                     .gnbDevStream = 3000,
+                                     .ueDevStream = 4000});
+
+            Simulator::Stop(MilliSeconds(420));
+            Simulator::Run();
+        }
+
+        NS_TEST_ASSERT_MSG_NE(srcUlBw,
+                              tgtUlBw,
+                              tag + "Source and target cells must have distinct UL bandwidths");
+        NS_TEST_ASSERT_MSG_EQ(hoCompleted,
+                              true,
+                              tag + "Inter-frequency handover to target cell must complete");
+        NS_TEST_ASSERT_MSG_EQ(cellAt355,
+                              tgtCellId,
+                              tag + "UE must be on target cell at t = 355 ms");
+        NS_TEST_ASSERT_MSG_EQ(stateAt355,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must be CONNECTED_NORMALLY on target cell at t = 355 ms");
+        NS_TEST_ASSERT_MSG_EQ(+bwAt355,
+                              +tgtUlBw,
+                              tag + "Target SIB2 (~338 ms) must establish target UL BW by 355 ms");
+        NS_TEST_ASSERT_MSG_EQ(+rachAt355.numberOfRaPreambles,
+                              +kTgtPreambles,
+                              tag + "Target MAC RACH config must be active at t = 355 ms");
+
+        NS_TEST_EXPECT_MSG_EQ(cellAt405, tgtCellId, tag + "UE must remain on target cell");
+        NS_TEST_EXPECT_MSG_EQ(sib2InStaleWindow,
+                              0u,
+                              tag + "Source Cell 1's 256 ms SIB2 arriving at ~386.09 ms must be "
+                                    "dropped and must not fire Sib2Received on target cell");
+        NS_TEST_EXPECT_MSG_EQ(+bwAt405,
+                              +tgtUlBw,
+                              tag + "Delayed source SIB2 must not overwrite target UL bandwidth "
+                                    "(source="
+                                        << srcUlBw << ", target=" << tgtUlBw << ")");
+        NS_TEST_EXPECT_MSG_EQ(+rachAt405.numberOfRaPreambles,
+                              +kTgtPreambles,
+                              tag + "Delayed source SIB2 must not overwrite target "
+                                    "numberOfRaPreambles");
+        NS_TEST_EXPECT_MSG_EQ(+rachAt405.preambleTransMax,
+                              +kTgtPtxMax,
+                              tag + "Delayed source SIB2 must not overwrite target "
+                                    "preambleTransMax");
+        NS_TEST_EXPECT_MSG_EQ(+rachAt405.raResponseWindowSize,
+                              +kTgtRarWin,
+                              tag + "Delayed source SIB2 must not overwrite target "
+                                    "raResponseWindowSize");
+        NS_TEST_EXPECT_MSG_EQ(+rachAt405.connEstFailCount,
+                              +kTgtConnFail,
+                              tag + "Delayed source SIB2 must not overwrite target "
+                                    "connEstFailCount");
+        NS_TEST_ASSERT_MSG_NE(srcCellId,
+                              tgtCellId,
+                              tag + "Source and target cells must have distinct cell IDs");
+    }
+
+    void DoRun() override
+    {
+        VerifyRealRrcDelayedSib2AfterInterFreqHo(false);
+        VerifyRealRrcDelayedSib2AfterInterFreqHo(true);
+        VerifyRealRrcDelayedSib2DuringInterFreqCho();
+        VerifyRealRrcDelayedSib2AfterRlfReselectionIdleWaitSib2();
+        VerifyZeroDelaySameTickCrossCellRaces(false);
+        VerifyZeroDelaySameTickCrossCellRaces(true);
+        VerifyFullStackRealRrcInterFreqHoStaleSib2();
+    }
+};
+
+/**
+ * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
  */
 class NrNtnChoGroupHoTestSuite : public TestSuite
@@ -14368,6 +15986,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnHoChoPdcpSnContinuityTestCase(), Duration::QUICK);
         AddTestCase(new NrRrcBearerDisposalLifecycleTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoLeavingPrepFailureReleaseTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnStaleCrossCellSib2GuardTestCase(), Duration::QUICK);
     }
 };
 

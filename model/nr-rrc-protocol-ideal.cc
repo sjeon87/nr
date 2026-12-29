@@ -335,6 +335,31 @@ NrGnbRrcProtocolIdeal::IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) cons
 }
 
 void
+NrGnbRrcProtocolIdeal::DeliverSystemInformation(uint16_t cellId,
+                                                Ptr<NrUeRrc> ueRrc,
+                                                NrRrcSap::SystemInformation msg)
+{
+    NS_LOG_FUNCTION(this << cellId << ueRrc);
+    if (m_gnbRrcSapUser == nullptr || !ueRrc)
+    {
+        return;
+    }
+    if (ueRrc->GetCellId() != cellId)
+    {
+        NS_LOG_INFO("NrGnbRrcProtocolIdeal: dropping stale SystemInformation from cell "
+                    << cellId << " for UE IMSI " << ueRrc->GetImsi() << " (now on cell "
+                    << ueRrc->GetCellId() << ")");
+        return;
+    }
+    NrUeRrcSapProvider* ueSap = ueRrc->GetNrUeRrcSapProvider();
+    if (ueSap == nullptr)
+    {
+        return;
+    }
+    ueSap->RecvSystemInformation(msg);
+}
+
+void
 NrGnbRrcProtocolIdeal::DeliverRrcConnectionReconfiguration(
     uint16_t rnti,
     NrUeRrcSapProvider* ueSap,
@@ -399,6 +424,10 @@ void
 NrGnbRrcProtocolIdeal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemInformation msg)
 {
     NS_LOG_FUNCTION(this << cellId);
+    if (msg.cellId == 0)
+    {
+        msg.cellId = cellId;
+    }
     // walk list of all nodes to get UEs with this cellId
     for (auto i = NodeList::Begin(); i != NodeList::End(); ++i)
     {
@@ -410,15 +439,20 @@ NrGnbRrcProtocolIdeal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::System
             if (nrUeDev)
             {
                 Ptr<NrUeRrc> ueRrc = nrUeDev->GetRrc();
+                if (!ueRrc)
+                {
+                    continue;
+                }
                 NS_LOG_LOGIC("considering UE IMSI " << nrUeDev->GetImsi() << " that has cellId "
                                                     << ueRrc->GetCellId());
                 if (ueRrc->GetCellId() == cellId)
                 {
                     NS_LOG_LOGIC("sending SI to IMSI " << nrUeDev->GetImsi());
-                    ueRrc->GetNrUeRrcSapProvider()->RecvSystemInformation(msg);
                     Simulator::Schedule(RRC_IDEAL_MSG_DELAY,
-                                        &NrUeRrcSapProvider::RecvSystemInformation,
-                                        ueRrc->GetNrUeRrcSapProvider(),
+                                        &NrGnbRrcProtocolIdeal::DeliverSystemInformation,
+                                        Ptr<NrGnbRrcProtocolIdeal>(this),
+                                        cellId,
+                                        ueRrc,
                                         msg);
                 }
             }

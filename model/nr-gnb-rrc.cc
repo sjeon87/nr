@@ -5384,6 +5384,7 @@ NrGnbRrc::SendSystemInformation()
 
         NrRrcSap::SystemInformation si{};
         si.haveSib2 = true;
+        si.cellId = it.second->GetCellId();
         si.sib2.freqInfo.ulCarrierFreq = it.second->GetArfcn();
         si.sib2.freqInfo.ulBandwidth = it.second->GetUlBandwidth();
         si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower =
