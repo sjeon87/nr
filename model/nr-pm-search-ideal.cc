@@ -42,7 +42,7 @@ NrPmSearchIdeal::CreateCqiFeedbackMimo(const NrMimoSignal& rxSignalRb, PmiUpdate
     {
         Ptr<NrPmSearchFull::PrecMatParams> best = nullptr;
         uint8_t bestRank = 0;
-        int rankLimit = std::min(sbNormChanMat.GetNumRows(), sbNormChanMat.GetNumCols());
+        const size_t rankLimit = std::min(sbNormChanMat.GetNumRows(), sbNormChanMat.GetNumCols());
         for (auto rank : m_ranks)
         {
             if (rank > rankLimit)
@@ -50,12 +50,13 @@ NrPmSearchIdeal::CreateCqiFeedbackMimo(const NrMimoSignal& rxSignalRb, PmiUpdate
                 break;
             }
             auto res = Create<NrPmSearchFull::PrecMatParams>();
-            res->wbPmi = 0;                    // todo: put a meaningful placeholder
-            res->sbPmis.resize(m_subbandSize); // todo: put a meaningful placeholder
+            res->wbPmi = 0;                                  // todo: put a meaningful placeholder
+            res->sbPmis.resize(sbNormChanMat.GetNumPages()); // todo: put a meaningful placeholder
             res->sbPrecMat = sbNormChanMat.ExtractOptimalPrecodingMatrices(rank);
 
-            // Compute wideband capacity of optimal precoders
-            auto sinr = sbNormChanMat.ComputeSinrForPrecoding(res->sbPrecMat);
+            // Evaluate optimal subband precoders on full PRB-domain SINR
+            auto rbPrecMat = SubbandUpsampling(res->sbPrecMat, rbNormChanMat.GetNumPages());
+            auto sinr = rbNormChanMat.ComputeSinrForPrecoding(rbPrecMat);
             auto mcsParams = m_amc->GetMaxMcsParams(sinr, m_subbandSize);
             res->perfMetric = mcsParams.tbSize;
             if (!best)
@@ -63,14 +64,18 @@ NrPmSearchIdeal::CreateCqiFeedbackMimo(const NrMimoSignal& rxSignalRb, PmiUpdate
                 best = res;
                 bestRank = rank;
             }
+            else if (mcsParams.wbCqi == 0)
+            {
+                break;
+            }
             else if (res->perfMetric > best->perfMetric)
             {
-                if (mcsParams.wbCqi == 0)
-                {
-                    break;
-                }
                 best = res;
                 bestRank = rank;
+            }
+            if (mcsParams.wbCqi == 0)
+            {
+                break;
             }
         }
         NS_ASSERT_MSG(bestRank > 0, "A valid rank was selected");
