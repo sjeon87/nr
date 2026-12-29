@@ -24,6 +24,7 @@
 #include "ns3/double.h"
 #include "ns3/enum.h"
 #include "ns3/log.h"
+#include "ns3/nr-epc-x2-header.h"
 #include "ns3/nr-rrc-header.h"
 #include "ns3/nr-rrc-sap.h"
 #include "ns3/packet.h"
@@ -31,10 +32,20 @@
 #include "ns3/string.h"
 #include "ns3/test.h"
 
+#include <array>
+#include <cstdio>
+#include <functional>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#define NR_ASN1_TEST_HAS_FORK 1
+#endif
 
 using namespace ns3;
 
@@ -1760,6 +1771,1058 @@ NrBandwidthEnumRoundTripTestCase::DoRun()
     }
 }
 
+namespace
+{
+
+/**
+ * @brief Run @p fn in a forked child process (on POSIX) so NS_FATAL_ERROR / NS_ASSERT
+ *        aborts are reported as clean test failures instead of crashing test-runner,
+ *        and global Packet::EnableChecking() state stays isolated to the child.
+ *
+ * @param fn Test body returning true on success and false on assertion failure.
+ * @param outcome Human-readable termination summary populated on return.
+ * @return True if @p fn completed without crashing and returned true.
+ */
+bool
+RunIsolatedCheck(const std::function<bool()>& fn, std::string* outcome)
+{
+#ifdef NR_ASN1_TEST_HAS_FORK
+    std::cout.flush();
+    std::cerr.flush();
+    std::clog.flush();
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0)
+    {
+        *outcome = "fork failed";
+        return false;
+    }
+    if (pid == 0)
+    {
+        const bool ok = fn();
+        _exit(ok ? 0 : 2);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid)
+    {
+        *outcome = "waitpid failed";
+        return false;
+    }
+    std::ostringstream oss;
+    if (WIFEXITED(status))
+    {
+        oss << "exited with status " << WEXITSTATUS(status);
+        *outcome = oss.str();
+        return WEXITSTATUS(status) == 0;
+    }
+    if (WIFSIGNALED(status))
+    {
+        oss << "terminated by signal " << WTERMSIG(status);
+    }
+    else
+    {
+        oss << "terminated abnormally";
+    }
+    *outcome = oss.str();
+    return false;
+#else
+    const bool ok = fn();
+    *outcome = ok ? "ok" : "check returned false";
+    return ok;
+#endif
+}
+
+/**
+ * @brief Copy all bytes of @p pkt into a contiguous vector.
+ *
+ * @param pkt Packet to inspect.
+ * @return Byte vector containing the packet contents.
+ */
+std::vector<uint8_t>
+CopyPacketBytes(Ptr<const Packet> pkt)
+{
+    std::vector<uint8_t> bytes(pkt->GetSize(), 0);
+    if (!bytes.empty())
+    {
+        pkt->CopyData(bytes.data(), static_cast<uint32_t>(bytes.size()));
+    }
+    return bytes;
+}
+
+/**
+ * @brief Construct a valid DrbToAddMod entry with explicit DRBID, LCID, and QFI.
+ *
+ * @param drbId DRB identity (1..32).
+ * @param lcid Logical channel identity (3..32 for DRBs per TS 38.331 Sec. 6.2.2).
+ * @param qfi QoS flow identity (0..63 per TS 38.331 Sec. 6.2.2).
+ * @param rlcChoice RLC mode choice.
+ * @return Populated DrbToAddMod structure.
+ */
+NrRrcSap::DrbToAddMod
+MakeDrbToAddMod(uint8_t drbId,
+                uint8_t lcid,
+                uint8_t qfi,
+                NrRrcSap::RlcConfig::Direction rlcChoice)
+{
+    NrRrcSap::DrbToAddMod drb{};
+    drb.drbIdentity = drbId;
+    drb.logicalChannelIdentity = lcid;
+    drb.qosFlowIdentity = qfi;
+    drb.rlcConfig.choice = rlcChoice;
+    drb.logicalChannelConfig.priority = 7;
+    drb.logicalChannelConfig.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+    drb.logicalChannelConfig.prioritizedBitRateKbps = 256;
+    drb.logicalChannelConfig.bucketSizeDurationMs = 50;
+    drb.logicalChannelConfig.logicalChannelGroup = 2;
+    return drb;
+}
+
+/**
+ * @brief Compare two DrbToAddMod lists entry-by-entry across all serialized fields.
+ *
+ * @param a First DRB list.
+ * @param b Second DRB list.
+ * @return True if both lists match in length and all serialized DRB fields.
+ */
+bool
+EqualDrbToAddModLists(const std::list<NrRrcSap::DrbToAddMod>& a,
+                      const std::list<NrRrcSap::DrbToAddMod>& b)
+{
+    if (a.size() != b.size())
+    {
+        return false;
+    }
+    auto itA = a.begin();
+    auto itB = b.begin();
+    for (; itA != a.end(); ++itA, ++itB)
+    {
+        if (itA->qosFlowIdentity != itB->qosFlowIdentity ||
+            itA->drbIdentity != itB->drbIdentity ||
+            itA->logicalChannelIdentity != itB->logicalChannelIdentity ||
+            itA->rlcConfig.choice != itB->rlcConfig.choice ||
+            itA->logicalChannelConfig.priority != itB->logicalChannelConfig.priority ||
+            itA->logicalChannelConfig.fiveQi != itB->logicalChannelConfig.fiveQi ||
+            itA->logicalChannelConfig.prioritizedBitRateKbps !=
+                itB->logicalChannelConfig.prioritizedBitRateKbps ||
+            itA->logicalChannelConfig.bucketSizeDurationMs !=
+                itB->logicalChannelConfig.bucketSizeDurationMs ||
+            itA->logicalChannelConfig.logicalChannelGroup !=
+                itB->logicalChannelConfig.logicalChannelGroup)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Build a 2-item X2 LoadInformation CellInformationItem list with known exact byte length.
+ *
+ * Byte breakdown (see NrEpcX2LoadInformationHeader::Serialize / Deserialize, TS 38.423 9.1.3.1):
+ * - Header prefix: 6 bytes (IE id 2B + criticality 1B + length 1B + item count 2B)
+ * - Item 0: sourceCellId(2) + ulOverload(2+2) + ulHighIf(2 + (2+2+3)) + rntp(2+4+8) = 29 bytes
+ * - Item 1: sourceCellId(2) + ulOverload(2+1) + ulHighIf(2 + 0)       + rntp(2+1+8) = 18 bytes
+ * Total exact serialized size = 6 + 29 + 18 = 53 bytes.
+ *
+ * @return Two-element CellInformationItem vector.
+ */
+std::vector<NrEpcX2Sap::CellInformationItem>
+MakeSampleX2LoadInfoItems()
+{
+    NrEpcX2Sap::CellInformationItem item0{};
+    item0.sourceCellId = 101;
+    item0.ulInterferenceOverloadIndicationList = {
+        NrEpcX2Sap::HighInterference,
+        NrEpcX2Sap::LowInterference,
+    };
+    NrEpcX2Sap::UlHighInterferenceInformationItem highIf0{};
+    highIf0.targetCellId = 202;
+    highIf0.ulHighInterferenceIndicationList = {true, false, true};
+    item0.ulHighInterferenceInformationList.push_back(highIf0);
+    item0.relativeNarrowbandTxBand.rntpPerPrbList = {false, true, true, false};
+    item0.relativeNarrowbandTxBand.rntpThreshold = -10;
+    item0.relativeNarrowbandTxBand.antennaPorts = 2;
+    item0.relativeNarrowbandTxBand.pB = 1;
+    item0.relativeNarrowbandTxBand.pdcchInterferenceImpact = 3;
+
+    NrEpcX2Sap::CellInformationItem item1{};
+    item1.sourceCellId = 102;
+    item1.ulInterferenceOverloadIndicationList = {NrEpcX2Sap::MediumInterference};
+    item1.relativeNarrowbandTxBand.rntpPerPrbList = {true};
+    item1.relativeNarrowbandTxBand.rntpThreshold = 0;
+    item1.relativeNarrowbandTxBand.antennaPorts = 4;
+    item1.relativeNarrowbandTxBand.pB = 2;
+    item1.relativeNarrowbandTxBand.pdcchInterferenceImpact = 1;
+
+    return {item0, item1};
+}
+
+constexpr uint32_t kSampleX2LoadInfoExactBytes = 53;
+
+} // namespace
+
+/**
+ * @ingroup nr-test
+ *
+ * @brief Consolidated regression test covering:
+ *        (1) NrRrcConnectionSetupHeader nonCriticalExtension bit overrun and NrAsn1Header stale
+ *            m_numSerializationPendingBits across all 8 bit alignments and non-byte-aligned
+ *            NrAsn1Header subclasses (3GPP TS 38.331 Sec. 6.2.2, ITU-T X.691);
+ *        (2) SerializeDrbToAddModList / DeserializeDrbToAddModList NR DRB LCID (up to 32,
+ *            including 8th active DRB LCID=11 and MAX_DRB=11 LCID=11..14) and NR QFI (0..63,
+ *            including QFI >= 16) ranges (3GPP TS 38.331 Sec. 6.2.2);
+ *        (3) NrEpcX2LoadInformationHeader 2-byte length double-count in SetCellInformationList()
+ *            causing uninitialized trailing bytes and Packet::EnableChecking() failure
+ *            (3GPP TS 38.423 Sec. 9.1.3.1).
+ */
+class NrAsn1RrcSetupDrbAndX2LoadInfoTestCase : public NrRrcHeaderTestCase
+{
+  public:
+    NrAsn1RrcSetupDrbAndX2LoadInfoTestCase();
+    void DoRun() override;
+
+  private:
+    /**
+     * @brief Alignment test vector for NrRrcConnectionSetupHeader.
+     */
+    struct AlignmentVector
+    {
+        bool havePhys;          ///< Enable empty PhysicalConfigDedicated (adds 11 bits)
+        uint32_t numMappings;   ///< Number of qosFlowToBwpList entries (adds 34 bits each)
+        uint32_t expectedBits;  ///< Exact ASN.1 PER bit count without nonCriticalExtension
+        uint32_t expectedBytes; ///< Exact octet-aligned byte count ceil(expectedBits / 8)
+        uint32_t bitRemainder;  ///< expectedBits % 8 in [0, 7]
+    };
+
+    /**
+     * @brief Build an RrcConnectionSetup message for the given alignment vector.
+     *
+     * @param vec Alignment parameters.
+     * @param tid RRC transaction identifier (0..3).
+     * @return Populated RrcConnectionSetup message.
+     */
+    static NrRrcSap::RrcConnectionSetup BuildSetupMessage(const AlignmentVector& vec, uint8_t tid);
+
+    /**
+     * @brief Verify exact consumption, trailing-payload preservation, and byte-identical
+     *        re-serialization for an arbitrary NrAsn1Header subclass.
+     *
+     * @tparam HeaderT Concrete NrAsn1Header subclass.
+     * @tparam MsgT Message struct accepted by HeaderT::SetMessage.
+     * @tparam VerifyFn Predicate callable type.
+     * @param label Human-readable subclass label.
+     * @param msg Message to encode and round-trip.
+     * @param verifyDecoded Predicate checking decoded message equality against @p msg.
+     */
+    template <typename HeaderT, typename MsgT, typename VerifyFn>
+    void VerifySubclassRoundTripAndReserialize(const std::string& label,
+                                               const MsgT& msg,
+                                               const VerifyFn& verifyDecoded);
+
+    /**
+     * @brief Verify DRB list round-trip through NrRrcConnectionReconfigurationHeader under
+     *        Packet::EnableChecking() in an isolated child process.
+     *
+     * @param label Human-readable scenario label.
+     * @param drbs DRB list to encode and decode.
+     */
+    void VerifyReconfigDrbList(const std::string& label,
+                               const std::list<NrRrcSap::DrbToAddMod>& drbs);
+
+    /**
+     * @brief Verify DRB list round-trip through NrRrcConnectionSetupHeader under
+     *        Packet::EnableChecking() in an isolated child process.
+     *
+     * @param label Human-readable scenario label.
+     * @param drbs DRB list to encode and decode.
+     */
+    void VerifySetupDrbList(const std::string& label,
+                            const std::list<NrRrcSap::DrbToAddMod>& drbs);
+
+    /**
+     * @brief Sub-test 1: NrRrcConnectionSetupHeader alignment sweep and NrAsn1Header pending bits.
+     */
+    void RunRrcSetupAndPendingBitsChecks();
+
+    /**
+     * @brief Sub-test 2: DRB LCID (up to 32) and QFI (0..63) ASN.1 range checks.
+     */
+    void RunDrbLcidQfiRangeChecks();
+
+    /**
+     * @brief Sub-test 3: NrEpcX2LoadInformationHeader exact length and EnableChecking checks.
+     */
+    void RunX2LoadInformationChecks();
+};
+
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::NrAsn1RrcSetupDrbAndX2LoadInfoTestCase()
+    : NrRrcHeaderTestCase("Testing NrAsn1RrcSetupDrbAndX2LoadInfoTestCase")
+{
+}
+
+void
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::DoRun()
+{
+    RunRrcSetupAndPendingBitsChecks();
+    RunDrbLcidQfiRangeChecks();
+    RunX2LoadInformationChecks();
+}
+
+NrRrcSap::RrcConnectionSetup
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::BuildSetupMessage(const AlignmentVector& vec, uint8_t tid)
+{
+    NrRrcSap::RrcConnectionSetup msg{};
+    msg.rrcTransactionIdentifier = tid;
+    msg.radioResourceConfigDedicated.havePhysicalConfigDedicated = vec.havePhys;
+    msg.radioResourceConfigDedicated.physicalConfigDedicated.havePdschConfigDedicated = false;
+    msg.radioResourceConfigDedicated.physicalConfigDedicated.haveSoundingRsUlConfigDedicated =
+        false;
+    msg.radioResourceConfigDedicated.physicalConfigDedicated.haveAntennaInfoDedicated = false;
+    for (uint32_t i = 0; i < vec.numMappings; ++i)
+    {
+        NrRrcSap::QosFlowToBwp mapping{};
+        mapping.fiveQi = static_cast<uint8_t>(5 + i);
+        mapping.bwpArfcn = 632000 + i * 100;
+        msg.radioResourceConfigDedicated.qosFlowToBwpList.push_back(mapping);
+    }
+    return msg;
+}
+
+template <typename HeaderT, typename MsgT, typename VerifyFn>
+void
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::VerifySubclassRoundTripAndReserialize(
+    const std::string& label,
+    const MsgT& msg,
+    const VerifyFn& verifyDecoded)
+{
+    static constexpr std::array<uint8_t, 4> kSentinel = {0xCA, 0xFE, 0xBA, 0xBE};
+
+    HeaderT source;
+    source.SetMessage(msg);
+    const uint32_t expectedSize = source.GetSerializedSize();
+
+    Ptr<Packet> pkt1 = Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+    pkt1->AddHeader(source);
+    const std::vector<uint8_t> pkt1Bytes = CopyPacketBytes(pkt1);
+    NS_TEST_ASSERT_MSG_EQ(pkt1Bytes.size(),
+                          expectedSize + kSentinel.size(),
+                          label << ": packet size after AddHeader mismatch");
+    const std::vector<uint8_t> wire1(pkt1Bytes.begin(), pkt1Bytes.begin() + expectedSize);
+
+    HeaderT dest;
+    const uint32_t consumed1 = pkt1->RemoveHeader(dest);
+    NS_TEST_EXPECT_MSG_EQ(consumed1,
+                          expectedSize,
+                          label << ": Deserialize must consume exact serialized size");
+    NS_TEST_EXPECT_MSG_EQ(dest.GetSerializedSize(),
+                          expectedSize,
+                          label << ": GetSerializedSize after Deserialize must match source");
+    NS_TEST_EXPECT_MSG_EQ(pkt1->GetSize(),
+                          kSentinel.size(),
+                          label << ": trailing sentinel payload must not be over-consumed");
+    const std::vector<uint8_t> remaining1 = CopyPacketBytes(pkt1);
+    NS_TEST_EXPECT_MSG_EQ(
+        (remaining1 == std::vector<uint8_t>(kSentinel.begin(), kSentinel.end())),
+        true,
+        label << ": trailing sentinel bytes corrupted after RemoveHeader");
+    NS_TEST_EXPECT_MSG_EQ(verifyDecoded(dest, msg),
+                          true,
+                          label << ": decoded fields after first Deserialize must match source");
+
+    // Re-serialize the deserialized header; stale m_numSerializationPendingBits shifts bits right
+    // and corrupts the re-serialized octet stream.
+    Ptr<Packet> pkt2 = Create<Packet>();
+    pkt2->AddHeader(dest);
+    const std::vector<uint8_t> wire2 = CopyPacketBytes(pkt2);
+    NS_TEST_EXPECT_MSG_EQ(wire2.size(),
+                          wire1.size(),
+                          label << ": re-serialized header size mismatch");
+    NS_TEST_EXPECT_MSG_EQ((wire2 == wire1),
+                          true,
+                          label << ": re-serialized bytes after Deserialize must match source "
+                                   "bit-for-bit (stale pending bits check)");
+
+    if (wire2 == wire1)
+    {
+        HeaderT dest2;
+        const uint32_t consumed2 = pkt2->RemoveHeader(dest2);
+        NS_TEST_EXPECT_MSG_EQ(consumed2,
+                              expectedSize,
+                              label << ": second Deserialize consumed size mismatch");
+        NS_TEST_EXPECT_MSG_EQ(verifyDecoded(dest2, msg),
+                              true,
+                              label
+                                  << ": decoded fields after re-serialization must match source");
+    }
+
+    std::string outcome;
+    const bool checkedOk = RunIsolatedCheck(
+        [&]() -> bool {
+            Packet::EnableChecking();
+            HeaderT tx;
+            tx.SetMessage(msg);
+            Ptr<Packet> p =
+                Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+            p->AddHeader(tx);
+            HeaderT rx;
+            const uint32_t c1 = p->RemoveHeader(rx);
+            if (c1 != tx.GetSerializedSize() || p->GetSize() != kSentinel.size())
+            {
+                return false;
+            }
+            Ptr<Packet> p2 = Create<Packet>();
+            p2->AddHeader(rx);
+            if (CopyPacketBytes(p2) != wire1)
+            {
+                return false;
+            }
+            HeaderT rx2;
+            const uint32_t c2 = p2->RemoveHeader(rx2);
+            return c2 == tx.GetSerializedSize() && p2->GetSize() == 0 && verifyDecoded(rx2, msg);
+        },
+        &outcome);
+    NS_TEST_EXPECT_MSG_EQ(checkedOk,
+                          true,
+                          label << ": Packet::EnableChecking() round-trip and re-serialization "
+                                   "must not abort ("
+                                << outcome << ")");
+}
+
+void
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::RunRrcSetupAndPendingBitsChecks()
+{
+    static constexpr std::array<uint8_t, 4> kSentinel = {0xDE, 0xAD, 0xBE, 0xEF};
+
+    // Exact ASN.1 PER bit lengths of NrRrcConnectionSetupHeader with nonCriticalExtension absent:
+    //   outer DL-CCCH + RRCConnectionSetup-r8 preamble = 14 bits
+    //   empty RadioResourceConfigDedicated (ext+6 opts + bwpList(6b) + qosList(7b)) = 20 bits
+    //   optional empty PhysicalConfigDedicated (ext+10 opts) = 11 bits
+    //   each qosFlowToBwpList entry (fiveQi 8b + ARFCN 26b) = 34 bits
+    // These 8 combinations sweep every bit alignment r = expectedBits % 8 in [0..7] without
+    // depending on MAX_DRB, LCID, or QFI bit widths.
+    const std::array<AlignmentVector, 8> vectors = {{
+        {false, 3, 136, 17, 0},
+        {true, 2, 113, 15, 1},
+        {false, 0, 34, 5, 2},
+        {true, 3, 147, 19, 3},
+        {false, 1, 68, 9, 4},
+        {true, 0, 45, 6, 5},
+        {false, 2, 102, 13, 6},
+        {true, 1, 79, 10, 7},
+    }};
+
+    for (std::size_t idx = 0; idx < vectors.size(); ++idx)
+    {
+        const AlignmentVector& vec = vectors[idx];
+        const uint8_t tid = static_cast<uint8_t>(idx % 4);
+        const NrRrcSap::RrcConnectionSetup msg = BuildSetupMessage(vec, tid);
+
+        NrRrcConnectionSetupHeader source;
+        source.SetMessage(msg);
+
+        // When nonCriticalExtension optional bit (bit 13) is 0, PreSerialize() must not append
+        // 2 spurious bits. For r=0 (136 bits) and r=7 (79 bits) those 2 extra bits inflate the
+        // wire length by 1 byte (18 vs 17 and 11 vs 10).
+        NS_TEST_EXPECT_MSG_EQ(source.GetSerializedSize(),
+                              vec.expectedBytes,
+                              "NrRrcConnectionSetupHeader serialized size mismatch at alignment r="
+                                  << vec.bitRemainder << " (" << vec.expectedBits << " bits)");
+
+        Ptr<Packet> pkt =
+            Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+        pkt->AddHeader(source);
+        const std::vector<uint8_t> pktBytes = CopyPacketBytes(pkt);
+        const uint32_t srcSize = source.GetSerializedSize();
+        NS_TEST_ASSERT_MSG_EQ(pktBytes.size(),
+                              srcSize + kSentinel.size(),
+                              "Packet size after AddHeader mismatch at alignment r="
+                                  << vec.bitRemainder);
+        const std::vector<uint8_t> wire1(pktBytes.begin(), pktBytes.begin() + srcSize);
+
+        // Verify bit 13 (byte 1, bit 2 = mask 0x04) indicates nonCriticalExtension is absent.
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(wire1.size(),
+                                    2u,
+                                    "Serialized RRCSetup header must be at least 2 bytes");
+        NS_TEST_EXPECT_MSG_EQ((wire1[1] & 0x04),
+                              0,
+                              "nonCriticalExtension optional presence bit must be 0 at r="
+                                  << vec.bitRemainder);
+
+        NrRrcConnectionSetupHeader dest;
+        const uint32_t consumed = pkt->RemoveHeader(dest);
+        NS_TEST_EXPECT_MSG_EQ(consumed,
+                              vec.expectedBytes,
+                              "NrRrcConnectionSetupHeader Deserialize consumed wrong byte count at "
+                              "alignment r="
+                                  << vec.bitRemainder);
+        NS_TEST_EXPECT_MSG_EQ(consumed,
+                              srcSize,
+                              "NrRrcConnectionSetupHeader Deserialize size != GetSerializedSize at "
+                              "alignment r="
+                                  << vec.bitRemainder);
+        NS_TEST_EXPECT_MSG_EQ(dest.GetSerializedSize(),
+                              vec.expectedBytes,
+                              "Deserialized NrRrcConnectionSetupHeader GetSerializedSize mismatch "
+                              "at alignment r="
+                                  << vec.bitRemainder);
+        NS_TEST_EXPECT_MSG_EQ(pkt->GetSize(),
+                              kSentinel.size(),
+                              "Trailing payload over-consumed by NrRrcConnectionSetupHeader at r="
+                                  << vec.bitRemainder);
+        const std::vector<uint8_t> remaining = CopyPacketBytes(pkt);
+        NS_TEST_EXPECT_MSG_EQ(
+            (remaining == std::vector<uint8_t>(kSentinel.begin(), kSentinel.end())),
+            true,
+            "Trailing sentinel payload bytes corrupted at alignment r=" << vec.bitRemainder);
+        NS_TEST_EXPECT_MSG_EQ(dest.GetRrcTransactionIdentifier(),
+                              tid,
+                              "Decoded rrcTransactionIdentifier mismatch at r="
+                                  << vec.bitRemainder);
+        NS_TEST_EXPECT_MSG_EQ(dest.HavePhysicalConfigDedicated(),
+                              vec.havePhys,
+                              "Decoded havePhysicalConfigDedicated mismatch at r="
+                                  << vec.bitRemainder);
+        NS_TEST_EXPECT_MSG_EQ(dest.GetRadioResourceConfigDedicated().qosFlowToBwpList.size(),
+                              vec.numMappings,
+                              "Decoded qosFlowToBwpList size mismatch at r=" << vec.bitRemainder);
+
+        // Re-serialize dest and confirm byte-for-byte identity with wire1.
+        Ptr<Packet> pkt2 = Create<Packet>();
+        pkt2->AddHeader(dest);
+        const std::vector<uint8_t> wire2 = CopyPacketBytes(pkt2);
+        NS_TEST_EXPECT_MSG_EQ((wire2 == wire1),
+                              true,
+                              "Re-serialized NrRrcConnectionSetupHeader bytes corrupted at r="
+                                  << vec.bitRemainder);
+
+        if (wire2 == wire1)
+        {
+            NrRrcConnectionSetupHeader dest2;
+            const uint32_t consumed2 = pkt2->RemoveHeader(dest2);
+            NS_TEST_EXPECT_MSG_EQ(consumed2,
+                                  vec.expectedBytes,
+                                  "Second Deserialize consumed wrong size at r="
+                                      << vec.bitRemainder);
+            NS_TEST_EXPECT_MSG_EQ(dest2.GetRrcTransactionIdentifier(),
+                                  tid,
+                                  "Re-serialized rrcTransactionIdentifier mismatch at r="
+                                      << vec.bitRemainder);
+            NS_TEST_EXPECT_MSG_EQ(dest2.GetRadioResourceConfigDedicated().qosFlowToBwpList.size(),
+                                  vec.numMappings,
+                                  "Re-serialized qosFlowToBwpList size mismatch at r="
+                                      << vec.bitRemainder);
+        }
+    }
+
+    // Verify all 8 alignments under Packet::EnableChecking() (previously crashed with
+    // NS_FATAL_ERROR("Removing unexpected header.") on 6 of 8 bit alignments).
+    for (std::size_t idx = 0; idx < vectors.size(); ++idx)
+    {
+        const AlignmentVector& vec = vectors[idx];
+        const uint8_t tid = static_cast<uint8_t>(idx % 4);
+        const NrRrcSap::RrcConnectionSetup msg = BuildSetupMessage(vec, tid);
+
+        std::string outcome;
+        const bool checkedOk = RunIsolatedCheck(
+            [&]() -> bool {
+                Packet::EnableChecking();
+                NrRrcConnectionSetupHeader tx;
+                tx.SetMessage(msg);
+                Ptr<Packet> p =
+                    Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+                p->AddHeader(tx);
+                NrRrcConnectionSetupHeader rx;
+                const uint32_t c1 = p->RemoveHeader(rx);
+                if (tx.GetSerializedSize() != vec.expectedBytes || c1 != vec.expectedBytes ||
+                    p->GetSize() != kSentinel.size())
+                {
+                    return false;
+                }
+                Ptr<Packet> p2 = Create<Packet>();
+                p2->AddHeader(rx);
+                NrRrcConnectionSetupHeader rx2;
+                const uint32_t c2 = p2->RemoveHeader(rx2);
+                return c2 == vec.expectedBytes && p2->GetSize() == 0 &&
+                       rx2.GetRrcTransactionIdentifier() == tid &&
+                       rx2.GetRadioResourceConfigDedicated().qosFlowToBwpList.size() ==
+                           vec.numMappings;
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(
+            checkedOk,
+            true,
+            "NrRrcConnectionSetupHeader under Packet::EnableChecking() failed at r="
+                << vec.bitRemainder << " (" << outcome << ")");
+    }
+
+    // Verify non-byte-aligned NrAsn1Header subclasses do not leave stale
+    // m_numSerializationPendingBits that corrupt re-serialization after Deserialize().
+    {
+        NrRrcSap::RrcConnectionSetupCompleted msg{};
+        msg.rrcTransactionIdentifier = 3;
+        VerifySubclassRoundTripAndReserialize<NrRrcConnectionSetupCompleteHeader>(
+            "NrRrcConnectionSetupCompleteHeader (10 bits, r=2)",
+            msg,
+            [](const NrRrcConnectionSetupCompleteHeader& h,
+               const NrRrcSap::RrcConnectionSetupCompleted& expected) {
+                return h.GetRrcTransactionIdentifier() == expected.rrcTransactionIdentifier;
+            });
+    }
+    {
+        NrRrcSap::RrcConnectionReject msg{};
+        msg.waitTime = 9;
+        VerifySubclassRoundTripAndReserialize<NrRrcConnectionRejectHeader>(
+            "NrRrcConnectionRejectHeader (11 bits, r=3)",
+            msg,
+            [](const NrRrcConnectionRejectHeader& h,
+               const NrRrcSap::RrcConnectionReject& expected) {
+                return h.GetMessage().waitTime == expected.waitTime;
+            });
+    }
+    {
+        NrRrcSap::RrcConnectionRelease msg{};
+        msg.rrcTransactionIdentifier = 2;
+        VerifySubclassRoundTripAndReserialize<NrRrcConnectionReleaseHeader>(
+            "NrRrcConnectionReleaseHeader (15 bits, r=7)",
+            msg,
+            [](const NrRrcConnectionReleaseHeader& h,
+               const NrRrcSap::RrcConnectionRelease& expected) {
+                return h.GetMessage().rrcTransactionIdentifier == expected.rrcTransactionIdentifier;
+            });
+    }
+    {
+        NrRrcSap::RrcConnectionReestablishmentComplete msg{};
+        msg.rrcTransactionIdentifier = 1;
+        VerifySubclassRoundTripAndReserialize<NrRrcConnectionReestablishmentCompleteHeader>(
+            "NrRrcConnectionReestablishmentCompleteHeader (9 bits, r=1)",
+            msg,
+            [](const NrRrcConnectionReestablishmentCompleteHeader& h,
+               const NrRrcSap::RrcConnectionReestablishmentComplete& expected) {
+                return h.GetRrcTransactionIdentifier() == expected.rrcTransactionIdentifier;
+            });
+    }
+    {
+        NrRrcSap::RrcConnectionReestablishmentReject msg{};
+        VerifySubclassRoundTripAndReserialize<NrRrcConnectionReestablishmentRejectHeader>(
+            "NrRrcConnectionReestablishmentRejectHeader (5 bits, r=5)",
+            msg,
+            [](const NrRrcConnectionReestablishmentRejectHeader&,
+               const NrRrcSap::RrcConnectionReestablishmentReject&) { return true; });
+    }
+    {
+        NrRrcSap::RrcConnectionReconfiguration msg{};
+        msg.rrcTransactionIdentifier = 2;
+        msg.haveRadioResourceConfigDedicated = true;
+        VerifySubclassRoundTripAndReserialize<NrRrcConnectionReconfigurationHeader>(
+            "NrRrcConnectionReconfigurationHeader (37 bits, r=5)",
+            msg,
+            [](const NrRrcConnectionReconfigurationHeader& h,
+               const NrRrcSap::RrcConnectionReconfiguration& expected) {
+                return h.GetRrcTransactionIdentifier() == expected.rrcTransactionIdentifier &&
+                       h.GetHaveRadioResourceConfigDedicated() ==
+                           expected.haveRadioResourceConfigDedicated;
+            });
+    }
+    {
+        NrRrcSap::RrcConnectionReestablishment msg{};
+        msg.rrcTransactionIdentifier = 1;
+        VerifySubclassRoundTripAndReserialize<NrRrcConnectionReestablishmentHeader>(
+            "NrRrcConnectionReestablishmentHeader (33 bits, r=1)",
+            msg,
+            [](const NrRrcConnectionReestablishmentHeader& h,
+               const NrRrcSap::RrcConnectionReestablishment& expected) {
+                return h.GetRrcTransactionIdentifier() == expected.rrcTransactionIdentifier;
+            });
+    }
+    {
+        NrRrcSap::MeasurementReport msg{};
+        msg.measResults.measId = 5;
+        msg.measResults.measResultPCell.rsrpResult = 42;
+        msg.measResults.measResultPCell.rsrqResult = 17;
+        msg.measResults.haveMeasResultNeighCells = false;
+        msg.measResults.haveMeasResultServFreqList = false;
+        VerifySubclassRoundTripAndReserialize<NrMeasurementReportHeader>(
+            "NrMeasurementReportHeader (33 bits, r=1)",
+            msg,
+            [](const NrMeasurementReportHeader& h, const NrRrcSap::MeasurementReport& expected) {
+                const auto& r = h.GetMessage().measResults;
+                return r.measId == expected.measResults.measId &&
+                       r.measResultPCell.rsrpResult ==
+                           expected.measResults.measResultPCell.rsrpResult &&
+                       r.measResultPCell.rsrqResult ==
+                           expected.measResults.measResultPCell.rsrqResult;
+            });
+    }
+}
+
+void
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::VerifyReconfigDrbList(
+    const std::string& label,
+    const std::list<NrRrcSap::DrbToAddMod>& drbs)
+{
+    static constexpr std::array<uint8_t, 4> kSentinel = {0xAA, 0x55, 0xCC, 0x33};
+
+    std::string outcome;
+    const bool ok = RunIsolatedCheck(
+        [&]() -> bool {
+            Packet::EnableChecking();
+            NrRrcSap::RrcConnectionReconfiguration msg{};
+            msg.rrcTransactionIdentifier = 2;
+            msg.haveRadioResourceConfigDedicated = true;
+            msg.radioResourceConfigDedicated.drbToAddModList = drbs;
+
+            NrRrcConnectionReconfigurationHeader tx;
+            tx.SetMessage(msg);
+            const uint32_t expectedSize = tx.GetSerializedSize();
+
+            Ptr<Packet> pkt =
+                Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+            pkt->AddHeader(tx);
+            const std::vector<uint8_t> pktBytes = CopyPacketBytes(pkt);
+            const std::vector<uint8_t> wire1(pktBytes.begin(), pktBytes.begin() + expectedSize);
+
+            NrRrcConnectionReconfigurationHeader rx;
+            const uint32_t consumed = pkt->RemoveHeader(rx);
+            if (consumed != expectedSize || pkt->GetSize() != kSentinel.size())
+            {
+                return false;
+            }
+            const std::vector<uint8_t> rem = CopyPacketBytes(pkt);
+            if (rem != std::vector<uint8_t>(kSentinel.begin(), kSentinel.end()))
+            {
+                return false;
+            }
+            if (!EqualDrbToAddModLists(drbs, rx.GetRadioResourceConfigDedicated().drbToAddModList))
+            {
+                return false;
+            }
+            Ptr<Packet> pkt2 = Create<Packet>();
+            pkt2->AddHeader(rx);
+            return CopyPacketBytes(pkt2) == wire1;
+        },
+        &outcome);
+    NS_TEST_EXPECT_MSG_EQ(ok,
+                          true,
+                          label << " (RrcConnectionReconfiguration) must serialize/deserialize "
+                                   "without range assert or corruption ("
+                                << outcome << ")");
+}
+
+void
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::VerifySetupDrbList(
+    const std::string& label,
+    const std::list<NrRrcSap::DrbToAddMod>& drbs)
+{
+    static constexpr std::array<uint8_t, 4> kSentinel = {0x12, 0x34, 0x56, 0x78};
+
+    std::string outcome;
+    const bool ok = RunIsolatedCheck(
+        [&]() -> bool {
+            Packet::EnableChecking();
+            NrRrcSap::RrcConnectionSetup msg{};
+            msg.rrcTransactionIdentifier = 1;
+            msg.radioResourceConfigDedicated.drbToAddModList = drbs;
+
+            NrRrcConnectionSetupHeader tx;
+            tx.SetMessage(msg);
+            const uint32_t expectedSize = tx.GetSerializedSize();
+
+            Ptr<Packet> pkt =
+                Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+            pkt->AddHeader(tx);
+            const std::vector<uint8_t> pktBytes = CopyPacketBytes(pkt);
+            const std::vector<uint8_t> wire1(pktBytes.begin(), pktBytes.begin() + expectedSize);
+
+            NrRrcConnectionSetupHeader rx;
+            const uint32_t consumed = pkt->RemoveHeader(rx);
+            if (consumed != expectedSize || pkt->GetSize() != kSentinel.size())
+            {
+                return false;
+            }
+            const std::vector<uint8_t> rem = CopyPacketBytes(pkt);
+            if (rem != std::vector<uint8_t>(kSentinel.begin(), kSentinel.end()))
+            {
+                return false;
+            }
+            if (!EqualDrbToAddModLists(drbs, rx.GetDrbToAddModList()))
+            {
+                return false;
+            }
+            Ptr<Packet> pkt2 = Create<Packet>();
+            pkt2->AddHeader(rx);
+            return CopyPacketBytes(pkt2) == wire1;
+        },
+        &outcome);
+    NS_TEST_EXPECT_MSG_EQ(ok,
+                          true,
+                          label << " (RrcConnectionSetup) must serialize/deserialize without "
+                                   "range assert or corruption ("
+                                << outcome << ")");
+}
+
+void
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::RunDrbLcidQfiRangeChecks()
+{
+    // 1. 8 active DRBs matching NrUeManager::AddDataRadioBearerInfo + MME allocation order
+    //    (skipping DRBID 4 / QFI 2 reserved for sidelink): 8th active DRB gets LCID 11.
+    {
+        std::list<NrRrcSap::DrbToAddMod> eightDrbs;
+        const std::array<uint8_t, 8> drbIds = {3, 5, 6, 7, 8, 9, 10, 11};
+        const std::array<uint8_t, 8> qfis = {1, 3, 4, 5, 6, 7, 8, 9};
+        for (std::size_t i = 0; i < drbIds.size(); ++i)
+        {
+            eightDrbs.push_back(MakeDrbToAddMod(
+                drbIds[i],
+                drbIds[i],
+                qfis[i],
+                (i % 2 == 0) ? NrRrcSap::RlcConfig::AM : NrRrcSap::RlcConfig::UM_BI_DIRECTIONAL));
+        }
+        VerifyReconfigDrbList("8 active DRBs (8th DRB LCID=11)", eightDrbs);
+        VerifySetupDrbList("8 active DRBs (8th DRB LCID=11)", eightDrbs);
+    }
+
+    // 2. 11 active DRBs (full MAX_DRB=11 capacity, LCIDs 3, 5..14, QFIs 1, 3..12).
+    {
+        std::list<NrRrcSap::DrbToAddMod> elevenDrbs;
+        const std::array<uint8_t, 11> drbIds = {3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+        const std::array<uint8_t, 11> qfis = {1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        for (std::size_t i = 0; i < drbIds.size(); ++i)
+        {
+            elevenDrbs.push_back(
+                MakeDrbToAddMod(drbIds[i], drbIds[i], qfis[i], NrRrcSap::RlcConfig::AM));
+        }
+        VerifyReconfigDrbList("11 active DRBs (MAX_DRB=11, LCID=11..14)", elevenDrbs);
+    }
+
+    // 3. NR DRB LCID upper range up to 32 (TS 38.331 LogicalChannelIdentity ::= INTEGER (1..32)).
+    {
+        std::list<NrRrcSap::DrbToAddMod> highLcidDrbs;
+        const std::array<uint8_t, 7> lcids = {3, 10, 11, 16, 24, 31, 32};
+        for (std::size_t i = 0; i < lcids.size(); ++i)
+        {
+            const uint8_t qfi = static_cast<uint8_t>(i == 0 ? 1 : (i + 2));
+            highLcidDrbs.push_back(
+                MakeDrbToAddMod(lcids[i], lcids[i], qfi, NrRrcSap::RlcConfig::UM_BI_DIRECTIONAL));
+        }
+        VerifyReconfigDrbList("High NR DRB LCIDs (11..32)", highLcidDrbs);
+    }
+
+    // 4. NR QFI >= 16 up to maxQFI=63 (TS 38.331 QFI ::= INTEGER (0..63), 64 values).
+    {
+        std::list<NrRrcSap::DrbToAddMod> highQfiDrbs;
+        const std::array<uint8_t, 9> qfis = {0, 1, 15, 16, 17, 31, 32, 62, 63};
+        const std::array<uint8_t, 9> lcids = {3, 5, 6, 7, 8, 9, 10, 11, 12};
+        for (std::size_t i = 0; i < qfis.size(); ++i)
+        {
+            highQfiDrbs.push_back(
+                MakeDrbToAddMod(lcids[i], lcids[i], qfis[i], NrRrcSap::RlcConfig::AM));
+        }
+        VerifyReconfigDrbList("High NR QFIs (0..63, including 16..63)", highQfiDrbs);
+        VerifySetupDrbList("High NR QFIs (0..63, including 16..63)", highQfiDrbs);
+    }
+}
+
+void
+NrAsn1RrcSetupDrbAndX2LoadInfoTestCase::RunX2LoadInformationChecks()
+{
+    // 1. Empty CellInformationList: exact wire size must be 6 bytes (not 8).
+    {
+        static constexpr std::array<uint8_t, 4> kSentinel = {0xDE, 0xAD, 0xBE, 0xEF};
+        NrEpcX2LoadInformationHeader tx;
+        NS_TEST_EXPECT_MSG_EQ(tx.GetSerializedSize(),
+                              6u,
+                              "Default-constructed NrEpcX2LoadInformationHeader size must be 6");
+        NS_TEST_EXPECT_MSG_EQ(tx.GetLengthOfIes(),
+                              6u,
+                              "Default-constructed NrEpcX2LoadInformationHeader IE length must be "
+                              "6");
+
+        tx.SetCellInformationList({});
+        NS_TEST_EXPECT_MSG_EQ(tx.GetSerializedSize(),
+                              6u,
+                              "Empty SetCellInformationList() must not double-count 2 bytes");
+        NS_TEST_EXPECT_MSG_EQ(tx.GetLengthOfIes(),
+                              6u,
+                              "Empty SetCellInformationList() IE length must be 6 bytes");
+
+        Ptr<Packet> pkt =
+            Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+        pkt->AddHeader(tx);
+        NS_TEST_EXPECT_MSG_EQ(pkt->GetSize(),
+                              6u + kSentinel.size(),
+                              "Packet size with empty LoadInformation header must be 10 bytes");
+
+        NrEpcX2LoadInformationHeader rx;
+        const uint32_t consumed = pkt->RemoveHeader(rx);
+        NS_TEST_EXPECT_MSG_EQ(consumed,
+                              6u,
+                              "Deserialize of empty LoadInformation header must consume 6 bytes");
+        NS_TEST_EXPECT_MSG_EQ(consumed,
+                              tx.GetSerializedSize(),
+                              "Empty LoadInformation Deserialize size != GetSerializedSize");
+        NS_TEST_EXPECT_MSG_EQ(rx.GetSerializedSize(),
+                              6u,
+                              "Deserialized empty LoadInformation GetSerializedSize must be 6");
+        NS_TEST_EXPECT_MSG_EQ(rx.GetLengthOfIes(),
+                              6u,
+                              "Deserialized empty LoadInformation GetLengthOfIes must be 6");
+        NS_TEST_EXPECT_MSG_EQ(rx.GetCellInformationList().empty(),
+                              true,
+                              "Deserialized empty LoadInformation cell list must be empty");
+        NS_TEST_EXPECT_MSG_EQ(pkt->GetSize(),
+                              kSentinel.size(),
+                              "Empty LoadInformation must leave zero uninitialized trailing bytes");
+        NS_TEST_EXPECT_MSG_EQ(
+            (CopyPacketBytes(pkt) == std::vector<uint8_t>(kSentinel.begin(), kSentinel.end())),
+            true,
+            "Trailing sentinel bytes after empty LoadInformation must be intact");
+    }
+
+    // 2. Populated 2-item CellInformationList: exact wire size must be 53 bytes (not 55).
+    const std::vector<NrEpcX2Sap::CellInformationItem> items = MakeSampleX2LoadInfoItems();
+    {
+        static constexpr std::array<uint8_t, 4> kSentinel = {0x11, 0x22, 0x33, 0x44};
+        NrEpcX2LoadInformationHeader tx;
+        tx.SetCellInformationList(items);
+        NS_TEST_EXPECT_MSG_EQ(tx.GetSerializedSize(),
+                              kSampleX2LoadInfoExactBytes,
+                              "Populated LoadInformation header must not double-count 2 bytes");
+        NS_TEST_EXPECT_MSG_EQ(tx.GetLengthOfIes(),
+                              kSampleX2LoadInfoExactBytes,
+                              "Populated LoadInformation IE length must match exact serialized "
+                              "size");
+
+        Ptr<Packet> pkt =
+            Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+        pkt->AddHeader(tx);
+        NS_TEST_EXPECT_MSG_EQ(pkt->GetSize(),
+                              kSampleX2LoadInfoExactBytes + kSentinel.size(),
+                              "Packet size with populated LoadInformation header mismatch");
+
+        NrEpcX2LoadInformationHeader rx;
+        const uint32_t consumed = pkt->RemoveHeader(rx);
+        NS_TEST_EXPECT_MSG_EQ(consumed,
+                              kSampleX2LoadInfoExactBytes,
+                              "Deserialize of populated LoadInformation must consume 53 bytes");
+        NS_TEST_EXPECT_MSG_EQ(consumed,
+                              tx.GetSerializedSize(),
+                              "Populated LoadInformation Deserialize size != GetSerializedSize");
+        NS_TEST_EXPECT_MSG_EQ(rx.GetSerializedSize(),
+                              kSampleX2LoadInfoExactBytes,
+                              "Deserialized LoadInformation GetSerializedSize mismatch");
+        NS_TEST_EXPECT_MSG_EQ(rx.GetLengthOfIes(),
+                              kSampleX2LoadInfoExactBytes,
+                              "Deserialized LoadInformation GetLengthOfIes mismatch");
+        NS_TEST_EXPECT_MSG_EQ(pkt->GetSize(),
+                              kSentinel.size(),
+                              "Populated LoadInformation left unconsumed trailing bytes");
+        NS_TEST_EXPECT_MSG_EQ(
+            (CopyPacketBytes(pkt) == std::vector<uint8_t>(kSentinel.begin(), kSentinel.end())),
+            true,
+            "Trailing sentinel bytes after populated LoadInformation must be intact");
+
+        const auto rxItems = rx.GetCellInformationList();
+        NS_TEST_ASSERT_MSG_EQ(rxItems.size(),
+                              items.size(),
+                              "Deserialized CellInformationList item count mismatch");
+        for (std::size_t i = 0; i < items.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxItems[i].sourceCellId,
+                                  items[i].sourceCellId,
+                                  "sourceCellId mismatch at item " << i);
+            NS_TEST_EXPECT_MSG_EQ(
+                (rxItems[i].ulInterferenceOverloadIndicationList ==
+                 items[i].ulInterferenceOverloadIndicationList),
+                true,
+                "ulInterferenceOverloadIndicationList mismatch at item " << i);
+            NS_TEST_ASSERT_MSG_EQ(rxItems[i].ulHighInterferenceInformationList.size(),
+                                  items[i].ulHighInterferenceInformationList.size(),
+                                  "ulHighInterferenceInformationList size mismatch at item " << i);
+            for (std::size_t k = 0; k < items[i].ulHighInterferenceInformationList.size(); ++k)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rxItems[i].ulHighInterferenceInformationList[k].targetCellId,
+                    items[i].ulHighInterferenceInformationList[k].targetCellId,
+                    "ulHighInterferenceInformationList targetCellId mismatch");
+                NS_TEST_EXPECT_MSG_EQ(
+                    (rxItems[i].ulHighInterferenceInformationList[k]
+                         .ulHighInterferenceIndicationList ==
+                     items[i].ulHighInterferenceInformationList[k]
+                         .ulHighInterferenceIndicationList),
+                    true,
+                    "ulHighInterferenceIndicationList mismatch");
+            }
+            NS_TEST_EXPECT_MSG_EQ((rxItems[i].relativeNarrowbandTxBand.rntpPerPrbList ==
+                                   items[i].relativeNarrowbandTxBand.rntpPerPrbList),
+                                  true,
+                                  "rntpPerPrbList mismatch at item " << i);
+            NS_TEST_EXPECT_MSG_EQ(rxItems[i].relativeNarrowbandTxBand.rntpThreshold,
+                                  items[i].relativeNarrowbandTxBand.rntpThreshold,
+                                  "rntpThreshold mismatch at item " << i);
+            NS_TEST_EXPECT_MSG_EQ(rxItems[i].relativeNarrowbandTxBand.antennaPorts,
+                                  items[i].relativeNarrowbandTxBand.antennaPorts,
+                                  "antennaPorts mismatch at item " << i);
+            NS_TEST_EXPECT_MSG_EQ(rxItems[i].relativeNarrowbandTxBand.pB,
+                                  items[i].relativeNarrowbandTxBand.pB,
+                                  "pB mismatch at item " << i);
+            NS_TEST_EXPECT_MSG_EQ(rxItems[i].relativeNarrowbandTxBand.pdcchInterferenceImpact,
+                                  items[i].relativeNarrowbandTxBand.pdcchInterferenceImpact,
+                                  "pdcchInterferenceImpact mismatch at item " << i);
+        }
+    }
+
+    // 3. Stacked NrEpcX2Header + NrEpcX2LoadInformationHeader under Packet::EnableChecking()
+    //    for both empty and populated lists (previously crashed with
+    //    NS_FATAL_ERROR("Removing unexpected header.")).
+    const std::array<std::pair<std::string, std::vector<NrEpcX2Sap::CellInformationItem>>, 2>
+        cases = {{
+            {"empty CellInformationList", {}},
+            {"populated 2-item CellInformationList", items},
+        }};
+    for (const auto& [label, cellList] : cases)
+    {
+        const uint32_t expectedBytes = cellList.empty() ? 6u : kSampleX2LoadInfoExactBytes;
+        std::string outcome;
+        const bool checkedOk = RunIsolatedCheck(
+            [&]() -> bool {
+                static constexpr std::array<uint8_t, 4> kSentinel = {0x99, 0x88, 0x77, 0x66};
+                Packet::EnableChecking();
+
+                NrEpcX2LoadInformationHeader txLoad;
+                txLoad.SetCellInformationList(cellList);
+
+                NrEpcX2Header txX2;
+                txX2.SetMessageType(NrEpcX2Header::InitiatingMessage);
+                txX2.SetProcedureCode(NrEpcX2Header::LoadIndication);
+                txX2.SetLengthOfIes(txLoad.GetLengthOfIes());
+                txX2.SetNumberOfIes(txLoad.GetNumberOfIes());
+
+                Ptr<Packet> pkt =
+                    Create<Packet>(kSentinel.data(), static_cast<uint32_t>(kSentinel.size()));
+                pkt->AddHeader(txLoad);
+                pkt->AddHeader(txX2);
+
+                NrEpcX2Header rxX2;
+                pkt->RemoveHeader(rxX2);
+                NrEpcX2LoadInformationHeader rxLoad;
+                const uint32_t consumed = pkt->RemoveHeader(rxLoad);
+                return txLoad.GetSerializedSize() == expectedBytes &&
+                       rxX2.GetProcedureCode() == NrEpcX2Header::LoadIndication &&
+                       consumed == expectedBytes && pkt->GetSize() == kSentinel.size() &&
+                       rxLoad.GetCellInformationList().size() == cellList.size() &&
+                       CopyPacketBytes(pkt) ==
+                           std::vector<uint8_t>(kSentinel.begin(), kSentinel.end());
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(
+            checkedOk,
+            true,
+            "NrEpcX2LoadInformationHeader (" << label
+                                             << ") under Packet::EnableChecking() must not abort ("
+                                             << outcome << ")");
+    }
+}
+
 /**
  * @ingroup nr-test
  *
@@ -1788,6 +2851,7 @@ NrAsn1EncodingSuite::NrAsn1EncodingSuite()
     AddTestCase(new NrMeasurementReportTestCase(), TestCase::Duration::QUICK);
     AddTestCase(new NrBandwidthRoundTripTestCase(), TestCase::Duration::QUICK);
     AddTestCase(new NrBandwidthEnumRoundTripTestCase(), TestCase::Duration::QUICK);
+    AddTestCase(new NrAsn1RrcSetupDrbAndX2LoadInfoTestCase(), TestCase::Duration::QUICK);
 }
 
 /**

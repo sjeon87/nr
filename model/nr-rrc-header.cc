@@ -296,8 +296,8 @@ NrRrcAsn1Header::SerializeDrbToAddModList(std::list<NrRrcSap::DrbToAddMod> drbTo
         drbToAddModListOptionalFieldsPresent.set(0, true);  // logicalChannelConfig present
         SerializeSequence(drbToAddModListOptionalFieldsPresent, true);
 
-        // Serialize eps-BearerIdentity::=INTEGER (0..15)
-        SerializeInteger(it->qosFlowIdentity, 0, 15);
+        // Serialize QFI ::= INTEGER (0..63) (3GPP TS 38.331 Sec. 6.2.2)
+        SerializeInteger(it->qosFlowIdentity, 0, 63);
 
         // Serialize drb-Identity ::= INTEGER (1..32)
         SerializeInteger(it->drbIdentity, 1, 32);
@@ -356,8 +356,8 @@ NrRrcAsn1Header::SerializeDrbToAddModList(std::list<NrRrcSap::DrbToAddMod> drbTo
             break;
         }
 
-        // Serialize logicalChannelIdentity ::=INTEGER (3..10)
-        SerializeInteger(it->logicalChannelIdentity, 3, 10);
+        // Serialize LogicalChannelIdentity ::= INTEGER (1..32) (3GPP TS 38.331 Sec. 6.2.2)
+        SerializeInteger(it->logicalChannelIdentity, 1, 32);
 
         // Serialize logicalChannelConfig
         SerializeLogicalChannelConfig(it->logicalChannelConfig);
@@ -2576,8 +2576,8 @@ NrRrcAsn1Header::DeserializeDrbToAddModList(std::list<NrRrcSap::DrbToAddMod>* dr
 
         if (optionalFields[4])
         {
-            // Deserialize qosFlowIdentity
-            bIterator = DeserializeInteger(&val, 0, 15, bIterator);
+            // Deserialize QFI ::= INTEGER (0..63) (3GPP TS 38.331 Sec. 6.2.2)
+            bIterator = DeserializeInteger(&val, 0, 63, bIterator);
             drbToAddMod.qosFlowIdentity = val;
         }
 
@@ -2650,7 +2650,8 @@ NrRrcAsn1Header::DeserializeDrbToAddModList(std::list<NrRrcSap::DrbToAddMod>* dr
 
         if (optionalFields[1])
         {
-            bIterator = DeserializeInteger(&val, 3, 10, bIterator);
+            // Deserialize LogicalChannelIdentity ::= INTEGER (1..32) (3GPP TS 38.331 Sec. 6.2.2)
+            bIterator = DeserializeInteger(&val, 1, 32, bIterator);
             drbToAddMod.logicalChannelIdentity = val;
         }
 
@@ -5092,6 +5093,10 @@ NrRrcConnectionRequestHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionRequestHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<1> dummy;
     std::bitset<0> optionalOrDefaultMask;
     int selectedOption;
@@ -5199,15 +5204,11 @@ NrRrcConnectionSetupHeader::PreSerialize() const
     SerializeChoice(8, 0, false);
 
     // Serialize rrcConnectionSetup-r8 sequence
-    // 1 optional fields (not present). Extension marker not present.
+    // 1 optional field (nonCriticalExtension not present). Extension marker not present.
     SerializeSequence(std::bitset<1>(0), false);
 
     // Serialize RadioResourceConfigDedicated sequence
     SerializeRadioResourceConfigDedicated(m_radioResourceConfigDedicated);
-
-    // Serialize nonCriticalExtension sequence
-    // 2 optional fields, none present. No extension marker.
-    SerializeSequence(std::bitset<2>(0), false);
 
     // Finish serialization
     FinalizeSerialization();
@@ -5216,6 +5217,10 @@ NrRrcConnectionSetupHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionSetupHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     int n;
 
     std::bitset<0> bitset0;
@@ -5377,6 +5382,10 @@ NrRrcConnectionSetupCompleteHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionSetupCompleteHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
 
     bIterator = DeserializeUlDcchMessage(bIterator);
@@ -5480,6 +5489,10 @@ NrRrcConnectionReconfigurationCompleteHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionReconfigurationCompleteHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
     int n{0};
 
@@ -5799,6 +5812,10 @@ NrRrcConnectionReconfigurationHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionReconfigurationHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
 
     bIterator = DeserializeDlDcchMessage(bIterator);
@@ -6630,6 +6647,10 @@ NrHandoverPreparationInfoHeader::PreSerialize() const
 uint32_t
 NrHandoverPreparationInfoHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
     int n;
 
@@ -6866,6 +6887,10 @@ NrRrcConnectionReestablishmentRequestHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionReestablishmentRequestHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
     int n;
 
@@ -7016,6 +7041,10 @@ NrRrcConnectionReestablishmentHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionReestablishmentHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
     int n;
 
@@ -7137,6 +7166,10 @@ NrRrcConnectionReestablishmentCompleteHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionReestablishmentCompleteHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
     int n;
 
@@ -7237,6 +7270,10 @@ NrRrcConnectionReestablishmentRejectHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionReestablishmentRejectHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
 
     bIterator = DeserializeDlCcchMessage(bIterator);
@@ -7332,6 +7369,10 @@ NrRrcConnectionReleaseHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionReleaseHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
     int n;
 
@@ -7454,6 +7495,10 @@ NrRrcConnectionRejectHeader::PreSerialize() const
 uint32_t
 NrRrcConnectionRejectHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
     int n;
 
@@ -7564,6 +7609,10 @@ NrMeasurementReportHeader::PreSerialize() const
 uint32_t
 NrMeasurementReportHeader::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
+
     std::bitset<0> bitset0;
 
     bIterator = DeserializeSequence(&bitset0, false, bIterator);
@@ -7689,7 +7738,12 @@ NrRrcUlDcchMessage::~NrRrcUlDcchMessage()
 uint32_t
 NrRrcUlDcchMessage::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
     DeserializeUlDcchMessage(bIterator);
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
     return 1;
 }
 
@@ -7751,7 +7805,12 @@ NrRrcDlDcchMessage::~NrRrcDlDcchMessage()
 uint32_t
 NrRrcDlDcchMessage::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
     DeserializeDlDcchMessage(bIterator);
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
     return 1;
 }
 
@@ -7813,7 +7872,12 @@ NrRrcUlCcchMessage::~NrRrcUlCcchMessage()
 uint32_t
 NrRrcUlCcchMessage::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
     DeserializeUlCcchMessage(bIterator);
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
     return 1;
 }
 
@@ -7875,7 +7939,12 @@ NrRrcDlCcchMessage::~NrRrcDlCcchMessage()
 uint32_t
 NrRrcDlCcchMessage::Deserialize(Buffer::Iterator bIterator)
 {
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
+    m_isDataSerialized = false;
     DeserializeDlCcchMessage(bIterator);
+    m_serializationPendingBits = 0x00;
+    m_numSerializationPendingBits = 0;
     return 1;
 }
 

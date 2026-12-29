@@ -47,6 +47,10 @@ NrAsn1Header::GetSerializedSize() const
 {
     if (!m_isDataSerialized)
     {
+        // Reset bit accumulator left behind by any prior DeserializeBitset() call.
+        m_serializationPendingBits = 0x00;
+        m_numSerializationPendingBits = 0;
+        m_serializationResult = Buffer();
         PreSerialize();
     }
     return m_serializationResult.GetSize();
@@ -57,6 +61,10 @@ NrAsn1Header::Serialize(Buffer::Iterator bIterator) const
 {
     if (!m_isDataSerialized)
     {
+        // Reset bit accumulator left behind by any prior DeserializeBitset() call.
+        m_serializationPendingBits = 0x00;
+        m_numSerializationPendingBits = 0;
+        m_serializationResult = Buffer();
         PreSerialize();
     }
     bIterator.Write(m_serializationResult.Begin(), m_serializationResult.End());
@@ -125,6 +133,7 @@ NrAsn1Header::SerializeBitset(std::bitset<N> data) const
             {
                 mask = 0x80;
                 m_numSerializationPendingBits = pendingBits;
+                m_serializationPendingBits = 0x00;
                 while (pendingBits > 0)
                 {
                     m_serializationPendingBits |= (data[pendingBits - 1]) ? mask : 0;
@@ -477,6 +486,7 @@ NrAsn1Header::FinalizeSerialization() const
         m_numSerializationPendingBits = 0;
         SerializeBitset<8>(std::bitset<8>(m_serializationPendingBits));
     }
+    m_serializationPendingBits = 0x00;
     m_isDataSerialized = true;
 }
 
