@@ -360,11 +360,11 @@ NrEpcPgwApplication::RecvFromS5cSocket(Ptr<Socket> socket)
         break;
 
     case NrGtpcHeader::DeleteFlowCommand:
-        DoRecvDeleteFlowCommand(packet);
+        DoRecvDeleteFlowCommand(packet, InetSocketAddress::ConvertFrom(from).GetIpv4());
         break;
 
     case NrGtpcHeader::DeleteFlowResponse:
-        DoRecvDeleteFlowResponse(packet);
+        DoRecvDeleteFlowResponse(packet, InetSocketAddress::ConvertFrom(from).GetIpv4());
         break;
 
     case NrGtpcHeader::DeleteSessionRequest:
@@ -498,12 +498,22 @@ NrEpcPgwApplication::DoRecvModifyFlowRequest(Ptr<Packet> packet)
 }
 
 void
-NrEpcPgwApplication::DoRecvDeleteFlowCommand(Ptr<Packet> packet)
+NrEpcPgwApplication::DoRecvDeleteFlowCommand(Ptr<Packet> packet, Ipv4Address sgwAddr)
 {
-    NS_LOG_FUNCTION(this);
+    NS_LOG_FUNCTION(this << sgwAddr);
 
     NrGtpcDeleteFlowCommandMessage msg;
     packet->RemoveHeader(msg);
+
+    auto ueit = m_ueInfoByImsiMap.find(msg.GetTeid());
+    NS_ASSERT_MSG(ueit != m_ueInfoByImsiMap.end(), "unknown IMSI " << msg.GetTeid());
+    if (ueit->second->GetSgwAddr() != sgwAddr)
+    {
+        NS_LOG_INFO("Ignoring stale DeleteFlowCommand for IMSI "
+                    << msg.GetTeid() << " from SGW " << sgwAddr << " (active SGW "
+                    << ueit->second->GetSgwAddr() << ")");
+        return;
+    }
 
     std::list<uint8_t> qosFlowIds;
     for (auto& flowContext : msg.GetFlowContexts())
@@ -519,16 +529,14 @@ NrEpcPgwApplication::DoRecvDeleteFlowCommand(Ptr<Packet> packet)
 
     Ptr<Packet> packetOut = Create<Packet>();
     packetOut->AddHeader(msgOut);
-    auto ueit = m_ueInfoByImsiMap.find(msg.GetTeid());
-    NS_ASSERT_MSG(ueit != m_ueInfoByImsiMap.end(), "unknown IMSI " << msg.GetTeid());
     NS_LOG_DEBUG("Send DeleteFlowRequest to SGW " << ueit->second->GetSgwAddr());
     m_s5cSocket->SendTo(packetOut, 0, InetSocketAddress(ueit->second->GetSgwAddr(), m_gtpcUdpPort));
 }
 
 void
-NrEpcPgwApplication::DoRecvDeleteFlowResponse(Ptr<Packet> packet)
+NrEpcPgwApplication::DoRecvDeleteFlowResponse(Ptr<Packet> packet, Ipv4Address sgwAddr)
 {
-    NS_LOG_FUNCTION(this);
+    NS_LOG_FUNCTION(this << sgwAddr);
 
     NrGtpcDeleteFlowResponseMessage msg;
     packet->RemoveHeader(msg);
@@ -536,6 +544,13 @@ NrEpcPgwApplication::DoRecvDeleteFlowResponse(Ptr<Packet> packet)
     uint64_t imsi = msg.GetTeid();
     auto ueit = m_ueInfoByImsiMap.find(imsi);
     NS_ASSERT_MSG(ueit != m_ueInfoByImsiMap.end(), "unknown IMSI " << imsi);
+    if (ueit->second->GetSgwAddr() != sgwAddr)
+    {
+        NS_LOG_INFO("Ignoring stale DeleteFlowResponse for IMSI "
+                    << imsi << " from SGW " << sgwAddr << " (active SGW "
+                    << ueit->second->GetSgwAddr() << ")");
+        return;
+    }
 
     for (auto& qfi : msg.GetQosFlowIds())
     {
