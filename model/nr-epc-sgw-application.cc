@@ -163,7 +163,15 @@ NrEpcSgwApplication::RecvFromS5uSocket(Ptr<Socket> socket)
     packet->RemoveHeader(gtpu);
     uint32_t teid = gtpu.GetTeid();
 
-    Ipv4Address gnbAddr = m_gnbByTeidMap[teid];
+    auto gnbIt = m_gnbByTeidMap.find(teid);
+    if (gnbIt == m_gnbByTeidMap.end() || gnbIt->second == Ipv4Address())
+    {
+        // Per 3GPP TS 29.281 Sec. 5.1, discard DL GTP-U packet with unknown or released TEID
+        NS_LOG_WARN("Unknown TEID " << teid << " on S5-U, discarding DL packet");
+        return;
+    }
+
+    Ipv4Address gnbAddr = gnbIt->second;
     NS_LOG_DEBUG("gNB " << gnbAddr << " TEID " << teid);
     SendToS1uSocket(packet, gnbAddr, teid);
 }
@@ -219,6 +227,12 @@ NrEpcSgwApplication::RecvFromS1uSocket(Ptr<Socket> socket)
     packet->RemoveHeader(gtpu);
     uint32_t teid = gtpu.GetTeid();
 
+    if (m_gnbByTeidMap.find(teid) == m_gnbByTeidMap.end())
+    {
+        NS_LOG_WARN("Unknown TEID " << teid << " on S1-U, discarding UL packet");
+        return;
+    }
+
     auto pgwIt = m_pgwByTeid.find(teid);
     SendToS5uSocket(packet, pgwIt != m_pgwByTeid.end() ? pgwIt->second : m_pgwAddr, teid);
 }
@@ -228,10 +242,17 @@ NrEpcSgwApplication::SendToS1uSocket(Ptr<Packet> packet, Ipv4Address gnbAddr, ui
 {
     NS_LOG_FUNCTION(this << packet << gnbAddr << teid);
 
+    auto qfiIt = m_qfiByTeidMap.find(teid);
+    if (qfiIt == m_qfiByTeidMap.end())
+    {
+        NS_LOG_WARN("Unknown TEID " << teid << " in QFI map, discarding DL packet");
+        return;
+    }
+
     NrGtpuHeader gtpu;
     gtpu.SetTeid(teid);
     // the QFI of the packet, on the N3 interface (TS 38.415)
-    gtpu.SetPduSessionContainer(NrGtpuHeader::DL_PDU_SESSION_INFORMATION, m_qfiByTeidMap.at(teid));
+    gtpu.SetPduSessionContainer(NrGtpuHeader::DL_PDU_SESSION_INFORMATION, qfiIt->second);
     // From 3GPP TS 29.281 v10.0.0 Section 5.1
     // Length of the payload + the non obligatory GTP-U header
     gtpu.SetLength(packet->GetSize() + gtpu.GetSerializedSize() - 8);
@@ -454,13 +475,16 @@ NrEpcSgwApplication::DoRecvDeleteSessionRequest(Ptr<Packet> packet)
     const uint64_t imsi = msg.GetTeid();
     NS_LOG_DEBUG("IMSI " << imsi);
     const Ipv4Address pgwAddr = GetPgwAddress(imsi);
-    for (auto teid : m_teidsByImsi[imsi])
+    if (auto teidsIt = m_teidsByImsi.find(imsi); teidsIt != m_teidsByImsi.end())
     {
-        m_gnbByTeidMap.erase(teid);
-        m_qfiByTeidMap.erase(teid);
-        m_pgwByTeid.erase(teid);
+        for (auto teid : teidsIt->second)
+        {
+            m_gnbByTeidMap.erase(teid);
+            m_qfiByTeidMap.erase(teid);
+            m_pgwByTeid.erase(teid);
+        }
+        m_teidsByImsi.erase(teidsIt);
     }
-    m_teidsByImsi.erase(imsi);
     m_pgwByImsi.erase(imsi);
 
     NrGtpcDeleteSessionRequestMessage msgOut;

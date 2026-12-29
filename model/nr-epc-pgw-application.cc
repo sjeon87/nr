@@ -81,14 +81,15 @@ NrEpcPgwApplication::NrUeInfo::RemoveFlow(uint8_t qfi)
     {
         NS_LOG_INFO("Removed QosRule entry from classifier for QFI: " << +qfi);
     }
-    std::size_t erasedCount = m_teidByFlowIdMap.erase(qfi);
-    if (!erasedCount)
+    if (it == m_teidByFlowIdMap.end())
     {
         NS_LOG_WARN("TEID by Flow ID map did not erase flow ID: " << +qfi << " (not found)");
     }
     else
     {
-        NS_LOG_INFO("Removed entry from TEID: " << it->second << " by flow ID: " << +qfi << " map");
+        [[maybe_unused]] const uint32_t teid = it->second;
+        m_teidByFlowIdMap.erase(it);
+        NS_LOG_INFO("Removed entry from TEID: " << teid << " by flow ID: " << +qfi << " map");
     }
 }
 
