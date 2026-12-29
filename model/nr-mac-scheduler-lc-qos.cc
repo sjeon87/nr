@@ -9,7 +9,9 @@
 #include "ns3/log.h"
 
 #include <algorithm>
-#include <iostream>
+#include <cstdint>
+#include <map>
+#include <utility>
 
 namespace ns3
 {
@@ -42,140 +44,107 @@ NrMacSchedulerLcQos::DoAssignBytesToDlLC(const std::unordered_map<uint8_t, LCGPt
                                          Time slotPeriod) const
 {
     NS_LOG_FUNCTION(this);
-    GetFirst GetLCGID;
-    GetSecond GetLCG;
 
     std::vector<NrMacSchedulerLcAlgorithm::Assignation> ret;
 
     NS_LOG_INFO("To distribute: " << tbs << " bytes over " << ueLCG.size() << " LCG"
                                   << " in Qos manner");
 
-    uint32_t bytesLeftToBeAssigned = tbs;
-    uint32_t bytesAssigned = 0;
-    uint64_t sumErabGueanteedBitRate = 0;
-
-    std::vector<std::pair<uint8_t, uint8_t>>
-        gbrActiveLCs; // vector that stores the LCG ID and the LC ID of the gbr active LCs
-    std::vector<std::pair<uint8_t, uint8_t>>
-        restActiveLCs; // vector that stores the LCG ID and the LC ID of the rest active LCs
-
-    std::vector<std::pair<uint8_t, uint32_t>>
-        AssignedBytesToGbrLCsList; // vector that stores the LC ID with the bytes assigned for the
-                                   // case of GBR LCs
-
-    for (const auto& lcg : ueLCG)
+    if (tbs == 0)
     {
-        std::vector<uint8_t> ueActiveLCs = GetLCG(lcg)->GetActiveLCIds();
+        return ret;
+    }
+
+    const double slotSeconds = std::max(0.0, slotPeriod.GetSeconds());
+    auto gbrBytesForSlot = [slotSeconds](uint64_t gbrBitrateDl) -> uint32_t {
+        const double bytesPerSlot = slotSeconds * (static_cast<double>(gbrBitrateDl) / 8.0);
+        if (bytesPerSlot >= static_cast<double>(UINT32_MAX))
+        {
+            return UINT32_MAX;
+        }
+        return static_cast<uint32_t>(bytesPerSlot);
+    };
+
+    uint32_t bytesLeftToBeAssigned = tbs;
+    uint64_t sumErabGuaranteedBytesPerSlot = 0;
+
+    std::vector<std::pair<uint8_t, uint8_t>> gbrActiveLCs;
+    std::vector<std::pair<uint8_t, uint8_t>> restActiveLCs;
+    std::map<std::pair<uint8_t, uint8_t>, uint32_t> assignedBytesByLc;
+
+    for (const auto& [lcgId, lcgPtr] : ueLCG)
+    {
+        std::vector<uint8_t> ueActiveLCs = lcgPtr->GetActiveLCIds();
         for (const auto lcId : ueActiveLCs)
         {
-            if ((GetLCG(lcg)->GetLC(lcId)->m_resourceType ==
-                     nr::LogicalChannelConfigListElement_s::QBT_DGBR ||
-                 GetLCG(lcg)->GetLC(lcId)->m_resourceType ==
-                     nr::LogicalChannelConfigListElement_s::QBT_GBR) &&
-                GetLCG(lcg)->GetLC(lcId)->m_eRabGuaranteedBitrateDl != UINT64_MAX)
+            // Control LCs (SRB0/SRB1) are handled by AssignControlBytes() prior to data LCs.
+            if (lcId == 0 || lcId == 1)
             {
-                gbrActiveLCs.emplace_back(GetLCGID(lcg), lcId);
-                sumErabGueanteedBitRate +=
-                    (GetLCG(lcg)->GetLC(lcId)->m_eRabGuaranteedBitrateDl / 8);
+                continue;
             }
-            restActiveLCs.emplace_back(GetLCGID(lcg), lcId);
+            const auto& lc = lcgPtr->GetLC(lcId);
+            if ((lc->m_resourceType == nr::LogicalChannelConfigListElement_s::QBT_DGBR ||
+                 lc->m_resourceType == nr::LogicalChannelConfigListElement_s::QBT_GBR) &&
+                lc->m_eRabGuaranteedBitrateDl != UINT64_MAX)
+            {
+                gbrActiveLCs.emplace_back(lcgId, lcId);
+                sumErabGuaranteedBytesPerSlot +=
+                    std::min(gbrBytesForSlot(lc->m_eRabGuaranteedBitrateDl), lc->GetTotalSize());
+            }
+            restActiveLCs.emplace_back(lcgId, lcId);
         }
     }
 
-    if (gbrActiveLCs.size() > 1 && sumErabGueanteedBitRate >= tbs)
+    std::sort(gbrActiveLCs.begin(), gbrActiveLCs.end());
+    std::sort(restActiveLCs.begin(), restActiveLCs.end());
+
+    if (gbrActiveLCs.size() > 1 && sumErabGuaranteedBytesPerSlot > tbs)
     {
-        uint32_t bytesPerLcGbr;
-
-        if (bytesLeftToBeAssigned > 0)
+        const uint32_t bytesPerLcGbr =
+            bytesLeftToBeAssigned / static_cast<uint32_t>(gbrActiveLCs.size());
+        for (const auto& lcKey : gbrActiveLCs)
         {
-            NS_ASSERT(!gbrActiveLCs.empty());
-            bytesPerLcGbr = bytesLeftToBeAssigned / gbrActiveLCs.size();
-
-            for (const auto& lcg : ueLCG)
-            {
-                for (auto& itGbrActiveLCs : gbrActiveLCs)
-                {
-                    if (itGbrActiveLCs.first == GetLCGID(lcg))
-                    {
-                        AssignedBytesToGbrLCsList.emplace_back(itGbrActiveLCs.second,
-                                                               bytesPerLcGbr);
-                    }
-                }
-            }
-            bytesLeftToBeAssigned = 0;
+            assignedBytesByLc[lcKey] += bytesPerLcGbr;
         }
+        bytesLeftToBeAssigned = 0;
     }
     else if (!gbrActiveLCs.empty())
     {
-        for (const auto& lcg : ueLCG)
+        for (const auto& lcKey : gbrActiveLCs)
         {
-            for (auto& itGbrActiveLCs : gbrActiveLCs)
-            {
-                if (itGbrActiveLCs.first == GetLCGID(lcg))
-                {
-                    NS_ASSERT_MSG(
-                        GetLCG(lcg)->GetLC(itGbrActiveLCs.second)->m_eRabGuaranteedBitrateDl !=
-                            UINT64_MAX,
-                        "LC is not guaranteed bit rate!");
+            const auto& lc = ueLCG.at(lcKey.first)->GetLC(lcKey.second);
+            NS_ASSERT_MSG(lc->m_eRabGuaranteedBitrateDl != UINT64_MAX,
+                          "LC is not guaranteed bit rate!");
 
-                    uint32_t bytes = std::min(
-                        static_cast<uint32_t>(
-                            slotPeriod.GetSeconds() *
-                            (GetLCG(lcg)->GetLC(itGbrActiveLCs.second)->m_eRabGuaranteedBitrateDl /
-                             8)),
-                        GetLCG(lcg)->GetLC(itGbrActiveLCs.second)->GetTotalSize());
+            const uint32_t bytes =
+                std::min(gbrBytesForSlot(lc->m_eRabGuaranteedBitrateDl), lc->GetTotalSize());
+            const uint32_t bytesAssigned = std::min(bytes, bytesLeftToBeAssigned);
 
-                    bytesAssigned = bytes >= bytesLeftToBeAssigned ? bytesLeftToBeAssigned : bytes;
+            assignedBytesByLc[lcKey] += bytesAssigned;
 
-                    AssignedBytesToGbrLCsList.emplace_back(itGbrActiveLCs.second, bytesAssigned);
-
-                    NS_ASSERT(bytesLeftToBeAssigned >= bytesAssigned); // check
-                    bytesLeftToBeAssigned -= bytesAssigned;
-                }
-            }
+            NS_ASSERT(bytesLeftToBeAssigned >= bytesAssigned);
+            bytesLeftToBeAssigned -= bytesAssigned;
         }
     }
-
-    uint32_t bytesPerLc;
 
     if (!restActiveLCs.empty() && bytesLeftToBeAssigned > 0)
     {
-        NS_ASSERT(!restActiveLCs.empty());
-        bytesPerLc = bytesLeftToBeAssigned / restActiveLCs.size();
-
-        for (const auto& lcg : ueLCG)
+        const uint32_t bytesPerLc =
+            bytesLeftToBeAssigned / static_cast<uint32_t>(restActiveLCs.size());
+        for (const auto& lcKey : restActiveLCs)
         {
-            for (auto& itRestActiveLCs : restActiveLCs)
-            {
-                if (itRestActiveLCs.first == GetLCGID(lcg))
-                {
-                    bool erabGbrTrue = false;
-
-                    for (auto& it : AssignedBytesToGbrLCsList)
-                    {
-                        if (it.first == itRestActiveLCs.second && GetLCGID(lcg) == 1)
-                        {
-                            it.second += bytesPerLc;
-                            erabGbrTrue = true;
-                            break;
-                        }
-                    }
-
-                    if (!erabGbrTrue)
-                    {
-                        NS_LOG_DEBUG("LC : " << +itRestActiveLCs.second
-                                             << " bytes: " << bytesPerLc);
-                        ret.emplace_back(GetLCGID(lcg), itRestActiveLCs.second, bytesPerLc);
-                    }
-                }
-            }
+            assignedBytesByLc[lcKey] += bytesPerLc;
         }
     }
 
-    for (auto& it : AssignedBytesToGbrLCsList)
+    for (const auto& [lcKey, assignedBytes] : assignedBytesByLc)
     {
-        NS_LOG_DEBUG("LC : " << +it.first << " bytes: " << it.second);
-        ret.emplace_back(1, it.first, it.second);
+        if (assignedBytes > 0)
+        {
+            NS_LOG_DEBUG("LCG : " << +lcKey.first << " LC : " << +lcKey.second
+                                  << " bytes: " << assignedBytes);
+            ret.emplace_back(lcKey.first, lcKey.second, assignedBytes);
+        }
     }
 
     return ret;
@@ -186,45 +155,49 @@ NrMacSchedulerLcQos::DoAssignBytesToUlLC(const std::unordered_map<uint8_t, LCGPt
                                          uint32_t tbs) const
 {
     NS_LOG_FUNCTION(this);
-    GetFirst GetLCGID;
-    GetSecond GetLCG;
 
     std::vector<NrMacSchedulerLcAlgorithm::Assignation> ret;
 
-    uint32_t activeLc = 0;
-    for (const auto& lcg : ueLCG)
-    {
-        std::vector<uint8_t> lcs = GetLCG(lcg)->GetLCId();
-        for (const auto& lcId : lcs)
-        {
-            if (GetLCG(lcg)->GetTotalSizeOfLC(lcId) > 0)
-            {
-                ++activeLc;
-            }
-        }
-    }
-
-    if (activeLc == 0)
+    if (tbs == 0)
     {
         return ret;
     }
 
-    uint32_t amountPerLC = tbs / activeLc;
-    NS_LOG_INFO("Total LC: " << activeLc << " each one will receive " << amountPerLC << " bytes");
-
-    for (const auto& lcg : ueLCG)
+    std::vector<std::pair<uint8_t, uint8_t>> activeLcs;
+    for (const auto& [lcgId, lcgPtr] : ueLCG)
     {
-        std::vector<uint8_t> lcs = GetLCG(lcg)->GetLCId();
+        std::vector<uint8_t> lcs = lcgPtr->GetLCId();
         for (const auto& lcId : lcs)
         {
-            if (GetLCG(lcg)->GetTotalSizeOfLC(lcId) > 0)
+            // Control LCs (SRB0/SRB1) are handled by AssignControlBytes() prior to data LCs.
+            if (lcId == 0 || lcId == 1)
             {
-                NS_LOG_INFO("Assigned to LCID " << static_cast<uint32_t>(lcId) << " inside LCG "
-                                                << static_cast<uint32_t>(GetLCGID(lcg))
-                                                << " an amount of " << amountPerLC << " B");
-                ret.emplace_back(GetLCGID(lcg), lcId, amountPerLC);
+                continue;
+            }
+            if (lcgPtr->GetTotalSizeOfLC(lcId) > 0)
+            {
+                activeLcs.emplace_back(lcgId, lcId);
             }
         }
+    }
+
+    if (activeLcs.empty())
+    {
+        return ret;
+    }
+
+    std::sort(activeLcs.begin(), activeLcs.end());
+
+    const uint32_t amountPerLC = tbs / static_cast<uint32_t>(activeLcs.size());
+    NS_LOG_INFO("Total LC: " << activeLcs.size() << " each one will receive " << amountPerLC
+                             << " bytes");
+
+    for (const auto& [lcgId, lcId] : activeLcs)
+    {
+        NS_LOG_INFO("Assigned to LCID " << static_cast<uint32_t>(lcId) << " inside LCG "
+                                        << static_cast<uint32_t>(lcgId) << " an amount of "
+                                        << amountPerLC << " B");
+        ret.emplace_back(lcgId, lcId, amountPerLC);
     }
 
     return ret;

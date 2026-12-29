@@ -260,38 +260,50 @@ NrMacSchedulerLCG::AssignedData(uint8_t lcId, uint32_t size, std::string type)
             rlcOverhead = 2;
         }
 
-        if (size - rlcOverhead >= m_lcMap.at(lcId)->m_rlcTransmissionQueueSize)
+        if (size <= rlcOverhead)
         {
-            // we can transmit everything from the queue, reset it
-            m_lcMap.at(lcId)->m_rlcTransmissionQueueSize = 0;
+            // Guard against unsigned underflow when the TX opportunity cannot cover RLC overhead.
+            NS_LOG_WARN("Assigned size (" << size << " B) does not exceed RLC overhead ("
+                                          << rlcOverhead << " B) for LCID " << +lcId
+                                          << "; leaving RLC TX queue unchanged.");
         }
         else
         {
-            // not enough to empty all queue, but send what you can, this is normal situation to
-            // happen
-            m_lcMap.at(lcId)->m_rlcTransmissionQueueSize -= size - rlcOverhead;
-        }
+            const uint32_t payloadBytes = size - rlcOverhead;
+            if (payloadBytes >= m_lcMap.at(lcId)->m_rlcTransmissionQueueSize)
+            {
+                // we can transmit everything from the queue, reset it
+                m_lcMap.at(lcId)->m_rlcTransmissionQueueSize = 0;
+            }
+            else
+            {
+                // not enough to empty all queue, but send what you can, this is normal situation to
+                // happen
+                m_lcMap.at(lcId)->m_rlcTransmissionQueueSize -= payloadBytes;
+            }
 
-        // If there are 5 bytes the RLC TX queue info at MAC, MAC will assign 5 bytes Tx
-        // opportunity, but NrRlcAm will complain that the minimum TX opportunity should be at
-        // least 7 bytes. To be sure that the MAC scheduler will assign at least 7 bytes (so that 5
-        // bytes can be transmitted), we tell here to MAC that there are 7 bytes in the queue
-        // instead of e.g. 5 bytes. Yeah, this is a workaround, because MAC and RLC have to be "on
-        // the same page". We however should take into account the next UL SHORT_BSR (we add 5
-        // bytes, because in the current TX opportunity 5 bytes is being spent on SHORT_BSR).
+            // If there are 5 bytes the RLC TX queue info at MAC, MAC will assign 5 bytes Tx
+            // opportunity, but NrRlcAm will complain that the minimum TX opportunity should be at
+            // least 7 bytes. To be sure that the MAC scheduler will assign at least 7 bytes (so
+            // that 5 bytes can be transmitted), we tell here to MAC that there are 7 bytes in the
+            // queue instead of e.g. 5 bytes. Yeah, this is a workaround, because MAC and RLC have
+            // to be "on the same page". We however should take into account the next UL SHORT_BSR
+            // (we add 5 bytes, because in the current TX opportunity 5 bytes is being spent on
+            // SHORT_BSR).
 
-        if (type == "UL" && m_lcMap.at(lcId)->m_rlcTransmissionQueueSize > 0 &&
-            m_lcMap.at(lcId)->m_rlcTransmissionQueueSize < 12)
-        {
-            m_lcMap.at(lcId)->m_rlcTransmissionQueueSize = 12;
-        }
+            if (type == "UL" && m_lcMap.at(lcId)->m_rlcTransmissionQueueSize > 0 &&
+                m_lcMap.at(lcId)->m_rlcTransmissionQueueSize < 12)
+            {
+                m_lcMap.at(lcId)->m_rlcTransmissionQueueSize = 12;
+            }
 
-        // in order to take into account the MAC header of 3 bytes
-        // 10 -3 = 7 which is the minimum allowed TX opportunity by RLC AM
-        if (type == "DL" && m_lcMap.at(lcId)->m_rlcTransmissionQueueSize > 0 &&
-            m_lcMap.at(lcId)->m_rlcTransmissionQueueSize < 10)
-        {
-            m_lcMap.at(lcId)->m_rlcTransmissionQueueSize = 10;
+            // in order to take into account the MAC header of 3 bytes
+            // 10 -3 = 7 which is the minimum allowed TX opportunity by RLC AM
+            if (type == "DL" && m_lcMap.at(lcId)->m_rlcTransmissionQueueSize > 0 &&
+                m_lcMap.at(lcId)->m_rlcTransmissionQueueSize < 10)
+            {
+                m_lcMap.at(lcId)->m_rlcTransmissionQueueSize = 10;
+            }
         }
     }
     else
