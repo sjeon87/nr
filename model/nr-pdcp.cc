@@ -345,6 +345,7 @@ NrPdcp::ClearBufferedTxSdus()
     m_txDiscardTimer.Cancel();
     m_txSduBuffer.clear();
     m_txSduIndex.clear();
+    m_amUnconfirmedTxSdus.clear();
 }
 
 void
@@ -539,6 +540,10 @@ void
 NrPdcp::OnTxDiscardTimerExpiry()
 {
     PruneExpiredTxSdus();
+    if (m_isAmDrb)
+    {
+        EvictStaleAmUnconfirmedTxSdus();
+    }
     ScheduleNextTxDiscardTimer();
 }
 
