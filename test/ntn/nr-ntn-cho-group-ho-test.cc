@@ -19927,6 +19927,1573 @@ class NrNtnHoNonContiguousQfiDrbTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 19: CHO Cancellation When All Prepared Candidates Become Restricted/Empty
+// -----------------------------------------------------------------------------
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.5.13.3 and TS 38.423 Sec. 8.2.4 CHO cancellation when
+ *        the allowed CHO candidate list becomes empty after prior preparation:
+ *        (A) NrNtnChoAlgorithm::PrepareUe() must still invoke PrepareConditionalHandover(rnti, {})
+ *            when all candidates become O-RAN restricted or invalid (empty BuildCandidateConfigs),
+ *            via both EvaluateAllUes() and ReportUeMeas();
+ *        (B) Restricting all previously prepared multi-candidate targets via
+ *            SetOranCellSwitchRestrictionList() (Ideal RRC and Real RRC) must send X2 HANDOVER
+ *            CANCEL to every previously prepared target, deliver RRC condReconfigToRemoveList
+ *            removing all previously armed condReconfigIds, prevent unauthorized autonomous CHO
+ *            execution, reclaim target NC-RACH preambles (NumberOfRaPreambles=63), be idempotent
+ *            on repeated refresh, and allow clean re-preparation once restriction is lifted;
+ *        (C) Invalidating serving cell CondEventT1 timing (tServiceStop=0) after preparation must
+ *            cancel target preparation and remove the armed T1 entry before t1Threshold;
+ *        (D) Calling NrUeManager::PrepareConditionalHandover({}) directly must reach the X2
+ *            HANDOVER CANCEL and RRC condReconfigToRemoveList cleanup loop and reclaim target
+ *            NC-RACH preambles;
+ *        (E) Cancelling an in-flight (unacknowledged) CHO preparation must suppress RRC delivery
+ *            and cancel any late target X2 ACK, and requesting empty-list CHO cancellation while
+ *            NrUeManager is in CONNECTION_RECONFIGURATION (Real RRC) must execute the deferred
+ *            cancellation once CONNECTED_NORMALLY is re-entered.
+ */
+class NrNtnChoEmptyOrRestrictedCancelTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnChoEmptyOrRestrictedCancelTestCase()
+        : TestCase("CHO cancellation sends X2 HANDOVER CANCEL and RRC condReconfigToRemoveList "
+                   "when all prepared candidates become restricted or empty")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured conditionalReconfiguration RRC reconfiguration record.
+     */
+    struct CondReconfigRecord
+    {
+        uint16_t rnti{0};                ///< Target UE C-RNTI
+        bool haveMobilityControlInfo{false}; ///< True if reactive HO command
+        std::vector<uint8_t> removeIds;  ///< condReconfigToRemoveList contents
+        std::vector<uint8_t> addModIds;  ///< condReconfigToAddModList IDs
+    };
+
+    /**
+     * @brief Minimal NrHandoverManagementSapUser mock for unit-testing NrNtnChoAlgorithm.
+     */
+    class MockChoHandoverManagementSapUser : public NrHandoverManagementSapUser
+    {
+      public:
+        std::vector<uint8_t> AddUeMeasReportConfigForHandover(
+            NrRrcSap::ReportConfigEutra /*reportConfig*/) override
+        {
+            return {1};
+        }
+
+        void TriggerHandover(uint16_t /*rnti*/, uint16_t /*targetCellId*/) override
+        {
+            ++reactiveTriggerCount;
+        }
+
+        bool IsHandoverRestricted(uint16_t /*rnti*/, uint16_t targetCellId) override
+        {
+            return restrictedCells.contains(targetCellId);
+        }
+
+        std::vector<uint16_t> GetConnectedUeRntis() const override
+        {
+            return connectedRntis;
+        }
+
+        void PrepareConditionalHandover(
+            uint16_t rnti,
+            const std::vector<ChoCandidateConfig>& candidates) override
+        {
+            std::vector<uint16_t> targetCells;
+            targetCells.reserve(candidates.size());
+            for (const auto& cand : candidates)
+            {
+                targetCells.push_back(cand.targetCellId);
+            }
+            prepareCalls.emplace_back(rnti, std::move(targetCells));
+        }
+
+        std::vector<uint16_t> connectedRntis; ///< Connected UE RNTIs returned to algorithm
+        std::set<uint16_t> restrictedCells;   ///< Target cell IDs marked handover-restricted
+        std::vector<std::pair<uint16_t, std::vector<uint16_t>>>
+            prepareCalls;                     ///< Recorded (rnti, targetCellIds) calls
+        uint32_t reactiveTriggerCount{0};     ///< Count of reactive TriggerHandover calls
+    };
+
+    /**
+     * @brief Forwarding NrGnbRrcSapUser spy capturing CHO addMod/remove reconfiguration messages.
+     */
+    class SpyChoRrcSapUser : public NrGnbRrcSapUser
+    {
+      public:
+        /**
+         * @brief Interpose this spy on @p gnbRrc.
+         *
+         * @param gnbRrc Source gNB RRC instance to observe.
+         */
+        void Attach(Ptr<NrGnbRrc> gnbRrc)
+        {
+            Detach();
+            if (gnbRrc)
+            {
+                m_gnbRrc = gnbRrc;
+                m_inner = gnbRrc->GetNrGnbRrcSapUser();
+                gnbRrc->SetNrGnbRrcSapUser(this);
+            }
+        }
+
+        /**
+         * @brief Restore the original NrGnbRrcSapUser prior to Simulator::Destroy().
+         */
+        void Detach()
+        {
+            if (m_gnbRrc && m_inner)
+            {
+                m_gnbRrc->SetNrGnbRrcSapUser(m_inner);
+            }
+            m_gnbRrc = nullptr;
+            m_inner = nullptr;
+        }
+
+        void SetupUe(uint16_t rnti, SetupUeParameters params) override
+        {
+            m_inner->SetupUe(rnti, params);
+        }
+
+        void RemoveUe(uint16_t rnti) override
+        {
+            m_inner->RemoveUe(rnti);
+        }
+
+        void SendSystemInformation(uint16_t cellId, SystemInformation msg) override
+        {
+            m_inner->SendSystemInformation(cellId, msg);
+        }
+
+        void SendRrcConnectionSetup(uint16_t rnti, RrcConnectionSetup msg) override
+        {
+            m_inner->SendRrcConnectionSetup(rnti, msg);
+        }
+
+        void SendRrcConnectionReconfiguration(uint16_t rnti,
+                                              RrcConnectionReconfiguration msg) override
+        {
+            ++reconfigCountByRnti[rnti];
+            if (msg.haveConditionalReconfiguration)
+            {
+                CondReconfigRecord rec{};
+                rec.rnti = rnti;
+                rec.haveMobilityControlInfo = msg.haveMobilityControlInfo;
+                rec.removeIds.assign(
+                    msg.conditionalReconfiguration.condReconfigToRemoveList.begin(),
+                    msg.conditionalReconfiguration.condReconfigToRemoveList.end());
+                for (const auto& item : msg.conditionalReconfiguration.condReconfigToAddModList)
+                {
+                    rec.addModIds.push_back(item.condReconfigId);
+                }
+                condReconfigRecords.push_back(std::move(rec));
+            }
+            if (onReconfig)
+            {
+                onReconfig(rnti, msg);
+            }
+            m_inner->SendRrcConnectionReconfiguration(rnti, msg);
+        }
+
+        void SendRrcConnectionReestablishment(uint16_t rnti,
+                                              RrcConnectionReestablishment msg) override
+        {
+            m_inner->SendRrcConnectionReestablishment(rnti, msg);
+        }
+
+        void SendRrcConnectionReestablishmentReject(
+            uint16_t rnti,
+            RrcConnectionReestablishmentReject msg) override
+        {
+            m_inner->SendRrcConnectionReestablishmentReject(rnti, msg);
+        }
+
+        void SendRrcConnectionRelease(uint16_t rnti, RrcConnectionRelease msg) override
+        {
+            m_inner->SendRrcConnectionRelease(rnti, msg);
+        }
+
+        void SendRrcConnectionReject(uint16_t rnti, RrcConnectionReject msg) override
+        {
+            m_inner->SendRrcConnectionReject(rnti, msg);
+        }
+
+        Ptr<Packet> EncodeHandoverPreparationInformation(HandoverPreparationInfo msg) override
+        {
+            return m_inner->EncodeHandoverPreparationInformation(msg);
+        }
+
+        HandoverPreparationInfo DecodeHandoverPreparationInformation(Ptr<Packet> p) override
+        {
+            return m_inner->DecodeHandoverPreparationInformation(p);
+        }
+
+        Ptr<Packet> EncodeHandoverCommand(RrcConnectionReconfiguration msg) override
+        {
+            return m_inner->EncodeHandoverCommand(msg);
+        }
+
+        RrcConnectionReconfiguration DecodeHandoverCommand(Ptr<Packet> p) override
+        {
+            return m_inner->DecodeHandoverCommand(p);
+        }
+
+        std::map<uint16_t, uint32_t> reconfigCountByRnti; ///< Total RRC reconfigs per RNTI
+        std::vector<CondReconfigRecord> condReconfigRecords; ///< Captured CHO RRC reconfigs
+        std::function<void(uint16_t, const RrcConnectionReconfiguration&)>
+            onReconfig; ///< Optional hook invoked on SendRrcConnectionReconfiguration
+
+      private:
+        Ptr<NrGnbRrc> m_gnbRrc;            ///< Observed source gNB RRC
+        NrGnbRrcSapUser* m_inner{nullptr}; ///< Original underlying RRC SAP user
+    };
+
+    /**
+     * @brief Forwarding NrEpcX2SapProvider spy capturing outbound X2 HANDOVER CANCEL primitives.
+     */
+    class SpyChoX2SapProvider : public NrEpcX2SapProvider
+    {
+      public:
+        /**
+         * @brief Interpose this spy between @p gnbRrc and @p x2.
+         *
+         * @param gnbRrc Source gNB RRC whose X2 provider is intercepted.
+         * @param x2 Underlying NrEpcX2 entity.
+         */
+        void Attach(Ptr<NrGnbRrc> gnbRrc, Ptr<NrEpcX2> x2)
+        {
+            Detach();
+            if (gnbRrc && x2)
+            {
+                m_gnbRrc = gnbRrc;
+                m_inner = x2->GetEpcX2SapProvider();
+                gnbRrc->SetEpcX2SapProvider(this);
+            }
+        }
+
+        /**
+         * @brief Restore the original NrEpcX2SapProvider before Simulator::Destroy().
+         */
+        void Detach()
+        {
+            if (m_gnbRrc && m_inner)
+            {
+                m_gnbRrc->SetEpcX2SapProvider(m_inner);
+            }
+            m_gnbRrc = nullptr;
+            m_inner = nullptr;
+        }
+
+        void SendHandoverRequest(HandoverRequestParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendHandoverRequest(params);
+            }
+        }
+
+        void SendHandoverRequestAck(HandoverRequestAckParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendHandoverRequestAck(params);
+            }
+        }
+
+        void SendHandoverPreparationFailure(HandoverPreparationFailureParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendHandoverPreparationFailure(params);
+            }
+        }
+
+        void SendSnStatusTransfer(SnStatusTransferParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendSnStatusTransfer(params);
+            }
+        }
+
+        void SendUeContextRelease(UeContextReleaseParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendUeContextRelease(params);
+            }
+        }
+
+        void SendLoadInformation(LoadInformationParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendLoadInformation(params);
+            }
+        }
+
+        void SendResourceStatusUpdate(ResourceStatusUpdateParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendResourceStatusUpdate(params);
+            }
+        }
+
+        void SendUeData(UeDataParams params) override
+        {
+            if (m_inner)
+            {
+                m_inner->SendUeData(params);
+            }
+        }
+
+        void SendHandoverCancel(HandoverCancelParams params) override
+        {
+            hoCancels.push_back(params);
+            if (m_inner)
+            {
+                m_inner->SendHandoverCancel(params);
+            }
+        }
+
+        std::vector<HandoverCancelParams> hoCancels; ///< Captured X2 HANDOVER CANCEL calls
+
+      private:
+        Ptr<NrGnbRrc> m_gnbRrc;               ///< Observed source gNB RRC
+        NrEpcX2SapProvider* m_inner{nullptr}; ///< Original underlying X2 SAP provider
+    };
+
+    /**
+     * @brief RAII guard detaching RRC and X2 spies before Simulator::Destroy().
+     */
+    struct ChoCancelSimGuard
+    {
+        /**
+         * @brief Construct cleanup guard for optional RRC and X2 spies.
+         *
+         * @param rrcSpyPtr Optional RRC SAP spy to detach.
+         * @param x2SpyPtr Optional X2 SAP spy to detach.
+         */
+        ChoCancelSimGuard(SpyChoRrcSapUser* rrcSpyPtr, SpyChoX2SapProvider* x2SpyPtr)
+            : rrcSpy(rrcSpyPtr),
+              x2Spy(x2SpyPtr)
+        {
+        }
+
+        /**
+         * @brief Detach spies and destroy ns-3 simulator state.
+         */
+        ~ChoCancelSimGuard()
+        {
+            if (rrcSpy)
+            {
+                rrcSpy->onReconfig = nullptr;
+                rrcSpy->Detach();
+            }
+            if (x2Spy)
+            {
+                x2Spy->Detach();
+            }
+            Simulator::Destroy();
+        }
+
+        SpyChoRrcSapUser* rrcSpy{nullptr};    ///< Optional RRC SAP spy
+        SpyChoX2SapProvider* x2Spy{nullptr};  ///< Optional X2 SAP spy
+    };
+
+    void VerifyAlgorithmSapEmptyCandidateDispatch()
+    {
+        MockChoHandoverManagementSapUser mockSap;
+        mockSap.connectedRntis = {7};
+
+        {
+            Config::Reset();
+            Ptr<NrNtnChoAlgorithm> cho = CreateObject<NrNtnChoAlgorithm>();
+            struct ChoAlgoCleanupGuard
+            {
+                Ptr<NrNtnChoAlgorithm> alg; ///< Algorithm instance to detach and dispose
+
+                ~ChoAlgoCleanupGuard()
+                {
+                    if (alg)
+                    {
+                        alg->SetNrHandoverManagementSapUser(nullptr);
+                        alg->Dispose();
+                    }
+                    Simulator::Destroy();
+                }
+            } cleanup{cho};
+
+            cho->SetAttribute("TriggerMode", StringValue("CondEventT1"));
+            cho->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            cho->SetAttribute("T1Duration", TimeValue(MilliSeconds(200)));
+            cho->SetNrHandoverManagementSapUser(&mockSap);
+            cho->Initialize();
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = 1;
+            servCtx.tServiceStop = MilliSeconds(800);
+            cho->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh2;
+            neigh2.cellId = 2;
+            neigh2.referenceLocationEcef = GeoToEcef(0.0, -2.0, 0.0);
+            cho->RegisterNeighborCell(neigh2);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh3;
+            neigh3.cellId = 3;
+            neigh3.referenceLocationEcef = GeoToEcef(0.0, 2.0, 0.0);
+            cho->RegisterNeighborCell(neigh3);
+
+            // 1. Initial preparation prepares both neighbors {2, 3}.
+            cho->EvaluateAllUes();
+            NS_TEST_ASSERT_MSG_EQ(mockSap.prepareCalls.size(),
+                                  1u,
+                                  "Initial EvaluateAllUes must call PrepareConditionalHandover");
+            NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().first,
+                                  7u,
+                                  "Initial preparation must target RNTI 7");
+            NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second.size(),
+                                  2u,
+                                  "Initial preparation must include both unrestricted neighbors");
+
+            // 2. Partial restriction {2} prepares only {3}.
+            mockSap.restrictedCells = {2};
+            cho->EvaluateAllUes();
+            NS_TEST_ASSERT_MSG_EQ(mockSap.prepareCalls.size(),
+                                  2u,
+                                  "Partial restriction must refresh PrepareConditionalHandover");
+            NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second.size(),
+                                  1u,
+                                  "Partial restriction must keep surviving neighbor cell 3");
+            if (!mockSap.prepareCalls.back().second.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second[0],
+                                      3u,
+                                      "Surviving neighbor must be cell 3");
+            }
+
+            // 3. Restricting ALL previously prepared neighbors {2, 3} must still invoke
+            //    PrepareConditionalHandover(7, {}) so gNB RRC cancels X2 and sends
+            //    condReconfigToRemoveList (nr-ntn-cho-algorithm.cc PrepareUe early return).
+            const std::size_t callsBeforeFullRestrict = mockSap.prepareCalls.size();
+            mockSap.restrictedCells = {2, 3};
+            cho->EvaluateAllUes();
+            NS_TEST_EXPECT_MSG_GT(
+                mockSap.prepareCalls.size(),
+                callsBeforeFullRestrict,
+                "PrepareUe must call PrepareConditionalHandover(rnti, {}) when all candidates "
+                "become handover-restricted");
+            if (mockSap.prepareCalls.size() > callsBeforeFullRestrict)
+            {
+                NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().first,
+                                      7u,
+                                      "Empty cancellation call must target RNTI 7");
+                NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second.empty(),
+                                      true,
+                                      "All-restricted cancellation must pass an empty candidate "
+                                      "list");
+            }
+
+            // 4. Lift restrictions to re-prepare {2, 3}, then invalidate serving cell T1 timing
+            //    (tServiceStop=0 -> BuildCandidateConfigs() returns empty).
+            mockSap.restrictedCells.clear();
+            cho->EvaluateAllUes();
+            NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second.size(),
+                                  2u,
+                                  "Lifting restrictions must re-prepare both neighbors");
+
+            const std::size_t callsBeforeInvalidateT1 = mockSap.prepareCalls.size();
+            servCtx.tServiceStop = Seconds(0);
+            cho->RegisterServingCell(servCtx);
+            cho->EvaluateAllUes();
+            NS_TEST_EXPECT_MSG_GT(
+                mockSap.prepareCalls.size(),
+                callsBeforeInvalidateT1,
+                "PrepareUe must call PrepareConditionalHandover(rnti, {}) when "
+                "BuildCandidateConfigs() becomes empty (invalidated tServiceStop)");
+            if (mockSap.prepareCalls.size() > callsBeforeInvalidateT1)
+            {
+                NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().first,
+                                      7u,
+                                      "Invalidated T1 cancellation must target RNTI 7");
+                NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second.empty(),
+                                      true,
+                                      "Invalidated T1 cancellation must pass an empty candidate "
+                                      "list");
+            }
+
+            // 5. Restore valid T1 timing, re-prepare {2, 3}, then restrict all and invoke
+            //    ReportUeMeas() -> DoReportUeMeas() -> PrepareUe().
+            servCtx.tServiceStop = MilliSeconds(800);
+            cho->RegisterServingCell(servCtx);
+            cho->EvaluateAllUes();
+            NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second.size(),
+                                  2u,
+                                  "Restored T1 timing must re-prepare both neighbors");
+
+            const std::size_t callsBeforeMeasReport = mockSap.prepareCalls.size();
+            mockSap.restrictedCells = {2, 3};
+            NrRrcSap::MeasResults meas{};
+            meas.measId = 1;
+            cho->GetNrHandoverManagementSapProvider()->ReportUeMeas(7, meas);
+            NS_TEST_EXPECT_MSG_GT(
+                mockSap.prepareCalls.size(),
+                callsBeforeMeasReport,
+                "ReportUeMeas must propagate empty candidate list when all targets are restricted");
+            if (mockSap.prepareCalls.size() > callsBeforeMeasReport)
+            {
+                NS_TEST_EXPECT_MSG_EQ(mockSap.prepareCalls.back().second.empty(),
+                                      true,
+                                      "ReportUeMeas cancellation must pass an empty candidate "
+                                      "list");
+            }
+            NS_TEST_EXPECT_MSG_EQ(mockSap.reactiveTriggerCount,
+                                  0u,
+                                  "NrNtnChoAlgorithm must never trigger reactive handover");
+        }
+    }
+
+    void VerifyAllTargetsRestrictedCancelsAndReclaimsPreambles(bool useIdealRrc)
+    {
+        const std::string tag =
+            useIdealRrc ? "[All-Restricted Ideal RRC] " : "[All-Restricted Real RRC] ";
+
+        SpyChoRrcSapUser rrcSpy;
+        SpyChoX2SapProvider x2Spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t cell2 = 0;
+        uint16_t ue0SrcRnti = 0;
+
+        bool sat0HasUeAtPrep = false;
+        NrUeManager::State sat0StateAtPrep = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t sat1UeCountAtPrep = 0;
+        uint32_t sat2UeCountAtPrep = 0;
+        std::set<uint8_t> deliveredAddIds;
+        std::size_t cancelIdxAtRestrict = 0;
+        std::size_t condRecIdxAtRestrict = 0;
+
+        uint32_t sat1UeCountAfterCancel = 999;
+        uint32_t sat2UeCountAfterCancel = 999;
+        NrUeManager::State sat0StateAfterCancel = NrUeManager::CONNECTION_RECONFIGURATION;
+        uint32_t cancelsToCell1AfterRestrict = 0;
+        uint32_t cancelsToCell2AfterRestrict = 0;
+        std::set<uint8_t> removedIdsAfterRestrict;
+        bool sawRemoveOnlyReconfig = false;
+        uint32_t reconfigsAt470 = 0;
+        std::size_t cancelsAt470 = 0;
+        uint32_t reconfigsAt530 = 999;
+        std::size_t cancelsAt530 = 999;
+
+        uint32_t sat1NoPreambleFailCount = 0;
+        uint32_t sat2NoPreambleFailCount = 0;
+        uint32_t ue0HoStartCount = 0;
+        uint32_t ue0HoEndOkCount = 0;
+        uint32_t ue1HoEndOkCount = 0;
+
+        uint32_t ue0HoStartBeforeUnrestrict = 999;
+        uint32_t ue0HoEndOkBeforeUnrestrict = 999;
+        uint16_t ue0CellBeforeUnrestrict = 0;
+        NrUeRrc::State ue0StateBeforeUnrestrict = NrUeRrc::IDLE_START;
+
+        uint16_t ue0FinalCell = 0;
+        NrUeRrc::State ue0FinalState = NrUeRrc::IDLE_START;
+        uint16_t ue1FinalCell = 0;
+        NrUeRrc::State ue1FinalState = NrUeRrc::IDLE_START;
+
+        {
+            ChoCancelSimGuard cleanup(&rrcSpy, &x2Spy);
+
+            // Ideal RRC uses NumberOfRaPreambles=63 (1 NC-RACH preamble per cell) so any leaked
+            // CHO preparation immediately starves subsequent handovers; Real RRC uses the largest
+            // ASN.1-valid multiple of 4 below 64 (NumberOfRaPreambles=60, TS 38.331).
+            const uint8_t numberOfRaPreambles = useIdealRrc ? 63 : 60;
+            NtnChoScenario s = BuildNtnChoMultiUeScenario({Vector(0.0, 0.0, 600000.0),
+                                                           Vector(0.0, -2.6, 600000.0),
+                                                           Vector(0.0, 2.6, 600000.0),
+                                                           Vector(0.0, 6.0, 600000.0)},
+                                                          {Vector(0.0, 0.0, 0.0),
+                                                           Vector(0.0, 6.0, 0.0)},
+                                                          {0, 3},
+                                                          "CondEventD1",
+                                                          false,
+                                                          MilliSeconds(200),
+                                                          numberOfRaPreambles,
+                                                          50,
+                                                          40,
+                                                          useIdealRrc);
+
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+            cell2 = s.cellIds[2];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat2Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(2))->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrUeRrc> ue0Rrc = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0))->GetRrc();
+            Ptr<NrUeRrc> ue1Rrc = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(1))->GetRrc();
+
+            rrcSpy.Attach(sat0Rrc);
+            x2Spy.Attach(sat0Rrc, sat0X2);
+
+            s.srcChoAlg->SetAttribute("D1ServingThresholdM", DoubleValue(200000.0));
+            s.srcChoAlg->SetAttribute("D1TargetThresholdM", DoubleValue(150000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1HysteresisLocationM", DoubleValue(10000.0));
+            s.srcChoAlg->SetAttributeFailSafe("D1TimeToTrigger", TimeValue(MilliSeconds(100)));
+
+            ue0Rrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue0HoStartCount));
+            ue0Rrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue0HoEndOkCount));
+            ue1Rrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue1HoEndOkCount));
+            sat1Rrc->TraceConnectWithoutContext(
+                "HandoverFailureNoPreamble",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &sat1NoPreambleFailCount));
+            sat2Rrc->TraceConnectWithoutContext(
+                "HandoverFailureNoPreamble",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &sat2NoPreambleFailCount));
+
+            // t = 200ms: register serving + both neighbor cells and prepare CHO candidates.
+            Simulator::Schedule(MilliSeconds(200), [&]() {
+                NrNtnChoAlgorithm::CellNtnContext servCtx;
+                servCtx.cellId = cell0;
+                servCtx.satMob = s.satMobs[0];
+                servCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+                s.srcChoAlg->RegisterServingCell(servCtx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+                neigh1Ctx.cellId = cell1;
+                neigh1Ctx.satMob = s.satMobs[1];
+                neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, -2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+                NrNtnChoAlgorithm::CellNtnContext neigh2Ctx;
+                neigh2Ctx.cellId = cell2;
+                neigh2Ctx.satMob = s.satMobs[2];
+                neigh2Ctx.referenceLocationEcef = GeoToEcef(0.0, 2.6, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neigh2Ctx);
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 350ms: confirm both candidates are prepared and delivered, then restrict ALL
+            // candidates via O-RAN Style 3/Action 4 cell switch restriction list.
+            Simulator::Schedule(MilliSeconds(350), [&]() {
+                ue0SrcRnti = ue0Rrc->GetRnti();
+                sat0HasUeAtPrep = sat0Rrc->HasUeManager(ue0SrcRnti);
+                if (sat0HasUeAtPrep)
+                {
+                    sat0StateAtPrep = sat0Rrc->GetUeManager(ue0SrcRnti)->GetState();
+                }
+                sat1UeCountAtPrep = sat1Rrc->GetUeMap().size();
+                sat2UeCountAtPrep = sat2Rrc->GetUeMap().size();
+                for (const auto& rec : rrcSpy.condReconfigRecords)
+                {
+                    if (rec.rnti == ue0SrcRnti)
+                    {
+                        for (uint8_t id : rec.addModIds)
+                        {
+                            deliveredAddIds.insert(id);
+                        }
+                    }
+                }
+                cancelIdxAtRestrict = x2Spy.hoCancels.size();
+                condRecIdxAtRestrict = rrcSpy.condReconfigRecords.size();
+
+                sat0Rrc->SetOranCellSwitchRestrictionList(0, {cell1, cell2});
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 470ms: verify X2 HANDOVER CANCEL and RRC condReconfigToRemoveList completed,
+            // then invoke a redundant EvaluateAllUes() to verify idempotency.
+            Simulator::Schedule(MilliSeconds(470), [&]() {
+                sat1UeCountAfterCancel = sat1Rrc->GetUeMap().size();
+                sat2UeCountAfterCancel = sat2Rrc->GetUeMap().size();
+                if (sat0Rrc->HasUeManager(ue0SrcRnti))
+                {
+                    sat0StateAfterCancel = sat0Rrc->GetUeManager(ue0SrcRnti)->GetState();
+                }
+                for (std::size_t i = cancelIdxAtRestrict; i < x2Spy.hoCancels.size(); ++i)
+                {
+                    const auto& c = x2Spy.hoCancels[i];
+                    if (c.cause == NrEpcX2Sap::ConditionalHandover && c.newGnbUeX2apId != 0)
+                    {
+                        if (c.targetCellId == cell1)
+                        {
+                            ++cancelsToCell1AfterRestrict;
+                        }
+                        else if (c.targetCellId == cell2)
+                        {
+                            ++cancelsToCell2AfterRestrict;
+                        }
+                    }
+                }
+                for (std::size_t i = condRecIdxAtRestrict; i < rrcSpy.condReconfigRecords.size();
+                     ++i)
+                {
+                    const auto& rec = rrcSpy.condReconfigRecords[i];
+                    if (rec.rnti == ue0SrcRnti && !rec.haveMobilityControlInfo &&
+                        rec.addModIds.empty() && !rec.removeIds.empty())
+                    {
+                        sawRemoveOnlyReconfig = true;
+                        for (uint8_t id : rec.removeIds)
+                        {
+                            removedIdsAfterRestrict.insert(id);
+                        }
+                    }
+                }
+                reconfigsAt470 = rrcSpy.reconfigCountByRnti[ue0SrcRnti];
+                cancelsAt470 = x2Spy.hoCancels.size();
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 530ms: confirm redundant refresh was an idempotent no-op; move UE 1 under Sat 2.
+            Simulator::Schedule(MilliSeconds(530), [&]() {
+                reconfigsAt530 = rrcSpy.reconfigCountByRnti[ue0SrcRnti];
+                cancelsAt530 = x2Spy.hoCancels.size();
+                s.ueMobs[1]->SetGeographicPosition(Vector(0.0, 2.6, 0.0));
+            });
+
+            // t = 550ms: hand UE 1 from Sat 3 to Sat 2 BEFORE moving UE 0 so Sat 2 preamble
+            // reclamation is tested strictly from the restriction-driven cancellation.
+            Simulator::Schedule(MilliSeconds(550), [&]() {
+                s.nrHelper->HandoverRequest(Seconds(0),
+                                            s.ueDevs.Get(1),
+                                            s.gnbDevs.Get(3),
+                                            s.gnbDevs.Get(2));
+            });
+
+            // t = 700ms: move UE 0 West toward restricted Sat 1 to satisfy CondEventD1.
+            Simulator::Schedule(MilliSeconds(700), [mob = s.ueMobs[0]]() {
+                mob->SetGeographicPosition(Vector(0.0, -2.10, 0.0));
+            });
+
+            // t = 960ms (260ms after move > 100ms D1TimeToTrigger): verify UE 0 did NOT execute
+            // unauthorized CHO, then lift Sat 1 restriction and verify clean re-arming/CHO.
+            Simulator::Schedule(MilliSeconds(960), [&]() {
+                ue0HoStartBeforeUnrestrict = ue0HoStartCount;
+                ue0HoEndOkBeforeUnrestrict = ue0HoEndOkCount;
+                ue0CellBeforeUnrestrict = ue0Rrc->GetCellId();
+                ue0StateBeforeUnrestrict = ue0Rrc->GetState();
+
+                sat0Rrc->SetOranCellSwitchRestrictionList(0, {cell2});
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            Simulator::Stop(MilliSeconds(1350));
+            Simulator::Run();
+
+            ue0FinalCell = ue0Rrc->GetCellId();
+            ue0FinalState = ue0Rrc->GetState();
+            ue1FinalCell = ue1Rrc->GetCellId();
+            ue1FinalState = ue1Rrc->GetState();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat0HasUeAtPrep,
+                              true,
+                              tag << "Source Sat 0 must hold UE 0 after CHO preparation");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAtPrep,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              tag << "Source Sat 0 must be CONNECTED_NORMALLY after CHO delivery");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAtPrep,
+                              1u,
+                              tag << "Candidate Sat 1 must hold pre-prepared UE 0 context");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeCountAtPrep,
+                              1u,
+                              tag << "Candidate Sat 2 must hold pre-prepared UE 0 context");
+        NS_TEST_EXPECT_MSG_EQ(deliveredAddIds.size(),
+                              2u,
+                              tag << "Source Sat 0 must deliver both CHO condReconfigIds before "
+                                     "restriction");
+
+        NS_TEST_EXPECT_MSG_EQ(cancelsToCell1AfterRestrict,
+                              1u,
+                              tag << "Source Sat 0 must send X2 HANDOVER CANCEL "
+                                     "(ConditionalHandover) to restricted Sat 1 "
+                                     "(TS 38.423 Sec. 8.2.4)");
+        NS_TEST_EXPECT_MSG_EQ(cancelsToCell2AfterRestrict,
+                              1u,
+                              tag << "Source Sat 0 must send X2 HANDOVER CANCEL "
+                                     "(ConditionalHandover) to restricted Sat 2 "
+                                     "(TS 38.423 Sec. 8.2.4)");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAfterCancel,
+                              0u,
+                              tag << "Restricted Sat 1 must release its HANDOVER_JOINING context");
+        NS_TEST_EXPECT_MSG_EQ(sat2UeCountAfterCancel,
+                              0u,
+                              tag << "Restricted Sat 2 must release its HANDOVER_JOINING context");
+        NS_TEST_EXPECT_MSG_EQ(sawRemoveOnlyReconfig,
+                              true,
+                              tag << "Source Sat 0 must send RRCReconfiguration with "
+                                     "condReconfigToRemoveList and empty condReconfigToAddModList "
+                                     "(TS 38.331 Sec. 5.3.5.13.3)");
+        NS_TEST_EXPECT_MSG_EQ((removedIdsAfterRestrict == deliveredAddIds),
+                              true,
+                              tag << "condReconfigToRemoveList must remove every previously "
+                                     "delivered condReconfigId (removed="
+                                  << removedIdsAfterRestrict.size()
+                                  << ", delivered=" << deliveredAddIds.size() << ")");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAfterCancel,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              tag << "Source Sat 0 must return to CONNECTED_NORMALLY after "
+                                     "condReconfigToRemoveList completion");
+        NS_TEST_EXPECT_MSG_EQ(reconfigsAt530,
+                              reconfigsAt470,
+                              tag << "Repeated EvaluateAllUes while all targets remain restricted "
+                                     "must not emit spurious RRCReconfiguration messages");
+        NS_TEST_EXPECT_MSG_EQ(cancelsAt530,
+                              cancelsAt470,
+                              tag << "Repeated EvaluateAllUes while all targets remain restricted "
+                                     "must not emit spurious X2 HANDOVER CANCEL messages");
+
+        NS_TEST_EXPECT_MSG_EQ(sat2NoPreambleFailCount,
+                              0u,
+                              tag << "Cancelled Sat 2 must reclaim its sole NC-RACH preamble");
+        NS_TEST_EXPECT_MSG_EQ(ue1HoEndOkCount,
+                              1u,
+                              tag << "UE 1 must complete handover to Sat 2 using reclaimed "
+                                     "preamble");
+        NS_TEST_EXPECT_MSG_EQ(ue1FinalCell, cell2, tag << "UE 1 must be served by Sat 2");
+        NS_TEST_EXPECT_MSG_EQ(ue1FinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag << "UE 1 must reach CONNECTED_NORMALLY on Sat 2");
+
+        NS_TEST_EXPECT_MSG_EQ(ue0HoStartBeforeUnrestrict,
+                              0u,
+                              tag << "UE 0 must NOT execute unauthorized autonomous CHO to "
+                                     "restricted Sat 1 when CondEventD1 becomes satisfied");
+        NS_TEST_EXPECT_MSG_EQ(ue0HoEndOkBeforeUnrestrict,
+                              0u,
+                              tag << "UE 0 must not complete CHO while all targets are restricted");
+        NS_TEST_EXPECT_MSG_EQ(ue0CellBeforeUnrestrict,
+                              cell0,
+                              tag << "UE 0 must remain on source Sat 0 while restricted");
+        NS_TEST_EXPECT_MSG_EQ(ue0StateBeforeUnrestrict,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag << "UE 0 must stay CONNECTED_NORMALLY on Sat 0 while restricted");
+
+        NS_TEST_EXPECT_MSG_EQ(sat1NoPreambleFailCount,
+                              0u,
+                              tag << "Cancelled Sat 1 must reclaim its sole NC-RACH preamble so "
+                                     "re-preparation succeeds after lifting restriction");
+        NS_TEST_EXPECT_MSG_EQ(ue0HoStartCount,
+                              1u,
+                              tag << "UE 0 must autonomously execute CHO after Sat 1 restriction "
+                                     "is lifted");
+        NS_TEST_EXPECT_MSG_EQ(ue0HoEndOkCount,
+                              1u,
+                              tag << "UE 0 must complete CHO to Sat 1 after unrestriction");
+        NS_TEST_EXPECT_MSG_EQ(ue0FinalCell,
+                              cell1,
+                              tag << "UE 0 must be served by Sat 1 after unrestriction");
+        NS_TEST_EXPECT_MSG_EQ(ue0FinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag << "UE 0 must reach CONNECTED_NORMALLY on Sat 1");
+    }
+
+    void VerifyInvalidatedCondEventT1CancelsAndPreventsExecution()
+    {
+        SpyChoRrcSapUser rrcSpy;
+        SpyChoX2SapProvider x2Spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t ueSrcRnti = 0;
+        uint32_t sat1UeCountAtPrep = 0;
+        std::set<uint8_t> deliveredAddIds;
+        std::size_t cancelIdxAtInvalidate = 0;
+        std::size_t condRecIdxAtInvalidate = 0;
+        uint32_t sat1UeCountAfterCancel = 999;
+        NrUeManager::State sat0StateAfterCancel = NrUeManager::CONNECTION_RECONFIGURATION;
+        uint32_t cancelsToCell1 = 0;
+        std::set<uint8_t> removedIds;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t ueFinalCell = 0;
+        NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+        {
+            ChoCancelSimGuard cleanup(&rrcSpy, &x2Spy);
+
+            NtnChoScenario s = BuildNtnChoScenario(
+                {Vector(0.0, -1.0, 600000.0), Vector(0.0, 1.0, 600000.0)},
+                Vector(0.0, 0.0, 0.0),
+                "CondEventT1",
+                true,
+                MilliSeconds(100),
+                63);
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+            rrcSpy.Attach(sat0Rrc);
+            x2Spy.Attach(sat0Rrc, sat0X2);
+
+            // T1 window [500ms, 700ms).
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttribute("T1Duration", TimeValue(MilliSeconds(200)));
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoEndOkCount));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -1.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(700);
+
+            Simulator::Schedule(MilliSeconds(200), [&, servCtx]() {
+                s.srcChoAlg->RegisterServingCell(servCtx);
+
+                NrNtnChoAlgorithm::CellNtnContext neighCtx;
+                neighCtx.cellId = cell1;
+                neighCtx.satMob = s.satMobs[1];
+                neighCtx.referenceLocationEcef = GeoToEcef(0.0, 1.0, 0.0);
+                s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 350ms (before t1Threshold = 500ms): invalidate serving cell tServiceStop=0 so
+            // BuildCandidateConfigs() returns empty.
+            Simulator::Schedule(MilliSeconds(350), [&, servCtx]() {
+                ueSrcRnti = ueRrc->GetRnti();
+                sat1UeCountAtPrep = sat1Rrc->GetUeMap().size();
+                for (const auto& rec : rrcSpy.condReconfigRecords)
+                {
+                    if (rec.rnti == ueSrcRnti)
+                    {
+                        for (uint8_t id : rec.addModIds)
+                        {
+                            deliveredAddIds.insert(id);
+                        }
+                    }
+                }
+                cancelIdxAtInvalidate = x2Spy.hoCancels.size();
+                condRecIdxAtInvalidate = rrcSpy.condReconfigRecords.size();
+
+                NrNtnChoAlgorithm::CellNtnContext clearedServCtx = servCtx;
+                clearedServCtx.tServiceStop = Seconds(0);
+                s.srcChoAlg->RegisterServingCell(clearedServCtx);
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            Simulator::Schedule(MilliSeconds(440), [&]() {
+                sat1UeCountAfterCancel = sat1Rrc->GetUeMap().size();
+                if (sat0Rrc->HasUeManager(ueSrcRnti))
+                {
+                    sat0StateAfterCancel = sat0Rrc->GetUeManager(ueSrcRnti)->GetState();
+                }
+                for (std::size_t i = cancelIdxAtInvalidate; i < x2Spy.hoCancels.size(); ++i)
+                {
+                    if (x2Spy.hoCancels[i].targetCellId == cell1 &&
+                        x2Spy.hoCancels[i].cause == NrEpcX2Sap::ConditionalHandover)
+                    {
+                        ++cancelsToCell1;
+                    }
+                }
+                for (std::size_t i = condRecIdxAtInvalidate; i < rrcSpy.condReconfigRecords.size();
+                     ++i)
+                {
+                    const auto& rec = rrcSpy.condReconfigRecords[i];
+                    if (rec.rnti == ueSrcRnti && !rec.haveMobilityControlInfo &&
+                        rec.addModIds.empty())
+                    {
+                        for (uint8_t id : rec.removeIds)
+                        {
+                            removedIds.insert(id);
+                        }
+                    }
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(850));
+            Simulator::Run();
+
+            ueFinalCell = ueRrc->GetCellId();
+            ueFinalState = ueRrc->GetState();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAtPrep,
+                              1u,
+                              "T1 invalidation: Sat 1 must hold prepared UE context at t=350ms");
+        NS_TEST_EXPECT_MSG_EQ(deliveredAddIds.size(),
+                              1u,
+                              "T1 invalidation: UE must hold 1 delivered condReconfigId");
+        NS_TEST_EXPECT_MSG_EQ(cancelsToCell1,
+                              1u,
+                              "T1 invalidation: source must send X2 HANDOVER CANCEL when "
+                              "BuildCandidateConfigs() becomes empty");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAfterCancel,
+                              0u,
+                              "T1 invalidation: Sat 1 must release prepared UE context");
+        NS_TEST_EXPECT_MSG_EQ((removedIds == deliveredAddIds),
+                              true,
+                              "T1 invalidation: source must remove armed condReconfigId via "
+                              "condReconfigToRemoveList (removed="
+                                  << removedIds.size()
+                                  << ", delivered=" << deliveredAddIds.size() << ")");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAfterCancel,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "T1 invalidation: source must return to CONNECTED_NORMALLY");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              0u,
+                              "T1 invalidation: UE must NOT execute cancelled CondEventT1 CHO at "
+                              "t=500ms..700ms");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              0u,
+                              "T1 invalidation: no CHO completion may occur after cancellation");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell0, "T1 invalidation: UE must remain on Sat 0");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "T1 invalidation: UE must remain CONNECTED_NORMALLY on Sat 0");
+    }
+
+    void VerifyDirectEmptyPrepareConditionalHandoverOnUeManager()
+    {
+        SpyChoRrcSapUser rrcSpy;
+        SpyChoX2SapProvider x2Spy;
+        uint16_t cell0 = 0;
+        uint16_t cell1 = 0;
+        uint16_t ue0SrcRnti = 0;
+        uint32_t sat1UeCountAtPrep = 0;
+        std::set<uint8_t> deliveredAddIds;
+        std::size_t cancelIdxAtClear = 0;
+        std::size_t condRecIdxAtClear = 0;
+        uint32_t sat1UeCountAfterClear = 999;
+        NrUeManager::State sat0StateAfterClear = NrUeManager::CONNECTION_RECONFIGURATION;
+        uint32_t cancelsToCell1 = 0;
+        std::set<uint8_t> removedIds;
+        uint32_t sat1NoPreambleFailCount = 0;
+        uint32_t ue0HoStartCount = 0;
+        uint32_t ue1HoEndOkCount = 0;
+        uint16_t ue0FinalCell = 0;
+        uint16_t ue1FinalCell = 0;
+        NrUeRrc::State ue1FinalState = NrUeRrc::IDLE_START;
+
+        {
+            ChoCancelSimGuard cleanup(&rrcSpy, &x2Spy);
+
+            // Sat 0: source for UE 0; Sat 1 (NumberOfRaPreambles=63): single CHO candidate for
+            // UE 0; Sat 2: independent source for UE 1 to verify Sat 1 NC-RACH preamble reuse.
+            NtnChoScenario s = BuildNtnChoMultiUeScenario({Vector(0.0, 0.0, 600000.0),
+                                                           Vector(0.0, -2.6, 600000.0),
+                                                           Vector(0.0, -6.0, 600000.0)},
+                                                          {Vector(0.0, 0.0, 0.0),
+                                                           Vector(0.0, -6.0, 0.0)},
+                                                          {0, 2},
+                                                          "CondEventT1",
+                                                          false,
+                                                          MilliSeconds(200),
+                                                          63,
+                                                          50,
+                                                          40,
+                                                          true);
+            cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+            Ptr<NrUeRrc> ue0Rrc = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0))->GetRrc();
+            Ptr<NrUeRrc> ue1Rrc = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(1))->GetRrc();
+            rrcSpy.Attach(sat0Rrc);
+            x2Spy.Attach(sat0Rrc, sat0X2);
+
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttribute("T1Duration", TimeValue(MilliSeconds(200)));
+
+            ue0Rrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue0HoStartCount));
+            ue1Rrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &ue1HoEndOkCount));
+            sat1Rrc->TraceConnectWithoutContext(
+                "HandoverFailureNoPreamble",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &sat1NoPreambleFailCount));
+
+            Simulator::Schedule(MilliSeconds(200), [&]() {
+                NrNtnChoAlgorithm::CellNtnContext servCtx;
+                servCtx.cellId = cell0;
+                servCtx.satMob = s.satMobs[0];
+                servCtx.tServiceStop = MilliSeconds(700);
+                s.srcChoAlg->RegisterServingCell(servCtx);
+
+                NrNtnChoAlgorithm::CellNtnContext neighCtx;
+                neighCtx.cellId = cell1;
+                neighCtx.satMob = s.satMobs[1];
+                s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+                s.srcChoAlg->EvaluateAllUes();
+            });
+
+            // t = 350ms: invoke NrUeManager::PrepareConditionalHandover({}) directly (bypassing
+            // NrNtnChoAlgorithm and O-RAN restriction list) to test nr-gnb-rrc.cc independently.
+            Simulator::Schedule(MilliSeconds(350), [&]() {
+                ue0SrcRnti = ue0Rrc->GetRnti();
+                sat1UeCountAtPrep = sat1Rrc->GetUeMap().size();
+                for (const auto& rec : rrcSpy.condReconfigRecords)
+                {
+                    if (rec.rnti == ue0SrcRnti)
+                    {
+                        for (uint8_t id : rec.addModIds)
+                        {
+                            deliveredAddIds.insert(id);
+                        }
+                    }
+                }
+                cancelIdxAtClear = x2Spy.hoCancels.size();
+                condRecIdxAtClear = rrcSpy.condReconfigRecords.size();
+
+                Ptr<NrUeManager> ueMgr = sat0Rrc->GetUeManager(ue0SrcRnti);
+                NS_TEST_ASSERT_MSG_NE(ueMgr, nullptr, "Source Sat 0 UeManager must exist");
+                ueMgr->PrepareConditionalHandover({});
+            });
+
+            Simulator::Schedule(MilliSeconds(440), [&]() {
+                sat1UeCountAfterClear = sat1Rrc->GetUeMap().size();
+                if (sat0Rrc->HasUeManager(ue0SrcRnti))
+                {
+                    sat0StateAfterClear = sat0Rrc->GetUeManager(ue0SrcRnti)->GetState();
+                }
+                for (std::size_t i = cancelIdxAtClear; i < x2Spy.hoCancels.size(); ++i)
+                {
+                    if (x2Spy.hoCancels[i].targetCellId == cell1 &&
+                        x2Spy.hoCancels[i].cause == NrEpcX2Sap::ConditionalHandover)
+                    {
+                        ++cancelsToCell1;
+                    }
+                }
+                for (std::size_t i = condRecIdxAtClear; i < rrcSpy.condReconfigRecords.size(); ++i)
+                {
+                    const auto& rec = rrcSpy.condReconfigRecords[i];
+                    if (rec.rnti == ue0SrcRnti && !rec.haveMobilityControlInfo &&
+                        rec.addModIds.empty())
+                    {
+                        for (uint8_t id : rec.removeIds)
+                        {
+                            removedIds.insert(id);
+                        }
+                    }
+                }
+            });
+
+            // Move UE 1 under Sat 1 and hand over at t = 450ms (BEFORE UE 0's old T1 window
+            // [500ms, 700ms)) so Sat 1's sole NC-RACH preamble is strictly tested against
+            // PrepareConditionalHandover({}) cleanup rather than UE 0 executing CHO first.
+            Simulator::Schedule(MilliSeconds(445), [mob = s.ueMobs[1]]() {
+                mob->SetGeographicPosition(Vector(0.0, -2.6, 0.0));
+            });
+
+            Simulator::Schedule(MilliSeconds(450), [&]() {
+                s.nrHelper->HandoverRequest(Seconds(0),
+                                            s.ueDevs.Get(1),
+                                            s.gnbDevs.Get(2),
+                                            s.gnbDevs.Get(1));
+            });
+
+            Simulator::Stop(MilliSeconds(850));
+            Simulator::Run();
+
+            ue0FinalCell = ue0Rrc->GetCellId();
+            ue1FinalCell = ue1Rrc->GetCellId();
+            ue1FinalState = ue1Rrc->GetState();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAtPrep,
+                              1u,
+                              "Direct empty PrepareConditionalHandover: Sat 1 must be prepared");
+        NS_TEST_EXPECT_MSG_EQ(deliveredAddIds.size(),
+                              1u,
+                              "Direct empty PrepareConditionalHandover: UE 0 must hold 1 CHO ID");
+        NS_TEST_EXPECT_MSG_EQ(cancelsToCell1,
+                              1u,
+                              "NrUeManager::PrepareConditionalHandover({}) must send X2 HANDOVER "
+                              "CANCEL to previously prepared Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeCountAfterClear,
+                              0u,
+                              "NrUeManager::PrepareConditionalHandover({}) must free Sat 1 "
+                              "HANDOVER_JOINING context");
+        NS_TEST_EXPECT_MSG_EQ((removedIds == deliveredAddIds),
+                              true,
+                              "NrUeManager::PrepareConditionalHandover({}) must send "
+                              "condReconfigToRemoveList for previously delivered condReconfigId "
+                              "(removed="
+                                  << removedIds.size()
+                                  << ", delivered=" << deliveredAddIds.size() << ")");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAfterClear,
+                              NrUeManager::CONNECTED_NORMALLY,
+                              "Source Sat 0 must return to CONNECTED_NORMALLY after empty-list "
+                              "CHO removal");
+        NS_TEST_EXPECT_MSG_EQ(sat1NoPreambleFailCount,
+                              0u,
+                              "Direct empty PrepareConditionalHandover must reclaim Sat 1 NC-RACH "
+                              "preamble");
+        NS_TEST_EXPECT_MSG_EQ(ue1HoEndOkCount,
+                              1u,
+                              "UE 1 must complete handover to Sat 1 using reclaimed preamble");
+        NS_TEST_EXPECT_MSG_EQ(ue1FinalCell, cell1, "UE 1 must be served by Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ue1FinalState,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "UE 1 must reach CONNECTED_NORMALLY on Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ue0HoStartCount,
+                              0u,
+                              "UE 0 must NOT execute cancelled CHO during old T1 window");
+        NS_TEST_EXPECT_MSG_EQ(ue0FinalCell, cell0, "UE 0 must remain on Sat 0");
+    }
+
+    void VerifyInFlightX2AndDeferredReconfigCancellation()
+    {
+        // Part A: All candidates become restricted while X2 HANDOVER REQUEST is still in flight
+        // (ackReceived == false, deliveredToUe == false). Must cancel in-flight prep and late ACK
+        // without delivering conditionalReconfiguration to the UE.
+        {
+            SpyChoRrcSapUser rrcSpy;
+            SpyChoX2SapProvider x2Spy;
+            uint16_t cell0 = 0;
+            uint16_t cell1 = 0;
+            uint32_t sat1UeCountAt450 = 999;
+            uint32_t cancelsToCell1 = 0;
+            std::size_t choReconfigCountAt450 = 999;
+            uint32_t hoStartCount = 0;
+            uint16_t ueFinalCell = 0;
+            NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+            {
+                ChoCancelSimGuard cleanup(&rrcSpy, &x2Spy);
+
+                NtnChoScenario s = BuildNtnChoScenario(
+                    {Vector(0.0, -1.0, 600000.0), Vector(0.0, 1.0, 600000.0)},
+                    Vector(0.0, 0.0, 0.0),
+                    "CondEventT1",
+                    true,
+                    MilliSeconds(100),
+                    63);
+                cell0 = s.cellIds[0];
+                cell1 = s.cellIds[1];
+
+                Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+                Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+                Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+                Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+                rrcSpy.Attach(sat0Rrc);
+                x2Spy.Attach(sat0Rrc, sat0X2);
+
+                // 40ms one-way X2 ISL delay (80ms RTT): HO REQ sent at t=200ms reaches Sat 1 at
+                // t=240ms and ACK returns to Sat 0 at t=280ms.
+                Ptr<PointToPointNetDevice> sat0ToSat1Dev =
+                    FindX2P2pDevice(s.satNodes.Get(0), s.satNodes.Get(1));
+                NS_TEST_ASSERT_MSG_NE(sat0ToSat1Dev,
+                                      nullptr,
+                                      "Sat 0 <-> Sat 1 X2 device must exist");
+                Ptr<PointToPointChannel> sat0Sat1Ch =
+                    DynamicCast<PointToPointChannel>(sat0ToSat1Dev->GetChannel());
+                NS_TEST_ASSERT_MSG_NE(sat0Sat1Ch, nullptr, "Sat 0 <-> Sat 1 X2 channel must exist");
+                sat0Sat1Ch->SetAttribute("Delay", TimeValue(MilliSeconds(40)));
+
+                s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+                s.srcChoAlg->SetAttribute("T1Duration", TimeValue(MilliSeconds(200)));
+
+                ueRrc->TraceConnectWithoutContext(
+                    "HandoverStart",
+                    MakeBoundCallback(
+                        +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                        &hoStartCount));
+
+                Simulator::Schedule(MilliSeconds(200), [&]() {
+                    NrNtnChoAlgorithm::CellNtnContext servCtx;
+                    servCtx.cellId = cell0;
+                    servCtx.satMob = s.satMobs[0];
+                    servCtx.tServiceStop = MilliSeconds(700);
+                    s.srcChoAlg->RegisterServingCell(servCtx);
+
+                    NrNtnChoAlgorithm::CellNtnContext neighCtx;
+                    neighCtx.cellId = cell1;
+                    neighCtx.satMob = s.satMobs[1];
+                    s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+                    s.srcChoAlg->EvaluateAllUes();
+                });
+
+                // t = 210ms: restrict Sat 1 while X2 HANDOVER REQUEST is still in flight.
+                Simulator::Schedule(MilliSeconds(210), [&]() {
+                    sat0Rrc->SetOranCellSwitchRestrictionList(0, {cell1});
+                    s.srcChoAlg->EvaluateAllUes();
+                });
+
+                Simulator::Schedule(MilliSeconds(450), [&]() {
+                    sat1UeCountAt450 = sat1Rrc->GetUeMap().size();
+                    for (const auto& c : x2Spy.hoCancels)
+                    {
+                        if (c.targetCellId == cell1 &&
+                            c.cause == NrEpcX2Sap::ConditionalHandover)
+                        {
+                            ++cancelsToCell1;
+                        }
+                    }
+                    choReconfigCountAt450 = rrcSpy.condReconfigRecords.size();
+                });
+
+                Simulator::Stop(MilliSeconds(800));
+                Simulator::Run();
+
+                ueFinalCell = ueRrc->GetCellId();
+                ueFinalState = ueRrc->GetState();
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                cancelsToCell1,
+                1u,
+                "In-flight CHO cancel: source must send X2 HANDOVER CANCEL for cancelled "
+                "unacknowledged candidate");
+            NS_TEST_EXPECT_MSG_EQ(sat1UeCountAt450,
+                                  0u,
+                                  "In-flight CHO cancel: Sat 1 must release its context upon "
+                                  "X2 HANDOVER CANCEL / late ACK cancellation");
+            NS_TEST_EXPECT_MSG_EQ(choReconfigCountAt450,
+                                  0u,
+                                  "In-flight CHO cancel: undelivered candidate must not trigger "
+                                  "any conditionalReconfiguration RRC message to UE");
+            NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                                  0u,
+                                  "In-flight CHO cancel: UE must not execute CHO");
+            NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell0, "In-flight CHO cancel: UE stays on Sat 0");
+            NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                                  NrUeRrc::CONNECTED_NORMALLY,
+                                  "In-flight CHO cancel: UE stays CONNECTED_NORMALLY on Sat 0");
+        }
+
+        // Part B: Empty-list CHO cancellation requested while NrUeManager is in
+        // CONNECTION_RECONFIGURATION (Real RRC while initial CHO delivery is in flight) must be
+        // executed once CONNECTED_NORMALLY is re-entered rather than silently dropped by
+        // m_deferredChoCandidates.empty().
+        {
+            SpyChoRrcSapUser rrcSpy;
+            SpyChoX2SapProvider x2Spy;
+            uint16_t cell0 = 0;
+            uint16_t cell1 = 0;
+            uint16_t ueSrcRnti = 0;
+            bool triggeredDuringReconfig = false;
+            NrUeManager::State stateAtRestrict = NrUeManager::INITIAL_RANDOM_ACCESS;
+            std::set<uint8_t> deliveredAddIds;
+            uint32_t sat1UeCountAt450 = 999;
+            NrUeManager::State sat0StateAt450 = NrUeManager::CONNECTION_RECONFIGURATION;
+            uint32_t cancelsToCell1 = 0;
+            std::set<uint8_t> removedIds;
+            uint32_t hoStartCount = 0;
+            uint32_t hoEndOkCount = 0;
+            uint16_t ueFinalCell = 0;
+            NrUeRrc::State ueFinalState = NrUeRrc::IDLE_START;
+
+            {
+                ChoCancelSimGuard cleanup(&rrcSpy, &x2Spy);
+
+                NtnChoScenario s = BuildNtnChoScenario(
+                    {Vector(0.0, 0.0, 600000.0), Vector(0.0, -2.6, 600000.0)},
+                    Vector(0.0, 0.0, 0.0),
+                    "CondEventT1",
+                    false,
+                    MilliSeconds(200),
+                    52,
+                    50,
+                    40,
+                    false);
+                cell0 = s.cellIds[0];
+                cell1 = s.cellIds[1];
+
+                Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+                Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+                Ptr<NrEpcX2> sat0X2 = s.satNodes.Get(0)->GetObject<NrEpcX2>();
+                Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+                rrcSpy.Attach(sat0Rrc);
+                x2Spy.Attach(sat0Rrc, sat0X2);
+
+                s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+                s.srcChoAlg->SetAttribute("T1Duration", TimeValue(MilliSeconds(200)));
+
+                ueRrc->TraceConnectWithoutContext(
+                    "HandoverStart",
+                    MakeBoundCallback(
+                        +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                        &hoStartCount));
+                ueRrc->TraceConnectWithoutContext(
+                    "HandoverEndOk",
+                    MakeBoundCallback(
+                        +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                        &hoEndOkCount));
+
+                // 1ms after initial CHO addMod Real RRC Reconfiguration is sent (while NrUeManager
+                // is in CONNECTION_RECONFIGURATION awaiting UE ReconfigurationComplete over the
+                // 600km NTN link), restrict Sat 1 and invoke EvaluateAllUes().
+                rrcSpy.onReconfig = [&](uint16_t rnti,
+                                        const NrRrcSap::RrcConnectionReconfiguration& msg) {
+                    if (!triggeredDuringReconfig && msg.haveConditionalReconfiguration &&
+                        !msg.conditionalReconfiguration.condReconfigToAddModList.empty())
+                    {
+                        triggeredDuringReconfig = true;
+                        ueSrcRnti = rnti;
+                        for (const auto& item :
+                             msg.conditionalReconfiguration.condReconfigToAddModList)
+                        {
+                            deliveredAddIds.insert(item.condReconfigId);
+                        }
+                        Simulator::Schedule(MilliSeconds(1), [&, rnti]() {
+                            if (sat0Rrc->HasUeManager(rnti))
+                            {
+                                stateAtRestrict = sat0Rrc->GetUeManager(rnti)->GetState();
+                            }
+                            sat0Rrc->SetOranCellSwitchRestrictionList(0, {cell1});
+                            s.srcChoAlg->EvaluateAllUes();
+                        });
+                    }
+                };
+
+                Simulator::Schedule(MilliSeconds(200), [&]() {
+                    NrNtnChoAlgorithm::CellNtnContext servCtx;
+                    servCtx.cellId = cell0;
+                    servCtx.satMob = s.satMobs[0];
+                    servCtx.tServiceStop = MilliSeconds(700);
+                    s.srcChoAlg->RegisterServingCell(servCtx);
+
+                    NrNtnChoAlgorithm::CellNtnContext neighCtx;
+                    neighCtx.cellId = cell1;
+                    neighCtx.satMob = s.satMobs[1];
+                    s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+                    s.srcChoAlg->EvaluateAllUes();
+                });
+
+                Simulator::Schedule(MilliSeconds(450), [&]() {
+                    sat1UeCountAt450 = sat1Rrc->GetUeMap().size();
+                    if (sat0Rrc->HasUeManager(ueSrcRnti))
+                    {
+                        sat0StateAt450 = sat0Rrc->GetUeManager(ueSrcRnti)->GetState();
+                    }
+                    for (const auto& c : x2Spy.hoCancels)
+                    {
+                        if (c.targetCellId == cell1 &&
+                            c.cause == NrEpcX2Sap::ConditionalHandover)
+                        {
+                            ++cancelsToCell1;
+                        }
+                    }
+                    for (const auto& rec : rrcSpy.condReconfigRecords)
+                    {
+                        if (rec.rnti == ueSrcRnti && !rec.haveMobilityControlInfo &&
+                            rec.addModIds.empty())
+                        {
+                            for (uint8_t id : rec.removeIds)
+                            {
+                                removedIds.insert(id);
+                            }
+                        }
+                    }
+                });
+
+                Simulator::Stop(MilliSeconds(800));
+                Simulator::Run();
+
+                ueFinalCell = ueRrc->GetCellId();
+                ueFinalState = ueRrc->GetState();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(triggeredDuringReconfig,
+                                  true,
+                                  "Deferred Real RRC cancel: initial CHO addMod must be observed");
+            NS_TEST_EXPECT_MSG_EQ(stateAtRestrict,
+                                  NrUeManager::CONNECTION_RECONFIGURATION,
+                                  "Deferred Real RRC cancel: restriction must occur while "
+                                  "NrUeManager is in CONNECTION_RECONFIGURATION");
+            NS_TEST_EXPECT_MSG_EQ(cancelsToCell1,
+                                  1u,
+                                  "Deferred Real RRC cancel: empty-list cancellation requested "
+                                  "in CONNECTION_RECONFIGURATION must still send X2 HANDOVER "
+                                  "CANCEL");
+            NS_TEST_EXPECT_MSG_EQ(sat1UeCountAt450,
+                                  0u,
+                                  "Deferred Real RRC cancel: Sat 1 must release prepared context");
+            NS_TEST_EXPECT_MSG_EQ((removedIds == deliveredAddIds),
+                                  true,
+                                  "Deferred Real RRC cancel: source must send "
+                                  "condReconfigToRemoveList once CONNECTED_NORMALLY resumes "
+                                  "(removed="
+                                      << removedIds.size()
+                                      << ", delivered=" << deliveredAddIds.size() << ")");
+            NS_TEST_EXPECT_MSG_EQ(sat0StateAt450,
+                                  NrUeManager::CONNECTED_NORMALLY,
+                                  "Deferred Real RRC cancel: source must return to "
+                                  "CONNECTED_NORMALLY after removal completes");
+            NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                                  0u,
+                                  "Deferred Real RRC cancel: UE must NOT execute cancelled CHO "
+                                  "during T1 window [500ms, 700ms)");
+            NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                                  0u,
+                                  "Deferred Real RRC cancel: no CHO completion may occur");
+            NS_TEST_EXPECT_MSG_EQ(ueFinalCell,
+                                  cell0,
+                                  "Deferred Real RRC cancel: UE stays on Sat 0");
+            NS_TEST_EXPECT_MSG_EQ(ueFinalState,
+                                  NrUeRrc::CONNECTED_NORMALLY,
+                                  "Deferred Real RRC cancel: UE stays CONNECTED_NORMALLY on Sat 0");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyAlgorithmSapEmptyCandidateDispatch();
+        VerifyAllTargetsRestrictedCancelsAndReclaimsPreambles(true);
+        VerifyAllTargetsRestrictedCancelsAndReclaimsPreambles(false);
+        VerifyInvalidatedCondEventT1CancelsAndPreventsExecution();
+        VerifyDirectEmptyPrepareConditionalHandoverOnUeManager();
+        VerifyInFlightX2AndDeferredReconfigCancellation();
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -19958,6 +21525,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnStaleCrossCellSib2GuardTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbRrcDrbidQfiMappingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoNonContiguousQfiDrbTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnChoEmptyOrRestrictedCancelTestCase(), Duration::QUICK);
     }
 };
 
