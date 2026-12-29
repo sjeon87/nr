@@ -24,6 +24,7 @@
 #include "ns3/nr-eesm-ir-t1.h"
 #include "ns3/nr-epc-gnb-application.h"
 #include "ns3/nr-epc-gnb-s1-sap.h"
+#include "ns3/nr-epc-gtpc-header.h"
 #include "ns3/nr-epc-gtpu-header.h"
 #include "ns3/nr-epc-mme-application.h"
 #include "ns3/nr-epc-s1ap-sap.h"
@@ -47,6 +48,7 @@
 #include "ns3/nr-pdcp.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-qos-flow-tag.h"
+#include "ns3/nr-qos-rule.h"
 #include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-rlc-am.h"
 #include "ns3/nr-spectrum-phy.h"
@@ -11334,6 +11336,1487 @@ class NrNtnHelperChoDopplerRlcPdcpWiringTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 13: NrNtnS1apDelayProxy Lifetime Safety (DoDispose / Destructor / Peer Disposal / Reinstall)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Quarantines and poisons freed NrNtnS1apDelayProxy storage to detect UAF reads/writes.
+ */
+struct S1apProxyQuarantine
+{
+    static constexpr uint8_t kPoisonByte = 0x5A; ///< Poison pattern written on delete
+
+    void* ptr{nullptr};    ///< Quarantined heap allocation
+    std::size_t size{0};   ///< Allocation size in bytes
+    bool destroyed{false}; ///< True once custom operator delete has run
+
+    /**
+     * @brief Verify all bytes in the quarantined allocation still hold the poison pattern.
+     *
+     * @return True if no quarantined byte was modified after destruction.
+     */
+    bool IsPoisonIntact() const
+    {
+        if (ptr == nullptr)
+        {
+            return true;
+        }
+        const auto* bytes = static_cast<const uint8_t*>(ptr);
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            if (bytes[i] != kPoisonByte)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @brief Release the quarantined storage back to the global allocator.
+     */
+    void Release()
+    {
+        if (ptr != nullptr)
+        {
+            ::operator delete(ptr);
+            ptr = nullptr;
+            size = 0;
+        }
+    }
+
+    /**
+     * @brief Destructor releasing any quarantined storage.
+     */
+    ~S1apProxyQuarantine()
+    {
+        Release();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Test subclass of NrNtnS1apDelayProxy that quarantines and poisons its freed storage.
+ */
+class QuarantinedS1apDelayProxy : public NrNtnS1apDelayProxy
+{
+  public:
+    /**
+     * @brief Get the TypeId for the quarantined proxy test subclass.
+     *
+     * @return The TypeId.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::QuarantinedNrNtnS1apDelayProxyTest")
+                                .SetParent<NrNtnS1apDelayProxy>()
+                                .AddConstructor<QuarantinedS1apDelayProxy>();
+        return tid;
+    }
+
+    /**
+     * @brief Access the process-local quarantine record.
+     *
+     * @return Reference to the quarantine record.
+     */
+    static S1apProxyQuarantine& Quarantine()
+    {
+        static S1apProxyQuarantine q;
+        return q;
+    }
+
+    /**
+     * @brief Allocate storage from the global operator new.
+     *
+     * @param sz Allocation size in bytes.
+     * @return Allocated storage pointer.
+     */
+    static void* operator new(std::size_t sz)
+    {
+        return ::operator new(sz);
+    }
+
+    /**
+     * @brief Poison and quarantine storage on unsized delete.
+     *
+     * @param ptr Pointer to freed object storage.
+     */
+    static void operator delete(void* ptr) noexcept
+    {
+        operator delete(ptr, sizeof(QuarantinedS1apDelayProxy));
+    }
+
+    /**
+     * @brief Poison and quarantine storage on sized delete.
+     *
+     * @param ptr Pointer to freed object storage.
+     * @param sz Size in bytes of the freed object.
+     */
+    static void operator delete(void* ptr, std::size_t sz) noexcept
+    {
+        if (ptr == nullptr)
+        {
+            return;
+        }
+        auto& q = Quarantine();
+        q.Release();
+        std::memset(ptr, S1apProxyQuarantine::kPoisonByte, sz);
+        q.ptr = ptr;
+        q.size = sz;
+        q.destroyed = true;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Timestamped NrEpcGnbS1SapUser stub recording all downlink S1-AP callbacks at the gNB.
+ */
+class S1apLifetimeRecordingS1SapUser : public NrEpcGnbS1SapUser
+{
+  public:
+    /**
+     * @brief Timestamped RNTI delivery record.
+     */
+    struct RntiRecord
+    {
+        Time at;         ///< Simulation time of delivery
+        uint16_t rnti{0}; ///< Target UE RNTI
+    };
+
+    /**
+     * @brief Timestamped UE Context Release Command delivery record.
+     */
+    struct ReleaseCmdRecord
+    {
+        Time at;          ///< Simulation time of delivery
+        uint64_t imsi{0}; ///< Target UE IMSI
+        uint16_t rnti{0}; ///< Target UE RNTI
+    };
+
+    void InitialContextSetupRequest(InitialContextSetupRequestParameters params) override
+    {
+        icsRecords.push_back({Simulator::Now(), params.rnti});
+    }
+
+    void DataRadioBearerSetupRequest(DataRadioBearerSetupRequestParameters params) override
+    {
+        drbRecords.push_back({Simulator::Now(), params.rnti});
+    }
+
+    void PathSwitchRequestAcknowledge(PathSwitchRequestAcknowledgeParameters params) override
+    {
+        psrAckRecords.push_back({Simulator::Now(), params.rnti});
+    }
+
+    void UeContextReleaseCommand(uint64_t imsi, uint16_t rnti) override
+    {
+        releaseCmdRecords.push_back({Simulator::Now(), imsi, rnti});
+    }
+
+    std::vector<RntiRecord> icsRecords;               ///< InitialContextSetupRequest deliveries
+    std::vector<RntiRecord> drbRecords;               ///< DataRadioBearerSetupRequest deliveries
+    std::vector<RntiRecord> psrAckRecords;            ///< PathSwitchRequestAcknowledge deliveries
+    std::vector<ReleaseCmdRecord> releaseCmdRecords;  ///< UeContextReleaseCommand deliveries
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII guard cleaning up proxies, sockets, applications, and simulator state before
+ *        stack-allocated SAP stubs leave scope.
+ */
+struct S1apLifetimeTestGuard
+{
+    std::vector<Ptr<NrNtnS1apDelayProxy>> proxies; ///< Delay proxies to dispose first
+    std::vector<Ptr<Socket>> sockets;              ///< S11 sockets to detach and close
+    std::vector<Ptr<NrEpcGnbApplication>> gnbApps; ///< gNB applications to detach and dispose
+    std::vector<Ptr<NrEpcMmeApplication>> mmeApps; ///< MME applications to dispose
+
+    /**
+     * @brief Dispose tracked ns-3 objects in safe reverse dependency order and destroy simulator.
+     */
+    ~S1apLifetimeTestGuard()
+    {
+        for (auto& proxy : proxies)
+        {
+            if (proxy)
+            {
+                proxy->Dispose();
+                proxy = nullptr;
+            }
+        }
+        proxies.clear();
+        for (auto& sock : sockets)
+        {
+            if (sock)
+            {
+                sock->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+                sock->Close();
+                sock = nullptr;
+            }
+        }
+        sockets.clear();
+        for (auto& gnbApp : gnbApps)
+        {
+            if (gnbApp)
+            {
+                gnbApp->SetS1SapUser(nullptr);
+                gnbApp->Dispose();
+                gnbApp = nullptr;
+            }
+        }
+        gnbApps.clear();
+        for (auto& mmeApp : mmeApps)
+        {
+            if (mmeApp)
+            {
+                mmeApp->Dispose();
+                mmeApp = nullptr;
+            }
+        }
+        mmeApps.clear();
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Regression tests for NrNtnS1apDelayProxy lifetime safety (3GPP TS 38.413, ISO C++
+ *        lifetime safety):
+ *        (1) DoDispose() restores real SAP pointers on gnbApp and mmeApp before deleting proxy
+ *            SAPs and cancels in-flight UL/DL deliveries so post-dispose S1-AP calls succeed
+ *            directly without heap UAF;
+ *        (2) ~NrNtnS1apDelayProxy() (dropping Ptr without Dispose(), mirroring
+ *            NrNtnScenarioResult going out of scope) destroys the proxy and restores real SAP
+ *            pointers on both gnbApp and mmeApp so subsequent UL/DL S1-AP calls succeed directly
+ *            without heap UAF;
+ *        (3) Scheduled UL delivery lambdas do not dereference cached raw m_realMmeSap after peer
+ *            mmeApp disposal (across InitialUeMessage, PathSwitchRequest, ErabReleaseIndication,
+ *            and UeContextReleaseComplete);
+ *        (4) Scheduled DL delivery lambdas do not dereference cached raw m_realGnbSap after peer
+ *            gnbApp disposal (across InitialContextSetupRequest, PathSwitchRequestAcknowledge,
+ *            and UeContextReleaseCommand);
+ *        (5) Multiple NrNtnS1apDelayProxy instances sharing one MME (multi-satellite regenerative
+ *            NTN) install, dispose independently, and handle shared MME disposal safely;
+ *        (6) Re-calling Install() (on different peers, same peers, or same MME with new cellId)
+ *            cancels prior in-flight events and restores prior peers' real SAPs before deleting
+ *            old proxy SAPs.
+ */
+class NrNtnS1apDelayProxyLifetimeSafetyTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnS1apDelayProxyLifetimeSafetyTestCase()
+        : TestCase("NrNtnS1apDelayProxy restores real SAPs on dispose, destructor, and reinstall "
+                   "and guards scheduled deliveries against peer disposal")
+    {
+    }
+
+  private:
+    static constexpr uint16_t kGtpcPort = 2123; ///< Standard GTP-C S11 UDP port
+
+    /**
+     * @brief Record of an MME Attach trace firing.
+     */
+    struct AttachRecord
+    {
+        Time at;          ///< Simulation time at MME
+        uint64_t imsi{0}; ///< Attached UE IMSI
+    };
+
+    /**
+     * @brief Record of a GTP-C message observed at the fake SGW S11 endpoint.
+     */
+    struct SgwGtpcRecord
+    {
+        Time at;             ///< Simulation time received at fake SGW
+        uint8_t msgType{0};  ///< NrGtpcHeader message type
+        uint32_t teid{0};    ///< GTP-C header TEID
+    };
+
+    /**
+     * @brief Isolated MME + SGW S11 endpoint bundle for deterministic UL and DL S1-AP testing.
+     */
+    struct MmeS11Bundle
+    {
+        Ptr<Node> mmeNode;                ///< MME host node
+        Ptr<Node> sgwNode;                ///< Fake SGW host node
+        Ptr<NrEpcMmeApplication> mmeApp;  ///< MME application under test
+        Ptr<Socket> mmeS11Sock;           ///< MME S11 UDP socket
+        Ptr<Socket> sgwS11Sock;           ///< Fake SGW S11 UDP socket
+        Ipv4Address mmeAddr;              ///< MME S11 IPv4 address
+        Ipv4Address sgwAddr;              ///< Fake SGW S11 IPv4 address
+        std::vector<AttachRecord> attaches;   ///< Observed MME Attach trace firings
+        std::vector<SgwGtpcRecord> sgwGtpcRx; ///< Observed outgoing GTP-C messages from MME
+    };
+
+    /**
+     * @brief Allocate poisoned small heap blocks to promptly reclaim freed SAP slots.
+     *
+     * @param heapSpray Storage keeping sprayed blocks alive for the test duration.
+     */
+    static void ChurnSmallHeapSlots(std::vector<std::vector<uint8_t>>& heapSpray)
+    {
+        for (uint32_t i = 0; i < 256; ++i)
+        {
+            heapSpray.emplace_back(16, S1apProxyQuarantine::kPoisonByte);
+            heapSpray.emplace_back(24, S1apProxyQuarantine::kPoisonByte);
+            heapSpray.emplace_back(32, S1apProxyQuarantine::kPoisonByte);
+        }
+        for (uint32_t i = 0; i < 128; ++i)
+        {
+            heapSpray.emplace_back(48, S1apProxyQuarantine::kPoisonByte);
+        }
+    }
+
+    /**
+     * @brief Create an isolated MME application wired to a fake SGW socket over a 0 ms P2P link.
+     *
+     * @param guard RAII cleanup guard tracking sockets and MME app.
+     * @param bundle Output bundle receiving nodes, sockets, app, and trace vectors.
+     * @param subnetBase Base IPv4 subnet (e.g. "10.10.1.0") for the S11 link.
+     * @param imsis Subscriber IMSIs to register at the MME with a default QoS flow.
+     */
+    static void BuildMmeS11Bundle(S1apLifetimeTestGuard& guard,
+                                  MmeS11Bundle& bundle,
+                                  const char* subnetBase,
+                                  const std::vector<uint64_t>& imsis)
+    {
+        bundle.mmeNode = CreateObject<Node>();
+        bundle.sgwNode = CreateObject<Node>();
+        InternetStackHelper internet;
+        internet.Install(bundle.mmeNode);
+        internet.Install(bundle.sgwNode);
+
+        PointToPointHelper p2p;
+        p2p.SetDeviceAttribute("DataRate", StringValue("100Gbps"));
+        p2p.SetChannelAttribute("Delay", TimeValue(Seconds(0)));
+        NetDeviceContainer devs = p2p.Install(bundle.mmeNode, bundle.sgwNode);
+
+        Ipv4AddressHelper ipv4;
+        ipv4.SetBase(subnetBase, "255.255.255.0");
+        Ipv4InterfaceContainer ifaces = ipv4.Assign(devs);
+        bundle.mmeAddr = ifaces.GetAddress(0);
+        bundle.sgwAddr = ifaces.GetAddress(1);
+
+        const TypeId udp = TypeId::LookupByName("ns3::UdpSocketFactory");
+        bundle.mmeS11Sock = Socket::CreateSocket(bundle.mmeNode, udp);
+        bundle.mmeS11Sock->Bind(InetSocketAddress(bundle.mmeAddr, kGtpcPort));
+        bundle.sgwS11Sock = Socket::CreateSocket(bundle.sgwNode, udp);
+        bundle.sgwS11Sock->Bind(InetSocketAddress(bundle.sgwAddr, kGtpcPort));
+        bundle.sgwS11Sock->SetRecvCallback(MakeBoundCallback(
+            +[](std::vector<SgwGtpcRecord>* out, Ptr<Socket> sock) {
+                while (Ptr<Packet> pkt = sock->Recv())
+                {
+                    if (pkt->GetSize() >= 12)
+                    {
+                        NrGtpcHeader hdr;
+                        pkt->PeekHeader(hdr);
+                        out->push_back({Simulator::Now(), hdr.GetMessageType(), hdr.GetTeid()});
+                    }
+                }
+            },
+            &bundle.sgwGtpcRx));
+
+        bundle.mmeApp = CreateObject<NrEpcMmeApplication>();
+        bundle.mmeApp->AddSgw(bundle.sgwAddr, bundle.mmeAddr, bundle.mmeS11Sock);
+        for (uint64_t imsi : imsis)
+        {
+            bundle.mmeApp->AddUe(imsi);
+            bundle.mmeApp->AddFlow(imsi,
+                                   NrQosRule::Default(),
+                                   NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT));
+        }
+        bundle.mmeApp->TraceConnectWithoutContext(
+            "Attach",
+            MakeBoundCallback(
+                +[](std::vector<AttachRecord>* out, uint64_t id, uint16_t cellId, bool roaming) {
+                    out->push_back({Simulator::Now(), id});
+                },
+                &bundle.attaches));
+
+        guard.sockets.push_back(bundle.mmeS11Sock);
+        guard.sockets.push_back(bundle.sgwS11Sock);
+        guard.mmeApps.push_back(bundle.mmeApp);
+    }
+
+    /**
+     * @brief Create an isolated NrEpcGnbApplication and wire its real SAPs to @p mmeApp.
+     *
+     * @param guard RAII cleanup guard tracking the gNB app.
+     * @param rrcUser Stack-owned recording S1 SAP user outliving @p guard.
+     * @param cellId Cell ID assigned to the gNB application.
+     * @param gnbS1uAddr S1-U IPv4 address for the gNB.
+     * @param mmeApp Peer MME application.
+     * @return The configured NrEpcGnbApplication.
+     */
+    static Ptr<NrEpcGnbApplication> BuildGnbApp(S1apLifetimeTestGuard& guard,
+                                                S1apLifetimeRecordingS1SapUser& rrcUser,
+                                                uint16_t cellId,
+                                                Ipv4Address gnbS1uAddr,
+                                                Ptr<NrEpcMmeApplication> mmeApp)
+    {
+        Ptr<Node> gnbNode = CreateObject<Node>();
+        InternetStackHelper internet;
+        internet.Install(gnbNode);
+        const TypeId udp = TypeId::LookupByName("ns3::UdpSocketFactory");
+        Ptr<NrEpcGnbApplication> gnbApp =
+            CreateObject<NrEpcGnbApplication>(Socket::CreateSocket(gnbNode, udp),
+                                              Socket::CreateSocket(gnbNode, udp),
+                                              Socket::CreateSocket(gnbNode, udp),
+                                              cellId);
+        gnbApp->AddS1Interface(nullptr, gnbS1uAddr, Ipv4Address("10.20.0.254"));
+        gnbApp->SetS1SapUser(&rrcUser);
+        gnbApp->SetS1apSapMme(mmeApp->GetS1apSapMme());
+        mmeApp->AddGnb(cellId, gnbApp->GetGnbS1uAddress(), gnbApp->GetS1apSapGnb());
+        guard.gnbApps.push_back(gnbApp);
+        return gnbApp;
+    }
+
+    /**
+     * @brief Inject a GTP-C Create Session Response to trigger MME -> gNB
+     *        InitialContextSetupRequest.
+     *
+     * @param bundle MME/SGW S11 bundle.
+     * @param imsi Target UE IMSI (GTP-C TEID).
+     * @param qfi QoS flow identifier.
+     * @param teid SGW S1-U GTP-U TEID.
+     */
+    static void SendCreateSessionResponse(const MmeS11Bundle& bundle,
+                                          uint64_t imsi,
+                                          uint8_t qfi,
+                                          uint32_t teid)
+    {
+        NrGtpcCreateSessionResponseMessage msg;
+        msg.SetTeid(static_cast<uint32_t>(imsi));
+        msg.SetCause(NrGtpcIes::REQUEST_ACCEPTED);
+        NrGtpcHeader::Fteid_t sgwCpFteid{};
+        sgwCpFteid.interfaceType = NrGtpcHeader::S5_SGW_GTPC;
+        sgwCpFteid.teid = static_cast<uint32_t>(imsi);
+        sgwCpFteid.addr = bundle.sgwAddr;
+        msg.SetSenderCpFteid(sgwCpFteid);
+
+        NrGtpcCreateSessionResponseMessage::FlowContextCreated flowCtx{};
+        flowCtx.qfi = qfi;
+        flowCtx.cause = NrGtpcIes::REQUEST_ACCEPTED;
+        flowCtx.rule = NrQosRule::Default();
+        flowCtx.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+        flowCtx.fteid.interfaceType = NrGtpcHeader::S5_SGW_GTPU;
+        flowCtx.fteid.teid = teid;
+        flowCtx.fteid.addr = Ipv4Address("10.20.0.254");
+        msg.SetFlowContextsCreated({flowCtx});
+        msg.ComputeMessageLength();
+
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(msg);
+        bundle.sgwS11Sock->SendTo(pkt, 0, InetSocketAddress(bundle.mmeAddr, kGtpcPort));
+    }
+
+    /**
+     * @brief Inject a GTP-C Modify Flow Response to trigger MME -> gNB
+     *        PathSwitchRequestAcknowledge.
+     *
+     * @param bundle MME/SGW S11 bundle.
+     * @param imsi Target UE IMSI (GTP-C TEID).
+     */
+    static void SendModifyFlowResponse(const MmeS11Bundle& bundle, uint64_t imsi)
+    {
+        NrGtpcModifyFlowResponseMessage msg;
+        msg.SetTeid(static_cast<uint32_t>(imsi));
+        msg.SetCause(NrGtpcIes::REQUEST_ACCEPTED);
+        msg.ComputeMessageLength();
+
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(msg);
+        bundle.sgwS11Sock->SendTo(pkt, 0, InetSocketAddress(bundle.mmeAddr, kGtpcPort));
+    }
+
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+    /**
+     * @brief Execute @p fn in a forked child process so a UAF crash becomes a clean test failure.
+     *
+     * @param fn Function to execute in the child process.
+     * @param outcome Output description of how the child terminated.
+     * @return True if the child exited cleanly with status 0.
+     */
+    static bool RunsWithoutCrash(const std::function<void()>& fn, std::string* outcome)
+    {
+        std::cout.flush();
+        std::cerr.flush();
+        std::clog.flush();
+        std::fflush(nullptr);
+        const pid_t pid = fork();
+        if (pid < 0)
+        {
+            *outcome = "fork failed";
+            return false;
+        }
+        if (pid == 0)
+        {
+            fn();
+            _exit(0);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid)
+        {
+            *outcome = "waitpid failed";
+            return false;
+        }
+        std::ostringstream oss;
+        if (WIFEXITED(status))
+        {
+            oss << "exited with status " << WEXITSTATUS(status);
+            *outcome = oss.str();
+            return WEXITSTATUS(status) == 0;
+        }
+        if (WIFSIGNALED(status))
+        {
+            oss << "terminated by signal " << WTERMSIG(status);
+        }
+        else
+        {
+            oss << "terminated abnormally";
+        }
+        *outcome = oss.str();
+        return false;
+    }
+#endif
+
+    /**
+     * @brief Sub-test 1: NrNtnS1apDelayProxy::DoDispose() must cancel in-flight UL and DL
+     *        deliveries and restore real SAP pointers on both gnbApp and mmeApp before deleting
+     *        m_mmeProxy and m_gnbProxy so post-dispose S1-AP calls succeed directly without UAF.
+     */
+    void VerifyDoDisposeRestoresRealSapsUplinkAndDownlink()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        std::string outcome;
+        const bool ok = RunsWithoutCrash(
+            []() {
+                Config::Reset();
+                constexpr uint16_t kCellId = 1;
+                constexpr uint64_t kImsi1 = 101;
+                constexpr uint64_t kImsi2 = 102;
+                constexpr uint64_t kImsi3 = 103;
+                constexpr uint16_t kRnti1 = 11;
+                constexpr uint16_t kRnti2 = 12;
+                constexpr uint16_t kRnti3 = 13;
+
+                S1apLifetimeRecordingS1SapUser rrcUser;
+                S1apLifetimeTestGuard guard;
+                MmeS11Bundle mme;
+                BuildMmeS11Bundle(guard, mme, "10.10.1.0", {kImsi1, kImsi2, kImsi3});
+                Ptr<NrEpcGnbApplication> gnbApp =
+                    BuildGnbApp(guard, rrcUser, kCellId, Ipv4Address("10.20.0.1"), mme.mmeApp);
+
+                Ptr<NrNtnS1apDelayProxy> proxy = CreateObject<NrNtnS1apDelayProxy>();
+                proxy->SetFixedOneWayDelay(MilliSeconds(100));
+                proxy->Install(kCellId,
+                               gnbApp,
+                               mme.mmeApp,
+                               NrNtnS1apDelayProxy::DelayProviderCallback());
+                guard.proxies.push_back(proxy);
+
+                std::vector<std::vector<uint8_t>> heapSpray;
+                uint32_t ulCountAtDispose = 0;
+                uint32_t dlCountAtDispose = 0;
+
+                // Active proxy delays UL and DL by 100 ms.
+                Simulator::Schedule(MilliSeconds(0), [gnbApp]() {
+                    gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi1, kRnti1);
+                });
+                Simulator::Schedule(MilliSeconds(110), [&mme]() {
+                    if (mme.attaches.size() != 1u || mme.attaches[0].at != MilliSeconds(100))
+                    {
+                        _exit(10);
+                    }
+                    SendCreateSessionResponse(mme, kImsi1, 1, 1001);
+                });
+
+                // Enqueue both UL and DL in-flight messages, then Dispose() mid-flight.
+                Simulator::Schedule(MilliSeconds(220), [gnbApp, &mme, &rrcUser]() {
+                    if (rrcUser.icsRecords.size() != 1u ||
+                        rrcUser.icsRecords[0].at < MilliSeconds(210) ||
+                        rrcUser.icsRecords[0].at >= MilliSeconds(211))
+                    {
+                        _exit(11);
+                    }
+                    gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi2, kRnti2);
+                    mme.mmeApp->CancelLocation(kImsi1);
+                });
+                Simulator::Schedule(MilliSeconds(250),
+                                    [proxy, &heapSpray, &ulCountAtDispose, &dlCountAtDispose]() {
+                                        proxy->Dispose();
+                                        ulCountAtDispose = proxy->GetUplinkS1apCount();
+                                        dlCountAtDispose = proxy->GetDownlinkS1apCount();
+                                        ChurnSmallHeapSlots(heapSpray);
+                                    });
+
+                // Confirm in-flight messages were cancelled before sending post-dispose traffic.
+                Simulator::Schedule(MilliSeconds(340), [&mme, &rrcUser]() {
+                    if (mme.attaches.size() != 1u)
+                    {
+                        _exit(12);
+                    }
+                    if (!rrcUser.releaseCmdRecords.empty())
+                    {
+                        _exit(13);
+                    }
+                });
+
+                // Post-dispose UL must bypass the disposed proxy and reach mmeApp directly.
+                Simulator::Schedule(MilliSeconds(350), [gnbApp, &mme]() {
+                    gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi3, kRnti3);
+                    if (mme.attaches.size() != 2u || mme.attaches.back().imsi != kImsi3 ||
+                        mme.attaches.back().at != MilliSeconds(350))
+                    {
+                        _exit(14);
+                    }
+                });
+
+                // Post-dispose DL ICS and PSR-Ack must reach gnbApp directly without UAF.
+                Simulator::Schedule(MilliSeconds(360), [&mme]() {
+                    SendCreateSessionResponse(mme, kImsi3, 1, 1003);
+                    SendModifyFlowResponse(mme, kImsi3);
+                });
+                Simulator::Schedule(MilliSeconds(365), [&rrcUser]() {
+                    if (rrcUser.icsRecords.size() != 2u ||
+                        rrcUser.icsRecords.back().rnti != kRnti3 ||
+                        rrcUser.icsRecords.back().at < MilliSeconds(360) ||
+                        rrcUser.icsRecords.back().at >= MilliSeconds(361))
+                    {
+                        _exit(15);
+                    }
+                    if (rrcUser.psrAckRecords.size() != 1u ||
+                        rrcUser.psrAckRecords.back().rnti != kRnti3 ||
+                        rrcUser.psrAckRecords.back().at < MilliSeconds(360) ||
+                        rrcUser.psrAckRecords.back().at >= MilliSeconds(361))
+                    {
+                        _exit(16);
+                    }
+                });
+
+                // Post-dispose DL UeContextReleaseCommand (plus UL UeContextReleaseComplete).
+                Simulator::Schedule(MilliSeconds(370), [&mme, &rrcUser]() {
+                    mme.mmeApp->CancelLocation(kImsi3);
+                    if (rrcUser.releaseCmdRecords.size() != 1u ||
+                        rrcUser.releaseCmdRecords.back().imsi != kImsi3 ||
+                        rrcUser.releaseCmdRecords.back().rnti != kRnti3 ||
+                        rrcUser.releaseCmdRecords.back().at != MilliSeconds(370))
+                    {
+                        _exit(17);
+                    }
+                });
+
+                Simulator::Schedule(MilliSeconds(380),
+                                    [proxy, &ulCountAtDispose, &dlCountAtDispose]() {
+                                        if (proxy->GetUplinkS1apCount() != ulCountAtDispose ||
+                                            proxy->GetDownlinkS1apCount() != dlCountAtDispose)
+                                        {
+                                            _exit(18);
+                                        }
+                                        // Second Dispose() must remain idempotent.
+                                        proxy->Dispose();
+                                    });
+
+                Simulator::Stop(MilliSeconds(450));
+                Simulator::Run();
+            },
+            &outcome);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ok,
+            true,
+            "NrNtnS1apDelayProxy::DoDispose() must restore real SAP pointers on gnbApp and "
+            "mmeApp and cancel pending UL/DL deliveries without heap UAF ("
+                << outcome << ")");
+#endif
+    }
+
+    /**
+     * @brief Sub-test 2: Destroying NrNtnS1apDelayProxy without calling Dispose() (e.g., when
+     *        NrNtnScenarioResult goes out of scope before Simulator::Run() or mid-simulation)
+     *        must restore real SAP pointers on both gnbApp and mmeApp before freeing proxy
+     *        storage so subsequent UL and DL S1-AP calls succeed directly without heap UAF.
+     */
+    void VerifyDestructorRestoresRealSapsWithoutDispose()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        for (const bool dropBeforeTraffic : {true, false})
+        {
+            std::string outcome;
+            const bool ok = RunsWithoutCrash(
+                [dropBeforeTraffic]() {
+                    Config::Reset();
+                    constexpr uint16_t kCellId = 1;
+                    constexpr uint64_t kImsi1 = 201;
+                    constexpr uint64_t kImsi2 = 202;
+                    constexpr uint16_t kRnti1 = 21;
+                    constexpr uint16_t kRnti2 = 22;
+
+                    S1apLifetimeRecordingS1SapUser rrcUser;
+                    S1apLifetimeTestGuard guard;
+                    MmeS11Bundle mme;
+                    BuildMmeS11Bundle(guard, mme, "10.10.2.0", {kImsi1, kImsi2});
+                    Ptr<NrEpcGnbApplication> gnbApp =
+                        BuildGnbApp(guard, rrcUser, kCellId, Ipv4Address("10.20.0.2"), mme.mmeApp);
+
+                    auto& quarantine = QuarantinedS1apDelayProxy::Quarantine();
+                    quarantine.Release();
+                    quarantine.destroyed = false;
+
+                    Ptr<NrNtnS1apDelayProxy> proxy = CreateObject<QuarantinedS1apDelayProxy>();
+                    proxy->SetFixedOneWayDelay(MilliSeconds(100));
+                    proxy->Install(kCellId,
+                                   gnbApp,
+                                   mme.mmeApp,
+                                   NrNtnS1apDelayProxy::DelayProviderCallback());
+
+                    std::vector<std::vector<uint8_t>> heapSpray;
+
+                    if (dropBeforeTraffic)
+                    {
+                        // Drop proxy before Simulator::Run(), mirroring NrNtnScenarioResult
+                        // leaving scope immediately after scenario setup.
+                        proxy = nullptr;
+                        if (!quarantine.destroyed)
+                        {
+                            quarantine.Release();
+                            _exit(20);
+                        }
+                        ChurnSmallHeapSlots(heapSpray);
+
+                        Simulator::Schedule(MilliSeconds(10), [gnbApp, &mme]() {
+                            gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi1, kRnti1);
+                            if (mme.attaches.size() != 1u ||
+                                mme.attaches[0].at != MilliSeconds(10))
+                            {
+                                _exit(21);
+                            }
+                        });
+                        Simulator::Schedule(MilliSeconds(20), [&mme]() {
+                            SendCreateSessionResponse(mme, kImsi1, 1, 2001);
+                            SendModifyFlowResponse(mme, kImsi1);
+                        });
+                        Simulator::Schedule(MilliSeconds(25), [&rrcUser]() {
+                            if (rrcUser.icsRecords.size() != 1u ||
+                                rrcUser.icsRecords[0].at >= MilliSeconds(21) ||
+                                rrcUser.psrAckRecords.size() != 1u ||
+                                rrcUser.psrAckRecords[0].at >= MilliSeconds(21))
+                            {
+                                _exit(22);
+                            }
+                        });
+                        Simulator::Schedule(MilliSeconds(30), [&mme, &rrcUser]() {
+                            mme.mmeApp->CancelLocation(kImsi1);
+                            if (rrcUser.releaseCmdRecords.size() != 1u ||
+                                rrcUser.releaseCmdRecords[0].imsi != kImsi1 ||
+                                rrcUser.releaseCmdRecords[0].at != MilliSeconds(30))
+                            {
+                                _exit(23);
+                            }
+                        });
+
+                        Simulator::Stop(MilliSeconds(150));
+                        Simulator::Run();
+                    }
+                    else
+                    {
+                        // Proxied UL message completes at t = 100 ms; proxy is dropped at 120 ms
+                        // without calling Dispose().
+                        Simulator::Schedule(MilliSeconds(0), [gnbApp]() {
+                            gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi1, kRnti1);
+                        });
+                        Simulator::Schedule(
+                            MilliSeconds(120),
+                            [&proxy, &quarantine, &heapSpray, &mme]() {
+                                if (mme.attaches.size() != 1u ||
+                                    mme.attaches[0].at != MilliSeconds(100))
+                                {
+                                    _exit(24);
+                                }
+                                proxy = nullptr;
+                                if (!quarantine.destroyed)
+                                {
+                                    _exit(25);
+                                }
+                                ChurnSmallHeapSlots(heapSpray);
+                            });
+                        Simulator::Schedule(MilliSeconds(150), [gnbApp, &mme]() {
+                            gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi2, kRnti2);
+                            if (mme.attaches.size() != 2u ||
+                                mme.attaches.back().imsi != kImsi2 ||
+                                mme.attaches.back().at != MilliSeconds(150))
+                            {
+                                _exit(26);
+                            }
+                        });
+                        Simulator::Schedule(MilliSeconds(160), [&mme, &rrcUser]() {
+                            mme.mmeApp->CancelLocation(kImsi1);
+                            mme.mmeApp->CancelLocation(kImsi2);
+                            if (rrcUser.releaseCmdRecords.size() != 2u ||
+                                rrcUser.releaseCmdRecords[0].at != MilliSeconds(160) ||
+                                rrcUser.releaseCmdRecords[1].at != MilliSeconds(160))
+                            {
+                                _exit(27);
+                            }
+                        });
+
+                        Simulator::Stop(MilliSeconds(250));
+                        Simulator::Run();
+                    }
+
+                    if (!quarantine.IsPoisonIntact())
+                    {
+                        quarantine.Release();
+                        _exit(28);
+                    }
+                    quarantine.Release();
+                },
+                &outcome);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "~NrNtnS1apDelayProxy() (dropBeforeTraffic="
+                    << dropBeforeTraffic
+                    << ") must destroy cleanly and restore real SAP pointers on gnbApp and "
+                       "mmeApp without heap UAF ("
+                    << outcome << ")");
+        }
+#endif
+    }
+
+    /**
+     * @brief Sub-test 3: Disposing peer mmeApp while UL S1-AP messages (InitialUeMessage,
+     *        PathSwitchRequest, ErabReleaseIndication, UeContextReleaseComplete) are in flight
+     *        must prevent scheduled delivery lambdas from dereferencing freed m_realMmeSap.
+     */
+    void VerifyPeerMmeDisposeGuardsInFlightUplinkDeliveries()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        std::string outcome;
+        const bool ok = RunsWithoutCrash(
+            []() {
+                Config::Reset();
+                constexpr uint16_t kCellId = 1;
+                constexpr uint64_t kImsi0 = 301;
+                constexpr uint64_t kImsi1 = 302;
+                constexpr uint16_t kRnti0 = 31;
+                constexpr uint16_t kRnti1 = 32;
+
+                S1apLifetimeRecordingS1SapUser rrcUser;
+                S1apLifetimeTestGuard guard;
+                MmeS11Bundle mme;
+                BuildMmeS11Bundle(guard, mme, "10.10.3.0", {kImsi0, kImsi1});
+                Ptr<NrEpcGnbApplication> gnbApp =
+                    BuildGnbApp(guard, rrcUser, kCellId, Ipv4Address("10.20.0.3"), mme.mmeApp);
+
+                Ptr<NrNtnS1apDelayProxy> proxy = CreateObject<NrNtnS1apDelayProxy>();
+                proxy->SetFixedOneWayDelay(MilliSeconds(0));
+                proxy->Install(kCellId,
+                               gnbApp,
+                               mme.mmeApp,
+                               NrNtnS1apDelayProxy::DelayProviderCallback());
+                guard.proxies.push_back(proxy);
+
+                std::vector<std::vector<uint8_t>> heapSpray;
+
+                // Establish active UE context for kImsi0 at t = 0 ms.
+                Simulator::Schedule(MilliSeconds(0), [gnbApp]() {
+                    gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi0, kRnti0);
+                });
+
+                // Switch to 100 ms delay and enqueue all UL S1-AP message paths.
+                Simulator::Schedule(MilliSeconds(10), [proxy, gnbApp, &mme]() {
+                    if (mme.attaches.size() != 1u)
+                    {
+                        _exit(30);
+                    }
+                    mme.attaches.clear();
+                    mme.sgwGtpcRx.clear();
+                    proxy->SetFixedOneWayDelay(MilliSeconds(100));
+                    const uint32_t ulBefore = proxy->GetUplinkS1apCount();
+
+                    gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi1, kRnti1);
+
+                    NrEpcGnbS1SapProvider::PathSwitchRequestParameters psr{};
+                    psr.rnti = kRnti0;
+                    psr.cellId = kCellId;
+                    psr.mmeUeS1Id = static_cast<uint32_t>(kImsi0);
+                    psr.flowsToBeSwitched.push_back({1, 3001});
+                    gnbApp->GetS1SapProvider()->PathSwitchRequest(psr);
+
+                    gnbApp->GetS1SapProvider()->DoSendReleaseIndication(kImsi0, kRnti0, 1);
+
+                    // Triggers gnbApp -> m_s1apSapMme->UeContextReleaseComplete through proxy.
+                    gnbApp->GetS1apSapGnb()->UeContextReleaseCommand(kImsi0, kRnti0);
+
+                    if (proxy->GetUplinkS1apCount() != ulBefore + 4u)
+                    {
+                        _exit(31);
+                    }
+                });
+
+                // Dispose peer mmeApp while all four UL deliveries are still in flight.
+                Simulator::Schedule(MilliSeconds(50), [&mme, &heapSpray]() {
+                    mme.mmeApp->Dispose();
+                    ChurnSmallHeapSlots(heapSpray);
+                });
+
+                // After t = 110 ms, none of the four UL lambdas may dereference m_realMmeSap.
+                Simulator::Schedule(MilliSeconds(200), [proxy, &mme]() {
+                    if (!mme.attaches.empty())
+                    {
+                        _exit(32);
+                    }
+                    if (!mme.sgwGtpcRx.empty())
+                    {
+                        _exit(33);
+                    }
+                    // Disposing proxy after peer mmeApp disposal must also remain safe.
+                    proxy->Dispose();
+                });
+
+                Simulator::Stop(MilliSeconds(250));
+                Simulator::Run();
+            },
+            &outcome);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ok,
+            true,
+            "Scheduled UL S1-AP delivery lambdas must not dereference cached m_realMmeSap "
+            "after peer mmeApp disposal ("
+                << outcome << ")");
+#endif
+    }
+
+    /**
+     * @brief Sub-test 4: Disposing peer gnbApp while DL S1-AP messages
+     *        (InitialContextSetupRequest, PathSwitchRequestAcknowledge, UeContextReleaseCommand)
+     *        are in flight must prevent scheduled delivery lambdas from dereferencing freed
+     *        m_realGnbSap.
+     */
+    void VerifyPeerGnbDisposeGuardsInFlightDownlinkDeliveries()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        std::string outcome;
+        const bool ok = RunsWithoutCrash(
+            []() {
+                Config::Reset();
+                constexpr uint16_t kCellId = 1;
+                constexpr uint64_t kImsi0 = 401;
+                constexpr uint16_t kRnti0 = 41;
+
+                S1apLifetimeRecordingS1SapUser rrcUser;
+                S1apLifetimeTestGuard guard;
+                MmeS11Bundle mme;
+                BuildMmeS11Bundle(guard, mme, "10.10.4.0", {kImsi0});
+                Ptr<NrEpcGnbApplication> gnbApp =
+                    BuildGnbApp(guard, rrcUser, kCellId, Ipv4Address("10.20.0.4"), mme.mmeApp);
+
+                Ptr<NrNtnS1apDelayProxy> proxy = CreateObject<NrNtnS1apDelayProxy>();
+                proxy->SetFixedOneWayDelay(MilliSeconds(0));
+                proxy->Install(kCellId,
+                               gnbApp,
+                               mme.mmeApp,
+                               NrNtnS1apDelayProxy::DelayProviderCallback());
+                guard.proxies.push_back(proxy);
+
+                std::vector<std::vector<uint8_t>> heapSpray;
+
+                // Establish active UE context at both gnbApp and mmeApp at t = 0 ms.
+                Simulator::Schedule(MilliSeconds(0), [gnbApp]() {
+                    gnbApp->GetS1SapProvider()->InitialUeMessage(kImsi0, kRnti0);
+                });
+
+                // Queue InitialContextSetupRequest and PathSwitchRequestAcknowledge in flight.
+                Simulator::Schedule(MilliSeconds(10), [proxy, &mme]() {
+                    if (mme.attaches.size() != 1u)
+                    {
+                        _exit(40);
+                    }
+                    proxy->SetFixedOneWayDelay(MilliSeconds(100));
+                    SendCreateSessionResponse(mme, kImsi0, 1, 4001);
+                    SendModifyFlowResponse(mme, kImsi0);
+                });
+
+                // Queue UeContextReleaseCommand after the S11-triggered DL messages are queued.
+                Simulator::Schedule(MilliSeconds(15), [&mme]() {
+                    mme.mmeApp->CancelLocation(kImsi0);
+                });
+
+                Simulator::Schedule(MilliSeconds(20), [proxy]() {
+                    if (proxy->GetDownlinkS1apCount() != 3u)
+                    {
+                        _exit(41);
+                    }
+                });
+
+                // Dispose peer gnbApp while all three DL deliveries are still in flight.
+                Simulator::Schedule(MilliSeconds(50), [gnbApp, &heapSpray]() {
+                    gnbApp->Dispose();
+                    ChurnSmallHeapSlots(heapSpray);
+                });
+
+                // After t = 115 ms, none of the three DL lambdas may dereference m_realGnbSap.
+                Simulator::Schedule(MilliSeconds(200), [proxy, &rrcUser]() {
+                    if (!rrcUser.icsRecords.empty() || !rrcUser.drbRecords.empty() ||
+                        !rrcUser.psrAckRecords.empty() || !rrcUser.releaseCmdRecords.empty())
+                    {
+                        _exit(42);
+                    }
+                    // Disposing proxy after peer gnbApp disposal must also remain safe.
+                    proxy->Dispose();
+                });
+
+                Simulator::Stop(MilliSeconds(250));
+                Simulator::Run();
+            },
+            &outcome);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ok,
+            true,
+            "Scheduled DL S1-AP delivery lambdas must not dereference cached m_realGnbSap "
+            "after peer gnbApp disposal ("
+                << outcome << ")");
+#endif
+    }
+
+    /**
+     * @brief Sub-test 5: Multiple NrNtnS1apDelayProxy instances sharing a single MME
+     *        (multi-satellite regenerative NTN) must install without aggregation conflicts,
+     *        restore one gNB independently on proxy disposal without disrupting the sibling
+     *        proxy, and safely guard all remaining proxies if the shared MME is disposed.
+     */
+    void VerifyMultiProxySharedMmeLifecycle()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        std::string outcome;
+        const bool ok = RunsWithoutCrash(
+            []() {
+                Config::Reset();
+                constexpr uint16_t kCell1 = 1;
+                constexpr uint16_t kCell2 = 2;
+                constexpr uint64_t kImsi1 = 501;
+                constexpr uint64_t kImsi2 = 502;
+                constexpr uint64_t kImsi3 = 503;
+
+                S1apLifetimeRecordingS1SapUser rrcUser1;
+                S1apLifetimeRecordingS1SapUser rrcUser2;
+                S1apLifetimeTestGuard guard;
+                MmeS11Bundle mme;
+                BuildMmeS11Bundle(guard, mme, "10.10.5.0", {kImsi1, kImsi2, kImsi3});
+                Ptr<NrEpcGnbApplication> gnb1 =
+                    BuildGnbApp(guard, rrcUser1, kCell1, Ipv4Address("10.20.0.11"), mme.mmeApp);
+                Ptr<NrEpcGnbApplication> gnb2 =
+                    BuildGnbApp(guard, rrcUser2, kCell2, Ipv4Address("10.20.0.12"), mme.mmeApp);
+
+                Ptr<NrNtnS1apDelayProxy> proxy1 = CreateObject<NrNtnS1apDelayProxy>();
+                proxy1->SetFixedOneWayDelay(MilliSeconds(50));
+                proxy1->Install(kCell1,
+                                gnb1,
+                                mme.mmeApp,
+                                NrNtnS1apDelayProxy::DelayProviderCallback());
+                guard.proxies.push_back(proxy1);
+
+                Ptr<NrNtnS1apDelayProxy> proxy2 = CreateObject<NrNtnS1apDelayProxy>();
+                proxy2->SetFixedOneWayDelay(MilliSeconds(80));
+                proxy2->Install(kCell2,
+                                gnb2,
+                                mme.mmeApp,
+                                NrNtnS1apDelayProxy::DelayProviderCallback());
+                guard.proxies.push_back(proxy2);
+
+                std::vector<std::vector<uint8_t>> heapSpray;
+
+                // Dispose proxy1 only: cell 1 must fall back to 0 ms direct SAPs while cell 2
+                // keeps 80 ms proxied delay through proxy2.
+                Simulator::Schedule(MilliSeconds(10), [proxy1, &heapSpray]() {
+                    proxy1->Dispose();
+                    ChurnSmallHeapSlots(heapSpray);
+                });
+                Simulator::Schedule(MilliSeconds(20), [gnb1, gnb2, &mme, &rrcUser1]() {
+                    gnb1->GetS1SapProvider()->InitialUeMessage(kImsi1, 51);
+                    if (mme.attaches.size() != 1u || mme.attaches[0].imsi != kImsi1 ||
+                        mme.attaches[0].at != MilliSeconds(20))
+                    {
+                        _exit(50);
+                    }
+                    mme.mmeApp->CancelLocation(kImsi1);
+                    if (rrcUser1.releaseCmdRecords.size() != 1u ||
+                        rrcUser1.releaseCmdRecords[0].at != MilliSeconds(20))
+                    {
+                        _exit(51);
+                    }
+                    // Cell 2 UL must still be delayed by 80 ms via proxy2 (arrives at 100 ms).
+                    gnb2->GetS1SapProvider()->InitialUeMessage(kImsi2, 52);
+                    if (mme.attaches.size() != 1u)
+                    {
+                        _exit(52);
+                    }
+                });
+                Simulator::Schedule(MilliSeconds(110), [&mme]() {
+                    if (mme.attaches.size() != 2u || mme.attaches[1].imsi != kImsi2 ||
+                        mme.attaches[1].at != MilliSeconds(100))
+                    {
+                        _exit(53);
+                    }
+                    mme.mmeApp->CancelLocation(kImsi2);
+                });
+                Simulator::Schedule(MilliSeconds(200), [gnb2, &mme, &rrcUser2]() {
+                    if (rrcUser2.releaseCmdRecords.size() != 1u ||
+                        rrcUser2.releaseCmdRecords[0].imsi != kImsi2 ||
+                        rrcUser2.releaseCmdRecords[0].at != MilliSeconds(190))
+                    {
+                        _exit(54);
+                    }
+                    mme.attaches.clear();
+                    gnb2->GetS1SapProvider()->InitialUeMessage(kImsi3, 53);
+                });
+
+                // Dispose shared MME while proxy2 has an in-flight UL message due at 280 ms.
+                Simulator::Schedule(MilliSeconds(230), [&mme, &heapSpray]() {
+                    mme.mmeApp->Dispose();
+                    ChurnSmallHeapSlots(heapSpray);
+                });
+                Simulator::Schedule(MilliSeconds(320), [proxy2, &mme]() {
+                    if (!mme.attaches.empty())
+                    {
+                        _exit(55);
+                    }
+                    proxy2->Dispose();
+                });
+
+                Simulator::Stop(MilliSeconds(350));
+                Simulator::Run();
+            },
+            &outcome);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ok,
+            true,
+            "Multiple NrNtnS1apDelayProxy instances sharing one MME must install, dispose "
+            "independently, and guard shared MME disposal safely ("
+                << outcome << ")");
+#endif
+    }
+
+    /**
+     * @brief Sub-test 6: Re-calling Install() on an active proxy (onto different peers, onto the
+     *        same peers, or onto the same MME with a different cellId/gNB) must cancel in-flight
+     *        events and restore prior peers' real SAPs before deleting the old proxy SAPs.
+     */
+    void VerifyReinstallCancelsInFlightAndDetachesPriorPeers()
+    {
+#ifdef NR_NTN_S1AP_TEST_HAS_FORK
+        // Part A: Re-Install onto a completely different (gnbApp2, mmeApp2) peer pair.
+        {
+            std::string outcome;
+            const bool ok = RunsWithoutCrash(
+                []() {
+                    Config::Reset();
+                    constexpr uint16_t kCell1 = 1;
+                    constexpr uint16_t kCell2 = 2;
+                    constexpr uint64_t kImsi1a = 601;
+                    constexpr uint64_t kImsi1b = 602;
+                    constexpr uint64_t kImsi1c = 603;
+                    constexpr uint64_t kImsi2 = 604;
+
+                    S1apLifetimeRecordingS1SapUser rrcUser1;
+                    S1apLifetimeRecordingS1SapUser rrcUser2;
+                    S1apLifetimeTestGuard guard;
+                    MmeS11Bundle mme1;
+                    MmeS11Bundle mme2;
+                    BuildMmeS11Bundle(guard, mme1, "10.10.6.0", {kImsi1a, kImsi1b, kImsi1c});
+                    BuildMmeS11Bundle(guard, mme2, "10.10.7.0", {kImsi1b, kImsi2});
+                    Ptr<NrEpcGnbApplication> gnb1 = BuildGnbApp(guard,
+                                                                rrcUser1,
+                                                                kCell1,
+                                                                Ipv4Address("10.20.0.21"),
+                                                                mme1.mmeApp);
+                    Ptr<NrEpcGnbApplication> gnb2 = BuildGnbApp(guard,
+                                                                rrcUser2,
+                                                                kCell2,
+                                                                Ipv4Address("10.20.0.22"),
+                                                                mme2.mmeApp);
+
+                    Ptr<NrNtnS1apDelayProxy> proxy = CreateObject<NrNtnS1apDelayProxy>();
+                    proxy->SetFixedOneWayDelay(MilliSeconds(0));
+                    proxy->Install(kCell1,
+                                   gnb1,
+                                   mme1.mmeApp,
+                                   NrNtnS1apDelayProxy::DelayProviderCallback());
+                    guard.proxies.push_back(proxy);
+
+                    std::vector<std::vector<uint8_t>> heapSpray;
+
+                    // Pre-attach kImsi1a on pair 1 so CancelLocation can trigger DL on pair 1.
+                    Simulator::Schedule(MilliSeconds(0), [gnb1]() {
+                        gnb1->GetS1SapProvider()->InitialUeMessage(kImsi1a, 61);
+                    });
+
+                    // Put both UL and DL messages in flight on pair 1 (due at t = 110 ms).
+                    Simulator::Schedule(MilliSeconds(10), [proxy, gnb1, &mme1]() {
+                        if (mme1.attaches.size() != 1u)
+                        {
+                            _exit(60);
+                        }
+                        mme1.attaches.clear();
+                        proxy->SetFixedOneWayDelay(MilliSeconds(100));
+                        gnb1->GetS1SapProvider()->InitialUeMessage(kImsi1b, 62);
+                        mme1.mmeApp->CancelLocation(kImsi1a);
+                    });
+
+                    // Re-Install onto pair 2 while pair 1 messages are still in flight.
+                    Simulator::Schedule(MilliSeconds(40), [proxy, gnb2, &mme2, &heapSpray]() {
+                        proxy->SetFixedOneWayDelay(MilliSeconds(60));
+                        proxy->Install(kCell2,
+                                       gnb2,
+                                       mme2.mmeApp,
+                                       NrNtnS1apDelayProxy::DelayProviderCallback());
+                        ChurnSmallHeapSlots(heapSpray);
+                    });
+
+                    // Past t = 110 ms: pair 1's cancelled in-flight messages must not hit pair 1
+                    // or leak into pair 2.
+                    Simulator::Schedule(MilliSeconds(150),
+                                        [&mme1, &mme2, &rrcUser1, &rrcUser2]() {
+                                            if (!mme1.attaches.empty() || !mme2.attaches.empty())
+                                            {
+                                                _exit(61);
+                                            }
+                                            if (!rrcUser1.releaseCmdRecords.empty() ||
+                                                !rrcUser2.releaseCmdRecords.empty())
+                                            {
+                                                _exit(62);
+                                            }
+                                        });
+
+                    // Prior pair 1 must have restored real SAPs (direct 0 ms UL and DL, no UAF).
+                    Simulator::Schedule(MilliSeconds(160), [gnb1, &mme1, &rrcUser1]() {
+                        gnb1->GetS1SapProvider()->InitialUeMessage(kImsi1c, 63);
+                        if (mme1.attaches.size() != 1u || mme1.attaches[0].imsi != kImsi1c ||
+                            mme1.attaches[0].at != MilliSeconds(160))
+                        {
+                            _exit(63);
+                        }
+                        mme1.mmeApp->CancelLocation(kImsi1c);
+                        if (rrcUser1.releaseCmdRecords.size() != 1u ||
+                            rrcUser1.releaseCmdRecords[0].imsi != kImsi1c ||
+                            rrcUser1.releaseCmdRecords[0].at != MilliSeconds(160))
+                        {
+                            _exit(64);
+                        }
+                    });
+
+                    // New pair 2 must be proxied with 60 ms UL and DL delay.
+                    Simulator::Schedule(MilliSeconds(180), [gnb2, &mme2]() {
+                        gnb2->GetS1SapProvider()->InitialUeMessage(kImsi2, 64);
+                        if (!mme2.attaches.empty())
+                        {
+                            _exit(65);
+                        }
+                    });
+                    Simulator::Schedule(MilliSeconds(250), [&mme2]() {
+                        if (mme2.attaches.size() != 1u || mme2.attaches[0].imsi != kImsi2 ||
+                            mme2.attaches[0].at != MilliSeconds(240))
+                        {
+                            _exit(66);
+                        }
+                        mme2.mmeApp->CancelLocation(kImsi2);
+                    });
+                    Simulator::Schedule(MilliSeconds(330), [&rrcUser2]() {
+                        if (rrcUser2.releaseCmdRecords.size() != 1u ||
+                            rrcUser2.releaseCmdRecords[0].imsi != kImsi2 ||
+                            rrcUser2.releaseCmdRecords[0].at != MilliSeconds(310))
+                        {
+                            _exit(67);
+                        }
+                    });
+
+                    Simulator::Stop(MilliSeconds(360));
+                    Simulator::Run();
+                },
+                &outcome);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Re-calling Install() onto different peers must cancel prior in-flight events "
+                "and restore prior peers' real SAPs without heap UAF ("
+                    << outcome << ")");
+        }
+
+        // Part B: Re-Install onto the same peers, then onto the same MME with a different cellId.
+        {
+            std::string outcome;
+            const bool ok = RunsWithoutCrash(
+                []() {
+                    Config::Reset();
+                    constexpr uint16_t kCell1 = 1;
+                    constexpr uint16_t kCell2 = 2;
+                    constexpr uint64_t kImsi1 = 701;
+                    constexpr uint64_t kImsi2 = 702;
+                    constexpr uint64_t kImsi3 = 703;
+                    constexpr uint64_t kImsi4 = 704;
+
+                    S1apLifetimeRecordingS1SapUser rrcUser1;
+                    S1apLifetimeRecordingS1SapUser rrcUser2;
+                    S1apLifetimeTestGuard guard;
+                    MmeS11Bundle mme;
+                    BuildMmeS11Bundle(guard, mme, "10.10.8.0", {kImsi1, kImsi2, kImsi3, kImsi4});
+                    Ptr<NrEpcGnbApplication> gnb1 = BuildGnbApp(guard,
+                                                                rrcUser1,
+                                                                kCell1,
+                                                                Ipv4Address("10.20.0.31"),
+                                                                mme.mmeApp);
+                    Ptr<NrEpcGnbApplication> gnb2 = BuildGnbApp(guard,
+                                                                rrcUser2,
+                                                                kCell2,
+                                                                Ipv4Address("10.20.0.32"),
+                                                                mme.mmeApp);
+
+                    Ptr<NrNtnS1apDelayProxy> proxy = CreateObject<NrNtnS1apDelayProxy>();
+                    proxy->SetFixedOneWayDelay(MilliSeconds(100));
+                    proxy->Install(kCell1,
+                                   gnb1,
+                                   mme.mmeApp,
+                                   NrNtnS1apDelayProxy::DelayProviderCallback());
+                    guard.proxies.push_back(proxy);
+
+                    std::vector<std::vector<uint8_t>> heapSpray;
+                    Time cbDelay = MilliSeconds(30);
+
+                    // Put kImsi1 in flight on (kCell1, gnb1, mme), due at t = 100 ms.
+                    Simulator::Schedule(MilliSeconds(0), [gnb1]() {
+                        gnb1->GetS1SapProvider()->InitialUeMessage(kImsi1, 71);
+                    });
+
+                    // Re-Install onto the SAME (kCell1, gnb1, mme) with a 30 ms callback.
+                    Simulator::Schedule(MilliSeconds(40),
+                                        [proxy, gnb1, &mme, &cbDelay, &heapSpray]() {
+                                            proxy->Install(
+                                                kCell1,
+                                                gnb1,
+                                                mme.mmeApp,
+                                                MakeBoundCallback(
+                                                    +[](Time* d) -> Time { return *d; },
+                                                    &cbDelay));
+                                            ChurnSmallHeapSlots(heapSpray);
+                                        });
+
+                    // Verify kImsi1 was cancelled and new traffic uses the 30 ms callback.
+                    Simulator::Schedule(MilliSeconds(150), [&mme]() {
+                        if (!mme.attaches.empty())
+                        {
+                            _exit(70);
+                        }
+                    });
+                    Simulator::Schedule(MilliSeconds(160), [gnb1]() {
+                        gnb1->GetS1SapProvider()->InitialUeMessage(kImsi2, 72);
+                    });
+                    Simulator::Schedule(MilliSeconds(200), [&mme]() {
+                        if (mme.attaches.size() != 1u || mme.attaches[0].imsi != kImsi2 ||
+                            mme.attaches[0].at != MilliSeconds(190))
+                        {
+                            _exit(71);
+                        }
+                        mme.mmeApp->CancelLocation(kImsi2);
+                    });
+                    Simulator::Schedule(MilliSeconds(240), [&rrcUser1]() {
+                        if (rrcUser1.releaseCmdRecords.size() != 1u ||
+                            rrcUser1.releaseCmdRecords[0].imsi != kImsi2 ||
+                            rrcUser1.releaseCmdRecords[0].at != MilliSeconds(230))
+                        {
+                            _exit(72);
+                        }
+                    });
+
+                    // Re-Install onto SAME mme with DIFFERENT (kCell2, gnb2) and 40 ms delay.
+                    Simulator::Schedule(MilliSeconds(280),
+                                        [proxy, gnb2, &mme, &cbDelay, &heapSpray]() {
+                                            cbDelay = MilliSeconds(40);
+                                            proxy->Install(
+                                                kCell2,
+                                                gnb2,
+                                                mme.mmeApp,
+                                                MakeBoundCallback(
+                                                    +[](Time* d) -> Time { return *d; },
+                                                    &cbDelay));
+                                            ChurnSmallHeapSlots(heapSpray);
+                                        });
+
+                    // Prior cell 1 on the shared MME must now use direct 0 ms SAPs without UAF.
+                    Simulator::Schedule(MilliSeconds(290), [gnb1, &mme, &rrcUser1]() {
+                        gnb1->GetS1SapProvider()->InitialUeMessage(kImsi3, 73);
+                        if (mme.attaches.size() != 2u || mme.attaches.back().imsi != kImsi3 ||
+                            mme.attaches.back().at != MilliSeconds(290))
+                        {
+                            _exit(73);
+                        }
+                        mme.mmeApp->CancelLocation(kImsi3);
+                        if (rrcUser1.releaseCmdRecords.size() != 2u ||
+                            rrcUser1.releaseCmdRecords.back().imsi != kImsi3 ||
+                            rrcUser1.releaseCmdRecords.back().at != MilliSeconds(290))
+                        {
+                            _exit(74);
+                        }
+                    });
+
+                    // New cell 2 must be proxied with 40 ms UL and DL delay.
+                    Simulator::Schedule(MilliSeconds(300), [gnb2]() {
+                        gnb2->GetS1SapProvider()->InitialUeMessage(kImsi4, 74);
+                    });
+                    Simulator::Schedule(MilliSeconds(350), [&mme]() {
+                        if (mme.attaches.size() != 3u || mme.attaches.back().imsi != kImsi4 ||
+                            mme.attaches.back().at != MilliSeconds(340))
+                        {
+                            _exit(75);
+                        }
+                        mme.mmeApp->CancelLocation(kImsi4);
+                    });
+                    Simulator::Schedule(MilliSeconds(400), [&rrcUser2]() {
+                        if (rrcUser2.releaseCmdRecords.size() != 1u ||
+                            rrcUser2.releaseCmdRecords[0].imsi != kImsi4 ||
+                            rrcUser2.releaseCmdRecords[0].at != MilliSeconds(390))
+                        {
+                            _exit(76);
+                        }
+                    });
+
+                    Simulator::Stop(MilliSeconds(430));
+                    Simulator::Run();
+                },
+                &outcome);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Re-calling Install() onto the same peers or onto the same MME with a new "
+                "cellId must cancel in-flight events and restore the old cell's real SAP "
+                "without heap UAF ("
+                    << outcome << ")");
+        }
+#endif
+    }
+
+    void DoRun() override
+    {
+        VerifyDoDisposeRestoresRealSapsUplinkAndDownlink();
+        VerifyDestructorRestoresRealSapsWithoutDispose();
+        VerifyPeerMmeDisposeGuardsInFlightUplinkDeliveries();
+        VerifyPeerGnbDisposeGuardsInFlightDownlinkDeliveries();
+        VerifyMultiProxySharedMmeLifecycle();
+        VerifyReinstallCancelsInFlightAndDetachesPriorPeers();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -11352,6 +12835,7 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnS1apDelayedResponseStaleContextTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnKpiCollectorLifecycleAndThroughputTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperChoDopplerRlcPdcpWiringTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnS1apDelayProxyLifetimeSafetyTestCase(), Duration::QUICK);
     }
 };
 
