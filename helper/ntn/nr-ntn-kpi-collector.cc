@@ -38,12 +38,16 @@ NrNtnKpiCollector::NrNtnKpiCollector() = default;
 NrNtnKpiCollector::~NrNtnKpiCollector()
 {
     Stop();
+    DisconnectHandoverTraces();
 }
 
 void
 NrNtnKpiCollector::DoDispose()
 {
     Stop();
+    DisconnectHandoverTraces();
+    m_gnbDevs = NetDeviceContainer();
+    m_ueDevs = NetDeviceContainer();
     m_cellToSatMob.clear();
     m_cellToRelay.clear();
     m_dlSinks.clear();
@@ -54,8 +58,26 @@ NrNtnKpiCollector::DoDispose()
 }
 
 void
+NrNtnKpiCollector::DisconnectHandoverTraces()
+{
+    const auto startCb = MakeCallback(&NrNtnKpiCollector::OnUeHandoverStart, this);
+    const auto endCb = MakeCallback(&NrNtnKpiCollector::OnUeHandoverEndOk, this);
+    for (const auto& rrc : m_connectedUeRrcs)
+    {
+        if (rrc)
+        {
+            rrc->TraceDisconnectWithoutContext("HandoverStart", startCb);
+            rrc->TraceDisconnectWithoutContext("HandoverEndOk", endCb);
+        }
+    }
+    m_connectedUeRrcs.clear();
+}
+
+void
 NrNtnKpiCollector::Configure(NetDeviceContainer gnbDevs, NetDeviceContainer ueDevs)
 {
+    DisconnectHandoverTraces();
+
     m_gnbDevs = gnbDevs;
     m_ueDevs = ueDevs;
     m_cellToSatMob.clear();
@@ -74,6 +96,8 @@ NrNtnKpiCollector::Configure(NetDeviceContainer gnbDevs, NetDeviceContainer ueDe
         }
     }
 
+    const auto startCb = MakeCallback(&NrNtnKpiCollector::OnUeHandoverStart, this);
+    const auto endCb = MakeCallback(&NrNtnKpiCollector::OnUeHandoverEndOk, this);
     for (uint32_t i = 0; i < m_ueDevs.GetN(); ++i)
     {
         Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(m_ueDevs.Get(i));
@@ -81,12 +105,15 @@ NrNtnKpiCollector::Configure(NetDeviceContainer gnbDevs, NetDeviceContainer ueDe
         {
             continue;
         }
-        ue->GetRrc()->TraceConnectWithoutContext(
-            "HandoverStart",
-            MakeCallback(&NrNtnKpiCollector::OnUeHandoverStart, this));
-        ue->GetRrc()->TraceConnectWithoutContext(
-            "HandoverEndOk",
-            MakeCallback(&NrNtnKpiCollector::OnUeHandoverEndOk, this));
+        Ptr<Object> rrc = ue->GetRrc();
+        if (std::find(m_connectedUeRrcs.begin(), m_connectedUeRrcs.end(), rrc) !=
+            m_connectedUeRrcs.end())
+        {
+            continue;
+        }
+        rrc->TraceConnectWithoutContext("HandoverStart", startCb);
+        rrc->TraceConnectWithoutContext("HandoverEndOk", endCb);
+        m_connectedUeRrcs.push_back(rrc);
     }
 }
 
@@ -375,14 +402,61 @@ NrNtnKpiCollector::GetSummary(Time throughputWindow) const
     {
         winSec = m_trafficDuration.GetSeconds();
     }
-    if (winSec <= 0.0 && m_samples.size() >= 2)
-    {
-        winSec = std::max(1e-6, m_samples.back().timeSec - m_samples.front().timeSec);
-    }
     if (winSec > 0.0)
     {
         sum.dlThroughputMbps = (static_cast<double>(sum.totalDlRxBytes) * 8.0) / (winSec * 1e6);
         sum.ulThroughputMbps = (static_cast<double>(sum.totalUlRxBytes) * 8.0) / (winSec * 1e6);
+    }
+    else if (m_samples.size() >= 2)
+    {
+        // Without an explicit window or traffic duration, integrate per-UE in-window byte
+        // deltas over the strictly positive elapsed sampling span.
+        double minTimeSec = m_samples.front().timeSec;
+        double maxTimeSec = m_samples.front().timeSec;
+
+        struct UeRxBounds
+        {
+            uint64_t firstDlBytes{0};
+            uint64_t lastDlBytes{0};
+            uint64_t firstUlBytes{0};
+            uint64_t lastUlBytes{0};
+        };
+        std::map<uint32_t, UeRxBounds> rxByUe;
+
+        for (const auto& s : m_samples)
+        {
+            minTimeSec = std::min(minTimeSec, s.timeSec);
+            maxTimeSec = std::max(maxTimeSec, s.timeSec);
+            auto [it, inserted] = rxByUe.emplace(
+                s.ueIndex,
+                UeRxBounds{s.dlRxBytes, s.dlRxBytes, s.ulRxBytes, s.ulRxBytes});
+            if (!inserted)
+            {
+                it->second.lastDlBytes = s.dlRxBytes;
+                it->second.lastUlBytes = s.ulRxBytes;
+            }
+        }
+
+        const double spanSec = maxTimeSec - minTimeSec;
+        if (spanSec > 0.0)
+        {
+            uint64_t deltaDlBytes = 0;
+            uint64_t deltaUlBytes = 0;
+            for (const auto& entry : rxByUe)
+            {
+                const auto& bounds = entry.second;
+                if (bounds.lastDlBytes >= bounds.firstDlBytes)
+                {
+                    deltaDlBytes += (bounds.lastDlBytes - bounds.firstDlBytes);
+                }
+                if (bounds.lastUlBytes >= bounds.firstUlBytes)
+                {
+                    deltaUlBytes += (bounds.lastUlBytes - bounds.firstUlBytes);
+                }
+            }
+            sum.dlThroughputMbps = (static_cast<double>(deltaDlBytes) * 8.0) / (spanSec * 1e6);
+            sum.ulThroughputMbps = (static_cast<double>(deltaUlBytes) * 8.0) / (spanSec * 1e6);
+        }
     }
     return sum;
 }
