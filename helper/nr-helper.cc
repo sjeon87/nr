@@ -35,6 +35,7 @@
 #include "ns3/nr-initial-association.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-pm-search-full.h"
+#include "ns3/nr-qos-rule.h"
 #include "ns3/nr-rrc-protocol-ideal.h"
 #include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/nr-rrc-protocol-real-ue.h"
@@ -1428,13 +1429,27 @@ NrHelper::ActivateDedicatedQosFlow(NetDeviceContainer ueDevices,
                                    Ptr<NrQosRule> rule)
 {
     NS_LOG_FUNCTION(this);
+    uint8_t qosFlowId = 0;
     for (auto i = ueDevices.Begin(); i != ueDevices.End(); ++i)
     {
-        uint8_t qosFlowId = ActivateDedicatedQosFlow(*i, flow, rule);
-
-        return qosFlowId;
+        // Clone the rule per UE because ActivateQosFlow() writes the per-PDU-session QFI
+        // (3GPP TS 23.501 Sec. 5.7) into the NrQosRule object.
+        Ptr<NrQosRule> ueRule = rule;
+        if (rule)
+        {
+            ueRule = Create<NrQosRule>();
+            for (const auto& filter : rule->GetPacketFilters())
+            {
+                ueRule->Add(filter);
+            }
+            ueRule->SetPrecedence(rule->GetPrecedence());
+            ueRule->SetPduSessionType(rule->GetPduSessionType());
+            ueRule->SetProtocolNumber(rule->GetProtocolNumber());
+            ueRule->SetQfi(rule->GetQfi());
+        }
+        qosFlowId = ActivateDedicatedQosFlow(*i, flow, ueRule);
     }
-    return 0;
+    return qosFlowId;
 }
 
 uint8_t
