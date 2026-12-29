@@ -397,13 +397,15 @@ Time
 NrNtnTimingAdvance::GetTotalTa(Time now) const
 {
     const double taOffsetSec = static_cast<double>(m_nTaOffsetTc) * NR_TC_SECONDS;
-    if (m_useIdealOpenLoopTa && m_delayModel && m_taCommon.taCommonSec == 0.0 &&
-        m_taCommon.taCommonDriftSecPerSec == 0.0 && m_taCommon.taCommonDriftVariant == 0.0 &&
-        m_gnssErrorStdM == 0.0)
+    if (m_useIdealOpenLoopTa && m_delayModel && m_ueMob && m_satMob &&
+        m_taCommon.taCommonSec == 0.0 && m_taCommon.taCommonDriftSecPerSec == 0.0 &&
+        m_taCommon.taCommonDriftVariant == 0.0)
     {
-        // Ideal mode with arbitrary 1-hop or 2-hop propagation delay model
-        const double totalSec =
-            (GetTrueOneWayDelay() * 2).GetSeconds() + m_closedLoopTaSec + taOffsetSec;
+        // Ideal mode with arbitrary 1-hop or 2-hop propagation delay model (pre-SIB19 or after
+        // ClearTaCommonInfo): preserve feeder-link RTT while applying any realized GNSS timing
+        // bias per 3GPP TS 38.213 Sec. 4.2 and TS 38.133.
+        const double totalSec = (GetTrueOneWayDelay() * 2).GetSeconds() + m_cachedGnssErrSec +
+                                m_closedLoopTaSec + taOffsetSec;
         return Seconds(std::max(0.0, totalSec));
     }
     // TS 38.213 Sec. 4.2: T_TA = (N_TA + N_TA_adj_common + N_TA_adj_UE + N_TA_offset) * Tc
