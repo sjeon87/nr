@@ -911,11 +911,42 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     Time GetNormalCpDuration() const;
 
     /**
-     * @brief Compute the effective UL timing-advance tolerance for ExpectedTb matching.
+     * @brief Compute the effective UL timing-advance tolerance for contracted RX completion.
      *
      * @return Maximum of the normal OFDM cyclic prefix duration and MaxTaResidualTolerance.
      */
     Time GetUlTaTolerance() const;
+
+    /**
+     * @brief Compute the arrival-age tolerance for binding a pending UL ExpectedTb.
+     *
+     * Uses at least one OFDM symbol period (3GPP TS 38.211 Sec. 4.3.2) so legitimate UL PUSCH
+     * and RACH Msg3 arrivals exceeding one normal CP on non-TA terrestrial links or pre-RAR-TA
+     * NTN links with GNSS/ephemeris error are not discarded while expired prior-slot TBs remain
+     * rejected.
+     *
+     * @return Maximum of GetUlTaTolerance() and one OFDM symbol period (when PHY is installed).
+     */
+    Time GetUlTbBindingTolerance() const;
+
+    /**
+     * @brief Check whether a UL data burst's timing is compatible with a pending UL ExpectedTb
+     *        armed at @p armTime.
+     *
+     * Accepts bursts whose physical arrival time @p origSignalStart is within
+     * GetUlTbBindingTolerance() of @p armTime, and also accepts non-TA terrestrial UE bursts
+     * whose physical transmit timestamp aligns with @p armTime within GetUlTaTolerance() even
+     * when one-way propagation delay exceeds one OFDM symbol.
+     *
+     * @param params Received UL data frame parameters.
+     * @param origSignalStart Original physical arrival time of the RF data burst.
+     * @param armTime Simulation time when NrGnbPhy armed the ExpectedTb.
+     * @return True if the burst timing matches the armed ExpectedTb.
+     */
+    bool IsUlExpectedTbTimingCompatible(
+        const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
+        Time origSignalStart,
+        Time armTime) const;
 
     /**
      * @brief Check whether an ExpectedTb symbol span is compatible with a received signal's
@@ -944,17 +975,18 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     bool HasActiveRxDataRnti(uint16_t rnti) const;
 
     /**
-     * @brief Validate and move a pending UL ExpectedTb for @p rnti into m_activeRxTransportBlocks.
+     * @brief Validate and move a pending UL ExpectedTb for @p params->rnti into
+     *        m_activeRxTransportBlocks.
      *
-     * Checks both symbol-span/duration compatibility and |origSignalStart - armTime| <= taTol.
+     * Checks both symbol-span/duration compatibility and IsUlExpectedTbTimingCompatible().
      * Expired or incompatible pending entries are discarded so stale prior-slot TBs never bind
      * to a later burst.
      *
-     * @param rnti Transmitting UE RNTI.
+     * @param params Received UL data frame parameters.
      * @param origSignalStart Original physical arrival time of the RF data burst.
-     * @param nominalDuration Nominal duration of the RF data burst.
      */
-    void BindPendingTbToActiveRx(uint16_t rnti, Time origSignalStart, Time nominalDuration);
+    void BindPendingTbToActiveRx(const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
+                                 Time origSignalStart);
 
     /**
      * @brief Reset a HARQ process soft-combining buffer and decoded flag immediately and update

@@ -799,13 +799,19 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
 
         if (k0Delay == 0)
         {
-            if (m_ntnTa && m_currSlotAllocInfo.m_varTtiAllocInfo.empty() &&
-                (Simulator::Now() >= m_lastSlotStart + GetSymbolPeriod() * m_dlCtrlSyms ||
-                 (!m_startVarTtiEvent.IsPending() && !m_endVarTtiEvent.IsPending())))
+            const bool dlCtrlInFlight =
+                m_inFlightVarTti && m_inFlightVarTti->m_type == DciInfoElementTdma::CTRL &&
+                m_inFlightVarTti->m_format == DciInfoElementTdma::DL &&
+                (m_startVarTtiEvent.IsPending() || m_endVarTtiEvent.IsPending());
+            if ((m_hasStartedSlot || m_ntnTa) &&
+                (!dlCtrlInFlight ||
+                 (m_currSlotAllocInfo.m_varTtiAllocInfo.empty() &&
+                  Simulator::Now() >= m_lastSlotStart + GetSymbolPeriod() * m_dlCtrlSyms)))
             {
-                // EndVarTti(dlCtrl) already completed (e.g. slight approaching-satellite Doppler
-                // drift) or no VarTti loop is active in this partial post-resync slot: invoke
-                // DlData directly so AddExpectedTb is never missed.
+                // EndVarTti(dlCtrl) already completed (e.g. non-zero propagation delay on a
+                // terrestrial non-TA link, approaching-satellite Doppler drift, or no VarTti loop
+                // active in a partial post-resync slot): invoke DlData directly so AddExpectedTb
+                // is never missed.
                 [[maybe_unused]] Time dur = DlData(dciInfoElem);
             }
             else
