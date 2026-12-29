@@ -234,6 +234,11 @@ class NR_EXPORT NrUeManager : public Object
      *        (TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13) without moving the UE out of
      *        CONNECTED_NORMALLY.
      *
+     * Previously prepared candidates omitted from @p candidates (including when @p candidates
+     * is empty or all entries are restricted/invalid) are cancelled via X2 HANDOVER CANCEL
+     * (TS 38.423 Sec. 8.2.4) and removed on the UE via condReconfigToRemoveList
+     * (TS 38.331 Sec. 5.3.5.13.3).
+     *
      * @param candidates Candidate target cells and their conditional execution criteria.
      */
     void PrepareConditionalHandover(
@@ -920,7 +925,8 @@ class NR_EXPORT NrUeManager : public Object
     bool m_choDelivered{false};              ///< True while UE may hold a delivered CHO config
     bool m_ueConnectedNotified{false};       ///< True once HO algorithm was notified of UE attach
     std::vector<NrHandoverManagementSapUser::ChoCandidateConfig>
-        m_deferredChoCandidates;           ///< CHO candidates deferred until CONNECTED_NORMALLY
+        m_deferredChoCandidates;            ///< CHO candidates deferred until CONNECTED_NORMALLY
+    bool m_hasDeferredChoCandidates{false}; ///< True when a CHO update/cancel is deferred
     EventId m_deferredChoPrepEvent;        ///< Tracked ScheduleNow for deferred CHO preparation
     EventId m_sendChoReconfigEvent;        ///< Tracked ScheduleNow for CHO reconfiguration send
     EventId m_notifyUeConnectedEvent;      ///< Tracked ScheduleNow for NotifyUeConnected callback
