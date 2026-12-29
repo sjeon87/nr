@@ -15,6 +15,9 @@
 #include "ns3/log.h"
 #include "ns3/simulator.h"
 
+#include <algorithm>
+#include <limits>
+
 namespace ns3
 {
 
@@ -431,6 +434,18 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
 
                     NS_LOG_LOGIC("retxBufferSize = " << m_retxBufferSize);
 
+                    // 3GPP TS 38.321 Sec. 5.4.5 / TS 38.322 Sec. 5.5: MAC decrements its cached
+                    // queue before NotifyTxOpportunity(), while NrRlcAm emits one PDU per call.
+                    // Report remaining RETX/TX volume synchronously so follow-up PDUs do not stall
+                    // on BufferStatusReportTimer.
+                    if (m_retxBufferSize > 0 || m_txonBufferSize > 0)
+                    {
+                        DoTransmitBufferStatusReport();
+                        m_bsrTimer.Cancel();
+                        m_bsrTimer =
+                            Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+                    }
+
                     if (scheduleMaxRetxCallback)
                     {
                         m_maxRetxReachedEvent =
@@ -455,6 +470,13 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
                             "m_retxBufferSize > 0, but no PDU considered for retx found");
         NS_LOG_LOGIC("No pending retransmission fits in this TxOpportunity ("
                      << txOpParams.bytes << " bytes); waiting for a bigger one");
+        // 3GPP TS 38.321 Sec. 5.4.5 / TS 38.322 Sec. 5.5: MAC decrements its cached
+        // retxQueueSize before NotifyTxOpportunity(); restore the true un-transmitted
+        // buffer volume synchronously and re-arm m_bsrTimer so a NACKed PDU larger
+        // than an undersized or bootstrap grant does not livelock on a shrinking BSR.
+        DoTransmitBufferStatusReport();
+        m_bsrTimer.Cancel();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
         return;
     }
     else if (m_txonBufferSize > 0)
@@ -850,6 +872,16 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
     params.componentCarrierId = txOpParams.componentCarrierId;
 
     m_macSapProvider->TransmitPdu(params);
+
+    // 3GPP TS 38.321 Sec. 5.4.5 / TS 38.322 Sec. 5.5: report residual TX volume synchronously
+    // when partial segmentation or additional queued SDUs remain so the piggybacked BSR reflects
+    // the exact remaining payload plus AM header overhead without stalling on BsrTimer.
+    if (m_txonBufferSize > 0)
+    {
+        DoTransmitBufferStatusReport();
+        m_bsrTimer.Cancel();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+    }
 }
 
 void
@@ -970,6 +1002,8 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             if (!m_statusProhibitTimer.IsPending())
             {
                 DoTransmitBufferStatusReport();
+                m_bsrTimer.Cancel();
+                m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
             }
         }
 
@@ -1535,10 +1569,24 @@ NrRlcAm::DoTransmitBufferStatusReport()
         retxQueueHolDelay = Seconds(0);
     }
 
+    // 3GPP TS 38.322 Sec. 5.5: include the 4 B fixed NrRlcAm DATA PDU header (plus 12-bit E/LI
+    // overhead for additional concatenated SDUs) when TX data is queued so MAC allocates a
+    // TxOpportunity large enough to avoid tail fragmentation.
+    uint32_t txQueueSize = 0;
+    if (m_txonBufferSize > 0)
+    {
+        const uint64_t extraSdus =
+            (m_txonBuffer.size() > 1) ? static_cast<uint64_t>(m_txonBuffer.size() - 1) : 0ULL;
+        const uint64_t txHeaderBytes = 4ULL + (3ULL * extraSdus + 1ULL) / 2ULL;
+        const uint64_t totalTxBytes = static_cast<uint64_t>(m_txonBufferSize) + txHeaderBytes;
+        txQueueSize = static_cast<uint32_t>(
+            std::min<uint64_t>(totalTxBytes, std::numeric_limits<uint32_t>::max()));
+    }
+
     NrMacSapProvider::BufferStatusReportParameters r{};
     r.rnti = m_rnti;
     r.lcid = m_lcid;
-    r.txQueueSize = m_txonBufferSize;
+    r.txQueueSize = txQueueSize;
     r.txQueueHolDelay = txonQueueHolDelay.GetMilliSeconds();
     r.retxQueueSize = m_retxBufferSize;
     r.retxQueueHolDelay = retxQueueHolDelay.GetMilliSeconds();
@@ -1615,6 +1663,8 @@ NrRlcAm::ExpireReorderingTimer()
     if (!m_statusProhibitTimer.IsPending())
     {
         DoTransmitBufferStatusReport();
+        m_bsrTimer.Cancel();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
     }
 }
 
@@ -1675,6 +1725,8 @@ NrRlcAm::ExpireStatusProhibitTimer()
     if (m_statusPduRequested)
     {
         DoTransmitBufferStatusReport();
+        m_bsrTimer.Cancel();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
     }
 }
 

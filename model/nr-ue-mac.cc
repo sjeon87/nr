@@ -24,6 +24,7 @@
 #include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <utility>
 
@@ -1273,6 +1274,7 @@ NrUeMac::SendTxData(uint32_t tbLimit, uint32_t activeTx)
 
     constexpr uint8_t signalingLcid = 1;
     constexpr uint32_t rlcAmWorstCaseHeaderBytes = 4;
+    std::array<bool, 256> stalledLcids{};
 
     // Apply shortest-job first policy to prioritize lcids with less data
     while (m_rnti != 0 && m_ulDciTotalUsed < tbLimit)
@@ -1287,7 +1289,8 @@ NrUeMac::SendTxData(uint32_t tbLimit, uint32_t activeTx)
         uint32_t smallestBufferBytes = std::numeric_limits<uint32_t>::max();
         uint8_t smallestBufferBsrLcid = std::numeric_limits<uint8_t>::max();
         auto signalingIt = m_ulBsrReceived.find(signalingLcid);
-        if (signalingIt != m_ulBsrReceived.end() && signalingIt->second.txQueueSize > 0)
+        if (signalingIt != m_ulBsrReceived.end() && signalingIt->second.txQueueSize > 0 &&
+            signalingIt->second.retxQueueSize == 0 && !stalledLcids[signalingLcid])
         {
             // Prioritize LCID 1 (signaling) when it has pending data.
             // We assume a worst-case RLC AM header of 4 bytes to reduce
@@ -1304,10 +1307,11 @@ NrUeMac::SendTxData(uint32_t tbLimit, uint32_t activeTx)
             for (auto& itBsr : m_ulBsrReceived)
             {
                 const auto& bsr = itBsr.second;
-                // Skip lcid with empty queue
-                if (bsr.txQueueSize == 0)
+                // Skip LCIDs with no TX data, pending RETX (3GPP TS 38.322 Sec. 5.2.3.1
+                // RETX > TX priority), or zero-byte progress earlier in this TB.
+                if (bsr.txQueueSize == 0 || bsr.retxQueueSize > 0 || stalledLcids[bsr.lcid])
                 {
-                    NS_LOG_DEBUG("LCID " << +bsr.lcid << "has no data to send, skipping");
+                    NS_LOG_DEBUG("LCID " << +bsr.lcid << " has no eligible TX data, skipping");
                     continue;
                 }
                 if (bsr.txQueueSize < smallestBufferBytes)
@@ -1359,8 +1363,17 @@ NrUeMac::SendTxData(uint32_t tbLimit, uint32_t activeTx)
                                              << bytesPerLcId << " B for a TX PDU");
         // Update the cached BSR first: RLC may report its new buffer from within the
         // TxOpportunity. bytesPerLcId can exceed the queue, as it is at least the RLC minimum.
+        const uint8_t selectedLcid = bsr.lcid;
+        const uint32_t usedBefore = m_ulDciTotalUsed;
         bsr.txQueueSize -= std::min(bytesPerLcId, bsr.txQueueSize);
         lcIt->second.macSapUser->NotifyTxOpportunity(txParams);
+
+        // Guard against zero-byte progress within this TB (e.g., TX window stall or an RLC
+        // entity restoring BSR without emitting a PDU) so the loop cannot spin.
+        if (m_ulDciTotalUsed == usedBefore)
+        {
+            stalledLcids[selectedLcid] = true;
+        }
     }
 }
 

@@ -1100,6 +1100,11 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
             if (!m_statusProhibitTimer.IsPending())
             {
                 SendBufferStatusReport();
+                if (!m_bsrTimer.IsPending())
+                {
+                    m_bsrTimer =
+                        Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+                }
             }
         }
         return;
@@ -1221,6 +1226,10 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
         if (!m_statusProhibitTimer.IsPending())
         {
             SendBufferStatusReport();
+            if (!m_bsrTimer.IsPending())
+            {
+                m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+            }
         }
     }
     else if (m_statusTriggered && !m_statusProhibitTimer.IsPending() && becameComplete &&
@@ -1228,6 +1237,10 @@ NrNtnRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
               SnDist(sn, oldRxNext) < SnDist(oldRxHighestStatus, oldRxNext)))
     {
         SendBufferStatusReport();
+        if (!m_bsrTimer.IsPending())
+        {
+            m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+        }
     }
 }
 
@@ -1351,6 +1364,10 @@ NrNtnRlcAm::ExpireReassemblyTimer()
     if (!m_statusProhibitTimer.IsPending())
     {
         SendBufferStatusReport();
+        if (!m_bsrTimer.IsPending())
+        {
+            m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+        }
     }
 
     if (SnDist(m_rxNextHighest, m_rxNext) > SnDist(m_rxHighestStatus, m_rxNext))
@@ -1368,6 +1385,10 @@ NrNtnRlcAm::ExpireStatusProhibitTimer()
     if (m_statusTriggered)
     {
         SendBufferStatusReport();
+        if (!m_bsrTimer.IsPending())
+        {
+            m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+        }
     }
 }
 
