@@ -655,12 +655,13 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
             {
                 continue;
             }
-            const uint32_t age = computeAge(entry.sn);
+            const uint32_t sn = entry.sn % snMod;
+            const uint32_t age = computeAge(sn);
             if (age > halfMod)
             {
                 continue;
             }
-            if (!queuedSns.insert(entry.sn).second)
+            if (!queuedSns.insert(sn).second)
             {
                 continue;
             }
