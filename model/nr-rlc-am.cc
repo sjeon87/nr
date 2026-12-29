@@ -470,6 +470,13 @@ NrRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams)
                             "m_retxBufferSize > 0, but no PDU considered for retx found");
         NS_LOG_LOGIC("No pending retransmission fits in this TxOpportunity ("
                      << txOpParams.bytes << " bytes); waiting for a bigger one");
+        // 3GPP TS 38.321 Sec. 5.4.5 / TS 38.322 Sec. 5.5: MAC decrements its cached
+        // retxQueueSize before NotifyTxOpportunity(); restore the true un-transmitted
+        // buffer volume synchronously and re-arm m_bsrTimer so a NACKed PDU larger
+        // than an undersized or bootstrap grant does not livelock on a shrinking BSR.
+        DoTransmitBufferStatusReport();
+        m_bsrTimer.Cancel();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
         return;
     }
     else if (m_txonBufferSize > 0)
