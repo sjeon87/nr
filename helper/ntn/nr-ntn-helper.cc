@@ -11,7 +11,6 @@
 #include "ns3/internet-stack-helper.h"
 #include "ns3/log.h"
 #include "ns3/multi-model-spectrum-channel.h"
-#include "ns3/node-list.h"
 #include "ns3/nr-epc-gnb-application.h"
 #include "ns3/nr-epc-mme-application.h"
 #include "ns3/nr-gnb-net-device.h"
@@ -36,6 +35,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -234,6 +234,232 @@ ComputeSatelliteServiceStopTime(Ptr<const AerospaceSgp4MobilityModel> sgp4,
     return Time(0);
 }
 
+/**
+ * Steer every satellite gNB UPA independently toward the centroid of its served (or visible) UEs
+ * and every UE UPA toward its serving (or highest-elevation) satellite, rescheduling periodically
+ * when @p period is positive (3GPP TR 38.821 Sec. 6.1.1).
+ *
+ * @param gnbDevs Satellite gNB devices.
+ * @param ueDevs Ground/mobile UE devices.
+ * @param period Periodic tracking interval (0 disables rescheduling).
+ * @param minElevDeg Minimum service elevation angle [deg] for visibility filtering.
+ * @param visFilter Optional visibility filter whose current MinElevationDeg overrides @p minElevDeg
+ *                  when present.
+ */
+void
+PointAntennasImpl(NetDeviceContainer gnbDevs,
+                  NetDeviceContainer ueDevs,
+                  Time period,
+                  double minElevDeg,
+                  Ptr<AerospaceVisibilityFilter> visFilter)
+{
+    const uint32_t nSats = gnbDevs.GetN();
+    const uint32_t nUes = ueDevs.GetN();
+    if (nSats == 0 || nUes == 0)
+    {
+        return;
+    }
+
+    const double effMinElevDeg = visFilter ? visFilter->GetMinElevationDeg() : minElevDeg;
+    const double horizonElevDeg = std::min(0.0, effMinElevDeg);
+
+    std::vector<Ptr<NrGnbNetDevice>> gnbs(nSats);
+    std::vector<Ptr<MobilityModel>> satMobs(nSats);
+    std::vector<Vector> satPositions(nSats, Vector(0.0, 0.0, 0.0));
+    std::map<uint16_t, uint32_t> cellIdToSatIdx;
+
+    for (uint32_t g = 0; g < nSats; ++g)
+    {
+        Ptr<NetDevice> dev = gnbDevs.Get(g);
+        if (!dev || !dev->GetNode())
+        {
+            continue;
+        }
+        Ptr<MobilityModel> satMob = dev->GetNode()->GetObject<MobilityModel>();
+        if (!satMob)
+        {
+            continue;
+        }
+        satMobs[g] = satMob;
+        satPositions[g] = aerospace::GetEcefPosition(satMob);
+
+        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(dev);
+        gnbs[g] = gnb;
+        if (gnb && gnb->GetCellId() > 0)
+        {
+            cellIdToSatIdx.emplace(gnb->GetCellId(), g);
+        }
+    }
+
+    std::vector<std::vector<Vector>> servedVisibleUes(nSats);
+    std::vector<std::vector<Vector>> visibleUes(nSats);
+    std::vector<std::vector<Vector>> servedAboveHorizonUes(nSats);
+    std::vector<std::vector<Vector>> aboveHorizonUes(nSats);
+    std::vector<Vector> allUePositions;
+    allUePositions.reserve(nUes);
+
+    // Classify each UE's serving/visible satellites and steer each UE UPA toward its serving
+    // (or highest-elevation) satellite.
+    for (uint32_t u = 0; u < nUes; ++u)
+    {
+        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(ueDevs.Get(u));
+        if (!ue || !ue->GetNode())
+        {
+            continue;
+        }
+        Ptr<MobilityModel> ueMob = ue->GetNode()->GetObject<MobilityModel>();
+        if (!ueMob)
+        {
+            continue;
+        }
+        const Vector uePos = aerospace::GetEcefPosition(ueMob);
+        allUePositions.push_back(uePos);
+
+        std::optional<uint32_t> rrcSatIdx;
+        const uint16_t servingCellId = ue->GetRrc() ? ue->GetRrc()->GetCellId() : 0;
+        if (servingCellId > 0)
+        {
+            auto it = cellIdToSatIdx.find(servingCellId);
+            if (it != cellIdToSatIdx.end())
+            {
+                rrcSatIdx = it->second;
+            }
+        }
+
+        std::optional<uint32_t> bestElevSatIdx;
+        double bestElev = -999.0;
+        double rrcSatElev = -999.0;
+        for (uint32_t g = 0; g < nSats; ++g)
+        {
+            if (!satMobs[g])
+            {
+                continue;
+            }
+            const double el =
+                AerospaceSatelliteAttitude::ComputeElevationAngleDeg(uePos, satPositions[g]);
+            if (el >= effMinElevDeg)
+            {
+                visibleUes[g].push_back(uePos);
+            }
+            if (el >= horizonElevDeg)
+            {
+                aboveHorizonUes[g].push_back(uePos);
+            }
+            if (rrcSatIdx.has_value() && *rrcSatIdx == g)
+            {
+                rrcSatElev = el;
+            }
+            if (el > bestElev)
+            {
+                bestElev = el;
+                bestElevSatIdx = g;
+            }
+        }
+
+        const std::optional<uint32_t> assignedSatIdx =
+            rrcSatIdx.has_value() ? rrcSatIdx : bestElevSatIdx;
+        if (assignedSatIdx.has_value())
+        {
+            const uint32_t g = *assignedSatIdx;
+            const double assignedElev = rrcSatIdx.has_value() ? rrcSatElev : bestElev;
+            if (assignedElev >= effMinElevDeg)
+            {
+                servedVisibleUes[g].push_back(uePos);
+            }
+            if (assignedElev >= horizonElevDeg)
+            {
+                servedAboveHorizonUes[g].push_back(uePos);
+            }
+
+            const Vector& satPos = satPositions[g];
+            for (uint32_t cc = 0; cc < ue->GetCcMapSize(); ++cc)
+            {
+                if (ue->GetPhy(cc) && ue->GetPhy(cc)->GetSpectrumPhy())
+                {
+                    Ptr<UniformPlanarArray> upa = DynamicCast<UniformPlanarArray>(
+                        ue->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
+                    AerospaceSatelliteAttitude::SteerArrayToward(upa, uePos, satPos);
+                }
+            }
+        }
+    }
+
+    // Steer each satellite UPA independently toward its own served/visible UEs, falling back to
+    // sub-satellite nadir when no UEs are visible (3GPP TR 38.821 Sec. 6.1.1).
+    for (uint32_t g = 0; g < nSats; ++g)
+    {
+        if (!gnbs[g] || !satMobs[g])
+        {
+            continue;
+        }
+        const Vector& satPos = satPositions[g];
+
+        Vector aimTarget(0.0, 0.0, 0.0);
+        bool hasTarget = false;
+        if (!servedVisibleUes[g].empty())
+        {
+            aimTarget = ComputeEcefCentroid(servedVisibleUes[g]);
+            hasTarget = true;
+        }
+        else if (!visibleUes[g].empty())
+        {
+            aimTarget = ComputeEcefCentroid(visibleUes[g]);
+            hasTarget = true;
+        }
+        else if (!servedAboveHorizonUes[g].empty())
+        {
+            aimTarget = ComputeEcefCentroid(servedAboveHorizonUes[g]);
+            hasTarget = true;
+        }
+        else if (!aboveHorizonUes[g].empty())
+        {
+            aimTarget = ComputeEcefCentroid(aboveHorizonUes[g]);
+            hasTarget = true;
+        }
+        else
+        {
+            const Vector nadir = (satPos.GetLength() > 6000000.0)
+                                     ? ComputeSubSatelliteSurfaceEcef(satMobs[g])
+                                     : Vector(0.0, 0.0, 0.0);
+            if (nadir.GetLength() > 1e-6 && CalculateDistance(satPos, nadir) > 1e-3)
+            {
+                aimTarget = nadir;
+                hasTarget = true;
+            }
+            else if (!allUePositions.empty())
+            {
+                aimTarget = ComputeEcefCentroid(allUePositions);
+                hasTarget = true;
+            }
+        }
+
+        if (!hasTarget)
+        {
+            continue;
+        }
+        for (uint32_t cc = 0; cc < gnbs[g]->GetCcMapSize(); ++cc)
+        {
+            if (gnbs[g]->GetPhy(cc) && gnbs[g]->GetPhy(cc)->GetSpectrumPhy())
+            {
+                Ptr<UniformPlanarArray> upa = DynamicCast<UniformPlanarArray>(
+                    gnbs[g]->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
+                AerospaceSatelliteAttitude::SteerArrayToward(upa, satPos, aimTarget);
+            }
+        }
+    }
+
+    if (period > Time(0))
+    {
+        Simulator::Schedule(period,
+                            &PointAntennasImpl,
+                            gnbDevs,
+                            ueDevs,
+                            period,
+                            minElevDeg,
+                            visFilter);
+    }
+}
+
 } // namespace
 
 TypeId
@@ -388,120 +614,7 @@ NrNtnHelper::PointAntennasLoop(NetDeviceContainer gnbDevs,
                                NetDeviceContainer ueDevs,
                                Time period)
 {
-    if (gnbDevs.GetN() == 0 || ueDevs.GetN() == 0)
-    {
-        return;
-    }
-
-    // Compute centroid of UEs as default nadir/spot-beam aim for each satellite
-    Vector ueCentroid(0.0, 0.0, 0.0);
-    for (uint32_t u = 0; u < ueDevs.GetN(); ++u)
-    {
-        Ptr<MobilityModel> mob = ueDevs.Get(u)->GetNode()->GetObject<MobilityModel>();
-        if (mob)
-        {
-            const Vector p = aerospace::GetEcefPosition(mob);
-            ueCentroid.x += p.x;
-            ueCentroid.y += p.y;
-            ueCentroid.z += p.z;
-        }
-    }
-    ueCentroid.x /= static_cast<double>(ueDevs.GetN());
-    ueCentroid.y /= static_cast<double>(ueDevs.GetN());
-    ueCentroid.z /= static_cast<double>(ueDevs.GetN());
-
-    // Point each satellite UPA toward UE centroid
-    for (uint32_t g = 0; g < gnbDevs.GetN(); ++g)
-    {
-        Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(g));
-        if (!gnb || !gnb->GetNode())
-        {
-            continue;
-        }
-        Ptr<MobilityModel> satMob = gnb->GetNode()->GetObject<MobilityModel>();
-        if (!satMob)
-        {
-            continue;
-        }
-        const Vector satPos = aerospace::GetEcefPosition(satMob);
-        for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
-        {
-            if (gnb->GetPhy(cc) && gnb->GetPhy(cc)->GetSpectrumPhy())
-            {
-                Ptr<UniformPlanarArray> upa =
-                    DynamicCast<UniformPlanarArray>(gnb->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
-                AerospaceSatelliteAttitude::SteerArrayToward(upa, satPos, ueCentroid);
-            }
-        }
-    }
-
-    // Point each UE UPA toward its serving (or highest-elevation) satellite
-    for (uint32_t u = 0; u < ueDevs.GetN(); ++u)
-    {
-        Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(ueDevs.Get(u));
-        if (!ue || !ue->GetNode())
-        {
-            continue;
-        }
-        Ptr<MobilityModel> ueMob = ue->GetNode()->GetObject<MobilityModel>();
-        if (!ueMob)
-        {
-            continue;
-        }
-        const Vector uePos = aerospace::GetEcefPosition(ueMob);
-
-        Ptr<const MobilityModel> bestSat;
-        uint16_t servingCellId = ue->GetRrc() ? ue->GetRrc()->GetCellId() : 0;
-        if (servingCellId > 0)
-        {
-            for (uint32_t g = 0; g < gnbDevs.GetN(); ++g)
-            {
-                Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(g));
-                if (gnb && gnb->GetCellId() == servingCellId)
-                {
-                    bestSat = gnb->GetNode()->GetObject<MobilityModel>();
-                    break;
-                }
-            }
-        }
-        if (!bestSat)
-        {
-            double bestElev = -999.0;
-            for (uint32_t g = 0; g < gnbDevs.GetN(); ++g)
-            {
-                Ptr<MobilityModel> sm = gnbDevs.Get(g)->GetNode()->GetObject<MobilityModel>();
-                if (!sm)
-                {
-                    continue;
-                }
-                const double el =
-                    AerospaceSatelliteAttitude::ComputeElevationAngleDeg(uePos, aerospace::GetEcefPosition(sm));
-                if (el > bestElev)
-                {
-                    bestElev = el;
-                    bestSat = sm;
-                }
-            }
-        }
-        if (bestSat)
-        {
-            const Vector satPos = aerospace::GetEcefPosition(bestSat);
-            for (uint32_t cc = 0; cc < ue->GetCcMapSize(); ++cc)
-            {
-                if (ue->GetPhy(cc) && ue->GetPhy(cc)->GetSpectrumPhy())
-                {
-                    Ptr<UniformPlanarArray> upa = DynamicCast<UniformPlanarArray>(
-                        ue->GetPhy(cc)->GetSpectrumPhy()->GetAntenna());
-                    AerospaceSatelliteAttitude::SteerArrayToward(upa, uePos, satPos);
-                }
-            }
-        }
-    }
-
-    if (period > Time(0))
-    {
-        Simulator::Schedule(period, &NrNtnHelper::PointAntennasLoop, gnbDevs, ueDevs, period);
-    }
+    PointAntennasImpl(gnbDevs, ueDevs, period, 0.0, nullptr);
 }
 
 NrNtnScenarioResult
@@ -916,7 +1029,11 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     }
 
     // 9. Point directional satellite & UE arrays along true ECEF LOS
-    PointAntennasLoop(res.gnbDevs, res.ueDevs, m_antennaTrackInterval);
+    PointAntennasImpl(res.gnbDevs,
+                      res.ueDevs,
+                      m_antennaTrackInterval,
+                      minElevDeg,
+                      res.visibilityFilter);
 
     // 10. Doppler model (bind to all gNB and UE NrSpectrumPhy per 3GPP TR 38.821 Sec. 6.1.3)
     res.dopplerModel = CreateObject<NrNtnDopplerModel>();
@@ -966,18 +1083,10 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
     }
 
     // 11. Payload Architecture Wiring (Transparent vs Regenerative Full vs Regenerative Split DU)
-    Ptr<NrEpcMmeApplication> mmeApp;
-    for (auto it = NodeList::Begin(); it != NodeList::End() && !mmeApp; ++it)
-    {
-        for (uint32_t a = 0; a < (*it)->GetNApplications(); ++a)
-        {
-            mmeApp = DynamicCast<NrEpcMmeApplication>((*it)->GetApplication(a));
-            if (mmeApp)
-            {
-                break;
-            }
-        }
-    }
+    // Bind regenerative S1-AP delay proxies to this scenario's EPC MME (3GPP TS 38.413) rather
+    // than scanning global NodeList, preserving isolation in multi-EPC and roaming scenarios.
+    Ptr<NrEpcMmeApplication> mmeApp =
+        res.epcHelper ? res.epcHelper->GetMmeApplication() : nullptr;
 
     for (uint32_t g = 0; g < res.gnbDevs.GetN(); ++g)
     {
