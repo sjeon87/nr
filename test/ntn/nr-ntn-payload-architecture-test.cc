@@ -871,7 +871,8 @@ class NrNtnHelperHdFddWiringTestCase : public TestCase
 
     /**
      * Verify SetHalfDuplexFdd(true) override wires isolated per-gNB maps across multi-sat cells,
-     * while full-duplex HANDHELD_SBAND_FDD leaves reservation maps unset.
+     * while full-duplex HANDHELD_SBAND_FDD keeps AllUesHalfDuplexFdd false and UE PHY full-duplex
+     * while still wiring a shared default HdFddSlotMap across gNB BWPs for mixed FD+HD cells.
      */
     void RunOverrideMultiSatAndFullDuplexNegative()
     {
@@ -919,7 +920,9 @@ class NrNtnHelperHdFddWiringTestCase : public TestCase
                                   "Distinct gNB cells must not share one HD-FDD reservation map");
         }
 
-        // 2. Full-duplex HANDHELD_SBAND_FDD must leave HD-FDD reservation maps unset.
+        // 2. Full-duplex HANDHELD_SBAND_FDD must keep AllUesHalfDuplexFdd == false and UE PHY
+        // full-duplex while still wiring a shared default HdFddSlotMap across gNB BWPs so
+        // per-UE SetUeHalfDuplexFdd(rnti, true) works in mixed FD+HD cells.
         {
             SimDestroyGuard simGuard;
             Config::Reset();
@@ -935,22 +938,43 @@ class NrNtnHelperHdFddWiringTestCase : public TestCase
 
             NrNtnScenarioResult res = fdHelper->InstallScenario(sats, ues, NodeContainer(), false);
             Ptr<NrGnbNetDevice> gnb = DynamicCast<NrGnbNetDevice>(res.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ue = DynamicCast<NrUeNetDevice>(res.ueDevs.Get(0));
             auto dlSched = DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(0));
             auto ulSched = DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(1));
             BooleanValue dlAllHd(true);
+            BooleanValue ulAllHd(true);
             dlSched->GetAttribute("AllUesHalfDuplexFdd", dlAllHd);
+            ulSched->GetAttribute("AllUesHalfDuplexFdd", ulAllHd);
             NS_TEST_ASSERT_MSG_EQ(dlAllHd.Get(),
                                   false,
                                   "Full-duplex HANDHELD_SBAND_FDD must keep AllUesHalfDuplexFdd "
-                                  "false");
-            NS_TEST_ASSERT_MSG_EQ(dlSched->GetHdFddSlotReservationMap(),
+                                  "false on DL BWP");
+            NS_TEST_ASSERT_MSG_EQ(ulAllHd.Get(),
+                                  false,
+                                  "Full-duplex HANDHELD_SBAND_FDD must keep AllUesHalfDuplexFdd "
+                                  "false on UL BWP");
+            NS_TEST_ASSERT_MSG_EQ(ue->GetPhy(0)->IsHalfDuplexFdd(),
+                                  false,
+                                  "Full-duplex HANDHELD_SBAND_FDD must keep UE DL PHY "
+                                  "full-duplex");
+            NS_TEST_ASSERT_MSG_EQ(ue->GetPhy(1)->IsHalfDuplexFdd(),
+                                  false,
+                                  "Full-duplex HANDHELD_SBAND_FDD must keep UE UL PHY "
+                                  "full-duplex");
+            auto dlMap = dlSched->GetHdFddSlotReservationMap();
+            auto ulMap = ulSched->GetHdFddSlotReservationMap();
+            NS_TEST_ASSERT_MSG_NE(dlMap,
                                   nullptr,
-                                  "Full-duplex HANDHELD_SBAND_FDD must not attach HD-FDD map on "
-                                  "DL BWP");
-            NS_TEST_ASSERT_MSG_EQ(ulSched->GetHdFddSlotReservationMap(),
+                                  "Full-duplex HANDHELD_SBAND_FDD gNB must still wire default "
+                                  "shared HdFddSlotMap on DL BWP for mixed FD+HD cells");
+            NS_TEST_ASSERT_MSG_NE(ulMap,
                                   nullptr,
-                                  "Full-duplex HANDHELD_SBAND_FDD must not attach HD-FDD map on "
-                                  "UL BWP");
+                                  "Full-duplex HANDHELD_SBAND_FDD gNB must still wire default "
+                                  "shared HdFddSlotMap on UL BWP for mixed FD+HD cells");
+            NS_TEST_ASSERT_MSG_EQ(dlMap,
+                                  ulMap,
+                                  "Full-duplex HANDHELD_SBAND_FDD gNB must share one default "
+                                  "HdFddSlotMap across paired DL and UL BWPs");
         }
     }
 

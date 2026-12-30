@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "ns3/applications-module.h"
+#include "ns3/bandwidth-part-gnb.h"
 #include "ns3/bandwidth-part-ue.h"
 #include "ns3/bwp-manager-gnb.h"
 #include "ns3/bwp-manager-ue.h"
@@ -32946,6 +32947,1252 @@ class NrNtnSib2RealAirDelayEcefTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Configurable SCHED SAP user mock with mutable UE timing advance and DL K1 delay for
+ *        deterministic default HdFddSlotMap wiring and mixed FD+HD tests.
+ */
+class DefaultHdFddTestSchedSapUser : public NrMacSchedSapUser
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param bwpId Bandwidth part index (0 for DL, 1 for UL).
+     * @param ueTa Initial UE timing advance reported to the scheduler.
+     * @param dlK1Delay PDSCH-to-HARQ-ACK K1 delay in slots.
+     * @param cb Callback invoked on each SchedConfigInd.
+     */
+    DefaultHdFddTestSchedSapUser(uint16_t bwpId,
+                                 Time ueTa,
+                                 uint32_t dlK1Delay,
+                                 std::function<void(const SchedConfigIndParameters&)> cb)
+        : m_bwpId(bwpId),
+          m_ueTa(ueTa),
+          m_dlK1Delay(dlK1Delay),
+          m_cb(std::move(cb))
+    {
+    }
+
+    /**
+     * Update the mock UE timing advance reported to the scheduler.
+     *
+     * @param ueTa New UE timing advance.
+     */
+    void SetUeTa(Time ueTa)
+    {
+        m_ueTa = ueTa;
+    }
+
+    void SchedConfigInd(const SchedConfigIndParameters& params) override
+    {
+        if (m_cb)
+        {
+            m_cb(params);
+        }
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() const override
+    {
+        return nullptr;
+    }
+
+    uint32_t GetNumRbPerRbg() const override
+    {
+        return 1;
+    }
+
+    uint8_t GetNumHarqProcess() const override
+    {
+        return 16;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return m_bwpId;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    Time GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const override
+    {
+        return m_ueTa;
+    }
+
+    uint32_t GetDlK1Delay([[maybe_unused]] const SfnSf& dlSfn) const override
+    {
+        return m_dlK1Delay;
+    }
+
+    void BuildRarList(SlotAllocInfo&) override
+    {
+    }
+
+  private:
+    uint16_t m_bwpId{0};                                       ///< BWP index
+    Time m_ueTa{Time(0)};                                      ///< Mock UE timing advance
+    uint32_t m_dlK1Delay{0};                                   ///< Mock DL K1 delay in slots
+    std::function<void(const SchedConfigIndParameters&)> m_cb; ///< Allocation callback
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify shared HdFddSlotMap is wired across gNB BWPs by default so HD-FDD scheduler
+ *        exclusion is never silently bypassed in NrGnbNetDevice::SetCcMap(), standalone
+ *        NrMacSchedulerNs3, NrHelper AllUesHalfDuplexFdd=true scenarios, or mixed FD+HD cells
+ *        calling SetUeHalfDuplexFdd(rnti, true) (3GPP TS 38.213 Sec. 11.1, TR 38.821 Sec. 7.3.1.2).
+ */
+class NrGnbDefaultHdFddSlotMapWiringTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrGnbDefaultHdFddSlotMapWiringTestCase()
+        : TestCase("Default shared HdFddSlotMap wiring across gNB BWPs prevents silent HD-FDD "
+                   "scheduler bypass (3GPP TS 38.213 Sec. 11.1, TR 38.821 Sec. 7.3.1.2)")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard detaching SAP pointers and disposing schedulers/MACs before stack mocks unwind.
+     */
+    struct SchedObjectCleanupGuard
+    {
+        std::vector<Ptr<NrMacSchedulerNs3>> schedulers; ///< Schedulers to detach and dispose
+        std::vector<Ptr<NrGnbNetDevice>> gnbs;          ///< gNB devices to dispose cleanly
+
+        /**
+         * Detach SAP users, dispose all tracked objects, destroy Simulator, and reset Config.
+         */
+        ~SchedObjectCleanupGuard()
+        {
+            for (auto& sched : schedulers)
+            {
+                if (sched)
+                {
+                    sched->SetMacSchedSapUser(nullptr);
+                    sched->SetMacCschedSapUser(nullptr);
+                    sched->Dispose();
+                    sched = nullptr;
+                }
+            }
+            for (auto& gnb : gnbs)
+            {
+                if (gnb)
+                {
+                    gnb->Dispose();
+                    gnb = nullptr;
+                }
+            }
+            Simulator::Destroy();
+            Config::Reset();
+        }
+    };
+
+    /**
+     * Create a minimal NrGnbNetDevice with RRC and BWP manager populated so DoDispose() succeeds.
+     *
+     * @param cleanup RAII cleanup guard tracking the created device.
+     * @return Minimal NrGnbNetDevice ready for SetCcMap().
+     */
+    static Ptr<NrGnbNetDevice> MakeMinimalGnbDevice(SchedObjectCleanupGuard& cleanup)
+    {
+        auto gnb = CreateObject<NrGnbNetDevice>();
+        gnb->SetRrc(CreateObject<NrGnbRrc>());
+        gnb->SetAttribute("NrGnbComponentCarrierManager",
+                          PointerValue(CreateObject<BwpManagerGnb>()));
+        cleanup.gnbs.push_back(gnb);
+        return gnb;
+    }
+
+    /**
+     * Create a minimal BandwidthPartGnb with PHY and MAC populated so DoDispose() succeeds.
+     *
+     * @param sched Optional MAC scheduler to attach to the BWP (may be nullptr).
+     * @param cleanup RAII cleanup guard tracking the attached scheduler.
+     * @return Minimal BandwidthPartGnb ready for NrGnbNetDevice::SetCcMap().
+     */
+    static Ptr<BandwidthPartGnb> MakeMinimalBwp(const Ptr<NrMacSchedulerNs3>& sched,
+                                                SchedObjectCleanupGuard& cleanup)
+    {
+        auto cc = CreateObject<BandwidthPartGnb>();
+        cc->SetPhy(CreateObject<NrGnbPhy>());
+        cc->SetMac(CreateObject<NrGnbMac>());
+        if (sched)
+        {
+            cc->SetNrMacScheduler(sched);
+            cleanup.schedulers.push_back(sched);
+        }
+        return cc;
+    }
+
+    /**
+     * Find DATA DCI for a given direction and RNTI in a SlotAllocInfo.
+     *
+     * @param info Slot allocation output.
+     * @param fmt DCI direction (DL or UL).
+     * @param rnti Target UE RNTI.
+     * @return Matching DCI pointer, or nullptr if absent.
+     */
+    static std::shared_ptr<DciInfoElementTdma> FindDataDci(const SlotAllocInfo& info,
+                                                           DciInfoElementTdma::DciFormat fmt,
+                                                           uint16_t rnti)
+    {
+        for (const auto& alloc : info.m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == fmt &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA && alloc.m_dci->m_rnti == rnti)
+            {
+                return alloc.m_dci;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * Configure scheduler attributes, AMC, SAPs, and cell bandwidth without touching
+     * SetHdFddSlotReservationMap().
+     *
+     * @param sched Scheduler to configure.
+     * @param schedUser SCHED SAP user mock.
+     * @param cschedUser CSCHED SAP user mock.
+     * @param allUesHdFdd Value for AllUesHalfDuplexFdd attribute.
+     * @param disableDlHarqFb Value for DisableDlHarqFeedback attribute.
+     */
+    static void ConfigureSchedulerWithoutManualMap(const Ptr<NrMacSchedulerNs3>& sched,
+                                                   NrMacSchedSapUser* schedUser,
+                                                   NrMacCschedSapUser* cschedUser,
+                                                   bool allUesHdFdd,
+                                                   bool disableDlHarqFb)
+    {
+        sched->SetAttribute("AllUesHalfDuplexFdd", BooleanValue(allUesHdFdd));
+        sched->SetAttribute("HdFddSwitchGuard", TimeValue(MicroSeconds(25)));
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(10));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(10));
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(100));
+        sched->SetAttribute("DisableDlHarqFeedback", BooleanValue(disableDlHarqFb));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+        sched->InstallDlAmc(CreateObject<NrAmc>());
+        sched->InstallUlAmc(CreateObject<NrAmc>());
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+        sched->SetMacSchedSapUser(schedUser);
+        sched->SetMacCschedSapUser(cschedUser);
+
+        NrMacCschedSapProvider::CschedCellConfigReqParameters cellCfg{};
+        cellCfg.m_dlBandwidth = 10;
+        cellCfg.m_ulBandwidth = 10;
+        sched->DoCschedCellConfigReq(cellCfg);
+    }
+
+    /**
+     * Register a UE and its bidirectional logical channels on a scheduler.
+     *
+     * @param sched Target scheduler.
+     * @param rnti UE RNTI.
+     */
+    static void RegisterUe(const Ptr<NrMacSchedulerNs3>& sched, uint16_t rnti)
+    {
+        NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+        ueCfg.m_rnti = rnti;
+        ueCfg.m_beamId = BeamId(0, 0);
+        sched->DoCschedUeConfigReq(ueCfg);
+
+        NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+        lcCfg.m_rnti = rnti;
+        nr::LogicalChannelConfigListElement_s lc{};
+        lc.m_direction = nr::LogicalChannelConfigListElement_s::Direction_e::DIR_BOTH;
+        lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QosBearerType_e::QBT_NON_GBR;
+        lc.m_fiveQi = 9;
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            lc.m_logicalChannelGroup = i;
+            lc.m_logicalChannelIdentity = i;
+            lcCfg.m_logicalChannelConfigList.emplace_back(lc);
+        }
+        sched->DoCschedLcConfigReq(lcCfg);
+    }
+
+    /**
+     * Enqueue DL RLC buffer bytes for a UE on a scheduler.
+     *
+     * @param sched Target DL scheduler.
+     * @param rnti UE RNTI.
+     * @param bytes Pending transmission queue size in bytes.
+     */
+    static void EnqueueDlBuffer(const Ptr<NrMacSchedulerNs3>& sched, uint16_t rnti, uint32_t bytes)
+    {
+        NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+        buf.m_rnti = rnti;
+        buf.m_logicalChannelIdentity = 3;
+        buf.m_rlcTransmissionQueueSize = bytes;
+        sched->DoSchedDlRlcBufferReq(buf);
+    }
+
+    /**
+     * Report UL BSR buffer level on LCG 0 for a UE on a scheduler.
+     *
+     * @param sched Target UL scheduler.
+     * @param rnti UE RNTI.
+     * @param bsrLevel Short BSR index.
+     */
+    static void ReportUlBsr(const Ptr<NrMacSchedulerNs3>& sched, uint16_t rnti, uint8_t bsrLevel)
+    {
+        NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters bsrParams{};
+        MacCeElement bsr{};
+        bsr.m_rnti = rnti;
+        bsr.m_macCeType = MacCeElement::BSR;
+        bsr.m_macCeValue.m_bufferStatus = {bsrLevel, 0, 0, 0};
+        bsrParams.m_macCeList.push_back(bsr);
+        sched->DoSchedUlMacCtrlInfoReq(bsrParams);
+    }
+
+    /**
+     * Sub-test 1: Verify NrGnbNetDevice::SetCcMap() automatically wires one shared non-null
+     * HdFddSlotMap across all BWPs of each gNB cell (even when AllUesHalfDuplexFdd == false),
+     * keeps distinct gNB cells isolated, and handles BWPs with null schedulers safely.
+     */
+    void RunGnbSetCcMapDefaultWiringAndIsolation()
+    {
+        Config::Reset();
+        SchedObjectCleanupGuard cleanup;
+
+        // Cell 0 with 3 BWPs (TDMA, TDMA, OFDMA), all default AllUesHalfDuplexFdd == false.
+        auto gnb0 = MakeMinimalGnbDevice(cleanup);
+        std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap0;
+        std::vector<Ptr<NrMacSchedulerNs3>> gnb0Scheds;
+        for (uint8_t bwp = 0; bwp < 3; ++bwp)
+        {
+            Ptr<NrMacSchedulerNs3> sched =
+                (bwp < 2) ? Ptr<NrMacSchedulerNs3>(CreateObject<NrMacSchedulerTdmaRR>())
+                          : Ptr<NrMacSchedulerNs3>(CreateObject<NrMacSchedulerOfdmaRR>());
+            ccMap0[bwp] = MakeMinimalBwp(sched, cleanup);
+            gnb0Scheds.push_back(sched);
+        }
+        gnb0->SetCcMap(ccMap0);
+
+        // Cell 1 with 2 paired BWPs, also default AllUesHalfDuplexFdd == false.
+        auto gnb1 = MakeMinimalGnbDevice(cleanup);
+        std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap1;
+        std::vector<Ptr<NrMacSchedulerNs3>> gnb1Scheds;
+        for (uint8_t bwp = 0; bwp < 2; ++bwp)
+        {
+            Ptr<NrMacSchedulerNs3> sched = CreateObject<NrMacSchedulerTdmaRR>();
+            ccMap1[bwp] = MakeMinimalBwp(sched, cleanup);
+            gnb1Scheds.push_back(sched);
+        }
+        gnb1->SetCcMap(ccMap1);
+
+        auto map0_0 = gnb0Scheds[0]->GetHdFddSlotReservationMap();
+        auto map0_1 = gnb0Scheds[1]->GetHdFddSlotReservationMap();
+        auto map0_2 = gnb0Scheds[2]->GetHdFddSlotReservationMap();
+        auto map1_0 = gnb1Scheds[0]->GetHdFddSlotReservationMap();
+        auto map1_1 = gnb1Scheds[1]->GetHdFddSlotReservationMap();
+
+        NS_TEST_EXPECT_MSG_NE(
+            map0_0,
+            nullptr,
+            "NrGnbNetDevice::SetCcMap() must wire non-null HdFddSlotMap on gNB 0 BWP 0 by default");
+        NS_TEST_EXPECT_MSG_NE(
+            map0_1,
+            nullptr,
+            "NrGnbNetDevice::SetCcMap() must wire non-null HdFddSlotMap on gNB 0 BWP 1 by default");
+        NS_TEST_EXPECT_MSG_NE(
+            map0_2,
+            nullptr,
+            "NrGnbNetDevice::SetCcMap() must wire non-null HdFddSlotMap on gNB 0 BWP 2 by default");
+        NS_TEST_EXPECT_MSG_EQ(
+            map0_0,
+            map0_1,
+            "NrGnbNetDevice::SetCcMap() must share one HdFddSlotMap across gNB 0 BWPs 0 and 1");
+        NS_TEST_EXPECT_MSG_EQ(
+            map0_0,
+            map0_2,
+            "NrGnbNetDevice::SetCcMap() must share one HdFddSlotMap across gNB 0 BWPs 0 and 2");
+
+        NS_TEST_EXPECT_MSG_NE(
+            map1_0,
+            nullptr,
+            "NrGnbNetDevice::SetCcMap() must wire non-null HdFddSlotMap on gNB 1 BWP 0 by default");
+        NS_TEST_EXPECT_MSG_EQ(
+            map1_0,
+            map1_1,
+            "NrGnbNetDevice::SetCcMap() must share one HdFddSlotMap across gNB 1 BWPs 0 and 1");
+        NS_TEST_EXPECT_MSG_NE(
+            map0_0,
+            map1_0,
+            "Distinct NrGnbNetDevice cells must receive isolated HdFddSlotMap instances");
+
+        // Default wiring must not alter the cell-wide AllUesHalfDuplexFdd policy attribute.
+        for (uint32_t i = 0; i < gnb0Scheds.size(); ++i)
+        {
+            BooleanValue allHd(true);
+            gnb0Scheds[i]->GetAttribute("AllUesHalfDuplexFdd", allHd);
+            NS_TEST_EXPECT_MSG_EQ(allHd.Get(),
+                                  false,
+                                  "Wiring default shared HdFddSlotMap must keep "
+                                  "AllUesHalfDuplexFdd == false on BWP "
+                                      << i);
+        }
+
+        // Null-scheduler BWP in ccMap must be tolerated safely without crashing.
+        auto gnbPartial = MakeMinimalGnbDevice(cleanup);
+        Ptr<NrMacSchedulerNs3> schedOnly = CreateObject<NrMacSchedulerTdmaRR>();
+        auto ccWithSched = MakeMinimalBwp(schedOnly, cleanup);
+        auto ccNullSched = MakeMinimalBwp(nullptr, cleanup);
+        gnbPartial->SetCcMap({{0, ccWithSched}, {1, ccNullSched}});
+        NS_TEST_EXPECT_MSG_NE(
+            schedOnly->GetHdFddSlotReservationMap(),
+            nullptr,
+            "NrGnbNetDevice::SetCcMap() must wire valid BWPs even if another BWP has null "
+            "scheduler");
+    }
+
+    /**
+     * Sub-test 2: Verify deterministic cross-BWP HD-FDD exclusion in a mixed FD+HD cell wired
+     * solely through NrGnbNetDevice::SetCcMap() (AllUesHalfDuplexFdd == false, NO manual
+     * SetHdFddSlotReservationMap() call). Covers post-attach SetUeHalfDuplexFdd(), pre-attach
+     * pending SetUeHalfDuplexFdd(), fractional TA double-slot exclusion, Rx-to-Tx switching guard,
+     * reverse UL-blocks-DL exclusion, FD concurrency preservation, and multi-cell isolation.
+     */
+    void RunPairedSetCcMapMixedFdHdDeterministicExclusion()
+    {
+        Config::Reset();
+
+        SlotAllocInfo lastDlAlloc0(SfnSf{});
+        SlotAllocInfo lastUlAlloc0(SfnSf{});
+        SlotAllocInfo lastDlAlloc1(SfnSf{});
+        SlotAllocInfo lastUlAlloc1(SfnSf{});
+
+        DefaultHdFddTestSchedSapUser dlUser0(
+            0,
+            MicroSeconds(4500),
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastDlAlloc0 = p.m_slotAllocInfo;
+            });
+        DefaultHdFddTestSchedSapUser ulUser0(
+            1,
+            MicroSeconds(4500),
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastUlAlloc0 = p.m_slotAllocInfo;
+            });
+        DefaultHdFddTestSchedSapUser dlUser1(
+            0,
+            MicroSeconds(4500),
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastDlAlloc1 = p.m_slotAllocInfo;
+            });
+        DefaultHdFddTestSchedSapUser ulUser1(
+            1,
+            MicroSeconds(4500),
+            0,
+            [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastUlAlloc1 = p.m_slotAllocInfo;
+            });
+        HdFddTestCschedSapUser dlCuser0;
+        HdFddTestCschedSapUser ulCuser0;
+        HdFddTestCschedSapUser dlCuser1;
+        HdFddTestCschedSapUser ulCuser1;
+
+        SchedObjectCleanupGuard cleanup;
+
+        auto makePairedGnb = [&](DefaultHdFddTestSchedSapUser* dlUser,
+                                 DefaultHdFddTestSchedSapUser* ulUser,
+                                 HdFddTestCschedSapUser* dlCuser,
+                                 HdFddTestCschedSapUser* ulCuser)
+            -> std::tuple<Ptr<NrGnbNetDevice>, Ptr<NrMacSchedulerNs3>, Ptr<NrMacSchedulerNs3>> {
+            auto gnb = MakeMinimalGnbDevice(cleanup);
+            Ptr<NrMacSchedulerNs3> dlSched = CreateObject<NrMacSchedulerTdmaRR>();
+            Ptr<NrMacSchedulerNs3> ulSched = CreateObject<NrMacSchedulerTdmaRR>();
+            auto ccDl = MakeMinimalBwp(dlSched, cleanup);
+            auto ccUl = MakeMinimalBwp(ulSched, cleanup);
+
+            // Rely strictly on NrGnbNetDevice::SetCcMap() for default shared HdFddSlotMap wiring.
+            gnb->SetCcMap({{0, ccDl}, {1, ccUl}});
+
+            ConfigureSchedulerWithoutManualMap(dlSched, dlUser, dlCuser, false, true);
+            ConfigureSchedulerWithoutManualMap(ulSched, ulUser, ulCuser, false, true);
+            return {gnb, dlSched, ulSched};
+        };
+
+        auto [gnb0, dlSched0, ulSched0] = makePairedGnb(&dlUser0, &ulUser0, &dlCuser0, &ulCuser0);
+        auto [gnb1, dlSched1, ulSched1] = makePairedGnb(&dlUser1, &ulUser1, &dlCuser1, &ulCuser1);
+
+        NS_TEST_EXPECT_MSG_NE(
+            dlSched0->GetHdFddSlotReservationMap(),
+            nullptr,
+            "Mixed FD+HD cell gNB 0 DL scheduler must have default HdFddSlotMap");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlSched0->GetHdFddSlotReservationMap(),
+            ulSched0->GetHdFddSlotReservationMap(),
+            "Mixed FD+HD cell gNB 0 DL and UL schedulers must share default HdFddSlotMap");
+
+        // RNTI 3 configured BEFORE DoCschedUeConfigReq (pending HD-FDD map path).
+        dlSched0->SetUeHalfDuplexFdd(3, true);
+        ulSched0->SetUeHalfDuplexFdd(3, true);
+
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}, uint16_t{3}})
+        {
+            RegisterUe(dlSched0, rnti);
+            RegisterUe(ulSched0, rnti);
+        }
+        // RNTI 1 configured AFTER DoCschedUeConfigReq (active UE map path); RNTI 2 stays FD.
+        dlSched0->SetUeHalfDuplexFdd(1, true);
+        ulSched0->SetUeHalfDuplexFdd(1, true);
+
+        // Cell 1 also has HD-FDD UE with identical RNTI 1 to test multi-cell map isolation.
+        RegisterUe(dlSched1, 1);
+        RegisterUe(ulSched1, 1);
+        dlSched1->SetUeHalfDuplexFdd(1, true);
+        ulSched1->SetUeHalfDuplexFdd(1, true);
+
+        // Step A: Schedule DL DATA for RNTI 1, 2, 3 in DL slot 20 (UE RX [20.0 ms, 21.0 ms]).
+        const SfnSf sDl20(2, 0, 0, 0);
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}, uint16_t{3}})
+        {
+            EnqueueDlBuffer(dlSched0, rnti, 20000);
+        }
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters dlReq{};
+        dlReq.m_snfSf = sDl20;
+        dlReq.m_slotType = LteNrTddSlotType::DL;
+        dlSched0->DoSchedDlTriggerReq(dlReq);
+
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}, uint16_t{3}})
+        {
+            NS_TEST_EXPECT_MSG_NE(FindDataDci(lastDlAlloc0, DciInfoElementTdma::DL, rnti),
+                                  nullptr,
+                                  "DL slot 20 must schedule UE RNTI " << rnti);
+        }
+
+        // Step B: At TA = 4.5 ms, both UL slot 24 ([19.5, 20.43] ms) and UL slot 25
+        // ([20.5, 21.43] ms) overlap DL slot 20 ([20.0, 21.0] ms). HD-FDD RNTIs 1 and 3 must be
+        // excluded on both slots, while FD RNTI 2 must retain full simultaneous UL concurrency.
+        NrMacSchedSapProvider::SchedUlTriggerReqParameters ulReq{};
+        ulReq.m_slotType = LteNrTddSlotType::UL;
+        for (uint32_t ulOffset : {4u, 5u})
+        {
+            SfnSf sUl = sDl20;
+            sUl.Add(ulOffset);
+            for (uint16_t rnti : {uint16_t{1}, uint16_t{2}, uint16_t{3}})
+            {
+                ReportUlBsr(ulSched0, rnti, 40);
+            }
+            ulReq.m_snfSf = sUl;
+            ulSched0->DoSchedUlTriggerReq(ulReq);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 1),
+                nullptr,
+                "Post-attach HD-FDD RNTI 1 must be blocked in conflicting UL slot 20+"
+                    << ulOffset << " without manual SetHdFddSlotReservationMap()");
+            NS_TEST_EXPECT_MSG_EQ(
+                FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 3),
+                nullptr,
+                "Pre-attach pending HD-FDD RNTI 3 must be blocked in conflicting UL slot 20+"
+                    << ulOffset << " without manual SetHdFddSlotReservationMap()");
+            NS_TEST_EXPECT_MSG_NE(
+                FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 2),
+                nullptr,
+                "Full-duplex RNTI 2 in mixed FD+HD cell must still be co-scheduled in UL slot 20+"
+                    << ulOffset);
+        }
+
+        // Multi-cell isolation: gNB 0 reserving DL slot 20 for RNTI 1 must NOT block gNB 1 RNTI 1.
+        SfnSf sUl24 = sDl20;
+        sUl24.Add(4);
+        ReportUlBsr(ulSched1, 1, 40);
+        ulReq.m_snfSf = sUl24;
+        ulSched1->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_EXPECT_MSG_NE(
+            FindDataDci(lastUlAlloc1, DciInfoElementTdma::UL, 1),
+            nullptr,
+            "Reservation on gNB 0 for RNTI 1 must not block identical RNTI 1 on isolated gNB 1");
+
+        // Clear UL slot 26 ([21.5, 22.43] ms): HD-FDD RNTIs 1 and 3 must resume UL scheduling.
+        SfnSf sUl26 = sDl20;
+        sUl26.Add(6);
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}, uint16_t{3}})
+        {
+            ReportUlBsr(ulSched0, rnti, 40);
+        }
+        ulReq.m_snfSf = sUl26;
+        ulSched0->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_EXPECT_MSG_NE(FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 1),
+                              nullptr,
+                              "HD-FDD RNTI 1 must schedule UL DATA on clear slot 26");
+        NS_TEST_EXPECT_MSG_NE(FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 3),
+                              nullptr,
+                              "HD-FDD RNTI 3 must schedule UL DATA on clear slot 26");
+
+        // Step C: Exact integer TA = 4.0 ms Rx-to-Tx switching guard (25 us) across BWPs.
+        // DL slot 40 ([40.0, 41.0] ms) followed by UL slot 45 (UE TX starts at 41.0 ms -> 0 us
+        // gap < 25 us guard) must block HD-FDD RNTI 1 while permitting FD RNTI 2.
+        dlUser0.SetUeTa(MilliSeconds(4));
+        ulUser0.SetUeTa(MilliSeconds(4));
+        const SfnSf sDl40(4, 0, 0, 0);
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}})
+        {
+            EnqueueDlBuffer(dlSched0, rnti, 20000);
+        }
+        dlReq.m_snfSf = sDl40;
+        dlSched0->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_EXPECT_MSG_NE(FindDataDci(lastDlAlloc0, DciInfoElementTdma::DL, 1),
+                              nullptr,
+                              "HD-FDD RNTI 1 must schedule DL slot 40");
+
+        SfnSf sUl45 = sDl40;
+        sUl45.Add(5);
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}})
+        {
+            ReportUlBsr(ulSched0, rnti, 40);
+        }
+        ulReq.m_snfSf = sUl45;
+        ulSched0->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_EXPECT_MSG_EQ(
+            FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 1),
+            nullptr,
+            "HD-FDD RNTI 1 must be blocked in adjacent guard-violating UL slot 45 (0 us < 25 us)");
+        NS_TEST_EXPECT_MSG_NE(
+            FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 2),
+            nullptr,
+            "FD RNTI 2 must not be blocked by HD-FDD switching guard in UL slot 45");
+
+        // Step D: Reverse direction - UL reservation on BWP 1 must block overlapping DL on BWP 0.
+        // At TA = 4.0 ms, UL slot 64 (UE TX [60.0, 60.93] ms) overlaps DL slot 60 ([60.0, 61.0]
+        // ms).
+        const SfnSf sDl60(6, 0, 0, 0);
+        SfnSf sUl64 = sDl60;
+        sUl64.Add(4);
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}})
+        {
+            ReportUlBsr(ulSched0, rnti, 40);
+        }
+        ulReq.m_snfSf = sUl64;
+        ulSched0->DoSchedUlTriggerReq(ulReq);
+        NS_TEST_EXPECT_MSG_NE(FindDataDci(lastUlAlloc0, DciInfoElementTdma::UL, 1),
+                              nullptr,
+                              "HD-FDD RNTI 1 must schedule UL slot 64");
+
+        for (uint16_t rnti : {uint16_t{1}, uint16_t{2}})
+        {
+            EnqueueDlBuffer(dlSched0, rnti, 20000);
+        }
+        dlReq.m_snfSf = sDl60;
+        dlSched0->DoSchedDlTriggerReq(dlReq);
+        NS_TEST_EXPECT_MSG_EQ(
+            FindDataDci(lastDlAlloc0, DciInfoElementTdma::DL, 1),
+            nullptr,
+            "UL reservation on BWP 1 must block overlapping DL slot 60 on BWP 0 for HD-FDD RNTI 1");
+        NS_TEST_EXPECT_MSG_NE(
+            FindDataDci(lastDlAlloc0, DciInfoElementTdma::DL, 2),
+            nullptr,
+            "UL allocation on BWP 1 must not block overlapping DL slot 60 for FD RNTI 2");
+    }
+
+    /**
+     * Sub-test 3: Verify a standalone NrMacSchedulerNs3 (without NrGnbNetDevice or manual
+     * SetHdFddSlotReservationMap()) never silently bypasses HD-FDD when AllUesHalfDuplexFdd ==
+     * true or SetUeHalfDuplexFdd(rnti, true) is configured.
+     */
+    void RunStandaloneSchedulerHdFddNotBypassed()
+    {
+        // Case A: AllUesHalfDuplexFdd == true, self-conflicting TA == K1 == 4 ms.
+        {
+            Config::Reset();
+            SlotAllocInfo lastAlloc(SfnSf{});
+            DefaultHdFddTestSchedSapUser schedUser(
+                0,
+                MilliSeconds(4),
+                4,
+                [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                    lastAlloc = p.m_slotAllocInfo;
+                });
+            HdFddTestCschedSapUser cschedUser;
+            SchedObjectCleanupGuard cleanup;
+
+            Ptr<NrMacSchedulerNs3> sched = CreateObject<NrMacSchedulerTdmaRR>();
+            cleanup.schedulers.push_back(sched);
+            ConfigureSchedulerWithoutManualMap(sched, &schedUser, &cschedUser, true, false);
+            RegisterUe(sched, 1);
+
+            EnqueueDlBuffer(sched, 1, 20000);
+            NrMacSchedSapProvider::SchedDlTriggerReqParameters req{};
+            req.m_snfSf = SfnSf(1, 0, 0, 0);
+            req.m_slotType = LteNrTddSlotType::DL;
+            sched->DoSchedDlTriggerReq(req);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                FindDataDci(lastAlloc, DciInfoElementTdma::DL, 1),
+                nullptr,
+                "Standalone NrMacSchedulerNs3 with AllUesHalfDuplexFdd=true must block "
+                "self-conflicting DL slot (TA==K1) without manual SetHdFddSlotReservationMap()");
+        }
+
+        // Case B: AllUesHalfDuplexFdd == false + per-UE SetUeHalfDuplexFdd(1, true) with
+        // TA = 1 ms, K1 = 4: DL slot 10 reserves UL HARQ-ACK at UE-local [13.93, 14.0] ms, which
+        // must block HD-FDD RNTI 1 on DL slot 13 while allowing FD RNTI 2 on DL slot 13.
+        {
+            Config::Reset();
+            SlotAllocInfo lastAlloc(SfnSf{});
+            DefaultHdFddTestSchedSapUser schedUser(
+                0,
+                MilliSeconds(1),
+                4,
+                [&](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                    lastAlloc = p.m_slotAllocInfo;
+                });
+            HdFddTestCschedSapUser cschedUser;
+            SchedObjectCleanupGuard cleanup;
+
+            Ptr<NrMacSchedulerNs3> sched = CreateObject<NrMacSchedulerTdmaRR>();
+            cleanup.schedulers.push_back(sched);
+            ConfigureSchedulerWithoutManualMap(sched, &schedUser, &cschedUser, false, false);
+            RegisterUe(sched, 1);
+            RegisterUe(sched, 2);
+            sched->SetUeHalfDuplexFdd(1, true);
+
+            const SfnSf s10(1, 0, 0, 0);
+            EnqueueDlBuffer(sched, 1, 20000);
+            EnqueueDlBuffer(sched, 2, 20000);
+            NrMacSchedSapProvider::SchedDlTriggerReqParameters req{};
+            req.m_snfSf = s10;
+            req.m_slotType = LteNrTddSlotType::DL;
+            sched->DoSchedDlTriggerReq(req);
+
+            NS_TEST_EXPECT_MSG_NE(FindDataDci(lastAlloc, DciInfoElementTdma::DL, 1),
+                                  nullptr,
+                                  "Standalone scheduler must schedule non-conflicting DL slot 10 "
+                                  "for HD-FDD RNTI 1");
+
+            SfnSf s13 = s10;
+            s13.Add(3);
+            EnqueueDlBuffer(sched, 1, 20000);
+            EnqueueDlBuffer(sched, 2, 20000);
+            req.m_snfSf = s13;
+            sched->DoSchedDlTriggerReq(req);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                FindDataDci(lastAlloc, DciInfoElementTdma::DL, 1),
+                nullptr,
+                "Standalone scheduler with SetUeHalfDuplexFdd(1, true) must block DL slot 13 "
+                "conflicting with its own reserved UL HARQ-ACK without manual map wiring");
+            NS_TEST_EXPECT_MSG_NE(
+                FindDataDci(lastAlloc, DciInfoElementTdma::DL, 2),
+                nullptr,
+                "Standalone scheduler must not block FD RNTI 2 on DL slot 13");
+        }
+    }
+
+    /**
+     * Build a paired-FDD 600 km LEO NTN scenario via NrHelper WITHOUT any manual
+     * SetHdFddSlotReservationMap() or manual NrUePhy::SetHalfDuplexFdd() calls.
+     *
+     * @param numUes Number of UEs to deploy (1 or 2).
+     * @param allUesHdFdd Value for NrMacSchedulerNs3::AllUesHalfDuplexFdd attribute.
+     * @param hdFddSwitchGuard Value for NrMacSchedulerNs3::HdFddSwitchGuard attribute.
+     * @return Populated scenario handles (and per-UE timing advance objects).
+     */
+    static std::pair<NtnLinkSetup, std::vector<Ptr<NrNtnTimingAdvance>>>
+    BuildNrHelperFddNtnWithoutManualMap(uint32_t numUes, bool allUesHdFdd, Time hdFddSwitchGuard)
+    {
+        NtnLinkSetup s;
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        const double satAltM = 600000.0;
+        const double dlFreq = 2.0e9;
+        const double ulFreq = 1.9e9;
+        const double bw = 10e6;
+        const uint8_t mu = 0;
+        const Time slotPeriod = MilliSeconds(1);
+
+        const double approxRttSec = 2.0 * satAltM / nr_ntn::SPEED_OF_LIGHT_MPS;
+        const uint32_t kOffset = NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(
+            Seconds(approxRttSec * 1.15),
+            slotPeriod,
+            4);
+        const uint32_t harqTimeout = kOffset + 40;
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(Seconds(3.0)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(Seconds(3.0)));
+        Config::SetDefault("ns3::NrGnbRrc::QosFlowToRlcMapping",
+                           EnumValue(NrGnbRrc::RLC_UM_ALWAYS));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(3.0)));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(5.0)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(Seconds(2.0)));
+        Config::SetDefault("ns3::NrUeRrc::UseNtnRlcAm", BooleanValue(false));
+        Config::SetDefault("ns3::NrGnbMac::RaResponseWindowSize", UintegerValue(64));
+        Config::SetDefault("ns3::NrGnbMac::NumHarqProcess", UintegerValue(16));
+        Config::SetDefault("ns3::NrUeMac::NumHarqProcess", UintegerValue(16));
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(2 * 1024 * 1024));
+        Config::SetDefault("ns3::NrSpectrumPhy::MaxTaResidualTolerance",
+                           TimeValue(MicroSeconds(50)));
+        Config::SetDefault("ns3::NrGnbRrcProtocolReal::UseRealAirDelayForSib2", BooleanValue(true));
+
+        s.epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        s.epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        s.nrHelper = CreateObject<NrHelper>();
+        s.nrHelper->SetEpcHelper(s.epcHelper);
+        s.nrHelper->SetBeamformingHelper(bfHelper);
+        s.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        if (numUes > 1)
+        {
+            s.nrHelper->SetAttribute("AttachWindow", TimeValue(MilliSeconds(50)));
+        }
+        s.nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        s.nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(harqTimeout));
+        s.nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        s.nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+        s.nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(14));
+        s.nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(true));
+        s.nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(10));
+        s.nrHelper->SetSchedulerAttribute("AllUesHalfDuplexFdd", BooleanValue(allUesHdFdd));
+        s.nrHelper->SetSchedulerAttribute("HdFddSwitchGuard", TimeValue(hdFddSwitchGuard));
+        s.nrHelper->SetUeMacAttribute("SrProhibitTimer",
+                                      TimeValue(Seconds(approxRttSec) + MilliSeconds(20)));
+
+        s.gnbNodes.Create(1);
+        s.ueNodes.Create(numUes);
+
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(satAltM / 1000.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        s.gnbNodes.Get(0)->AggregateObject(satMob);
+        satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        Vector satGeo = satMob->GetGeographicPosition();
+        for (uint32_t u = 0; u < numUes; ++u)
+        {
+            Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+            ueMob->SetGeographicPosition(
+                Vector(satGeo.x + 0.001 * static_cast<double>(u), satGeo.y, 0.0));
+            s.ueNodes.Get(u)->AggregateObject(ueMob);
+        }
+
+        CcBwpCreator ccBwpCreator;
+        CcBwpCreator::SimpleOperationBandConf dlConf(dlFreq, bw, 1);
+        CcBwpCreator::SimpleOperationBandConf ulConf(ulFreq, bw, 1);
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(dlConf);
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(ulConf);
+
+        Ptr<PropagationDelayModel> delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(delayModel);
+        chHelper->AssignChannelsToBands({bandDl, bandUl});
+
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        s.nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        s.nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        s.nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        s.nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        s.nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+        s.nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        s.nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        s.nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        s.nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        s.nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        s.gnbDevs = s.nrHelper->InstallGnbDevice(s.gnbNodes, allBwps);
+        s.ueDevs = s.nrHelper->InstallUeDevice(s.ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(mu));
+        gnbDev->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+        gnbDev->GetPhy(0)->SetTxPower(46.0);
+        gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(mu));
+        gnbDev->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+
+        // Intentionally DO NOT call SetHdFddSlotReservationMap() or NrUePhy::SetHalfDuplexFdd().
+        std::vector<Ptr<NrNtnTimingAdvance>> ueTas;
+        for (uint32_t u = 0; u < numUes; ++u)
+        {
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(u));
+            ueDev->GetPhy(0)->SetTxPower(45.0);
+            ueDev->GetPhy(1)->SetTxPower(45.0);
+
+            Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+            ueTa->SetUeMobility(s.ueNodes.Get(u)->GetObject<MobilityModel>());
+            ueTa->SetSatelliteMobility(s.gnbNodes.Get(0)->GetObject<MobilityModel>());
+            ueTa->SetPropagationDelayModel(delayModel);
+            ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+            ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+            ueTas.push_back(ueTa);
+        }
+        s.ueTa = ueTas.front();
+
+        auto [remoteHost, remoteHostAddr] =
+            s.epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+        s.remoteHost = remoteHost;
+        s.remoteHostAddr = remoteHostAddr;
+
+        InternetStackHelper internet;
+        internet.Install(s.ueNodes);
+        s.ueIpIface = s.epcHelper->AssignUeIpv4Address(s.ueDevs);
+        for (uint32_t u = 0; u < numUes; ++u)
+        {
+            s.nrHelper->AttachToGnb(s.ueDevs.Get(u), s.gnbDevs.Get(0));
+        }
+
+        return {s, ueTas};
+    }
+
+    /**
+     * Sub-test 4: Full-stack NrHelper HD-FDD scenario (AllUesHalfDuplexFdd == true) without any
+     * manual SetHdFddSlotReservationMap() or manual NrUePhy::SetHalfDuplexFdd() call. Verifies
+     * default gNB shared map wiring matches NrHelper::DoAttachToGnb() UE PHY activation and yields
+     * zero TA-shifted gNB DL/UL slot conflicts and zero UE wall-clock RX/TX overlaps.
+     */
+    void RunNrHelperAllUesHdFddE2eWithoutManualMap()
+    {
+        HdFddTraceCollector collector;
+        HdFddSimDestroyGuard simGuard;
+
+        const Time customGuard = MicroSeconds(30);
+        auto [s, ueTas] = BuildNrHelperFddNtnWithoutManualMap(1, true, customGuard);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+        Ptr<NrMacSchedulerNs3> dlSched = DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(0));
+        Ptr<NrMacSchedulerNs3> ulSched = DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1));
+        NS_TEST_ASSERT_MSG_NE(dlSched, nullptr, "gNB DL scheduler must exist");
+        NS_TEST_ASSERT_MSG_NE(ulSched, nullptr, "gNB UL scheduler must exist");
+
+        // Verify NrHelper::InstallGnbDevice() -> NrGnbNetDevice::SetCcMap() wired shared map.
+        auto dlMap = dlSched->GetHdFddSlotReservationMap();
+        auto ulMap = ulSched->GetHdFddSlotReservationMap();
+        NS_TEST_EXPECT_MSG_NE(
+            dlMap,
+            nullptr,
+            "NrHelper AllUesHalfDuplexFdd=true must wire non-null HdFddSlotMap on DL BWP");
+        NS_TEST_EXPECT_MSG_NE(
+            ulMap,
+            nullptr,
+            "NrHelper AllUesHalfDuplexFdd=true must wire non-null HdFddSlotMap on UL BWP");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlMap,
+            ulMap,
+            "NrHelper AllUesHalfDuplexFdd=true must share one HdFddSlotMap across DL/UL BWPs");
+
+        // Verify NrHelper::DoAttachToGnb() automatically enabled UE PHY HD-FDD and switch guard.
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy(0)->IsHalfDuplexFdd(),
+                              true,
+                              "NrHelper::DoAttachToGnb() must enable UE DL PHY HD-FDD");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy(1)->IsHalfDuplexFdd(),
+                              true,
+                              "NrHelper::DoAttachToGnb() must enable UE UL PHY HD-FDD");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy(0)->GetHdFddSwitchGuard(),
+                              customGuard,
+                              "NrHelper::DoAttachToGnb() must propagate HdFddSwitchGuard to DL");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy(1)->GetHdFddSwitchGuard(),
+                              customGuard,
+                              "NrHelper::DoAttachToGnb() must propagate HdFddSwitchGuard to UL");
+
+        collector.Connect(gnbDev, ueDev, s.ueTa);
+
+        const uint16_t dlPort = 8600;
+        const uint16_t ulPort = 8601;
+        PacketSinkHelper dlSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto dlSinkApps = dlSink.Install(s.ueNodes.Get(0));
+        auto ulSinkApps = ulSink.Install(s.remoteHost);
+        dlSinkApps.Start(Seconds(0.1));
+        dlSinkApps.Stop(Seconds(0.8));
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(0.8));
+
+        UdpClientHelper dlClient(s.ueIpIface.GetAddress(0), dlPort);
+        dlClient.SetAttribute("MaxPackets", UintegerValue(400));
+        dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        dlClient.SetAttribute("PacketSize", UintegerValue(500));
+        auto dlClientApps = dlClient.Install(s.remoteHost);
+        dlClientApps.Start(Seconds(0.2));
+        dlClientApps.Stop(Seconds(0.7));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(400));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(500));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.2));
+        ulClientApps.Stop(Seconds(0.7));
+
+        Simulator::Stop(Seconds(0.8));
+        Simulator::Run();
+
+        const uint64_t dlRx = DynamicCast<PacketSink>(dlSinkApps.Get(0))->GetTotalRx();
+        const uint64_t ulRx = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_EXPECT_MSG_GT(dlRx,
+                              0u,
+                              "NrHelper HD-FDD UE must receive DL traffic without manual map");
+        NS_TEST_EXPECT_MSG_GT(ulRx,
+                              0u,
+                              "NrHelper HD-FDD UE must deliver UL traffic without manual map");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(collector.dlDataIntervals.size(),
+                                    10u,
+                                    "NrHelper HD-FDD UE must record >= 10 DL DATA receptions");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(collector.ulDataIntervals.size(),
+                                    10u,
+                                    "NrHelper HD-FDD UE must record >= 10 UL DATA transmissions");
+
+        uint32_t floorConflicts = 0;
+        uint32_t ceilConflicts = 0;
+        CountTaShiftedGnbSlotConflicts(collector.dlGnbSlots,
+                                       collector.ulGnbSlots,
+                                       gnbDev->GetPhy(0)->GetSlotPeriod(),
+                                       floorConflicts,
+                                       ceilConflicts);
+        NS_TEST_EXPECT_MSG_EQ(
+            floorConflicts + ceilConflicts,
+            0u,
+            "NrHelper AllUesHalfDuplexFdd=true gNB scheduler must never co-schedule TA-shifted "
+            "conflicting DL/UL slots when user omits manual SetHdFddSlotReservationMap() "
+            "(TS 38.213 Sec. 11.1, TR 38.821 Sec. 7.3.1.2)");
+
+        const auto audit = AuditHdFddUeIntervals(collector.GetAllRxIntervals(),
+                                                 collector.GetAllTxIntervals(),
+                                                 MicroSeconds(10));
+        NS_TEST_EXPECT_MSG_EQ(audit.overlapCount,
+                              0u,
+                              "NrHelper HD-FDD UE must observe zero wall-clock RX/TX overlaps");
+        NS_TEST_EXPECT_MSG_EQ(audit.guardViolationCount,
+                              0u,
+                              "NrHelper HD-FDD UE must maintain >= 10 us Rx<->Tx switching guard "
+                              "(min gap="
+                                  << audit.minGap.As(Time::US) << ")");
+    }
+
+    /**
+     * Sub-test 5: Full-stack NrHelper mixed FD+HD cell (AllUesHalfDuplexFdd == false, 2 UEs:
+     * UE 0 configured HD-FDD via SetUeHalfDuplexFdd(rnti, true) + UE PHY HD-FDD, UE 1 full-duplex)
+     * without any manual SetHdFddSlotReservationMap(). Verifies UE 0 gets zero gNB TA-shifted
+     * conflicts and zero UE RX/TX overlaps while UE 1 stays full-duplex and both flows succeed.
+     */
+    void RunNrHelperMixedFdHdCellE2eWithoutManualMap()
+    {
+        HdFddTraceCollector hdCollector;
+        hdCollector.auditStart = Seconds(0.24);
+        uint16_t rntiHd = 0;
+        bool hdUeConfigured = false;
+        HdFddSimDestroyGuard simGuard;
+
+        auto [s, ueTas] = BuildNrHelperFddNtnWithoutManualMap(2, false, MicroSeconds(25));
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueHd = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+        Ptr<NrUeNetDevice> ueFd = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(1));
+        Ptr<NrMacSchedulerNs3> dlSched = DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(0));
+        Ptr<NrMacSchedulerNs3> ulSched = DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1));
+        NS_TEST_ASSERT_MSG_NE(dlSched, nullptr, "gNB DL scheduler must exist");
+        NS_TEST_ASSERT_MSG_NE(ulSched, nullptr, "gNB UL scheduler must exist");
+
+        auto dlMap = dlSched->GetHdFddSlotReservationMap();
+        auto ulMap = ulSched->GetHdFddSlotReservationMap();
+        NS_TEST_EXPECT_MSG_NE(
+            dlMap,
+            nullptr,
+            "Mixed FD+HD NrHelper cell (AllUesHalfDuplexFdd=false) must wire default HdFddSlotMap");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlMap,
+            ulMap,
+            "Mixed FD+HD NrHelper cell must share one default HdFddSlotMap across DL/UL BWPs");
+
+        // Configure per-UE HD-FDD for UE 0 upon RRC connection establishment while UE 1 stays FD.
+        ueHd->GetRrc()->TraceConnectWithoutContext(
+            "ConnectionEstablished",
+            MakeBoundCallback(
+                +[](Ptr<NrMacSchedulerNs3> dlS,
+                    Ptr<NrMacSchedulerNs3> ulS,
+                    Ptr<NrUeNetDevice> ueDev,
+                    uint16_t* outRnti,
+                    bool* configuredFlag,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t rnti) {
+                    *outRnti = rnti;
+                    dlS->SetUeHalfDuplexFdd(rnti, true);
+                    ulS->SetUeHalfDuplexFdd(rnti, true);
+                    ueDev->GetPhy(0)->SetHalfDuplexFdd(true);
+                    ueDev->GetPhy(1)->SetHalfDuplexFdd(true);
+                    *configuredFlag = true;
+                },
+                dlSched,
+                ulSched,
+                ueHd,
+                &rntiHd,
+                &hdUeConfigured));
+
+        hdCollector.Connect(gnbDev, ueHd, ueTas.at(0));
+
+        const uint16_t dlPortHd = 8700;
+        const uint16_t ulPortHd = 8701;
+        const uint16_t dlPortFd = 8702;
+        const uint16_t ulPortFd = 8703;
+
+        PacketSinkHelper dlSinkHd("ns3::UdpSocketFactory",
+                                  InetSocketAddress(Ipv4Address::GetAny(), dlPortHd));
+        PacketSinkHelper ulSinkHd("ns3::UdpSocketFactory",
+                                  InetSocketAddress(Ipv4Address::GetAny(), ulPortHd));
+        PacketSinkHelper dlSinkFd("ns3::UdpSocketFactory",
+                                  InetSocketAddress(Ipv4Address::GetAny(), dlPortFd));
+        PacketSinkHelper ulSinkFd("ns3::UdpSocketFactory",
+                                  InetSocketAddress(Ipv4Address::GetAny(), ulPortFd));
+
+        auto dlSinkHdApps = dlSinkHd.Install(s.ueNodes.Get(0));
+        auto ulSinkHdApps = ulSinkHd.Install(s.remoteHost);
+        auto dlSinkFdApps = dlSinkFd.Install(s.ueNodes.Get(1));
+        auto ulSinkFdApps = ulSinkFd.Install(s.remoteHost);
+        for (auto* apps : {&dlSinkHdApps, &ulSinkHdApps, &dlSinkFdApps, &ulSinkFdApps})
+        {
+            apps->Start(Seconds(0.1));
+            apps->Stop(Seconds(0.85));
+        }
+
+        auto installClient = [&](const Ipv4Address& dstAddr, uint16_t port, Ptr<Node> srcNode) {
+            UdpClientHelper cli(dstAddr, port);
+            cli.SetAttribute("MaxPackets", UintegerValue(300));
+            cli.SetAttribute("Interval", TimeValue(MilliSeconds(3)));
+            cli.SetAttribute("PacketSize", UintegerValue(400));
+            auto apps = cli.Install(srcNode);
+            apps.Start(Seconds(0.22));
+            apps.Stop(Seconds(0.74));
+        };
+        installClient(s.ueIpIface.GetAddress(0), dlPortHd, s.remoteHost);
+        installClient(s.remoteHostAddr, ulPortHd, s.ueNodes.Get(0));
+        installClient(s.ueIpIface.GetAddress(1), dlPortFd, s.remoteHost);
+        installClient(s.remoteHostAddr, ulPortFd, s.ueNodes.Get(1));
+
+        Simulator::Stop(Seconds(0.85));
+        Simulator::Run();
+
+        const uint16_t rntiFd = ueFd->GetRrc()->GetRnti();
+        NS_TEST_EXPECT_MSG_EQ(hdUeConfigured,
+                              true,
+                              "HD-FDD UE 0 must connect and activate per-UE SetUeHalfDuplexFdd()");
+        NS_TEST_EXPECT_MSG_GT(rntiHd, 0u, "HD-FDD UE 0 must obtain valid C-RNTI");
+        NS_TEST_EXPECT_MSG_GT(rntiFd, 0u, "FD UE 1 must obtain valid C-RNTI");
+        NS_TEST_EXPECT_MSG_NE(rntiHd, rntiFd, "HD-FDD UE 0 and FD UE 1 must have distinct RNTIs");
+        NS_TEST_EXPECT_MSG_EQ(ueFd->GetPhy(0)->IsHalfDuplexFdd(),
+                              false,
+                              "FD UE 1 DL PHY must remain full-duplex in mixed FD+HD cell");
+        NS_TEST_EXPECT_MSG_EQ(ueFd->GetPhy(1)->IsHalfDuplexFdd(),
+                              false,
+                              "FD UE 1 UL PHY must remain full-duplex in mixed FD+HD cell");
+
+        NS_TEST_EXPECT_MSG_GT(DynamicCast<PacketSink>(dlSinkHdApps.Get(0))->GetTotalRx(),
+                              0u,
+                              "HD-FDD UE 0 must receive DL traffic in mixed FD+HD cell");
+        NS_TEST_EXPECT_MSG_GT(DynamicCast<PacketSink>(ulSinkHdApps.Get(0))->GetTotalRx(),
+                              0u,
+                              "HD-FDD UE 0 must deliver UL traffic in mixed FD+HD cell");
+        NS_TEST_EXPECT_MSG_GT(DynamicCast<PacketSink>(dlSinkFdApps.Get(0))->GetTotalRx(),
+                              0u,
+                              "FD UE 1 must receive DL traffic in mixed FD+HD cell");
+        NS_TEST_EXPECT_MSG_GT(DynamicCast<PacketSink>(ulSinkFdApps.Get(0))->GetTotalRx(),
+                              0u,
+                              "FD UE 1 must deliver UL traffic in mixed FD+HD cell");
+
+        std::vector<HdFddGnbSlotRecord> hdDlSlots;
+        std::vector<HdFddGnbSlotRecord> hdUlSlots;
+        for (const auto& rec : hdCollector.dlGnbSlots)
+        {
+            if (rec.rnti == rntiHd)
+            {
+                hdDlSlots.push_back(rec);
+            }
+        }
+        for (const auto& rec : hdCollector.ulGnbSlots)
+        {
+            if (rec.rnti == rntiHd)
+            {
+                hdUlSlots.push_back(rec);
+            }
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(hdDlSlots.size(),
+                                    10u,
+                                    "Mixed FD+HD cell must schedule >= 10 DL slots for HD-FDD UE");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(hdUlSlots.size(),
+                                    10u,
+                                    "Mixed FD+HD cell must schedule >= 10 UL slots for HD-FDD UE");
+
+        uint32_t hdFloorConflicts = 0;
+        uint32_t hdCeilConflicts = 0;
+        CountTaShiftedGnbSlotConflicts(hdDlSlots,
+                                       hdUlSlots,
+                                       gnbDev->GetPhy(0)->GetSlotPeriod(),
+                                       hdFloorConflicts,
+                                       hdCeilConflicts);
+        NS_TEST_EXPECT_MSG_EQ(
+            hdFloorConflicts + hdCeilConflicts,
+            0u,
+            "Mixed FD+HD cell calling SetUeHalfDuplexFdd(rnti, true) without manual "
+            "SetHdFddSlotReservationMap() must produce zero TA-shifted DL/UL gNB slot conflicts "
+            "for the HD-FDD UE (TS 38.213 Sec. 11.1, TR 38.821 Sec. 7.3.1.2)");
+
+        const auto audit = AuditHdFddUeIntervals(hdCollector.GetAllRxIntervals(),
+                                                 hdCollector.GetAllTxIntervals(),
+                                                 MicroSeconds(10));
+        NS_TEST_EXPECT_MSG_EQ(audit.overlapCount,
+                              0u,
+                              "HD-FDD UE 0 in mixed FD+HD cell must observe zero RX/TX overlaps");
+        NS_TEST_EXPECT_MSG_EQ(audit.guardViolationCount,
+                              0u,
+                              "HD-FDD UE 0 in mixed FD+HD cell must maintain >= 10 us switch guard "
+                              "(min gap="
+                                  << audit.minGap.As(Time::US) << ")");
+    }
+
+    void DoRun() override
+    {
+        RunGnbSetCcMapDefaultWiringAndIsolation();
+        RunPairedSetCcMapMixedFdHdDeterministicExclusion();
+        RunStandaloneSchedulerHdFddNotBypassed();
+        RunNrHelperAllUesHdFddE2eWithoutManualMap();
+        RunNrHelperMixedFdHdCellE2eWithoutManualMap();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -32963,6 +34210,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnRlcAmStatusAndPollRetxTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHdFddTaShiftGuardAndChannelsTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHalfDuplexFddTestCase(), Duration::QUICK);
+        AddTestCase(new NrGnbDefaultHdFddSlotMapWiringTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnPartialHarqDisablingPidCollisionTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnBlindHarqCombiningAndDedupTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeSideHdFddTaDivergenceTestCase(), Duration::QUICK);
