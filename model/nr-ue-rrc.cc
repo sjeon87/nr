@@ -183,6 +183,8 @@ NrUeRrc::NrUeRrc()
 NrUeRrc::~NrUeRrc()
 {
     NS_LOG_FUNCTION(this);
+    m_rachLessRaSuccessEvent.Cancel();
+    m_rlcMaxRetxRlfEvent.Cancel();
 }
 
 void
@@ -200,6 +202,7 @@ NrUeRrc::DoDispose()
     m_ueMobility = nullptr;
     m_bwpInactivityEvent.Cancel();
     m_rlcMaxRetxRlfEvent.Cancel();
+    m_rachLessRaSuccessEvent.Cancel();
     m_disposeOldSrb1Event.Cancel();
     auto drbMap = std::move(m_drbMap);
     m_drbMap.clear();
@@ -1024,6 +1027,7 @@ NrUeRrc::DoNotifyRandomAccessSuccessful()
 {
     NS_LOG_FUNCTION(this << m_imsi << ToString(m_state) << " cellId " << m_cellId << " rnti "
                          << m_rnti);
+    m_rachLessRaSuccessEvent.Cancel();
     m_randomAccessSuccessfulTrace(m_imsi, m_cellId, m_rnti);
     m_rachAttempts = 0;
     ClearRachLock();
@@ -1146,6 +1150,7 @@ NrUeRrc::DoNotifyRandomAccessFailed()
     break;
 
     case CONNECTED_HANDOVER: {
+        m_rachLessRaSuccessEvent.Cancel();
         m_pendingAmDrbReestablishIds.clear();
         m_hoSuspendedUlSdus.clear();
         m_handoverEndErrorTrace(m_imsi, m_cellId, m_rnti);
@@ -1711,10 +1716,13 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
     }
 
     SwitchToState(CONNECTED_HANDOVER);
-    if (m_radioLinkFailureDetected.IsPending())
-    {
-        ResetRlfParams();
-    }
+    // 3GPP TS 38.331 Sec. 5.3.5.5.2 and Sec. 5.3.10.3: entering reconfigurationWithSync
+    // abandons the source-cell radio link, so cancel any pending source-cell RLC max-retx
+    // RLF event and reset RLF timers/counters/PHY RLM state unconditionally (even when
+    // DoNotifyRlcMaxRetx() already cancelled T310).
+    m_rlcMaxRetxRlfEvent.Cancel();
+    m_rlcMaxRetxRlfDeclared = false;
+    ResetRlfParams();
     const NrRrcSap::MobilityControlInfo& mci = msg.mobilityControlInfo;
     m_handoverStartTrace(m_imsi, m_cellId, m_rnti, mci.targetPhysCellId);
     // We should reset the MACs and PHYs for all the component carriers
@@ -1880,9 +1888,11 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
     {
         ApplyMeasConfig(msg.measConfig);
     }
-    if (m_enableRachLessHandover)
+    if (m_enableRachLessHandover && m_state == CONNECTED_HANDOVER)
     {
-        Simulator::ScheduleNow(&NrUeRrc::DoNotifyRandomAccessSuccessful, this);
+        m_rachLessRaSuccessEvent.Cancel();
+        m_rachLessRaSuccessEvent =
+            Simulator::ScheduleNow(&NrUeRrc::DoNotifyRandomAccessSuccessful, this);
     }
 }
 
@@ -2003,6 +2013,8 @@ NrUeRrc::DoRecvRrcConnectionRelease(NrRrcSap::RrcConnectionRelease msg)
     /// @todo Currently not implemented, see Section 5.3.8 of 3GPP TS 36.331.
 
     m_lastRrcTransactionIdentifier = msg.rrcTransactionIdentifier;
+    m_rachLessRaSuccessEvent.Cancel();
+    m_rlcMaxRetxRlfEvent.Cancel();
     // release resources at UE
     if (!m_leaveConnectedMode)
     {
@@ -4606,6 +4618,7 @@ NrUeRrc::LeaveConnectedMode()
                          << GetPrimaryUlIndex() << ", primary DL " << GetPrimaryDlIndex());
     ClearConditionalReconfigurations();
     m_rlcMaxRetxRlfEvent.Cancel();
+    m_rachLessRaSuccessEvent.Cancel();
     m_leaveConnectedMode = true;
     m_storedMeasValues.clear();
     ResetRlfParams();
@@ -4712,6 +4725,10 @@ NrUeRrc::DeferDisposeSrb1()
     NS_LOG_FUNCTION(this);
     if (m_srb1)
     {
+        if (m_srb1->m_rlc)
+        {
+            m_srb1->m_rlc->SetMaxRetxReachedCallback(MakeNullCallback<void>());
+        }
         m_srb1Old.push_back(m_srb1);
         m_srb1 = nullptr;
         m_srb1MacSapUser = nullptr;
@@ -4759,6 +4776,10 @@ NrUeRrc::SwitchToState(State newState)
     NS_LOG_FUNCTION(this << ToString(newState));
     State oldState = m_state;
     m_state = newState;
+    if (newState != CONNECTED_HANDOVER)
+    {
+        m_rachLessRaSuccessEvent.Cancel();
+    }
     NS_LOG_INFO(this << " IMSI " << m_imsi << " RNTI " << m_rnti << " UeRrc " << ToString(oldState)
                      << " --> " << ToString(newState) << ", cellId " << m_cellId);
     m_stateTransitionTrace(m_imsi, m_cellId, m_rnti, oldState, newState);
@@ -4799,14 +4820,15 @@ NrUeRrc::SwitchToState(State newState)
 
     case IDLE_RANDOM_ACCESS:
     case CONNECTED_NORMALLY:
-        // A fresh/restored connection clears the RLC-max-retx RLF guard so a later
-        // failure on this new connection can be declared again.
+    case CONNECTED_HANDOVER:
+        // A fresh/restored connection or handover entry clears the RLC-max-retx RLF guard
+        // so a pending source-cell RLF cannot fire on the new link and a later failure on
+        // the target link can be declared again.
         m_rlcMaxRetxRlfEvent.Cancel();
         m_rlcMaxRetxRlfDeclared = false;
         break;
 
     case IDLE_CONNECTING:
-    case CONNECTED_HANDOVER:
     case CONNECTED_PHY_PROBLEM:
     case CONNECTED_REESTABLISHING:
     default:
@@ -4885,6 +4907,8 @@ void
 NrUeRrc::RadioLinkFailureDetected(RadioLinkFailureCause cause)
 {
     NS_LOG_FUNCTION(this << "IMSI " << m_imsi << m_rnti << ", cellId " << m_cellId);
+    m_rlcMaxRetxRlfEvent.Cancel();
+    m_rachLessRaSuccessEvent.Cancel();
     m_radioLinkFailureTrace(m_imsi, m_cellId, m_rnti);
     if (m_useRrcReestablishment)
     {
@@ -5004,6 +5028,8 @@ void
 NrUeRrc::EnterPhyProblemState(RadioLinkFailureCause cause)
 {
     NS_LOG_FUNCTION(this << "IMSI " << m_imsi << " cause " << ToString(cause));
+    m_rlcMaxRetxRlfEvent.Cancel();
+    m_rachLessRaSuccessEvent.Cancel();
     // Capture the timing context at the instant of failure, before any reset of
     // the RLF parameters cancels the T310 event. If T310 is still pending we know
     // exactly how long the DL has been below Qout; if this very call IS the T310

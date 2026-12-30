@@ -1077,6 +1077,8 @@ class NR_EXPORT NrUeRrc : public Object
     bool m_useRlcSm;
     bool m_useNtnRlcAm{false}; ///< If true, instantiate 12/18-bit NrNtnRlcAm for AM DRBs
     bool m_enableRachLessHandover{false}; ///< 3GPP NTN RACH-less handover execution
+    /// Tracked deferred RACH-less handover completion event (3GPP TS 38.331 Sec. 5.3.5.5.2)
+    EventId m_rachLessRaSuccessEvent;
 
     /**
      * @brief Retarget per-BWP NTN timing advance managers to the handover/CHO target cell
