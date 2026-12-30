@@ -327,6 +327,16 @@ class NR_EXPORT NrMacSchedulerUeInfo
      */
     uint32_t m_srBytesPending{0};
 
+    /**
+     * @brief Size of a 1-shot bootstrap / contention-resolution new-TX UL grant owed to this UE
+     *        upon receiving a Msg3 C-RNTI MAC CE (3GPP TS 38.321 Sec. 5.1.5).
+     *
+     * Unlike m_srBytesPending, this is not cleared by an accompanying zero-byte or
+     * post-in-flight-deduction zero BSR; it is satisfied only when a new-TX UL grant is issued
+     * to this UE's active C-RNTI.
+     */
+    uint32_t m_crntiGrantBytesPending{0};
+
     uint32_t m_dlMRBRetx{0};       //!< MRB assigned for retx. To update the name,
                                    //!< what is MRB is not defined
     uint32_t m_ulMRBRetx{0};       //!< MRB assigned for retx. To update the name,

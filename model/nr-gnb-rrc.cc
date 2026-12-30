@@ -65,6 +65,7 @@ class GnbRrcMemberNrGnbCmacSapUser : public NrGnbCmacSapUser
     void NotifyLcConfigResult(uint16_t rnti, uint8_t lcid, bool success) override;
     void RrcConfigurationUpdateInd(UeConfig params) override;
     bool IsRandomAccessCompleted(uint16_t rnti) override;
+    void NotifyTemporaryCellRntiResolved(uint16_t tempRnti, uint16_t activeCrnti) override;
 
   private:
     NrGnbRrc* m_rrc;              ///< the RRC
@@ -100,6 +101,13 @@ bool
 GnbRrcMemberNrGnbCmacSapUser::IsRandomAccessCompleted(uint16_t rnti)
 {
     return m_rrc->IsRandomAccessCompleted(rnti);
+}
+
+void
+GnbRrcMemberNrGnbCmacSapUser::NotifyTemporaryCellRntiResolved(uint16_t tempRnti,
+                                                              uint16_t activeCrnti)
+{
+    m_rrc->DoNotifyTemporaryCellRntiResolved(tempRnti, activeCrnti);
 }
 
 ///////////////////////////////////////////
@@ -5099,6 +5107,36 @@ NrGnbRrc::DoRrcConfigurationUpdateInd(NrGnbCmacSapUser::UeConfig cmacParams)
 {
     Ptr<NrUeManager> ueManager = GetUeManager(cmacParams.m_rnti);
     ueManager->CmacUeConfigUpdateInd(cmacParams);
+}
+
+void
+NrGnbRrc::DoNotifyTemporaryCellRntiResolved(uint16_t tempRnti, uint16_t activeCrnti)
+{
+    NS_LOG_FUNCTION(this << tempRnti << activeCrnti);
+    if (tempRnti == 0 || activeCrnti == 0 || tempRnti == activeCrnti)
+    {
+        return;
+    }
+    // Defer removal with ScheduleNow so any accompanying sub-PDUs in the same Msg3 TB
+    // (such as SHORT_BSR tagged with tempRnti) are processed first before removing tempRnti.
+    Simulator::ScheduleNow(&NrGnbRrc::ReleaseResolvedTemporaryUe, this, tempRnti, activeCrnti);
+}
+
+void
+NrGnbRrc::ReleaseResolvedTemporaryUe(uint16_t tempRnti, uint16_t activeCrnti)
+{
+    NS_LOG_FUNCTION(this << tempRnti << activeCrnti);
+    if (tempRnti == activeCrnti || !HasUeManager(tempRnti) || !HasUeManager(activeCrnti))
+    {
+        return;
+    }
+    if (GetUeManager(tempRnti)->GetState() != NrUeManager::INITIAL_RANDOM_ACCESS)
+    {
+        return;
+    }
+    NS_LOG_INFO("Releasing resolved INITIAL_RANDOM_ACCESS dummy T-C-RNTI "
+                << tempRnti << " (active C-RNTI " << activeCrnti << ")");
+    RemoveUe(tempRnti);
 }
 
 void

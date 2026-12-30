@@ -330,7 +330,8 @@ NrNoOpComponentCarrierManager::DoUlReceiveMacCe(nr::MacCeListElement_s bsr,
                                                 uint8_t componentCarrierId)
 {
     NS_LOG_FUNCTION(this);
-    NS_ASSERT_MSG(bsr.m_macCeType == nr::MacCeListElement_s::BSR,
+    NS_ASSERT_MSG(bsr.m_macCeType == nr::MacCeListElement_s::BSR ||
+                      bsr.m_macCeType == nr::MacCeListElement_s::CRNTI,
                   "Received a Control Message not allowed " << bsr.m_macCeType);
     if (bsr.m_macCeType == nr::MacCeListElement_s::BSR)
     {
@@ -368,9 +369,18 @@ NrNoOpComponentCarrierManager::DoUlReceiveMacCe(nr::MacCeListElement_s bsr,
             sapIt->second->ReportMacCeToScheduler(newBsr);
         }
     }
+    else if (bsr.m_macCeType == nr::MacCeListElement_s::CRNTI)
+    {
+        auto sapIt = m_ccmMacSapProviderMap.find(componentCarrierId);
+        if (sapIt == m_ccmMacSapProviderMap.end())
+        {
+            NS_FATAL_ERROR("Sap not found in the CcmMacSapProviderMap");
+        }
+        sapIt->second->ReportMacCeToScheduler(bsr);
+    }
     else
     {
-        NS_FATAL_ERROR("Expected BSR type of message.");
+        NS_FATAL_ERROR("Expected BSR or CRNTI type of message.");
     }
 }
 
@@ -444,14 +454,14 @@ NrRrComponentCarrierManager::DoUlReceiveMacCe(nr::MacCeListElement_s bsr,
     NS_ASSERT_MSG(componentCarrierId == 0,
                   "Received BSR from a NrComponentCarrier not allowed, ComponentCarrierId = "
                       << componentCarrierId);
-    NS_ASSERT_MSG(bsr.m_macCeType == nr::MacCeListElement_s::BSR,
+    NS_ASSERT_MSG(bsr.m_macCeType == nr::MacCeListElement_s::BSR ||
+                      bsr.m_macCeType == nr::MacCeListElement_s::CRNTI,
                   "Received a Control Message not allowed " << bsr.m_macCeType);
-
-    // split traffic in uplink equally among carriers
-    uint32_t numberOfCarriersForUe = m_ueInfo.at(bsr.m_rnti).m_enabledComponentCarrier;
 
     if (bsr.m_macCeType == nr::MacCeListElement_s::BSR)
     {
+        // split traffic in uplink equally among carriers
+        uint32_t numberOfCarriersForUe = m_ueInfo.at(bsr.m_rnti).m_enabledComponentCarrier;
         nr::MacCeListElement_s newBsr;
         newBsr.m_rnti = bsr.m_rnti;
         // mac control element type, values can be BSR, PHR, CRNTI
@@ -486,8 +496,9 @@ NrRrComponentCarrierManager::DoUlReceiveMacCe(nr::MacCeListElement_s bsr,
     }
     else
     {
-        auto ueManager = m_ccmRrcSapUser->GetUeManager(bsr.m_rnti);
-        m_ccmMacSapProviderMap.at(ueManager->GetComponentCarrierId())->ReportMacCeToScheduler(bsr);
+        auto sapIt = m_ccmMacSapProviderMap.find(componentCarrierId);
+        NS_ASSERT_MSG(sapIt != m_ccmMacSapProviderMap.end(), "Mac sap provider does not exist.");
+        sapIt->second->ReportMacCeToScheduler(bsr);
     }
 }
 

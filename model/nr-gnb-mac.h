@@ -505,6 +505,8 @@ class NR_EXPORT NrGnbMac : public Object
     std::list<uint16_t> m_srRntiList; //!< List of RNTI that requested a SR
 
     std::unordered_map<uint16_t, uint32_t> m_rapIdRntiMap; //!< RAPID RNTI map
+    std::unordered_map<uint16_t, uint16_t>
+        m_msg3CrntiAliasMap; ///< Msg3 T-C-RNTI to active C-RNTI map (C-RNTI MAC CE)
 
     TracedCallback<uint8_t, uint16_t> m_srCallback; //!< Callback invoked when a UE requested a SR
 

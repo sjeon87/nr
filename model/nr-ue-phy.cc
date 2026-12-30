@@ -3762,7 +3762,7 @@ NrUePhy::IsDlCtrlMsgRelevantForHdFdd(const Ptr<const NrControlMessage>& msg) con
 }
 
 bool
-NrUePhy::HasScheduledDlData() const
+NrUePhy::HasScheduledDlDataInCurrentSlot() const
 {
     auto isScheduledDlData = [this](const std::shared_ptr<DciInfoElementTdma>& dci) {
         return dci && dci->m_format == DciInfoElementTdma::DL &&
@@ -3777,6 +3777,27 @@ NrUePhy::HasScheduledDlData() const
         if (isScheduledDlData(alloc.m_dci))
         {
             return true;
+        }
+    }
+    return false;
+}
+
+bool
+NrUePhy::HasScheduledDlData() const
+{
+    if (HasScheduledDlDataInCurrentSlot())
+    {
+        return true;
+    }
+    for (const auto& slotAlloc : GetSlotAllocInfoList())
+    {
+        for (const auto& alloc : slotAlloc.m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == DciInfoElementTdma::DL &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA && alloc.m_dci->m_rnti == m_rnti)
+            {
+                return true;
+            }
         }
     }
     return false;
