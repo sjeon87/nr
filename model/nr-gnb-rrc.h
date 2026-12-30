@@ -563,6 +563,14 @@ class NR_EXPORT NrUeManager : public Object
     void SetAwaitingSnStatusTransfer(bool awaiting);
 
     /**
+     * @brief Check whether this UE context is still awaiting source X2 SN STATUS TRANSFER
+     *        for AM DRB PDCP SN synchronization (3GPP TS 38.423 Sec. 8.2.2).
+     *
+     * @return True while X2 SN STATUS TRANSFER has not yet been received or timed out.
+     */
+    bool IsAwaitingSnStatusTransfer() const;
+
+    /**
      * TracedCallback signature for state transition events.
      *
      * @param [in] imsi
