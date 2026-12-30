@@ -309,6 +309,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void DeregisterUe(uint64_t imsi);
 
     /**
+     * @brief Get the UE net devices currently registered with this gNB PHY.
+     *
+     * @return Const reference to the registered UE net device list.
+     */
+    const std::vector<Ptr<NrUeNetDevice>>& GetRegisteredUeDevices() const;
+
+    /**
      * Assign CSI-RS offset of a user
      * @param ueDevice the user device for which will be assign an offset value
      */
@@ -428,6 +435,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      * A primary PHY will send MIB and SIB1. By default, a PHY is "non-primary".
      */
     void SetPrimary();
+
+    /**
+     * @brief Check whether this PHY is marked as the primary PHY of the gNB.
+     *
+     * @return True if this PHY is primary, false otherwise.
+     */
+    bool IsPrimary() const;
 
     /**
      * @brief Start the ue Event Loop
@@ -568,6 +582,15 @@ class NR_EXPORT NrGnbPhy : public NrPhy
 
     bool HasSib19() const;
     void SetSib19Periodicity(Time periodicity);
+    /**
+     * @brief Request an immediate SIB19 broadcast on the next DL-capable subframe boundary.
+     *
+     * Forces QueueSib19() on the next eligible StartSlot() without waiting for
+     * m_sib19Periodicity to elapse (e.g., on transparent feeder-link gateway switchover per
+     * 3GPP TR 38.821 Sec. 5.1 and Sec. 6.2.1). The pending flag resets automatically once
+     * QueueSib19() transmits so subsequent broadcasts resume at m_sib19Periodicity.
+     */
+    void RequestImmediateSib19Broadcast();
     void SetAutoUpdateSib19Ephemeris(bool enable);
     typedef Callback<void, NrRrcSap::SystemInformationBlockType19&> Sib19ProviderCallback;
     void SetSib19EphemerisProvider(Sib19ProviderCallback cb);
@@ -1114,9 +1137,10 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     uint32_t m_kMac{0};                //!< 3GPP Rel-17 NTN K_mac [slots] (UE side)
 
     SfnSf m_currentSlot;      //!< The current slot number
-    bool m_isPrimary{false};  //!< Is this PHY a primary phy?
-    bool m_pendingMib{false}; //!< Whether MIB transmission is deferred to a DL-capable slot
-    bool m_pendingSib{false}; //!< Whether SIB1 transmission is deferred to a DL-capable slot
+    bool m_isPrimary{false};    //!< Is this PHY a primary phy?
+    bool m_pendingMib{false};   //!< Whether MIB transmission is deferred to a DL-capable slot
+    bool m_pendingSib{false};   //!< Whether SIB1 transmission is deferred to a DL-capable slot
+    bool m_pendingSib19{false}; ///< Whether an immediate SIB19 broadcast has been requested
 
     bool m_enableCsiRs{false}; //!< Whether to enable or disable CSI-RS signalling
     CsiRsModel m_csiRsModel{CsiRsModel::CSI_RS_PER_UE}; //!< The CSI-RS model to be used

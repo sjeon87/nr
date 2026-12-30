@@ -176,6 +176,15 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     void RecordOneWayDelaySample() const;
 
     /**
+     * @brief Flush all recorded retarded one-way propagation delay samples.
+     *
+     * Call after an in-place propagation delay step discontinuity (e.g., transparent feeder-link
+     * gateway switchover per 3GPP TR 38.821 Sec. 5.1 and Sec. 6.2.1) so GetRetardedOneWayDelay()
+     * does not linearly interpolate across pre- and post-switchover delays.
+     */
+    void ResetDelayHistory();
+
+    /**
      * @brief Evaluate one-way propagation delay Tp(txTime) at a retarded transmission instant.
      *
      * MultiModelSpectrumChannel::StartTx() evaluates propagation delay at gNB transmission time

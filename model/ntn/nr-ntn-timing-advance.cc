@@ -250,6 +250,13 @@ NrNtnTimingAdvance::GetTrueOneWayDelay() const
 }
 
 void
+NrNtnTimingAdvance::ResetDelayHistory()
+{
+    NS_LOG_FUNCTION(this);
+    m_delayHistory.clear();
+}
+
+void
 NrNtnTimingAdvance::RecordOneWayDelaySample() const
 {
     if (!m_ueMob || !m_satMob)
@@ -315,6 +322,16 @@ NrNtnTimingAdvance::GetRetardedOneWayDelay(Time txTime) const
         const auto& [t1, tp1] = *it;
         const double dtSteps = static_cast<double>((t1 - t0).GetTimeStep());
         if (dtSteps <= 0.0)
+        {
+            return tp1;
+        }
+        // Do not linearly interpolate across an in-place step discontinuity exceeding physical
+        // two-hop orbital delay rates (e.g., transparent feeder-link gateway switchover).
+        constexpr double kMaxPhysicalStepRate = 4e-4;
+        constexpr double kStepNoiseFloorSec = 1e-6;
+        const double dtSec = (t1 - t0).GetSeconds();
+        const double dTpSec = std::abs((tp1 - tp0).GetSeconds());
+        if (dTpSec > kMaxPhysicalStepRate * dtSec + kStepNoiseFloorSec)
         {
             return tp1;
         }

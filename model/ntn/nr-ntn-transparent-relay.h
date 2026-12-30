@@ -93,6 +93,34 @@ class NR_EXPORT NrNtnTransparentRelay : public Object
      */
     void DetachGnbFeederSnrCallbacks();
 
+    /**
+     * Resolve the primary DL PHY of the bound gNB device (falling back to BWP 0).
+     *
+     * @return Primary gNB PHY pointer, or nullptr if no gNB device is bound.
+     */
+    Ptr<NrGnbPhy> GetPrimaryGnbPhy() const;
+
+    /**
+     * Collect all UE devices associated with this relay or registered on the bound gNB
+     * (excluding UEs currently attached to a different cell).
+     *
+     * @return Deduplicated vector of associated UE net devices.
+     */
+    std::vector<Ptr<NrUeNetDevice>> CollectAssociatedUeDevices() const;
+
+    /**
+     * Flush retarded one-way propagation delay history on all associated UEs'
+     * NrNtnTimingAdvance instances and record the post-switchover delay sample.
+     */
+    void FlushUeRetardedDelayHistory();
+
+    /**
+     * Enlarge CellSpecificKoffset on all bound gNB PHYs (scaled by each BWP's slot period)
+     * whenever post-switchover two-hop RTT exceeds the currently configured K_offset
+     * (3GPP TS 38.213 Sec. 4.1).
+     */
+    void UpdateCellSpecificKoffset();
+
     void PeriodicRefresh();
 
     Ptr<NrGnbNetDevice> m_gnbDev;

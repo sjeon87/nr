@@ -67,6 +67,7 @@ NrGnbPhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     m_scheduledCtrlMsgs.clear();
+    m_pendingSib19 = false;
     delete m_gnbCphySapProvider;
     delete m_nrFhPhySapUser;
     m_nrFhPhySapUser = nullptr;
@@ -630,10 +631,206 @@ NrGnbPhy::SetN2Delay(uint32_t delay)
 void
 NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
 {
+    const uint32_t oldKoffset = m_cellSpecificKoffset;
+    const auto oldToSendUl = m_toSendUl;
     m_cellSpecificKoffset = kOffsetSlots;
     if (!m_tddPattern.empty())
     {
         SetTddPattern(m_tddPattern);
+    }
+
+    // When CellSpecificKoffset increases mid-simulation, UL allocations already generated for
+    // upcoming DCI transmission slots were placed at dciSlot + oldK2. Shift their unsent UL
+    // grants and RAR Msg3 allocations to dciSlot + newK2 so RetrieveMsgsFromDCIs() delivers
+    // them with the updated K2 instead of orphaning already-scheduled HARQ processes.
+    if (!m_hasStartedSlot || kOffsetSlots <= oldKoffset || m_tddPattern.empty() || !HasUlSlot() ||
+        m_currentSlot.GetNumerology() != GetNumerology())
+    {
+        return;
+    }
+
+    const uint32_t patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const uint32_t l1l2 = GetL1L2CtrlLatency();
+    if (l1l2 == 0)
+    {
+        return;
+    }
+    const uint32_t startOffset = m_startSlotFinished ? 1u : 0u;
+    const uint32_t endOffset = startOffset + l1l2 - 1u;
+
+    auto refreshSlotMeta = [](SlotAllocInfo& alloc) {
+        std::stable_sort(alloc.m_varTtiAllocInfo.begin(), alloc.m_varTtiAllocInfo.end());
+        alloc.m_numSymAlloc = alloc.GetAllocInfoNumSymbols();
+        bool hasDl = false;
+        bool hasUl = false;
+        for (const auto& v : alloc.m_varTtiAllocInfo)
+        {
+            if (v.m_dci->m_format == DciInfoElementTdma::DL)
+            {
+                hasDl = true;
+            }
+            else if (v.m_dci->m_format == DciInfoElementTdma::UL)
+            {
+                hasUl = true;
+            }
+        }
+        alloc.m_type = (hasDl && hasUl) ? SlotAllocInfo::BOTH
+                       : hasDl          ? SlotAllocInfo::DL
+                       : hasUl          ? SlotAllocInfo::UL
+                                        : SlotAllocInfo::NONE;
+    };
+
+    for (uint32_t dciOffset = endOffset + 1; dciOffset-- > startOffset;)
+    {
+        SfnSf dciSlot = m_currentSlot;
+        dciSlot.Add(dciOffset);
+        const uint32_t dciPos = static_cast<uint32_t>(dciSlot.Normalize() % patternSize);
+        auto oldIt = oldToSendUl.find(dciPos);
+        auto newIt = m_toSendUl.find(dciPos);
+        if (oldIt == oldToSendUl.end() || newIt == m_toSendUl.end() ||
+            oldIt->second.size() != newIt->second.size())
+        {
+            continue;
+        }
+
+        for (size_t idx = oldIt->second.size(); idx-- > 0;)
+        {
+            SfnSf oldTarget = dciSlot;
+            oldTarget.Add(oldIt->second[idx]);
+            SfnSf newTarget = dciSlot;
+            newTarget.Add(newIt->second[idx]);
+            if (newTarget.Normalize() <= oldTarget.Normalize() || !SlotAllocInfoExists(oldTarget))
+            {
+                continue;
+            }
+
+            SlotAllocInfo& oldAlloc = PeekSlotAllocInfo(oldTarget);
+            std::deque<VarTtiAllocInfo> ulGrantsToMove;
+            std::deque<VarTtiAllocInfo> ulCtrlsToCopy;
+            std::deque<VarTtiAllocInfo> keptInOld;
+
+            for (const auto& varTti : oldAlloc.m_varTtiAllocInfo)
+            {
+                if (varTti.m_dci->m_format == DciInfoElementTdma::UL)
+                {
+                    if (varTti.m_dci->m_type == DciInfoElementTdma::CTRL)
+                    {
+                        ulCtrlsToCopy.push_back(varTti);
+                        keptInOld.push_back(varTti);
+                    }
+                    else
+                    {
+                        ulGrantsToMove.push_back(varTti);
+                    }
+                }
+                else
+                {
+                    keptInOld.push_back(varTti);
+                }
+            }
+
+            if (ulGrantsToMove.empty() && oldAlloc.m_buildRarList.empty())
+            {
+                continue;
+            }
+
+            if (SlotAllocInfoExists(newTarget))
+            {
+                SlotAllocInfo& dstAlloc = PeekSlotAllocInfo(newTarget);
+                bool dstHasUlGrant = !dstAlloc.m_buildRarList.empty();
+                bool dstHasUlCtrl = false;
+                const uint8_t symPerSlot = static_cast<uint8_t>(GetSymbolsPerSlot());
+                std::vector<bool> dstUsedSyms(symPerSlot, false);
+                for (const auto& v : dstAlloc.m_varTtiAllocInfo)
+                {
+                    if (v.m_dci->m_format == DciInfoElementTdma::UL)
+                    {
+                        if (v.m_dci->m_type == DciInfoElementTdma::CTRL)
+                        {
+                            dstHasUlCtrl = true;
+                        }
+                        else
+                        {
+                            dstHasUlGrant = true;
+                        }
+                    }
+                    const uint8_t endSym =
+                        std::min<uint8_t>(symPerSlot, v.m_dci->m_symStart + v.m_dci->m_numSym);
+                    for (uint8_t s = v.m_dci->m_symStart; s < endSym; ++s)
+                    {
+                        dstUsedSyms[s] = true;
+                    }
+                }
+                bool symConflict = false;
+                for (const auto& v : ulGrantsToMove)
+                {
+                    const uint8_t endSym =
+                        std::min<uint8_t>(symPerSlot, v.m_dci->m_symStart + v.m_dci->m_numSym);
+                    for (uint8_t s = v.m_dci->m_symStart; s < endSym; ++s)
+                    {
+                        if (dstUsedSyms[s])
+                        {
+                            symConflict = true;
+                            break;
+                        }
+                    }
+                }
+                if (dstHasUlGrant || symConflict)
+                {
+                    continue;
+                }
+                for (const auto& v : ulGrantsToMove)
+                {
+                    dstAlloc.m_varTtiAllocInfo.push_back(v);
+                }
+                if (!dstHasUlCtrl)
+                {
+                    for (const auto& v : ulCtrlsToCopy)
+                    {
+                        dstAlloc.m_varTtiAllocInfo.push_back(v);
+                    }
+                }
+                dstAlloc.m_buildRarList.insert(dstAlloc.m_buildRarList.end(),
+                                               oldAlloc.m_buildRarList.begin(),
+                                               oldAlloc.m_buildRarList.end());
+                oldAlloc.m_buildRarList.clear();
+                oldAlloc.m_varTtiAllocInfo = std::move(keptInOld);
+                refreshSlotMeta(dstAlloc);
+                if (oldAlloc.m_varTtiAllocInfo.empty())
+                {
+                    RetrieveSlotAllocInfo(oldTarget);
+                }
+                else
+                {
+                    refreshSlotMeta(oldAlloc);
+                }
+            }
+            else
+            {
+                SlotAllocInfo movedUl(newTarget);
+                for (const auto& v : ulGrantsToMove)
+                {
+                    movedUl.m_varTtiAllocInfo.push_back(v);
+                }
+                for (const auto& v : ulCtrlsToCopy)
+                {
+                    movedUl.m_varTtiAllocInfo.push_back(v);
+                }
+                movedUl.m_buildRarList = std::move(oldAlloc.m_buildRarList);
+                oldAlloc.m_buildRarList.clear();
+                oldAlloc.m_varTtiAllocInfo = std::move(keptInOld);
+                refreshSlotMeta(movedUl);
+                if (oldAlloc.m_varTtiAllocInfo.empty())
+                {
+                    RetrieveSlotAllocInfo(oldTarget);
+                }
+                else
+                {
+                    refreshSlotMeta(oldAlloc);
+                }
+                PushBackSlotAllocInfo(movedUl);
+            }
+        }
     }
 }
 
@@ -953,9 +1150,45 @@ NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
         {
             dlTimeNs = (slotPeriod * dlSfn.Normalize()).GetNanoSeconds();
         }
-        const int64_t anchorNs = (primary->m_lastSib19TxTime == Time::Min())
-                                     ? 0
-                                     : primary->m_lastSib19TxTime.GetNanoSeconds();
+        int64_t anchorNs = (primary->m_lastSib19TxTime == Time::Min())
+                               ? 0
+                               : primary->m_lastSib19TxTime.GetNanoSeconds();
+        if (primary->m_pendingSib19)
+        {
+            SfnSf cand = primary->m_hasStartedSlot ? primary->m_currentSlot
+                                                   : SfnSf(0, 0, 0, dlSfn.GetNumerology());
+            if (primary->m_hasStartedSlot && primary->m_startSlotFinished)
+            {
+                cand.Add(1);
+            }
+            const uint32_t slotsPerSubframe = 1U << cand.GetNumerology();
+            const uint32_t patternLen =
+                std::max<uint32_t>(1, static_cast<uint32_t>(primary->m_tddPattern.size()));
+            const uint32_t maxSearchSlots = patternLen * slotsPerSubframe + slotsPerSubframe;
+            for (uint32_t step = 0; step < maxSearchSlots; ++step)
+            {
+                if (cand.GetSlot() == 0 &&
+                    (primary->m_tddPattern.empty() ||
+                     primary->IsDlCapableSlot(
+                         primary->m_tddPattern[cand.Normalize() % primary->m_tddPattern.size()])))
+                {
+                    break;
+                }
+                cand.Add(1);
+            }
+            if (primary->m_hasStartedSlot &&
+                primary->m_currentSlot.GetNumerology() == cand.GetNumerology())
+            {
+                const int64_t candDelta = static_cast<int64_t>(cand.Normalize()) -
+                                          static_cast<int64_t>(primary->m_currentSlot.Normalize());
+                anchorNs = primary->m_lastSlotStart.GetNanoSeconds() +
+                           candDelta * slotPeriod.GetNanoSeconds();
+            }
+            else
+            {
+                anchorNs = (slotPeriod * cand.Normalize()).GetNanoSeconds();
+            }
+        }
         const int64_t deltaNs = dlTimeNs - anchorNs;
         if (deltaNs >= 0 && (deltaNs % effPeriodNs) == 0)
         {
@@ -1212,6 +1445,16 @@ NrGnbPhy::SetSib19Periodicity(Time periodicity)
 }
 
 void
+NrGnbPhy::RequestImmediateSib19Broadcast()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_hasSib19)
+    {
+        m_pendingSib19 = true;
+    }
+}
+
+void
 NrGnbPhy::SetAutoUpdateSib19Ephemeris(bool enable)
 {
     m_autoUpdateSib19Ephemeris = enable;
@@ -1235,6 +1478,7 @@ NrGnbPhy::QueueSib19()
     msg->SetSourceBwpArfcn(DoGetArfcn());
     EnqueueCtrlMsgNow(msg);
     m_lastSib19TxTime = now;
+    m_pendingSib19 = false;
 }
 
 bool
@@ -1335,7 +1579,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
 
             const bool sib19Due =
                 m_hasSib19 &&
-                (m_lastSib19TxTime == Time::Min() ||
+                (m_pendingSib19 || m_lastSib19TxTime == Time::Min() ||
                  (Simulator::Now() - m_lastSib19TxTime >= m_sib19Periodicity));
             const bool hasPendingSystemInfo = m_pendingMib || m_pendingSib || sib19Due;
             const bool canSendSystemInfo =
@@ -3024,6 +3268,18 @@ NrGnbPhy::SetPrimary()
 {
     NS_LOG_FUNCTION(this);
     m_isPrimary = true;
+}
+
+bool
+NrGnbPhy::IsPrimary() const
+{
+    return m_isPrimary;
+}
+
+const std::vector<Ptr<NrUeNetDevice>>&
+NrGnbPhy::GetRegisteredUeDevices() const
+{
+    return m_deviceMap;
 }
 
 void
