@@ -1017,7 +1017,8 @@ NrNtnF1CProxy::ExecuteCellDlTransfer(uint64_t eventId, std::function<void(NrGnbR
 void
 NrNtnF1CProxy::ScheduleUeDlTransfer(uint16_t rnti,
                                     bool isRelease,
-                                    std::function<void(NrGnbRrcSapUser*)> fn)
+                                    std::function<void(NrGnbRrcSapUser*)> fn,
+                                    bool cancelPendingNonRelease)
 {
     if (m_disposed || !m_realUser || !IsRrcAlive())
     {
@@ -1030,6 +1031,12 @@ NrNtnF1CProxy::ScheduleUeDlTransfer(uint16_t rnti,
         return;
     }
     auto& state = m_ueDlState[rnti];
+    if (cancelPendingNonRelease)
+    {
+        CancelUePendingNonReleaseDlEvents(state);
+        state.lastDlDeliveryTime =
+            state.pendingReleaseEventIds.empty() ? Seconds(0) : state.lastReleaseDeliveryTime;
+    }
 
     ++m_dlCount;
     const Time now = Simulator::Now();
@@ -1403,9 +1410,16 @@ NrNtnF1CProxy::SendSystemInformation(uint16_t cellId, SystemInformation msg)
 void
 NrNtnF1CProxy::SendRrcConnectionSetup(uint16_t rnti, RrcConnectionSetup msg)
 {
-    ScheduleUeDlTransfer(rnti, false, [rnti, msg](NrGnbRrcSapUser* target) {
-        target->SendRrcConnectionSetup(rnti, msg);
-    });
+    // 3GPP TS 38.331 Sec. 5.3.3.4 / TS 38.473 Sec. 8.4.1: when a UE reconnects on an existing
+    // C-RNTI via ResetContextForFreshConnection(), CU re-establishes SRB1 PDCP/RLC-AM in-place
+    // without RemoveUe()/SetupUe() before sending RRCSetup on SRB0. Cancel pending non-release
+    // DL RRC events so an aborted Handover Command or reconfiguration cannot deliver ahead of
+    // RRCSetup and poison the freshly reset SRB1 at SN=0.
+    ScheduleUeDlTransfer(
+        rnti,
+        false,
+        [rnti, msg](NrGnbRrcSapUser* target) { target->SendRrcConnectionSetup(rnti, msg); },
+        true);
 }
 
 void
@@ -1444,9 +1458,11 @@ NrNtnF1CProxy::SendRrcConnectionRelease(uint16_t rnti, RrcConnectionRelease msg)
 void
 NrNtnF1CProxy::SendRrcConnectionReject(uint16_t rnti, RrcConnectionReject msg)
 {
-    ScheduleUeDlTransfer(rnti, false, [rnti, msg](NrGnbRrcSapUser* target) {
-        target->SendRrcConnectionReject(rnti, msg);
-    });
+    ScheduleUeDlTransfer(
+        rnti,
+        false,
+        [rnti, msg](NrGnbRrcSapUser* target) { target->SendRrcConnectionReject(rnti, msg); },
+        true);
 }
 
 Ptr<Packet>
@@ -1530,7 +1546,7 @@ NrNtnF1SplitManager::DoDispose()
 void
 NrNtnF1SplitManager::Cleanup()
 {
-    CancelPendingAttachEvents();
+    DisconnectUeDrbTraces();
     DisconnectRrcTraces();
 
     auto proxies = std::move(m_f1uProxies);
@@ -1551,6 +1567,67 @@ NrNtnF1SplitManager::Cleanup()
     }
 
     m_gnbDev = nullptr;
+}
+
+void
+NrNtnF1SplitManager::HookUeManagerDrbCreated(uint16_t rnti, Ptr<NrUeManager> ueMgr)
+{
+    if (m_disposed || !ueMgr)
+    {
+        return;
+    }
+    auto it = m_hookedUeManagers.find(rnti);
+    if (it != m_hookedUeManagers.end())
+    {
+        if (it->second == ueMgr)
+        {
+            return;
+        }
+        Ptr<NrUeManager> prevUe = it->second;
+        m_hookedUeManagers.erase(it);
+        if (prevUe)
+        {
+            prevUe->TraceDisconnectWithoutContext(
+                "DrbCreated",
+                MakeCallback(&NrNtnF1SplitManager::OnDrbCreated, this));
+        }
+    }
+    ueMgr->TraceConnectWithoutContext("DrbCreated",
+                                      MakeCallback(&NrNtnF1SplitManager::OnDrbCreated, this));
+    m_hookedUeManagers[rnti] = ueMgr;
+}
+
+void
+NrNtnF1SplitManager::UnhookUeManagerDrbCreated(uint16_t rnti)
+{
+    auto it = m_hookedUeManagers.find(rnti);
+    if (it != m_hookedUeManagers.end())
+    {
+        Ptr<NrUeManager> ueMgr = it->second;
+        m_hookedUeManagers.erase(it);
+        if (ueMgr)
+        {
+            ueMgr->TraceDisconnectWithoutContext(
+                "DrbCreated",
+                MakeCallback(&NrNtnF1SplitManager::OnDrbCreated, this));
+        }
+    }
+}
+
+void
+NrNtnF1SplitManager::DisconnectUeDrbTraces()
+{
+    auto hooked = std::move(m_hookedUeManagers);
+    m_hookedUeManagers.clear();
+    for (auto& [rnti, ueMgr] : hooked)
+    {
+        if (ueMgr)
+        {
+            ueMgr->TraceDisconnectWithoutContext(
+                "DrbCreated",
+                MakeCallback(&NrNtnF1SplitManager::OnDrbCreated, this));
+        }
+    }
 }
 
 void
@@ -1579,52 +1656,6 @@ NrNtnF1SplitManager::DisconnectRrcTraces()
     }
     m_tracesConnected = false;
     m_rrc = nullptr;
-}
-
-void
-NrNtnF1SplitManager::CancelPendingAttachEvents()
-{
-    if (m_hoPrepAttachEvent.IsPending())
-    {
-        Simulator::Cancel(m_hoPrepAttachEvent);
-    }
-    m_hoPrepAttachEvent = EventId();
-
-    auto pending = std::move(m_pendingAttachEvents);
-    m_pendingAttachEvents.clear();
-    for (auto& [id, ev] : pending)
-    {
-        if (ev.IsPending())
-        {
-            Simulator::Cancel(ev);
-        }
-    }
-}
-
-void
-NrNtnF1SplitManager::ScheduleAttachNewBearers(Time delay)
-{
-    if (m_disposed)
-    {
-        return;
-    }
-    const uint64_t eventId = ++m_nextAttachEventId;
-    EventId ev = Simulator::Schedule(delay,
-                                     &NrNtnF1SplitManager::OnScheduledAttachBearers,
-                                     this,
-                                     eventId);
-    m_pendingAttachEvents.emplace(eventId, ev);
-}
-
-void
-NrNtnF1SplitManager::OnScheduledAttachBearers(uint64_t eventId)
-{
-    m_pendingAttachEvents.erase(eventId);
-    if (m_disposed)
-    {
-        return;
-    }
-    AttachNewBearers();
 }
 
 void
@@ -1658,8 +1689,7 @@ NrNtnF1SplitManager::Install(Ptr<NrGnbNetDevice> gnbDev, DelayProviderCallback d
         return false;
     }
 
-    if (m_gnbDev || m_rrc || m_f1cProxy || !m_f1uProxies.empty() || !m_pendingAttachEvents.empty() ||
-        m_hoPrepAttachEvent.IsPending())
+    if (m_gnbDev || m_rrc || m_f1cProxy || !m_f1uProxies.empty() || !m_hookedUeManagers.empty())
     {
         Cleanup();
     }
@@ -1740,20 +1770,14 @@ NrNtnF1SplitManager::OnNewUeContext(uint16_t /*cellId*/, uint16_t rnti)
     {
         return;
     }
-    Ptr<NrUeManager> ueMgr = m_rrc->GetUeManager(rnti);
-    if (!ueMgr || ueMgr->GetState() != NrUeManager::HANDOVER_JOINING)
-    {
-        return;
-    }
-    if (!m_hoPrepAttachEvent.IsPending())
-    {
-        m_hoPrepAttachEvent =
-            Simulator::Schedule(Seconds(0), &NrNtnF1SplitManager::OnHoPrepAttachBearers, this);
-    }
+    HookUeManagerDrbCreated(rnti, m_rrc->GetUeManager(rnti));
 }
 
 void
-NrNtnF1SplitManager::OnRxRrcConnectionReconfigurationCompleted(uint16_t /*rnti*/)
+NrNtnF1SplitManager::OnDrbCreated(uint64_t /*imsi*/,
+                                  uint16_t /*cellId*/,
+                                  uint16_t /*rnti*/,
+                                  uint8_t /*lcid*/)
 {
     if (m_disposed)
     {
@@ -1763,9 +1787,8 @@ NrNtnF1SplitManager::OnRxRrcConnectionReconfigurationCompleted(uint16_t /*rnti*/
 }
 
 void
-NrNtnF1SplitManager::OnHoPrepAttachBearers()
+NrNtnF1SplitManager::OnRxRrcConnectionReconfigurationCompleted(uint16_t /*rnti*/)
 {
-    m_hoPrepAttachEvent = EventId();
     if (m_disposed)
     {
         return;
@@ -1782,10 +1805,7 @@ NrNtnF1SplitManager::OnConnectionEstablished(uint64_t /*imsi*/,
     {
         return;
     }
-    // Attach F1-U proxies right after RRC finishes creating DRBs (schedule slightly after initial
-    // context setup completes as well).
     AttachNewBearers();
-    ScheduleAttachNewBearers(MilliSeconds(5));
 }
 
 void
@@ -1795,6 +1815,7 @@ NrNtnF1SplitManager::OnConnectionRelease(uint64_t /*imsi*/, uint16_t /*cellId*/,
     {
         return;
     }
+    UnhookUeManagerDrbCreated(rnti);
     DetachBearersForUe(rnti);
 }
 
@@ -1807,6 +1828,27 @@ NrNtnF1SplitManager::AttachNewBearers()
     }
     Ptr<NrGnbRrc> rrc = m_gnbDev->GetRrc();
     const auto ueMap = rrc->GetUeMap();
+
+    // Prune DrbCreated hooks for UEs no longer present in ueMap or replaced on the same RNTI.
+    for (auto it = m_hookedUeManagers.begin(); it != m_hookedUeManagers.end();)
+    {
+        auto ueIt = ueMap.find(it->first);
+        if (ueIt == ueMap.end() || ueIt->second != it->second)
+        {
+            Ptr<NrUeManager> staleUe = it->second;
+            it = m_hookedUeManagers.erase(it);
+            if (staleUe)
+            {
+                staleUe->TraceDisconnectWithoutContext(
+                    "DrbCreated",
+                    MakeCallback(&NrNtnF1SplitManager::OnDrbCreated, this));
+            }
+        }
+        else
+        {
+            ++it;
+        }
+    }
 
     // Prune stale proxies for released UEs, released DRBs, or recreated bearer instances.
     std::vector<Ptr<NrNtnF1UProxy>> staleProxies;
@@ -1852,6 +1894,7 @@ NrNtnF1SplitManager::AttachNewBearers()
         {
             continue;
         }
+        HookUeManagerDrbCreated(rnti, ueMgr);
         for (const auto& [drbId, drbInfo] : ueMgr->GetDrbMap())
         {
             if (!drbInfo || !drbInfo->m_pdcp || !drbInfo->m_rlc ||

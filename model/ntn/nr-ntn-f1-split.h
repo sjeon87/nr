@@ -28,6 +28,7 @@ namespace ns3
 
 class NrGnbRrc;
 class NrGnbRrcProtocolIdeal;
+class NrUeManager;
 
 namespace nr
 {
@@ -449,10 +450,15 @@ class NR_EXPORT NrNtnF1CProxy : public Object, public NrGnbRrcSapProvider, publi
      * @param rnti Target UE C-RNTI.
      * @param isRelease True for RrcConnectionRelease; false for all other UE DL RRC transfers.
      * @param fn Callback invoking the target NrGnbRrcSapUser method.
+     * @param cancelPendingNonRelease True for fresh-connection SRB0 responses (RRCSetup /
+     *        RRCReject) to cancel stale in-flight non-release DL RRC messages from a superseded
+     *        connection context before scheduling this transfer (3GPP TS 38.331 Sec. 5.3.3.4 /
+     *        TS 38.473 Sec. 8.4.1).
      */
     void ScheduleUeDlTransfer(uint16_t rnti,
                               bool isRelease,
-                              std::function<void(NrGnbRrcSapUser*)> fn);
+                              std::function<void(NrGnbRrcSapUser*)> fn,
+                              bool cancelPendingNonRelease = false);
 
     /**
      * Execute a scheduled UE-associated DL F1-C transfer if the proxy has not been disposed.
@@ -545,14 +551,27 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
 
   private:
     /**
-     * @brief Handle NrGnbRrc::NewUeContext so incoming HO/CHO target DRBs created during
-     *        DoRecvHandoverRequest() receive F1-U proxies immediately after preparation
-     *        (3GPP TS 38.401 Sec. 8.2.2).
+     * @brief Handle NrGnbRrc::NewUeContext by hooking NrUeManager::DrbCreated on the newly
+     *        created UE context so every initial-attach, dynamic dedicated, and HO/CHO target DRB
+     *        receives an F1-U proxy synchronously upon creation (3GPP TS 38.401 Sec. 8.1 /
+     *        TS 38.473 Sec. 8.3.1).
      *
      * @param cellId Serving cell identifier.
      * @param rnti Newly allocated UE C-RNTI.
      */
     void OnNewUeContext(uint16_t cellId, uint16_t rnti);
+
+    /**
+     * @brief Handle NrUeManager::DrbCreated synchronously inside
+     *        NrUeManager::SetupDataRadioBearer() so newly created DRBs immediately route DL/UL
+     *        traffic and TS 38.425 DDDS flow control through F1-U without polling timers.
+     *
+     * @param imsi UE International Mobile Subscriber Identity.
+     * @param cellId Serving cell identifier.
+     * @param rnti UE C-RNTI.
+     * @param lcid Logical channel identifier of the created DRB.
+     */
+    void OnDrbCreated(uint64_t imsi, uint16_t cellId, uint16_t rnti, uint8_t lcid);
 
     /**
      * @brief Handle NrGnbRrc::RxRrcConnectionReconfigurationCompleted synchronously before
@@ -564,14 +583,9 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     void OnRxRrcConnectionReconfigurationCompleted(uint16_t rnti);
 
     /**
-     * @brief Execute the zero-delay post-HO-preparation AttachNewBearers() scan.
-     */
-    void OnHoPrepAttachBearers();
-
-    /**
-     * @brief Handle RRC bearer-availability traces (ConnectionEstablished,
-     *        ConnectionReconfiguration, and HandoverEndOk) by attaching F1-U proxies to new
-     *        DRBs immediately and scheduling a 5 ms follow-up scan.
+     * @brief Handle RRC bearer-lifecycle traces (ConnectionEstablished,
+     *        ConnectionReconfiguration, and HandoverEndOk) by reconciling active DRBs and pruning
+     *        stale F1-U proxies synchronously.
      *
      * @param imsi UE International Mobile Subscriber Identity.
      * @param cellId Serving cell identifier.
@@ -580,8 +594,9 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     void OnConnectionEstablished(uint64_t imsi, uint16_t cellId, uint16_t rnti);
 
     /**
-     * @brief Handle NrGnbRrc::NotifyConnectionRelease by detaching and disposing all F1-U
-     *        proxies owned by the departing UE (3GPP TS 38.473 Sec. 8.3.3).
+     * @brief Handle NrGnbRrc::NotifyConnectionRelease by disconnecting NrUeManager::DrbCreated
+     *        and detaching/disposing all F1-U proxies owned by the departing UE
+     *        (3GPP TS 38.473 Sec. 8.3.3).
      *
      * @param imsi Departing UE International Mobile Subscriber Identity.
      * @param cellId Serving cell identifier.
@@ -590,23 +605,25 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     void OnConnectionRelease(uint64_t imsi, uint16_t cellId, uint16_t rnti);
 
     /**
-     * @brief Schedule a tracked deferred AttachNewBearers() scan.
+     * @brief Connect NrUeManager::DrbCreated for @p ueMgr if not already hooked.
      *
-     * @param delay Delay before running AttachNewBearers().
+     * @param rnti UE C-RNTI owning @p ueMgr.
+     * @param ueMgr Active NrUeManager instance to observe.
      */
-    void ScheduleAttachNewBearers(Time delay);
+    void HookUeManagerDrbCreated(uint16_t rnti, Ptr<NrUeManager> ueMgr);
 
     /**
-     * @brief Execute a scheduled deferred AttachNewBearers() event if not disposed.
+     * @brief Disconnect NrUeManager::DrbCreated and drop the held NrUeManager reference for
+     *        @p rnti.
      *
-     * @param eventId Tracking identifier of the scheduled attach event.
+     * @param rnti Target UE C-RNTI.
      */
-    void OnScheduledAttachBearers(uint64_t eventId);
+    void UnhookUeManagerDrbCreated(uint16_t rnti);
 
     /**
-     * @brief Cancel all pending deferred AttachNewBearers() events.
+     * @brief Disconnect all hooked NrUeManager::DrbCreated callbacks and release held references.
      */
-    void CancelPendingAttachEvents();
+    void DisconnectUeDrbTraces();
 
     /**
      * @brief Disconnect all raw-this RRC trace callbacks from the managed NrGnbRrc.
@@ -621,7 +638,7 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     void DetachBearersForUe(uint16_t rnti);
 
     /**
-     * @brief Release all trace hooks, pending attach events, and owned F1-C/F1-U proxies.
+     * @brief Release all trace hooks and owned F1-C/F1-U proxies.
      */
     void Cleanup();
 
@@ -634,10 +651,8 @@ class NR_EXPORT NrNtnF1SplitManager : public Object
     Time m_dddsInterval{MilliSeconds(10)};   ///< DDDS reporting periodicity for F1-U proxies
     bool m_disposed{false};                  ///< True once DoDispose() or destructor ran
     bool m_tracesConnected{false};           ///< True while RRC trace callbacks are connected
-    EventId m_hoPrepAttachEvent;             ///< Coalesced 0 ns post-HO-preparation attach event
-    uint64_t m_nextAttachEventId{0};         ///< Monotonic ID for deferred AttachNewBearers events
-    std::map<uint64_t, EventId>
-        m_pendingAttachEvents; ///< Pending deferred AttachNewBearers events
+    std::map<uint16_t, Ptr<NrUeManager>>
+        m_hookedUeManagers; ///< Active NrUeManagers hooked on DrbCreated, keyed by RNTI
 
     /// Active F1-U proxies keyed by (static_cast<uint32_t>(rnti) << 8) | drbId
     std::map<uint32_t, Ptr<NrNtnF1UProxy>> m_f1uProxies;
