@@ -2398,7 +2398,7 @@ NrSpectrumPhy::StartRxDataInternal(const Ptr<NrSpectrumSignalParametersDataFrame
                 return;
             }
             if (!m_hasRnti || params->cellId != GetCellId() || params->rnti != m_rnti ||
-                (!m_transportBlocks.contains(m_rnti) && !uePhy->HasScheduledDlData()))
+                (!m_transportBlocks.contains(m_rnti) && !uePhy->HasScheduledDlDataInCurrentSlot()))
             {
                 NS_LOG_DEBUG("HD-FDD UE has no scheduled PDSCH TB in this slot; ignoring DL DATA");
                 return;

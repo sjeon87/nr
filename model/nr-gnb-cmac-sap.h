@@ -221,6 +221,19 @@ class NR_EXPORT NrGnbCmacSapUser
      * @return true if the random access in connected mode is completed
      */
     virtual bool IsRandomAccessCompleted(uint16_t rnti) = 0;
+
+    /**
+     * @brief Notify RRC that a Temporary C-RNTI allocated for contention-based RA resolved to
+     *        an active C-RNTI via a Msg3 C-RNTI MAC CE (3GPP TS 38.321 Sec. 5.1.5).
+     *
+     * @param tempRnti Temporary C-RNTI assigned in the RAR Msg3 grant.
+     * @param activeCrnti Active C-RNTI carried in the Msg3 C-RNTI MAC CE.
+     */
+    virtual void NotifyTemporaryCellRntiResolved(uint16_t tempRnti, uint16_t activeCrnti)
+    {
+        (void)tempRnti;
+        (void)activeCrnti;
+    }
 };
 
 } // namespace ns3

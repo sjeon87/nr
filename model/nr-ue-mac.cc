@@ -402,6 +402,13 @@ NrUeMac::DoNotifyConnectionSuccessful()
     m_preambleTransmissionCounter = 0;
     m_raForSrFallback = false;
     m_phySapProvider->NotifyConnectionSuccessful();
+    if (!IsRandomAccessOngoing() && m_rnti != 0 && m_rnti != std::numeric_limits<uint16_t>::max() &&
+        m_srState == INACTIVE && GetTotalBufSize() > 0)
+    {
+        m_srState = TO_SEND;
+        m_srCounter = 0;
+        m_lastSrSent = Time::Min();
+    }
 }
 
 void
@@ -575,10 +582,13 @@ NrUeMac::DoTransmitBufferStatusReport(NrMacSapProvider::BufferStatusReportParame
 
     // Re-arm the SR whenever new buffer status arrives while backlogged, as the UE keeps
     // requesting resources while a BSR is pending and no UL-SCH resources are available
-    // (3GPP TS 38.321, clauses 5.4.4 and 5.4.5). Gate both INACTIVE and ACTIVE on
-    // GetTotalBufSize() > 0 so an all-zero BSR (e.g., RETX ACK drain or RLC re-establishment)
-    // updates m_ulBsrReceived without waking an INACTIVE MAC into sending a spurious SR.
-    if (GetTotalBufSize() > 0 && (m_srState == INACTIVE || m_srState == ACTIVE))
+    // (3GPP TS 38.321, clauses 5.4.4 and 5.4.5). Suppress PUCCH SR arming while an RA procedure
+    // is already ongoing (clause 5.1.1 / 5.4.4) so BSR updates during an in-flight NTN RTT
+    // update m_ulBsrReceived without launching an overlapping fallback RACH. Gate both INACTIVE
+    // and ACTIVE on GetTotalBufSize() > 0 so an all-zero BSR updates m_ulBsrReceived without
+    // waking an INACTIVE MAC into sending a spurious SR.
+    if (!IsRandomAccessOngoing() && GetTotalBufSize() > 0 &&
+        (m_srState == INACTIVE || m_srState == ACTIVE))
     {
         if (m_srState == INACTIVE)
         {
@@ -822,6 +832,14 @@ NrUeMac::DoSlotIndication(const SfnSf& sfn)
 
     RefreshHarqProcessesPacketBuffer();
 
+    // 3GPP TS 38.321 Sec. 5.1.1 / Sec. 5.4.4: only one RA procedure may be ongoing at any time;
+    // suppress PUCCH SR transmissions and overlapping sr-TransMax fallback RACH restarts while
+    // an RA procedure is in progress.
+    if (IsRandomAccessOngoing())
+    {
+        return;
+    }
+
     // A pending scheduling request is transmitted on the first occasion on which
     // sr-ProhibitTimer is not running (3GPP TS 38.321, clause 5.4.4). While the timer runs the
     // request stays pending, so a backlogged UE asks again as soon as it is allowed to, without
@@ -932,6 +950,14 @@ NrUeMac::DoReceivePhyPdu(Ptr<Packet> p)
     {
         m_raContentionResolutionEvent.Cancel();
         m_preambleTransmissionCounter = 0;
+        if (!IsRandomAccessOngoing() && m_rnti != 0 &&
+            m_rnti != std::numeric_limits<uint16_t>::max() && m_srState == INACTIVE &&
+            GetTotalBufSize() > 0)
+        {
+            m_srState = TO_SEND;
+            m_srCounter = 0;
+            m_lastSrSent = Time::Min();
+        }
     }
 
     NrMacHeaderVs header;
@@ -978,6 +1004,19 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
     m_noRaResponseReceivedEvent.Cancel();
     const bool isConnectedFallbackRa =
         m_raForSrFallback && (m_rnti != 0) && (m_rnti != std::numeric_limits<uint16_t>::max());
+    if (raResponse.ulMsg3Dci == nullptr)
+    {
+        NS_LOG_WARN("Received RAR with null ulMsg3Dci; aborting Msg3 processing");
+        m_preambleTransmissionCounter = 0;
+        m_raForSrFallback = false;
+        if (isConnectedFallbackRa && GetTotalBufSize() > 0 && m_srState == INACTIVE)
+        {
+            m_srState = TO_SEND;
+            m_srCounter = 0;
+            m_lastSrSent = Time::Min();
+        }
+        return;
+    }
     NS_LOG_INFO(" IMSI " << m_imsi << " RNTI " << m_rnti << " received RAR for RA preamble ID "
                          << +m_raPreambleId
                          << (isConnectedFallbackRa ? ", preserving active C-RNTI (Msg3 T-C-RNTI = "
@@ -998,12 +1037,6 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
         // 3GPP TS 38.321 Sec. 5.1.4 / Sec. 5.1.5 / Sec. 6.1.3.2: connected-mode sr-TransMax
         // fallback CBRA preserves the active C-RNTI and active UL HARQ state, skips
         // SetTemporaryCellRnti(), and transmits the C-RNTI MAC CE plus SHORT_BSR on Msg3.
-        m_cmacSapUser->NotifyRandomAccessSuccessful();
-        if (m_rnti == 0 || m_rnti == std::numeric_limits<uint16_t>::max() || m_ulDci == nullptr)
-        {
-            return;
-        }
-
         bool crntiCeSent = false;
         if (m_ulDci->m_tbSize >= CRNTI_CE_BYTES)
         {
@@ -1020,21 +1053,42 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
         if (m_ulDciTotalUsed + SHORT_BSR_BYTES <= m_ulDci->m_tbSize)
         {
             SendBufferStatusReport(m_ulDciSfnsf, m_ulDci->m_symStart, true);
-            m_srState = (GetTotalBufSize() > 0) ? ACTIVE : INACTIVE;
         }
 
-        if (m_enableMsg4ContentionResolution && crntiCeSent)
+        if (!crntiCeSent)
         {
+            m_preambleTransmissionCounter = 0;
+            m_raForSrFallback = false;
+            if (GetTotalBufSize() > 0)
+            {
+                m_srState = TO_SEND;
+                m_srCounter = 0;
+                m_lastSrSent = Time::Min();
+            }
+            else
+            {
+                m_srState = INACTIVE;
+            }
+            return;
+        }
+
+        if (m_enableMsg4ContentionResolution)
+        {
+            // Defer NotifyRandomAccessSuccessful() until a resolving new-TX UL DCI addressed
+            // to the active C-RNTI arrives (3GPP TS 38.321 Sec. 5.1.5).
             m_raContentionResolutionEvent.Cancel();
             Time timeout = m_raContentionResolutionTimer +
                            (m_phySapProvider ? m_phySapProvider->GetNtnRaWindowOffset() : Time(0));
             m_raContentionResolutionEvent =
                 Simulator::Schedule(timeout, &NrUeMac::RaContentionResolutionTimeout, this);
+            m_srState = INACTIVE;
         }
         else
         {
             m_preambleTransmissionCounter = 0;
             m_raForSrFallback = false;
+            m_srState = (GetTotalBufSize() > 0) ? ACTIVE : INACTIVE;
+            m_cmacSapUser->NotifyRandomAccessSuccessful();
         }
         return;
     }
@@ -1106,6 +1160,14 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
     if (!contentionResolutionStarted)
     {
         m_preambleTransmissionCounter = 0;
+        if (!IsRandomAccessOngoing() && m_rnti != 0 &&
+            m_rnti != std::numeric_limits<uint16_t>::max() && m_srState == INACTIVE &&
+            GetTotalBufSize() > 0)
+        {
+            m_srState = TO_SEND;
+            m_srCounter = 0;
+            m_lastSrSent = Time::Min();
+        }
     }
 }
 
@@ -1170,6 +1232,14 @@ NrUeMac::ProcessUlDci(const Ptr<NrUlDciMessage>& dciMsg)
         m_raContentionResolutionEvent.Cancel();
         m_preambleTransmissionCounter = 0;
         m_raForSrFallback = false;
+        if (m_cmacSapUser)
+        {
+            m_cmacSapUser->NotifyRandomAccessSuccessful();
+        }
+        if (m_rnti == 0 || m_rnti == std::numeric_limits<uint16_t>::max() || m_ulDci == nullptr)
+        {
+            return;
+        }
     }
 
     const int stateMachineNewTxFlag = isNewTx ? 1 : 0;
@@ -1814,10 +1884,19 @@ NrUeMac::RaResponseTimeout(bool contention)
         m_preambleTransmissionCounter == std::numeric_limits<uint8_t>::max())
     {
         NS_LOG_INFO("RAR timeout, preambleTransMax reached => giving up");
+        const bool wasConnectedFallback = m_raForSrFallback;
         m_raForSrFallback = false;
         m_preambleTransmissionCounter = 0;
         m_raPreambleId = 255;
         m_cmacSapUser->NotifyRandomAccessFailed();
+        if (wasConnectedFallback && !IsRandomAccessOngoing() && m_rnti != 0 &&
+            m_rnti != std::numeric_limits<uint16_t>::max() && m_srState == INACTIVE &&
+            GetTotalBufSize() > 0)
+        {
+            m_srState = TO_SEND;
+            m_srCounter = 0;
+            m_lastSrSent = Time::Min();
+        }
     }
     else
     {
@@ -1924,6 +2003,14 @@ NrUeMac::IsRaResponseWindowOpen() const
     return m_waitingForRaResponse ||
            (m_startWaitingForRaResponseEvent.IsPending() &&
             Simulator::Now() >= TimeStep(m_startWaitingForRaResponseEvent.GetTs()));
+}
+
+bool
+NrUeMac::IsRandomAccessOngoing() const
+{
+    return m_raForSrFallback || m_waitingForRaResponse ||
+           m_startWaitingForRaResponseEvent.IsPending() ||
+           m_noRaResponseReceivedEvent.IsPending() || m_raContentionResolutionEvent.IsPending();
 }
 
 void

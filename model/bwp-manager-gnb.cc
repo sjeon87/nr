@@ -250,13 +250,15 @@ BwpManagerGnb::DoUlReceiveMacCe(nr::MacCeListElement_s bsr, uint8_t componentCar
 {
     NS_LOG_FUNCTION(this);
     NS_ASSERT(m_algorithm != nullptr);
-    NS_ASSERT_MSG(bsr.m_macCeType == nr::MacCeListElement_s::BSR,
+    NS_ASSERT_MSG(bsr.m_macCeType == nr::MacCeListElement_s::BSR ||
+                      bsr.m_macCeType == nr::MacCeListElement_s::CRNTI,
                   "Received a Control Message not allowed " << bsr.m_macCeType);
     NS_ASSERT_MSG(m_ccmMacSapProviderMap.find(componentCarrierId) != m_ccmMacSapProviderMap.end(),
                   "Mac sap provider does not exist.");
 
-    NS_LOG_DEBUG("Routing BSR for UE " << bsr.m_rnti << " to source CC id "
-                                       << static_cast<uint32_t>(componentCarrierId));
+    NS_LOG_DEBUG("Routing UL MAC CE (type " << bsr.m_macCeType << ") for UE " << bsr.m_rnti
+                                            << " to source CC id "
+                                            << static_cast<uint32_t>(componentCarrierId));
 
     if (m_ccmMacSapProviderMap.find(componentCarrierId) != m_ccmMacSapProviderMap.end())
     {

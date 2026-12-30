@@ -580,6 +580,15 @@ class NR_EXPORT NrUeMac : public Object
 
     void StartWaitingForRaResponse();
     void RaContentionResolutionTimeout();
+
+    /**
+     * @brief Check whether a random access procedure is currently ongoing (3GPP TS 38.321
+     *        Sec. 5.1.1 / Sec. 5.4.4).
+     *
+     * @return True if an RA procedure is waiting for RAR, retrying, or awaiting contention
+     *         resolution.
+     */
+    bool IsRandomAccessOngoing() const;
     bool m_rachConfigured = false;                  ///< is RACH configured?
     NrUeCmacSapProvider::RachConfig m_rachConfig{}; ///< RACH configuration
     uint8_t m_preambleTransmissionCounter{0};       ///< preamble transmission counter

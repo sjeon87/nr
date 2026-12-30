@@ -1110,9 +1110,25 @@ NrMacSchedulerNs3::DoSchedUlMacCtrlInfoReq(
                 BSRReceivedFromUe(element);
             }
         }
+        else if (element.m_macCeType == MacCeElement::CRNTI)
+        {
+            // 3GPP TS 38.321 Sec. 5.1.5: receiving a Msg3 C-RNTI MAC CE requires a new-TX UL
+            // grant addressed to the UE's active C-RNTI for contention resolution and bootstrap
+            // BSR recovery when Msg3 carries no non-zero post-deduction BSR.
+            auto ueIt = m_ueMap.find(element.m_rnti);
+            if (ueIt != m_ueMap.end())
+            {
+                const uint32_t crGrantSize = 12 + 2 + MAC_SUBHEADER_SIZE;
+                ueIt->second->m_crntiGrantBytesPending = crGrantSize;
+            }
+            else
+            {
+                NS_LOG_WARN("Ignoring C-RNTI MAC CE for unknown RNTI " << element.m_rnti);
+            }
+        }
         else
         {
-            NS_LOG_INFO("Ignoring received CTRL message because it's not a BSR");
+            NS_LOG_INFO("Ignoring received CTRL message because it's not a BSR or C-RNTI");
         }
     }
 }
@@ -1747,7 +1763,14 @@ NrMacSchedulerNs3::ComputeActiveUe(ActiveUeMap* activeUe,
         // lets it report its buffer status (3GPP TS 38.321, clauses 5.4.4 and 5.4.5).
         if (!isDl)
         {
-            totBuffer += ue->m_srBytesPending;
+            if (totBuffer == 0)
+            {
+                totBuffer += std::max(ue->m_srBytesPending, ue->m_crntiGrantBytesPending);
+            }
+            else
+            {
+                totBuffer += ue->m_srBytesPending;
+            }
         }
 
         const auto& harqV = GetHarqVector(ue);
@@ -2134,11 +2157,13 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
 
             auto distributedBytes = m_schedLc->AssignBytesToUlLC(ue.first->m_ulLCG, dci->m_tbSize);
 
-            // A UE that only answered a scheduling request has no known buffer to spread over
-            // its logical channels, so there is nothing to distribute: the grant still has to be
-            // issued, as it is what carries the buffer status report back (3GPP TS 38.321,
-            // clause 5.4.4). Which logical channels fill it is decided by the UE.
-            const bool bootstrapGrant = distributedBytes.empty() && ue.first->m_srBytesPending > 0;
+            // A UE that only answered a scheduling request or sent a Msg3 C-RNTI MAC CE has no
+            // known buffer to spread over its logical channels, so there is nothing to distribute:
+            // the grant still has to be issued to carry the BSR back and resolve contention
+            // (3GPP TS 38.321, clauses 5.1.5 and 5.4.4).
+            const bool bootstrapGrant =
+                distributedBytes.empty() &&
+                (ue.first->m_srBytesPending > 0 || ue.first->m_crntiGrantBytesPending > 0);
 
             if (distributedBytes.empty() && !bootstrapGrant)
             {
@@ -2147,8 +2172,10 @@ NrMacSchedulerNs3::DoScheduleUlData(PointInFTPlane* spoint,
                 continue;
             }
 
-            // The request has been answered by this grant.
+            // The request (SR and/or C-RNTI MAC CE contention resolution) has been answered by
+            // this new-TX grant.
             ue.first->m_srBytesPending = 0;
+            ue.first->m_crntiGrantBytesPending = 0;
 
             assigned = true;
 

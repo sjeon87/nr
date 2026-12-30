@@ -1754,6 +1754,22 @@ class NR_EXPORT NrGnbRrc : public Object
      * @param params NrGnbCmacSapUser::UeConfig
      */
     void DoRrcConfigurationUpdateInd(NrGnbCmacSapUser::UeConfig params);
+    /**
+     * Schedule release of a dummy INITIAL_RANDOM_ACCESS UE context once its Temporary C-RNTI
+     * resolves to an active connected C-RNTI via a Msg3 C-RNTI MAC CE (3GPP TS 38.321 Sec. 5.1.5).
+     *
+     * @param tempRnti Temporary C-RNTI assigned in the RAR Msg3 grant.
+     * @param activeCrnti Active C-RNTI carried in the Msg3 C-RNTI MAC CE.
+     */
+    void DoNotifyTemporaryCellRntiResolved(uint16_t tempRnti, uint16_t activeCrnti);
+    /**
+     * Release the dummy INITIAL_RANDOM_ACCESS UE context for @p tempRnti after all sub-PDUs of
+     * the same Msg3 transport block have been processed.
+     *
+     * @param tempRnti Temporary C-RNTI to release.
+     * @param activeCrnti Active C-RNTI that resolved the Msg3.
+     */
+    void ReleaseResolvedTemporaryUe(uint16_t tempRnti, uint16_t activeCrnti);
 
     // Handover Management SAP methods
 

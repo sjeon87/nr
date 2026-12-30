@@ -982,9 +982,12 @@ NrGnbMac::DoSlotUlIndication(const SfnSf& sfnSf, LteNrTddSlotType type)
 
         for (const auto& v : ulMacReq.m_macCeList)
         {
-            Ptr<NrBsrMessage> msg = Create<NrBsrMessage>();
-            msg->SetBsr(v);
-            m_macRxedCtrlMsgsTrace(0, m_currentSlot, GetCellId(), v.m_rnti, GetBwpId(), msg);
+            if (v.m_macCeType == MacCeElement::BSR)
+            {
+                Ptr<NrBsrMessage> msg = Create<NrBsrMessage>();
+                msg->SetBsr(v);
+                m_macRxedCtrlMsgsTrace(0, m_currentSlot, GetCellId(), v.m_rnti, GetBwpId(), msg);
+            }
         }
     }
 
@@ -1152,6 +1155,27 @@ NrGnbMac::DoReceivePhyPdu(Ptr<Packet> p)
             NS_LOG_INFO("Received C-RNTI MAC CE on T-C-RNTI "
                         << rnti << " identifying active C-RNTI " << activeCrnti);
             m_msg3CrntiAliasMap[rnti] = activeCrnti;
+
+            // 3GPP TS 38.321 Sec. 5.1.5: report C-RNTI MAC CE to the scheduler so it issues a
+            // contention-resolution / bootstrap new-TX UL grant to activeCrnti even if Msg3
+            // carried an all-zero BSR, post-deduction zero BSR, or could not fit SHORT_BSR.
+            MacCeElement crntiCe;
+            crntiCe.m_macCeType = MacCeElement::CRNTI;
+            crntiCe.m_rnti = activeCrnti;
+            crntiCe.m_macCeValue.m_crnti = activeCrnti;
+            if (m_ccmMacSapUser)
+            {
+                ReceiveBsrMessage(crntiCe);
+            }
+            else
+            {
+                m_ulCeReceived.push_back(crntiCe);
+            }
+
+            if (rnti != activeCrnti && m_cmacSapUser)
+            {
+                m_cmacSapUser->NotifyTemporaryCellRntiResolved(rnti, activeCrnti);
+            }
         }
         else
         {
