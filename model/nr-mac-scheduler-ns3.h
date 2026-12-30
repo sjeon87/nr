@@ -1436,9 +1436,10 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
         uint32_t m_tbSize{0};         ///< Initial-TX Transport Block Size in bytes
     };
 
-    /// In-flight feedback-disabled initial-TX UL grants keyed by UE RNTI.
-    std::unordered_map<uint16_t, std::vector<InflightDisabledUlGrant>>
-        m_inflightDisabledUlGrants;
+    /**
+     * @brief In-flight feedback-disabled initial-TX UL grants keyed by UE RNTI.
+     */
+    std::unordered_map<uint16_t, std::vector<InflightDisabledUlGrant>> m_inflightDisabledUlGrants;
 
     std::vector<struct nr::RachListElement_s> m_rachList; //!< rach list
     std::unordered_map<uint16_t, uint32_t>

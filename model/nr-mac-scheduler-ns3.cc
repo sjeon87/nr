@@ -1507,23 +1507,6 @@ NrMacSchedulerNs3::ProcessHARQFeedbacks(
     NS_ASSERT(harqInfo->size() == nackReceived);
 }
 
-/**
- * @brief Reset expired HARQ
- * @param rnti RNTI of the user
- * @param harq HARQ process list
- * @param sfnSf Scheduled target slot used to query K0/K1 (DL) or K2 (UL) delay
- * @param isDl True for DL HARQ processes, false for UL HARQ processes
- *
- * For each process, check its timer. If it is expired, reset the
- * process. When HarqTimeoutSlots is 0, the default timeout adds the
- * direction-specific scheduling/feedback delay (GetDlK0Delay() + GetDlK1Delay()
- * for DL, GetUlK2Delay() for UL) to GetNumHarqProcess() so NTN processes do not
- * expire while feedback is still in flight across CellSpecificKoffset
- * (3GPP TS 38.213 Sec. 4.1, TS 38.321 Sec. 5.3.2 and 5.4.2.1).
- *
- * @see NrMacHarqVector
- * @see HarqProcess
- */
 uint64_t
 NrMacSchedulerNs3::ResolveCurrentUlSlotIdx(const SfnSf& targetUlSfn) const
 {
@@ -1567,6 +1550,23 @@ NrMacSchedulerNs3::RetireExpiredDisabledUlGrants(uint64_t currentSlotIdx)
     }
 }
 
+/**
+ * @brief Reset expired HARQ
+ * @param rnti RNTI of the user
+ * @param harq HARQ process list
+ * @param sfnSf Scheduled target slot used to query K0/K1 (DL) or K2 (UL) delay
+ * @param isDl True for DL HARQ processes, false for UL HARQ processes
+ *
+ * For each process, check its timer. If it is expired, reset the
+ * process. When HarqTimeoutSlots is 0, the default timeout adds the
+ * direction-specific scheduling/feedback delay (GetDlK0Delay() + GetDlK1Delay()
+ * for DL, GetUlK2Delay() for UL) to GetNumHarqProcess() so NTN processes do not
+ * expire while feedback is still in flight across CellSpecificKoffset
+ * (3GPP TS 38.213 Sec. 4.1, TS 38.321 Sec. 5.3.2 and 5.4.2.1).
+ *
+ * @see NrMacHarqVector
+ * @see HarqProcess
+ */
 void
 NrMacSchedulerNs3::ResetExpiredHARQ(uint16_t rnti,
                                     NrMacHarqVector* harq,
