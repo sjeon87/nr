@@ -12,12 +12,15 @@
 #include "nr-gnb-mac.h"
 #include "nr-gnb-phy.h"
 #include "nr-gnb-rrc.h"
+#include "nr-mac-scheduler-ns3.h"
 
 #include "ns3/abort.h"
 #include "ns3/iana-ieee802-numbers.h"
 #include "ns3/log.h"
 #include "ns3/object-map.h"
 #include "ns3/pointer.h"
+
+#include <memory>
 
 namespace ns3
 {
@@ -80,11 +83,19 @@ NrGnbNetDevice::SetCcMap(const std::map<uint8_t, Ptr<BandwidthPartGnb>>& ccm)
     NS_ABORT_IF(!m_ccMap.empty());
     m_ccMap = ccm;
     auto sharedUeTaMap = std::make_shared<NrGnbMac::UeTaMap>();
+    auto sharedHdFddMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
     for (const auto& [bwpId, cc] : m_ccMap)
     {
         if (cc && cc->GetMac())
         {
             cc->GetMac()->SetSharedUeTaMap(sharedUeTaMap);
+        }
+        if (cc && cc->GetScheduler())
+        {
+            if (auto nrSched = DynamicCast<NrMacSchedulerNs3>(cc->GetScheduler()))
+            {
+                nrSched->SetHdFddSlotReservationMap(sharedHdFddMap);
+            }
         }
     }
 }

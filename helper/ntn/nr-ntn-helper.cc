@@ -981,19 +981,6 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         gnb->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(res.kOffsetSlots));
         gnb->GetPhy(1)->SetNoiseFigure(m_terminalPreset.satNoiseFigureDb);
 
-        if (hdFdd)
-        {
-            auto hdFddMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
-            for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
-            {
-                if (Ptr<NrMacSchedulerNs3> sched =
-                        DynamicCast<NrMacSchedulerNs3>(gnb->GetScheduler(cc)))
-                {
-                    sched->SetHdFddSlotReservationMap(hdFddMap);
-                }
-            }
-        }
-
         // Allow NTN OFDM cyclic-prefix / ephemeris-drift arrival tolerance across multi-UE UL
         for (uint32_t cc = 0; cc < gnb->GetCcMapSize(); ++cc)
         {
