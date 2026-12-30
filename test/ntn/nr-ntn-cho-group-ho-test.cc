@@ -24537,6 +24537,1620 @@ class NrNtnUeRrcChoExecuteEventGuardTestCase : public TestCase
 
 /**
  * @ingroup tests
+ * @brief Spy UE CPHY SAP provider extending SpySib2UeCphySapProvider to count RLF
+ *        reset and in-sync detection calls for handover RLF-cleanup tests.
+ */
+class SpyRlfUeCphySapProvider : public SpySib2UeCphySapProvider
+{
+  public:
+    /**
+     * @brief Construct spy CPHY provider tuned to @p arfcn.
+     *
+     * @param arfcn Carrier ARFCN owned by this UE BWP.
+     */
+    explicit SpyRlfUeCphySapProvider(uint32_t arfcn = 100)
+        : SpySib2UeCphySapProvider(arfcn)
+    {
+    }
+
+    void ResetRlfParams() override
+    {
+        ++resetRlfParamsCount;
+    }
+
+    void StartInSyncDetection() override
+    {
+        ++startInSyncDetectionCount;
+    }
+
+    uint32_t resetRlfParamsCount{0};       ///< Total ResetRlfParams calls received
+    uint32_t startInSyncDetectionCount{0}; ///< Total StartInSyncDetection calls received
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy UE RRC SAP user extending RrcDispSpyUeRrcSapUser to count reconfiguration
+ *        completions and UE context removal requests.
+ */
+class SpyHoCompleteUeRrcSapUser : public RrcDispSpyUeRrcSapUser
+{
+  public:
+    void SendRrcConnectionReconfigurationCompleted(
+        RrcConnectionReconfigurationCompleted /*msg*/) override
+    {
+        ++reconfigCompletedCount;
+    }
+
+    void SendIdealUeContextRemoveRequest(uint16_t rnti) override
+    {
+        ++contextRemoveCount;
+        lastContextRemoveRnti = rnti;
+    }
+
+    uint32_t reconfigCompletedCount{0}; ///< Total RRCReconfigurationComplete messages sent
+    uint32_t contextRemoveCount{0};     ///< Total SendIdealUeContextRemoveRequest calls
+    uint16_t lastContextRemoveRnti{0};  ///< Most recent RNTI passed to context remove request
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight two-cell NrUeRrc harness for deterministic RLC max-retx handover
+ *        entry cancellation and tracked RACH-less handover event lifecycle tests.
+ *
+ * All stack-allocated SAP spies and trace buffers are declared before ns-3 Ptr members,
+ * and the RAII destructor disposes active ns-3 objects and invokes Simulator::Destroy()
+ * before stack spies unwind.
+ */
+struct HoRlcMaxRetxHarness
+{
+    static constexpr uint16_t kCell1 = 1;         ///< Serving source cell ID
+    static constexpr uint16_t kCell2 = 2;         ///< Target cell ID
+    static constexpr uint32_t kCell1Arfcn = 100;  ///< Source cell ARFCN (BWP 0)
+    static constexpr uint32_t kCell2Arfcn = 200;  ///< Target cell ARFCN (BWP 1)
+    static constexpr uint16_t kSrcRnti = 11;      ///< UE C-RNTI on source Cell 1
+    static constexpr uint16_t kTgtRnti = 22;      ///< Target C-RNTI on target Cell 2
+    static constexpr uint16_t kBandwidthRbs = 25; ///< Carrier bandwidth [RBs]
+    static constexpr uint8_t kDrbId = 3;          ///< AM DRB identity (LCID 3, QFI 1)
+    static constexpr uint8_t kDrbQfi = 1;         ///< QoS Flow ID mapped to kDrbId
+    static constexpr uint8_t kDrbLcid = 3;        ///< Logical channel ID for kDrbId
+
+    // Stack SAP spies/stubs and trace counters declared FIRST so they outlive ns-3 objects.
+    std::vector<SpyRlfUeCphySapProvider> cphySpies; ///< Per-BWP UE CPHY spies (Cells 1..2)
+    std::vector<SpySib2UeCmacSapProvider> cmacSpies; ///< Per-BWP UE CMAC spies (Cells 1..2)
+    MockPdcpWrapCcmRrcSapProvider ccmStub;           ///< Minimal UE CCM SAP provider
+    MockPdcpWrapMacSapProvider macStub;              ///< Minimal UE MAC SAP provider
+    SpyHoCompleteUeRrcSapUser rrcUserSpy;            ///< UE RRC SAP user spy
+    RrcDispSpyAsSapUser asSpy;                       ///< UE AS SAP user spy
+
+    uint32_t hoStartCount{0};          ///< Count of HandoverStart trace firings
+    uint16_t lastHoStartTarget{0};     ///< Most recent HandoverStart target cell ID
+    uint32_t hoEndOkCount{0};          ///< Count of HandoverEndOk trace firings
+    Time lastHoEndOkTime{Time::Min()}; ///< Timestamp of most recent HandoverEndOk
+    uint16_t lastHoEndOkCell{0};       ///< Cell ID of most recent HandoverEndOk
+    uint16_t lastHoEndOkRnti{0};       ///< RNTI of most recent HandoverEndOk
+    uint32_t hoEndErrorCount{0};       ///< Count of HandoverEndError trace firings
+    uint32_t raSuccessCount{0};        ///< Count of RandomAccessSuccessful trace firings
+    uint32_t rlfCount{0};              ///< Count of RadioLinkFailure trace firings
+    Time lastRlfTime{Time::Min()};     ///< Timestamp of most recent RadioLinkFailure
+    std::vector<std::string> rlfCauses; ///< Recorded RadioLinkFailureCause tokens
+    uint8_t nextTxId{1};               ///< Monotonic RRC transaction identifier
+    bool useNtnRlcAm{false};           ///< Whether AM DRBs use NrNtnRlcAm
+
+    std::vector<Ptr<Node>> gnbNodes;          ///< Lightweight gNB nodes for NrDeviceRegistry
+    std::vector<Ptr<NrGnbNetDevice>> gnbDevs; ///< Lightweight gNB devices (Cells 1..2)
+    Ptr<Node> ueNode;                         ///< UE node holding mobility and UE device
+    Ptr<ConstantPositionMobilityModel> ueMob; ///< Deterministic UE mobility model
+    Ptr<NrUeNetDevice> ueDev;                 ///< UE NetDevice registered in NodeList
+    Ptr<NrUeRrc> ueRrc;                       ///< Real NrUeRrc under test
+    Ptr<NrEpcUeNas> nas;                      ///< Optional real NrEpcUeNas behind asSpy
+
+    /**
+     * @brief Initialize a 2-BWP NrUeRrc instance with deterministic RLC-AM settings.
+     *
+     * @param enableRachLessHo Value of NrUeRrc::EnableRachLessHandover.
+     * @param ntnRlcAm Value of NrUeRrc::UseNtnRlcAm for AM DRBs.
+     * @param rlcMaxRetxTriggersRlf Value of NrUeRrc::RlcMaxRetxTriggersRlf.
+     * @param useRrcReestablishment Value of NrUeRrc::UseRrcReestablishment.
+     * @param attachRealNas If true, wire a real NrEpcUeNas behind asSpy.
+     */
+    void Init(bool enableRachLessHo,
+              bool ntnRlcAm,
+              bool rlcMaxRetxTriggersRlf,
+              bool useRrcReestablishment,
+              bool attachRealNas)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Config::SetDefault("ns3::NrRlcAm::MaxRetxThreshold", UintegerValue(1));
+        Config::SetDefault("ns3::NrRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(500)));
+        Config::SetDefault("ns3::NrRlcAm::ReorderingTimer", TimeValue(MilliSeconds(500)));
+        Config::SetDefault("ns3::NrRlcAm::StatusProhibitTimer", TimeValue(MilliSeconds(500)));
+        Config::SetDefault("ns3::NrRlcAm::BufferStatusReportTimer", TimeValue(MilliSeconds(500)));
+        Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(18));
+        Config::SetDefault("ns3::NrNtnRlcAm::MaxRetxThreshold", UintegerValue(1));
+        Config::SetDefault("ns3::NrNtnRlcAm::PollRetransmitTimer", TimeValue(MilliSeconds(600)));
+        Config::SetDefault("ns3::NrNtnRlcAm::ReassemblyTimer", TimeValue(MilliSeconds(500)));
+        Config::SetDefault("ns3::NrNtnRlcAm::StatusProhibitTimer", TimeValue(MilliSeconds(500)));
+        Config::SetDefault("ns3::NrNtnRlcAm::BufferStatusReportTimer",
+                           TimeValue(MilliSeconds(500)));
+
+        useNtnRlcAm = ntnRlcAm;
+        cphySpies.clear();
+        cphySpies.reserve(2);
+        cphySpies.emplace_back(kCell1Arfcn);
+        cphySpies.emplace_back(kCell2Arfcn);
+
+        cmacSpies.clear();
+        cmacSpies.resize(2);
+        hoStartCount = 0;
+        lastHoStartTarget = 0;
+        hoEndOkCount = 0;
+        lastHoEndOkTime = Time::Min();
+        lastHoEndOkCell = 0;
+        lastHoEndOkRnti = 0;
+        hoEndErrorCount = 0;
+        raSuccessCount = 0;
+        rlfCount = 0;
+        lastRlfTime = Time::Min();
+        rlfCauses.clear();
+        nextTxId = 1;
+
+        gnbNodes.clear();
+        gnbDevs.clear();
+        for (uint16_t cid : {kCell1, kCell2})
+        {
+            Ptr<Node> gnbNode = CreateObject<Node>();
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<StubSib2GnbNetDevice>();
+            gnbDev->SetCellId(cid);
+            gnbDev->SetRrc(CreateObject<NrGnbRrc>());
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<BwpManagerGnb>()));
+            gnbNode->AddDevice(gnbDev);
+            gnbNodes.push_back(gnbNode);
+            gnbDevs.push_back(gnbDev);
+        }
+
+        ueNode = CreateObject<Node>();
+        ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(ueMob);
+
+        ueRrc = CreateObject<NrUeRrc>();
+        ueRrc->SetUseRlcSm(false);
+        ueRrc->SetAttribute("EnableRachLessHandover", BooleanValue(enableRachLessHo));
+        ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(ntnRlcAm));
+        ueRrc->SetAttribute("RlcMaxRetxTriggersRlf", BooleanValue(rlcMaxRetxTriggersRlf));
+        ueRrc->SetAttribute("UseRrcReestablishment", BooleanValue(useRrcReestablishment));
+        ueRrc->SetAttribute("N310", UintegerValue(2));
+        ueRrc->SetAttribute("N311", UintegerValue(2));
+        ueRrc->SetAttribute("T310", TimeValue(MilliSeconds(200)));
+        ueRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(2);
+        ueRrc->InitializeSap();
+        ueRrc->SetNrCcmRrcSapProvider(&ccmStub);
+        ueRrc->SetNrMacSapProvider(&macStub);
+        for (uint16_t i = 0; i < 2; ++i)
+        {
+            ueRrc->SetNrUeCphySapProvider(&cphySpies[i], i);
+            ueRrc->SetNrUeCmacSapProvider(&cmacSpies[i], i);
+        }
+        rrcUserSpy.ueRrcSapProvider = ueRrc->GetNrUeRrcSapProvider();
+        ueRrc->SetNrUeRrcSapUser(&rrcUserSpy);
+
+        if (attachRealNas)
+        {
+            nas = CreateObject<NrEpcUeNas>();
+            nas->SetImsi(1);
+            nas->SetAsSapProvider(ueRrc->GetAsSapProvider());
+            nas->SetForwardUpCallback(MakeBoundCallback(+[](int*, Ptr<Packet>, uint16_t) {},
+                                                        static_cast<int*>(nullptr)));
+            asSpy.inner = nas->GetAsSapUser();
+        }
+        ueRrc->SetAsSapUser(&asSpy);
+        ueRrc->SetImsi(1);
+        ueRrc->InitializeSrb0();
+
+        ueDev = CreateObject<StubSib2UeNetDevice>();
+        ueDev->SetAttribute("NrUeRrc", PointerValue(ueRrc));
+        ueDev->SetImsi(1);
+        ueNode->AddDevice(ueDev);
+
+        ueRrc->TraceConnectWithoutContext(
+            "HandoverStart",
+            MakeBoundCallback(
+                +[](HoRlcMaxRetxHarness* self, uint64_t, uint16_t, uint16_t, uint16_t targetCell) {
+                    ++self->hoStartCount;
+                    self->lastHoStartTarget = targetCell;
+                },
+                this));
+        ueRrc->TraceConnectWithoutContext(
+            "HandoverEndOk",
+            MakeBoundCallback(
+                +[](HoRlcMaxRetxHarness* self, uint64_t, uint16_t cellId, uint16_t rnti) {
+                    ++self->hoEndOkCount;
+                    self->lastHoEndOkTime = Simulator::Now();
+                    self->lastHoEndOkCell = cellId;
+                    self->lastHoEndOkRnti = rnti;
+                },
+                this));
+        ueRrc->TraceConnectWithoutContext(
+            "HandoverEndError",
+            MakeBoundCallback(
+                +[](HoRlcMaxRetxHarness* self, uint64_t, uint16_t, uint16_t) {
+                    ++self->hoEndErrorCount;
+                },
+                this));
+        ueRrc->TraceConnectWithoutContext(
+            "RandomAccessSuccessful",
+            MakeBoundCallback(
+                +[](HoRlcMaxRetxHarness* self, uint64_t, uint16_t, uint16_t) {
+                    ++self->raSuccessCount;
+                },
+                this));
+        ueRrc->TraceConnectWithoutContext(
+            "RadioLinkFailure",
+            MakeBoundCallback(
+                +[](HoRlcMaxRetxHarness* self, uint64_t, uint16_t, uint16_t) {
+                    ++self->rlfCount;
+                    self->lastRlfTime = Simulator::Now();
+                },
+                this));
+        ueRrc->TraceConnectWithoutContext(
+            "RadioLinkFailureCause",
+            MakeBoundCallback(
+                +[](HoRlcMaxRetxHarness* self,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t,
+                    uint16_t,
+                    std::string cause,
+                    int64_t,
+                    int64_t) { self->rlfCauses.push_back(cause); },
+                this));
+    }
+
+    /**
+     * @brief Schedule initial attach on Cell 1 reaching CONNECTED_NORMALLY with SRB1
+     *        and AM DRB 3 by t = 4 ms.
+     */
+    void ScheduleAttachWithAmDrb()
+    {
+        Simulator::Schedule(MilliSeconds(1), [this]() {
+            if (nas)
+            {
+                nas->Connect(kCell1, kCell1Arfcn);
+            }
+            else
+            {
+                ueRrc->GetAsSapProvider()->ForceCampedOnGnb(kCell1, kCell1Arfcn);
+                ueRrc->GetAsSapProvider()->Connect();
+            }
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = kBandwidthRbs;
+            mib.numerology = 0;
+            ueRrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(kCell1, kCell1Arfcn, mib);
+
+            NrRrcSap::SystemInformation si{};
+            si.haveSib2 = true;
+            si.sib2.freqInfo.ulCarrierFreq = kCell1Arfcn;
+            si.sib2.freqInfo.ulBandwidth = kBandwidthRbs;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+                52;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+                10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 2;
+            si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 20;
+            ueRrc->GetNrUeRrcSapProvider()->RecvSystemInformation(si);
+        });
+
+        Simulator::Schedule(MilliSeconds(2), [this]() {
+            ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(kSrcRnti);
+            ueRrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+        });
+
+        Simulator::Schedule(MilliSeconds(3), [this]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 0;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+
+        Simulator::Schedule(MilliSeconds(4), [this]() {
+            NrRrcSap::RrcConnectionReconfiguration reconf{};
+            reconf.rrcTransactionIdentifier = static_cast<uint8_t>((nextTxId++) % 4);
+            reconf.haveRadioResourceConfigDedicated = true;
+
+            NrRrcSap::DrbToAddMod drb{};
+            drb.qosFlowIdentity = kDrbQfi;
+            drb.drbIdentity = kDrbId;
+            drb.logicalChannelIdentity = kDrbLcid;
+            drb.rlcConfig.choice = NrRrcSap::RlcConfig::AM;
+            drb.logicalChannelConfig.priority = 5;
+            drb.logicalChannelConfig.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+            drb.logicalChannelConfig.prioritizedBitRateKbps = 1000;
+            drb.logicalChannelConfig.bucketSizeDurationMs = 1000;
+            drb.logicalChannelConfig.logicalChannelGroup = 1;
+            reconf.radioResourceConfigDedicated.drbToAddModList.push_back(drb);
+
+            ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(reconf);
+        });
+    }
+
+    /**
+     * @brief Retrieve the active AM DRB kDrbId from ueRrc DataRadioBearerMap.
+     *
+     * @return Matching NrDataRadioBearerInfo or nullptr if absent.
+     */
+    Ptr<NrDataRadioBearerInfo> GetAmDrb() const
+    {
+        if (!ueRrc)
+        {
+            return nullptr;
+        }
+        ObjectMapValue drbMapVal;
+        ueRrc->GetAttribute("DataRadioBearerMap", drbMapVal);
+        for (auto it = drbMapVal.Begin(); it != drbMapVal.End(); ++it)
+        {
+            if (it->first == kDrbId)
+            {
+                return DynamicCast<NrDataRadioBearerInfo>(it->second);
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief Retrieve active SRB1 from ueRrc.
+     *
+     * @return Active NrSignalingRadioBearerInfo for SRB1, or nullptr.
+     */
+    Ptr<NrSignalingRadioBearerInfo> GetSrb1() const
+    {
+        if (!ueRrc)
+        {
+            return nullptr;
+        }
+        PointerValue srb1Val;
+        ueRrc->GetAttribute("Srb1", srb1Val);
+        return srb1Val.Get<NrSignalingRadioBearerInfo>();
+    }
+
+    /**
+     * @brief Build a handover RrcConnectionReconfiguration targeting Cell 2 (RNTI 22).
+     *
+     * @return Shared pointer to the populated target handover command.
+     */
+    std::shared_ptr<NrRrcSap::RrcConnectionReconfiguration> MakeCell2HoReconfig() const
+    {
+        auto ho = std::make_shared<NrRrcSap::RrcConnectionReconfiguration>();
+        ho->rrcTransactionIdentifier = 2;
+        ho->haveMobilityControlInfo = true;
+        ho->mobilityControlInfo.targetPhysCellId = kCell2;
+        ho->mobilityControlInfo.haveCarrierFreq = true;
+        ho->mobilityControlInfo.carrierFreq.dlCarrierFreq = kCell2Arfcn;
+        ho->mobilityControlInfo.carrierFreq.ulCarrierFreq = kCell2Arfcn;
+        ho->mobilityControlInfo.haveCarrierBandwidth = true;
+        ho->mobilityControlInfo.carrierBandwidth.dlBandwidth = kBandwidthRbs;
+        ho->mobilityControlInfo.carrierBandwidth.ulBandwidth = kBandwidthRbs;
+        ho->mobilityControlInfo.newUeIdentity = kTgtRnti;
+        ho->mobilityControlInfo.haveRachConfigDedicated = true;
+        ho->mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 5;
+        ho->mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+            .numberOfRaPreambles = 40;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .preambleTransMax = 10;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .raResponseWindowSize = 10;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+            .connEstFailCount = 2;
+        ho->mobilityControlInfo.haveServingCellConfigCommon = true;
+        ho->mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+        ho->mobilityControlInfo.servingCellConfigCommon.ulNumerology = 0;
+        ho->mobilityControlInfo.servingCellConfigCommon.ulCarrierFreq = kCell2Arfcn;
+        ho->mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+        ho->mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+        ho->mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+        ho->mobilityControlInfo.servingCellConfigCommon.tddPattern = "F|F|F|F|F|F|F|F|F|F|";
+        ho->mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+
+        ho->haveRadioResourceConfigDedicated = true;
+        NrRrcSap::SrbToAddMod srb1{};
+        srb1.srbIdentity = 1;
+        srb1.logicalChannelConfig.priority = 1;
+        srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+        srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+        srb1.logicalChannelConfig.logicalChannelGroup = 0;
+        ho->radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+
+        NrRrcSap::DrbToAddMod drb{};
+        drb.qosFlowIdentity = kDrbQfi;
+        drb.drbIdentity = kDrbId;
+        drb.logicalChannelIdentity = kDrbLcid;
+        drb.rlcConfig.choice = NrRrcSap::RlcConfig::AM;
+        drb.logicalChannelConfig.priority = 5;
+        drb.logicalChannelConfig.fiveQi = NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+        drb.logicalChannelConfig.prioritizedBitRateKbps = 1000;
+        drb.logicalChannelConfig.bucketSizeDurationMs = 1000;
+        drb.logicalChannelConfig.logicalChannelGroup = 1;
+        ho->radioResourceConfigDedicated.drbToAddModList.push_back(drb);
+        return ho;
+    }
+
+    /**
+     * @brief Build a 10-bit NrRlcAm STATUS PDU NACKing SN 0 (ACK_SN = 1).
+     *
+     * @return Serialized RLC STATUS PDU with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeRlcAmNackSn0StatusPdu()
+    {
+        NrRlcAmHeader hdr;
+        hdr.SetControlPdu(NrRlcAmHeader::STATUS_PDU);
+        hdr.SetAckSn(nr::SequenceNumber10(1));
+        hdr.PushNack(0);
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(hdr);
+        pkt->AddByteTag(NrRlcTag(Simulator::Now()));
+        return pkt;
+    }
+
+    /**
+     * @brief Build an 18-bit NrNtnRlcAm STATUS PDU NACKing SN 0 (ACK_SN = 1).
+     *
+     * @return Serialized NTN RLC STATUS PDU with NrRlcTag attached.
+     */
+    static Ptr<Packet> MakeNtnRlcAmNackSn0StatusPdu()
+    {
+        NrNtnRlcAmHeader hdr;
+        hdr.SetControlPdu(true);
+        hdr.SetAckSn(1);
+        hdr.PushNack(0);
+        Ptr<Packet> pkt = Create<Packet>();
+        pkt->AddHeader(hdr);
+        pkt->AddByteTag(NrRlcTag(Simulator::Now()));
+        return pkt;
+    }
+
+    /**
+     * @brief Arm AM DRB 3 so the next NotifyTxOpportunity immediately hits MaxRetxThreshold = 1
+     *        and schedules NotifyMaxRetxReached via ScheduleNow.
+     *
+     * @param rnti Active UE C-RNTI on the current serving cell.
+     */
+    void ArmAmDrbRetxSn0(uint16_t rnti)
+    {
+        auto drb = GetAmDrb();
+        NS_ASSERT(drb && drb->m_rlc);
+        ueRrc->GetAsSapProvider()->SendData(Create<Packet>(20), kDrbQfi);
+        NrMacSapUser::TxOpportunityParameters txOp{100, 0, 0, 0, rnti, kDrbLcid};
+        drb->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+
+        NrMacSapUser::ReceivePduParameters rxStatus{};
+        rxStatus.rnti = rnti;
+        rxStatus.lcid = kDrbLcid;
+        rxStatus.p =
+            useNtnRlcAm ? MakeNtnRlcAmNackSn0StatusPdu() : MakeRlcAmNackSn0StatusPdu();
+        drb->m_rlc->GetNrMacSapUser()->ReceivePdu(rxStatus);
+    }
+
+    /**
+     * @brief Arm SRB1 (NrRlcAm) so the next NotifyTxOpportunity hits MaxRetxThreshold = 1.
+     *
+     * @param rnti Active UE C-RNTI on the current serving cell.
+     */
+    void ArmSrb1RetxSn0(uint16_t rnti)
+    {
+        auto srb1 = GetSrb1();
+        NS_ASSERT(srb1 && srb1->m_pdcp && srb1->m_rlc);
+        NrPdcpSapProvider::TransmitPdcpSduParameters sdu{};
+        sdu.pdcpSdu = Create<Packet>(20);
+        sdu.rnti = rnti;
+        sdu.lcid = 1;
+        srb1->m_pdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(sdu);
+
+        NrMacSapUser::TxOpportunityParameters txOp{100, 0, 0, 0, rnti, 1};
+        srb1->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+
+        NrMacSapUser::ReceivePduParameters rxStatus{};
+        rxStatus.rnti = rnti;
+        rxStatus.lcid = 1;
+        rxStatus.p = MakeRlcAmNackSn0StatusPdu();
+        srb1->m_rlc->GetNrMacSapUser()->ReceivePdu(rxStatus);
+    }
+
+    /**
+     * @brief Dispose remaining ns-3 objects and destroy the simulator before stack spies unwind.
+     */
+    ~HoRlcMaxRetxHarness()
+    {
+        rrcUserSpy.ueRrcSapProvider = nullptr;
+        asSpy.inner = nullptr;
+        if (nas)
+        {
+            nas->Dispose();
+            nas = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (ueRrc)
+        {
+            ueRrc->Dispose();
+            ueRrc = nullptr;
+        }
+        if (ueNode)
+        {
+            ueNode->Dispose();
+            ueNode = nullptr;
+        }
+        ueMob = nullptr;
+        for (auto& dev : gnbDevs)
+        {
+            if (dev)
+            {
+                dev->Dispose();
+                dev = nullptr;
+            }
+        }
+        gnbDevs.clear();
+        for (auto& node : gnbNodes)
+        {
+            if (node)
+            {
+                node->Dispose();
+                node = nullptr;
+            }
+        }
+        gnbNodes.clear();
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.5.5.2 and Sec. 5.3.10.3 handover entry RLF cleanup
+ *        and tracked RACH-less handover completion event lifecycle in NrUeRrc:
+ *        - Sub-test 1A: Same-timestamp source DRB RLC max-retx (NrRlcAm and NrNtnRlcAm) after
+ *          T310 cancellation + reactive RACH-less HO must cancel m_rlcMaxRetxRlfEvent, call
+ *          ResetRlfParams() (clearing PHY RLF state and m_noOfSyncIndications), and complete
+ *          handover cleanly without RLF teardown or NS_FATAL_ERROR;
+ *        - Sub-test 1B: Same-timestamp source DRB RLC max-retx + autonomous CHO (CondEventT1)
+ *          with RACH-less HO must cancel m_rlcMaxRetxRlfEvent, call ResetRlfParams(), and
+ *          complete CHO cleanly on target Cell 2;
+ *        - Sub-test 1C: Standard RACH (EnableRachLessHandover=false) reactive HO and autonomous
+ *          CHO racing with source-cell RLC max-retx must preserve CONNECTED_HANDOVER until
+ *          target RACH succeeds, and positive control confirms fresh target-cell RLC max-retx
+ *          after handover completion still declares RLF_RLC_MAX_RETX;
+ *        - Sub-test 1D: Source-cell SRB1 RLC max-retx racing with reactive RACH-less HO must
+ *          cancel m_rlcMaxRetxRlfEvent and complete handover cleanly while DeferDisposeSrb1
+ *          cleans up old SRB1;
+ *        - Sub-test 2A: Same-timestamp DoDisconnect()/LeaveConnectedMode() during
+ *          CONNECTED_HANDOVER before RACH-less DoNotifyRandomAccessSuccessful fires must cancel
+ *          the tracked event (no NS_FATAL_ERROR, no spurious RandomAccessSuccessful);
+ *        - Sub-test 2B: Same-timestamp RecvRrcConnectionRelease() during CONNECTED_HANDOVER
+ *          before RACH-less DoNotifyRandomAccessSuccessful fires must cancel the tracked event
+ *          both with real NrEpcUeNas (IDLE_CELL_SEARCH) and without NAS (CONNECTED_PHY_PROBLEM);
+ *        - Sub-test 2C: Same-timestamp DoNotifyRandomAccessFailed() during CONNECTED_HANDOVER
+ *          before RACH-less DoNotifyRandomAccessSuccessful fires must cancel the tracked event
+ *          both with and without real NrEpcUeNas;
+ *        - Sub-test 2D: Same-timestamp NrUeRrc::DoDispose() before RACH-less
+ *          DoNotifyRandomAccessSuccessful fires must cancel the tracked event both when a Ptr
+ *          is retained and when all Ptr references are dropped (preventing raw-this heap UAF);
+ *        - Sub-test 2E: Autonomous CHO with RACH-less HO followed at the same timestamp by
+ *          DoDisconnect() or DoDispose()+destroy must cancel the tracked RACH-less event cleanly.
+ */
+class NrNtnUeRrcHoRlcMaxRetxAndRachLessEventTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnUeRrcHoRlcMaxRetxAndRachLessEventTestCase()
+        : TestCase("3GPP TS 38.331 5.3.5.5.2 and 5.3.10.3 NrUeRrc handover m_rlcMaxRetxRlfEvent "
+                   "cancellation and tracked RACH-less DoNotifyRandomAccessSuccessful lifecycle")
+    {
+    }
+
+  private:
+    /**
+     * @brief Record a diagnostic line into @p err when @p cond is false.
+     *
+     * @param err Diagnostic output stream.
+     * @param cond Condition expected to hold.
+     * @param msg Failure description if @p cond is false.
+     */
+    static void Check(std::ostringstream& err, bool cond, const std::string& msg)
+    {
+        if (!cond)
+        {
+            if (!err.str().empty())
+            {
+                err << "; ";
+            }
+            err << msg;
+        }
+    }
+
+    /**
+     * @brief Run @p fn in an isolated child process (when fork is available) so an
+     *        NS_FATAL_ERROR, uncaught std::out_of_range, or heap UAF in unfixed code fails
+     *        cleanly with exit code 1 rather than killing test-runner with SIGABRT/SIGSEGV.
+     *
+     * @param tag Sub-test label prefix for failure diagnostics.
+     * @param fn Sub-test body appending failure diagnostics to its output stream.
+     */
+    void RunIsolatedSubtest(const std::string& tag,
+                            const std::function<void(std::ostringstream&)>& fn)
+    {
+#ifdef NR_NTN_CHO_TEST_HAS_FORK
+        std::cout.flush();
+        std::cerr.flush();
+        std::clog.flush();
+        std::fflush(nullptr);
+
+        int pipeFd[2] = {-1, -1};
+        if (pipe(pipeFd) != 0)
+        {
+            NS_TEST_EXPECT_MSG_EQ(false, true, tag << "pipe() failed before isolated sub-test");
+            return;
+        }
+
+        const pid_t pid = fork();
+        if (pid < 0)
+        {
+            close(pipeFd[0]);
+            close(pipeFd[1]);
+            NS_TEST_EXPECT_MSG_EQ(false, true, tag << "fork() failed for isolated sub-test");
+            return;
+        }
+
+        if (pid == 0)
+        {
+            close(pipeFd[0]);
+            std::ostringstream err;
+            fn(err);
+            const std::string msg = err.str();
+            const char* data = msg.data();
+            std::size_t remaining = msg.size();
+            while (remaining > 0)
+            {
+                const ssize_t written = write(pipeFd[1], data, remaining);
+                if (written > 0)
+                {
+                    data += written;
+                    remaining -= static_cast<std::size_t>(written);
+                }
+                else if (written < 0 && errno == EINTR)
+                {
+                    continue;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            close(pipeFd[1]);
+            _exit(msg.empty() ? 0 : 2);
+        }
+
+        close(pipeFd[1]);
+        std::string childMsg;
+        char buf[512];
+        for (;;)
+        {
+            const ssize_t n = read(pipeFd[0], buf, sizeof(buf));
+            if (n > 0)
+            {
+                childMsg.append(buf, static_cast<std::size_t>(n));
+            }
+            else if (n < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            else
+            {
+                break;
+            }
+        }
+        close(pipeFd[0]);
+
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0)
+        {
+            if (errno != EINTR)
+            {
+                NS_TEST_EXPECT_MSG_EQ(false, true, tag << "waitpid() failed");
+                return;
+            }
+        }
+
+        if (WIFSIGNALED(status))
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                false,
+                true,
+                tag << "aborted with signal " << WTERMSIG(status)
+                    << " (m_rlcMaxRetxRlfEvent was not cancelled on handover entry or untracked "
+                       "RACH-less DoNotifyRandomAccessSuccessful fired after teardown/disposal)");
+            return;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        {
+            NS_TEST_EXPECT_MSG_EQ(false,
+                                  true,
+                                  tag << (childMsg.empty() ? "sub-test exited with non-zero status"
+                                                           : childMsg));
+        }
+#else
+        std::ostringstream err;
+        fn(err);
+        NS_TEST_EXPECT_MSG_EQ(err.str().empty(), true, tag << err.str());
+#endif
+    }
+
+    /**
+     * @brief Sub-test 1A: Reactive RACH-less HO racing with same-timestamp source DRB RLC
+     *        max-retx (both NrRlcAm and NrNtnRlcAm) after T310 was started and cancelled by
+     *        DoNotifyRlcMaxRetx().
+     */
+    void VerifyReactiveRachLessHoCancelsRlcMaxRetxRlfAndResetsRlfParams()
+    {
+        for (bool useNtnRlcAm : {false, true})
+        {
+            const std::string tag = useNtnRlcAm
+                                        ? "[Sub-test 1A: Reactive RACH-less HO + NrNtnRlcAm] "
+                                        : "[Sub-test 1A: Reactive RACH-less HO + NrRlcAm] ";
+            RunIsolatedSubtest(tag, [useNtnRlcAm](std::ostringstream& err) {
+                HoRlcMaxRetxHarness h;
+                h.Init(true, useNtnRlcAm, true, true, true);
+                h.ScheduleAttachWithAmDrb();
+
+                uint32_t reconfigDoneBeforeHo = 0;
+
+                // t = 10 ms: Arm source AM DRB 3 so one TxOpportunity hits MaxRetxThreshold = 1.
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    h.ArmAmDrbRetxSn0(HoRlcMaxRetxHarness::kSrcRnti);
+                });
+
+                // t = 30 ms: Start T310 via N310 = 2 out-of-sync indications on source Cell 1.
+                Simulator::Schedule(MilliSeconds(30), [&]() {
+                    h.ueRrc->GetNrUeCphySapUser(0)->NotifyOutOfSync();
+                    h.ueRrc->GetNrUeCphySapUser(0)->NotifyOutOfSync();
+                });
+
+                // t = 35 ms: One in-sync indication (< N311 = 2) leaves m_noOfSyncIndications = 1
+                // while T310 remains pending.
+                Simulator::Schedule(MilliSeconds(35), [&]() {
+                    h.ueRrc->GetNrUeCphySapUser(0)->NotifyInSync();
+                });
+
+                // t = 40 ms: Schedule same-timestamp FIFO race for t = 50 ms:
+                //   UID_1: DRB 3 NotifyTxOpportunity -> ScheduleNow NotifyMaxRetxReached (UID_3)
+                //   UID_2: RecvRrcConnectionReconfiguration(HO) -> ScheduleNow DoRecv... (UID_4)
+                //   UID_3: DoNotifyRlcMaxRetx cancels T310 & queues ExecuteRlcMaxRetxRlf (UID_5)
+                //   UID_4: ApplyMobilityControlInfoReconfiguration enters CONNECTED_HANDOVER,
+                //          must cancel UID_5 & call ResetRlfParams(), and schedules RACH-less
+                //          DoNotifyRandomAccessSuccessful (UID_6).
+                Simulator::Schedule(MilliSeconds(40), [&]() {
+                    reconfigDoneBeforeHo = h.rrcUserSpy.reconfigCompletedCount;
+                    Simulator::Schedule(MilliSeconds(10), [&]() {
+                        auto drb = h.GetAmDrb();
+                        if (drb && drb->m_rlc)
+                        {
+                            NrMacSapUser::TxOpportunityParameters txOp{
+                                100,
+                                0,
+                                1,
+                                0,
+                                HoRlcMaxRetxHarness::kSrcRnti,
+                                HoRlcMaxRetxHarness::kDrbLcid};
+                            drb->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+                        }
+                    });
+                    Simulator::Schedule(MilliSeconds(10), [&]() {
+                        auto hoCmd = h.MakeCell2HoReconfig();
+                        h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(*hoCmd);
+                    });
+                });
+
+                // t = 60 ms: On target Cell 2, inject 1 out-of-sync (< N310 = 2). If
+                // ResetRlfParams() was skipped on HO entry, stale m_noOfSyncIndications = 1
+                // increments to 2 == N310 and triggers a spurious T310_EXPIRY at t = 260 ms.
+                Simulator::Schedule(MilliSeconds(60), [&]() {
+                    if (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY)
+                    {
+                        h.ueRrc->GetNrUeCphySapUser(1)->NotifyOutOfSync();
+                    }
+                });
+
+                Simulator::Stop(MilliSeconds(320));
+                Simulator::Run();
+
+                Check(err,
+                      h.cphySpies[0].startInSyncDetectionCount == 1u,
+                      "Precondition: source T310 must have started before RLC max-retx");
+                Check(err,
+                      h.rlfCount == 0u,
+                      "Expected 0 RadioLinkFailure events after reactive RACH-less HO cancelled "
+                      "pending m_rlcMaxRetxRlfEvent and reset RLF params, got " +
+                          std::to_string(h.rlfCount));
+                Check(err,
+                      h.cphySpies[0].resetRlfParamsCount >= 1u,
+                      "ApplyMobilityControlInfoReconfiguration must call ResetRlfParams() even "
+                      "when DoNotifyRlcMaxRetx() already cancelled m_radioLinkFailureDetected");
+                Check(err,
+                      h.cphySpies[1].startInSyncDetectionCount == 0u,
+                      "Single post-HO NotifyOutOfSync (< N310 = 2) must not prematurely start "
+                      "T310 on target Cell 2 due to un-reset m_noOfSyncIndications");
+                Check(err,
+                      h.hoStartCount == 1u && h.lastHoStartTarget == HoRlcMaxRetxHarness::kCell2,
+                      "HandoverStart must fire once targeting Cell 2");
+                Check(err,
+                      h.hoEndOkCount == 1u && h.lastHoEndOkTime == MilliSeconds(50) &&
+                          h.lastHoEndOkCell == HoRlcMaxRetxHarness::kCell2 &&
+                          h.lastHoEndOkRnti == HoRlcMaxRetxHarness::kTgtRnti,
+                      "RACH-less handover must complete cleanly on Cell 2 (RNTI 22) at t = 50 ms");
+                Check(err,
+                      h.raSuccessCount == 2u,
+                      "RandomAccessSuccessful must fire twice (initial attach + RACH-less HO)");
+                Check(err,
+                      (h.rrcUserSpy.reconfigCompletedCount - reconfigDoneBeforeHo) == 1u,
+                      "RRCReconfigurationComplete must be sent once for target Cell 2 handover");
+                Check(err,
+                      h.rrcUserSpy.contextRemoveCount == 0u &&
+                          h.asSpy.connectionReleasedCount == 0u,
+                      "Target handover must not emit UE context removal or connection release");
+                Check(err,
+                      h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY &&
+                          h.ueRrc->GetCellId() == HoRlcMaxRetxHarness::kCell2 &&
+                          h.ueRrc->GetRnti() == HoRlcMaxRetxHarness::kTgtRnti,
+                      "UE must finish CONNECTED_NORMALLY on target Cell 2 (RNTI 22)");
+            });
+        }
+    }
+
+    /**
+     * @brief Sub-test 1B: Autonomous CHO (CondEventT1) with RACH-less HO racing at the same
+     *        timestamp with source DRB NrNtnRlcAm max-retx after T310 cancellation.
+     */
+    void VerifyAutonomousChoRachLessCancelsRlcMaxRetxRlfAndResetsRlfParams()
+    {
+        const std::string tag = "[Sub-test 1B: Autonomous CHO RACH-less + NrNtnRlcAm] ";
+        RunIsolatedSubtest(tag, [](std::ostringstream& err) {
+            HoRlcMaxRetxHarness h;
+            h.Init(true, true, true, true, true);
+            h.ScheduleAttachWithAmDrb();
+
+            uint32_t reconfigDoneBeforeChoExec = 0;
+
+            // t = 8 ms: Schedule source DRB 3 max-retx retx #1 for t = 50 ms (UID_1) BEFORE
+            // configuring CHO at t = 10 ms so OnChoT1Start gets UID_2 > UID_1 at t = 50 ms.
+            Simulator::Schedule(MilliSeconds(8), [&]() {
+                h.ArmAmDrbRetxSn0(HoRlcMaxRetxHarness::kSrcRnti);
+                Simulator::Schedule(MilliSeconds(42), [&]() {
+                    auto drb = h.GetAmDrb();
+                    if (drb && drb->m_rlc)
+                    {
+                        NrMacSapUser::TxOpportunityParameters txOp{
+                            100,
+                            0,
+                            1,
+                            0,
+                            HoRlcMaxRetxHarness::kSrcRnti,
+                            HoRlcMaxRetxHarness::kDrbLcid};
+                        drb->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+                    }
+                });
+            });
+
+            // t = 10 ms: Configure CHO candidate 1 targeting Cell 2 with CondEventT1 at t = 50 ms.
+            // Exact FIFO at t = 50 ms:
+            //   UID_1: DRB 3 NotifyTxOpportunity -> NotifyMaxRetxReached (UID_3)
+            //   UID_2: OnChoT1Start -> ExecutePendingConditionalHandover(1) (UID_4)
+            //   UID_3: DoNotifyRlcMaxRetx cancels T310 & queues ExecuteRlcMaxRetxRlf (UID_5)
+            //   UID_4: ExecutePendingConditionalHandover -> ApplyMobilityControlInfoReconfig
+            //          must cancel UID_5, call ResetRlfParams(), and queue RACH-less RA (UID_6).
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                NrRrcSap::RrcConnectionReconfiguration msg{};
+                msg.rrcTransactionIdentifier = static_cast<uint8_t>((h.nextTxId++) % 4);
+                msg.haveConditionalReconfiguration = true;
+                NrRrcSap::CondReconfigToAddMod item{};
+                item.condReconfigId = 1;
+                NrRrcSap::CondTriggerConfig t1{};
+                t1.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+                t1.t1Threshold = MilliSeconds(50);
+                t1.t1Duration = MilliSeconds(100);
+                item.condExecutionCond.push_back(t1);
+                item.condRrcReconfig = h.MakeCell2HoReconfig();
+                msg.conditionalReconfiguration.condReconfigToAddModList.push_back(item);
+                h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(msg);
+            });
+
+            // t = 30 ms: Start T310 (N310 = 2); t = 35 ms: 1 in-sync (< N311 = 2).
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                h.ueRrc->GetNrUeCphySapUser(0)->NotifyOutOfSync();
+                h.ueRrc->GetNrUeCphySapUser(0)->NotifyOutOfSync();
+            });
+            Simulator::Schedule(MilliSeconds(35), [&]() {
+                reconfigDoneBeforeChoExec = h.rrcUserSpy.reconfigCompletedCount;
+                h.ueRrc->GetNrUeCphySapUser(0)->NotifyInSync();
+            });
+
+            // t = 60 ms: Verify m_noOfSyncIndications was reset to 0 on CHO entry.
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                if (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY)
+                {
+                    h.ueRrc->GetNrUeCphySapUser(1)->NotifyOutOfSync();
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(320));
+            Simulator::Run();
+
+            Check(err,
+                  h.rlfCount == 0u,
+                  "Autonomous CHO must cancel pending m_rlcMaxRetxRlfEvent and avoid spurious "
+                  "RLF, got rlfCount=" +
+                      std::to_string(h.rlfCount));
+            Check(err,
+                  h.cphySpies[0].resetRlfParamsCount >= 1u,
+                  "Autonomous CHO entry must invoke ResetRlfParams() even after DoNotifyRlcMaxRetx "
+                  "cancelled m_radioLinkFailureDetected");
+            Check(err,
+                  h.cphySpies[1].startInSyncDetectionCount == 0u,
+                  "Single post-CHO NotifyOutOfSync (< N310 = 2) must not prematurely start T310");
+            Check(err,
+                  h.hoStartCount == 1u && h.hoEndOkCount == 1u &&
+                      h.lastHoEndOkTime == MilliSeconds(50),
+                  "Autonomous RACH-less CHO must complete once at t = 50 ms");
+            Check(err,
+                  (h.rrcUserSpy.reconfigCompletedCount - reconfigDoneBeforeChoExec) == 1u,
+                  "RRCReconfigurationComplete must be sent once for autonomous CHO");
+            Check(err,
+                  h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY &&
+                      h.ueRrc->GetCellId() == HoRlcMaxRetxHarness::kCell2 &&
+                      h.ueRrc->GetRnti() == HoRlcMaxRetxHarness::kTgtRnti,
+                  "UE must end CONNECTED_NORMALLY on target Cell 2 (RNTI 22)");
+        });
+    }
+
+    /**
+     * @brief Sub-test 1C: Standard RACH (EnableRachLessHandover=false) reactive HO and
+     *        autonomous CHO racing with source-cell RLC max-retx must remain in
+     *        CONNECTED_HANDOVER until target RACH completes at t = 70 ms, and positive control
+     *        verifies that a fresh target-cell RLC max-retx at t = 90 ms still declares
+     *        RLF_RLC_MAX_RETX.
+     */
+    void VerifyStandardRachHoAndChoCancelPendingRlcMaxRetxWithPostHoControl()
+    {
+        for (bool isCho : {false, true})
+        {
+            const std::string tag = isCho
+                                        ? "[Sub-test 1C: Standard-RACH CHO + post-HO RLF ctrl] "
+                                        : "[Sub-test 1C: Standard-RACH HO + post-HO RLF ctrl] ";
+            HoRlcMaxRetxHarness h;
+            h.Init(false, false, true, true, true);
+            h.ScheduleAttachWithAmDrb();
+
+            NrUeRrc::State stateAt60 = NrUeRrc::IDLE_START;
+            uint16_t cellAt60 = 0;
+            uint16_t rntiAt60 = 0;
+            uint32_t rlfCountAt60 = 999;
+            NrUeRrc::State stateAt75 = NrUeRrc::IDLE_START;
+            uint32_t hoEndOkAt75 = 0;
+
+            if (isCho)
+            {
+                Simulator::Schedule(MilliSeconds(8), [&]() {
+                    h.ArmAmDrbRetxSn0(HoRlcMaxRetxHarness::kSrcRnti);
+                    Simulator::Schedule(MilliSeconds(42), [&]() {
+                        auto drb = h.GetAmDrb();
+                        if (drb && drb->m_rlc)
+                        {
+                            NrMacSapUser::TxOpportunityParameters txOp{
+                                100,
+                                0,
+                                1,
+                                0,
+                                HoRlcMaxRetxHarness::kSrcRnti,
+                                HoRlcMaxRetxHarness::kDrbLcid};
+                            drb->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+                        }
+                    });
+                });
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    NrRrcSap::RrcConnectionReconfiguration msg{};
+                    msg.rrcTransactionIdentifier = static_cast<uint8_t>((h.nextTxId++) % 4);
+                    msg.haveConditionalReconfiguration = true;
+                    NrRrcSap::CondReconfigToAddMod item{};
+                    item.condReconfigId = 1;
+                    NrRrcSap::CondTriggerConfig t1{};
+                    t1.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+                    t1.t1Threshold = MilliSeconds(50);
+                    t1.t1Duration = MilliSeconds(100);
+                    item.condExecutionCond.push_back(t1);
+                    item.condRrcReconfig = h.MakeCell2HoReconfig();
+                    msg.conditionalReconfiguration.condReconfigToAddModList.push_back(item);
+                    h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(msg);
+                });
+            }
+            else
+            {
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    h.ArmAmDrbRetxSn0(HoRlcMaxRetxHarness::kSrcRnti);
+                });
+                Simulator::Schedule(MilliSeconds(40), [&]() {
+                    Simulator::Schedule(MilliSeconds(10), [&]() {
+                        auto drb = h.GetAmDrb();
+                        if (drb && drb->m_rlc)
+                        {
+                            NrMacSapUser::TxOpportunityParameters txOp{
+                                100,
+                                0,
+                                1,
+                                0,
+                                HoRlcMaxRetxHarness::kSrcRnti,
+                                HoRlcMaxRetxHarness::kDrbLcid};
+                            drb->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+                        }
+                    });
+                    Simulator::Schedule(MilliSeconds(10), [&]() {
+                        auto hoCmd = h.MakeCell2HoReconfig();
+                        h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(*hoCmd);
+                    });
+                });
+            }
+
+            // t = 60 ms: Handover must still be active in CONNECTED_HANDOVER with zero RLF.
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                stateAt60 = h.ueRrc->GetState();
+                cellAt60 = h.ueRrc->GetCellId();
+                rntiAt60 = h.ueRrc->GetRnti();
+                rlfCountAt60 = h.rlfCount;
+            });
+
+            // t = 70 ms: Complete target Cell 2 non-contention RACH only if still in handover
+            // (guards TDD Red from hitting NS_FATAL_ERROR in IDLE_CELL_SEARCH).
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                if (h.ueRrc->GetState() == NrUeRrc::CONNECTED_HANDOVER)
+                {
+                    h.ueRrc->GetNrUeCmacSapUser(1)->NotifyRandomAccessSuccessful();
+                }
+            });
+
+            // t = 75 ms: Confirm handover completed cleanly on Cell 2.
+            Simulator::Schedule(MilliSeconds(75), [&]() {
+                stateAt75 = h.ueRrc->GetState();
+                hoEndOkAt75 = h.hoEndOkCount;
+            });
+
+            // t = 80 ms & 90 ms: Positive control -- fresh target-cell SRB1 RLC max-retx after
+            // handover completion must still declare RLF_RLC_MAX_RETX once.
+            Simulator::Schedule(MilliSeconds(80), [&]() {
+                if (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY)
+                {
+                    h.ArmSrb1RetxSn0(HoRlcMaxRetxHarness::kTgtRnti);
+                }
+            });
+            Simulator::Schedule(MilliSeconds(90), [&]() {
+                if (h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY)
+                {
+                    auto srb1 = h.GetSrb1();
+                    if (srb1 && srb1->m_rlc)
+                    {
+                        NrMacSapUser::TxOpportunityParameters txOp{
+                            100,
+                            0,
+                            1,
+                            0,
+                            HoRlcMaxRetxHarness::kTgtRnti,
+                            1};
+                        srb1->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+                    }
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rlfCountAt60,
+                                  0u,
+                                  tag << "Source-cell m_rlcMaxRetxRlfEvent must be cancelled on "
+                                         "handover entry without tearing down target handover");
+            NS_TEST_EXPECT_MSG_EQ(stateAt60,
+                                  NrUeRrc::CONNECTED_HANDOVER,
+                                  tag << "UE must stay in CONNECTED_HANDOVER awaiting target RACH");
+            NS_TEST_EXPECT_MSG_EQ(cellAt60,
+                                  HoRlcMaxRetxHarness::kCell2,
+                                  tag << "UE must remain tuned to target Cell 2 during handover");
+            NS_TEST_EXPECT_MSG_EQ(rntiAt60,
+                                  HoRlcMaxRetxHarness::kTgtRnti,
+                                  tag << "UE must retain target RNTI 22 during handover");
+            NS_TEST_EXPECT_MSG_EQ(hoEndOkAt75,
+                                  1u,
+                                  tag << "Target RACH completion must fire HandoverEndOk once");
+            NS_TEST_EXPECT_MSG_EQ(stateAt75,
+                                  NrUeRrc::CONNECTED_NORMALLY,
+                                  tag << "UE must reach CONNECTED_NORMALLY on target Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(h.rlfCount,
+                                  1u,
+                                  tag << "Positive control: genuine post-HO target SRB1 RLC "
+                                         "max-retx must still declare RLF once");
+            NS_TEST_EXPECT_MSG_EQ(h.lastRlfTime,
+                                  MilliSeconds(90),
+                                  tag << "Positive control: post-HO target SRB1 RLC max-retx RLF "
+                                         "must fire at t = 90 ms (not prematurely at t = 50 ms)");
+            NS_TEST_EXPECT_MSG_EQ(h.rlfCauses.size() == 1u && h.rlfCauses[0] == "RLC_MAX_RETX",
+                                  true,
+                                  tag << "Positive control: post-HO RLF cause must be "
+                                         "RLC_MAX_RETX");
+            NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetState(),
+                                  NrUeRrc::IDLE_CELL_SEARCH,
+                                  tag << "Positive control: UE must leave connected mode after "
+                                         "post-HO target RLC max-retx RLF");
+        }
+    }
+
+    /**
+     * @brief Sub-test 1D: Source-cell SRB1 RLC max-retx racing with reactive RACH-less HO
+     *        must cancel m_rlcMaxRetxRlfEvent and complete handover cleanly while
+     *        DeferDisposeSrb1() disposes old SRB1.
+     */
+    void VerifySourceSrb1RlcMaxRetxCancelledOnRachLessHo()
+    {
+        const std::string tag = "[Sub-test 1D: Source SRB1 RLC max-retx + RACH-less HO] ";
+        RunIsolatedSubtest(tag, [](std::ostringstream& err) {
+            HoRlcMaxRetxHarness h;
+            h.Init(true, false, true, true, true);
+            h.ScheduleAttachWithAmDrb();
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                h.ArmSrb1RetxSn0(HoRlcMaxRetxHarness::kSrcRnti);
+            });
+
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    auto srb1 = h.GetSrb1();
+                    if (srb1 && srb1->m_rlc)
+                    {
+                        NrMacSapUser::TxOpportunityParameters txOp{
+                            100,
+                            0,
+                            1,
+                            0,
+                            HoRlcMaxRetxHarness::kSrcRnti,
+                            1};
+                        srb1->m_rlc->GetNrMacSapUser()->NotifyTxOpportunity(txOp);
+                    }
+                });
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    auto hoCmd = h.MakeCell2HoReconfig();
+                    h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(*hoCmd);
+                });
+            });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            Check(err,
+                  h.rlfCount == 0u,
+                  "Source SRB1 pending m_rlcMaxRetxRlfEvent must be cancelled on HO entry");
+            Check(err,
+                  h.hoEndOkCount == 1u && h.lastHoEndOkCell == HoRlcMaxRetxHarness::kCell2 &&
+                      h.lastHoEndOkRnti == HoRlcMaxRetxHarness::kTgtRnti,
+                  "RACH-less handover must complete cleanly on target Cell 2");
+            Check(err,
+                  h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY,
+                  "UE must end CONNECTED_NORMALLY on target Cell 2");
+        });
+    }
+
+    /**
+     * @brief Sub-test 2A: Same-timestamp DoDisconnect()/LeaveConnectedMode() during
+     *        CONNECTED_HANDOVER before RACH-less DoNotifyRandomAccessSuccessful fires must
+     *        cancel the tracked event.
+     */
+    void VerifyRachLessEventCancelledOnLeaveConnectedMode()
+    {
+        const std::string tag = "[Sub-test 2A: RACH-less HO + same-timestamp DoDisconnect] ";
+        RunIsolatedSubtest(tag, [](std::ostringstream& err) {
+            HoRlcMaxRetxHarness h;
+            h.Init(true, false, false, true, false);
+            h.ScheduleAttachWithAmDrb();
+
+            bool sawConnectedHandoverBeforeDisconnect = false;
+            uint32_t reconfigDoneBeforeHo = 0;
+
+            // Exact FIFO at t = 50 ms:
+            //   UID_1: RecvRrcConnectionReconfiguration(HO) -> DoRecv... (UID_3)
+            //   UID_2: ScheduleNow(Disconnect) (UID_4 > UID_3)
+            //   UID_3: ApplyMobilityControlInfoReconfiguration -> CONNECTED_HANDOVER & schedules
+            //          RACH-less DoNotifyRandomAccessSuccessful (UID_5 > UID_4)
+            //   UID_4: DoDisconnect() -> LeaveConnectedMode() -> IDLE_CELL_SEARCH
+            //   UID_5: Must be cancelled before running!
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                reconfigDoneBeforeHo = h.rrcUserSpy.reconfigCompletedCount;
+                Simulator::Schedule(MilliSeconds(40), [&]() {
+                    auto hoCmd = h.MakeCell2HoReconfig();
+                    h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(*hoCmd);
+                });
+                Simulator::Schedule(MilliSeconds(40), [&]() {
+                    Simulator::ScheduleNow([&]() {
+                        sawConnectedHandoverBeforeDisconnect =
+                            (h.ueRrc->GetState() == NrUeRrc::CONNECTED_HANDOVER &&
+                             h.hoStartCount == 1u && h.hoEndOkCount == 0u &&
+                             h.raSuccessCount == 1u);
+                        h.ueRrc->GetAsSapProvider()->Disconnect();
+                    });
+                });
+            });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            Check(err,
+                  sawConnectedHandoverBeforeDisconnect,
+                  "Precondition: DoDisconnect must run in CONNECTED_HANDOVER after RACH-less "
+                  "ScheduleNow was queued and before it fired");
+            Check(err,
+                  h.raSuccessCount == 1u,
+                  "Tracked RACH-less DoNotifyRandomAccessSuccessful must be cancelled by "
+                  "LeaveConnectedMode() without firing a spurious RandomAccessSuccessful trace");
+            Check(err,
+                  h.hoEndOkCount == 0u &&
+                      (h.rrcUserSpy.reconfigCompletedCount - reconfigDoneBeforeHo) == 0u,
+                  "Cancelled RACH-less handover must not emit HandoverEndOk or "
+                  "RRCReconfigurationComplete");
+            Check(err,
+                  h.ueRrc->GetState() == NrUeRrc::IDLE_CELL_SEARCH &&
+                      h.ueRrc->GetCellId() == 0u && h.ueRrc->GetRnti() == 0u,
+                  "UE must remain cleanly in IDLE_CELL_SEARCH with cellId=0, rnti=0");
+        });
+    }
+
+    /**
+     * @brief Sub-test 2B: Same-timestamp RecvRrcConnectionRelease() during CONNECTED_HANDOVER
+     *        before RACH-less DoNotifyRandomAccessSuccessful fires must cancel the tracked event
+     *        both with real NrEpcUeNas (IDLE_CELL_SEARCH) and without NAS (CONNECTED_PHY_PROBLEM).
+     */
+    void VerifyRachLessEventCancelledOnRrcConnectionRelease()
+    {
+        for (bool attachRealNas : {true, false})
+        {
+            const std::string tag =
+                attachRealNas
+                    ? "[Sub-test 2B: RACH-less HO + RrcConnectionRelease (with NAS)] "
+                    : "[Sub-test 2B: RACH-less HO + RrcConnectionRelease (without NAS)] ";
+            RunIsolatedSubtest(tag, [attachRealNas](std::ostringstream& err) {
+                HoRlcMaxRetxHarness h;
+                h.Init(true, false, false, true, attachRealNas);
+                h.ScheduleAttachWithAmDrb();
+
+                uint32_t reconfigDoneBeforeHo = 0;
+
+                // RecvRrcConnectionRelease hops once via ScheduleNow, so scheduling it right
+                // after RecvRrcConnectionReconfiguration at t = 50 ms guarantees:
+                //   UID_3: DoRecvRrcConnectionReconfiguration -> CONNECTED_HANDOVER & queues UID_5
+                //   UID_4: DoRecvRrcConnectionRelease -> EnterPhyProblemState (and LeaveConnected
+                //          when real NAS is attached)
+                //   UID_5: RACH-less DoNotifyRandomAccessSuccessful (must be cancelled!).
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    reconfigDoneBeforeHo = h.rrcUserSpy.reconfigCompletedCount;
+                    Simulator::Schedule(MilliSeconds(40), [&]() {
+                        auto hoCmd = h.MakeCell2HoReconfig();
+                        h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(*hoCmd);
+                    });
+                    Simulator::Schedule(MilliSeconds(40), [&]() {
+                        NrRrcSap::RrcConnectionRelease rel{};
+                        rel.rrcTransactionIdentifier = 1;
+                        h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionRelease(rel);
+                    });
+                });
+
+                Simulator::Stop(MilliSeconds(100));
+                Simulator::Run();
+
+                Check(err,
+                      h.hoStartCount == 1u,
+                      "Precondition: HandoverStart must have fired at t = 50 ms");
+                Check(err,
+                      h.raSuccessCount == 1u,
+                      "Tracked RACH-less DoNotifyRandomAccessSuccessful must be cancelled upon "
+                      "RrcConnectionRelease without firing RandomAccessSuccessful");
+                Check(err,
+                      h.hoEndOkCount == 0u &&
+                          (h.rrcUserSpy.reconfigCompletedCount - reconfigDoneBeforeHo) == 0u,
+                      "Released handover must not fire HandoverEndOk or "
+                      "RRCReconfigurationComplete");
+                Check(err,
+                      h.rlfCauses.size() == 1u && h.rlfCauses[0] == "CONNECTION_RELEASE",
+                      "RrcConnectionRelease must record CONNECTION_RELEASE once");
+                const NrUeRrc::State expectedState = attachRealNas
+                                                         ? NrUeRrc::IDLE_CELL_SEARCH
+                                                         : NrUeRrc::CONNECTED_PHY_PROBLEM;
+                Check(err,
+                      h.ueRrc->GetState() == expectedState,
+                      "UE must remain in expected post-release state without crashing");
+            });
+        }
+    }
+
+    /**
+     * @brief Sub-test 2C: Same-timestamp DoNotifyRandomAccessFailed() during CONNECTED_HANDOVER
+     *        before RACH-less DoNotifyRandomAccessSuccessful fires must cancel the tracked event
+     *        both with and without real NrEpcUeNas.
+     */
+    void VerifyRachLessEventCancelledOnRandomAccessFailed()
+    {
+        for (bool attachRealNas : {true, false})
+        {
+            const std::string tag =
+                attachRealNas
+                    ? "[Sub-test 2C: RACH-less HO + RandomAccessFailed (with NAS)] "
+                    : "[Sub-test 2C: RACH-less HO + RandomAccessFailed (without NAS)] ";
+            RunIsolatedSubtest(tag, [attachRealNas](std::ostringstream& err) {
+                HoRlcMaxRetxHarness h;
+                h.Init(true, false, false, true, attachRealNas);
+                h.ScheduleAttachWithAmDrb();
+
+                bool sawConnectedHandoverBeforeFail = false;
+
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    Simulator::Schedule(MilliSeconds(40), [&]() {
+                        auto hoCmd = h.MakeCell2HoReconfig();
+                        h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(*hoCmd);
+                    });
+                    Simulator::Schedule(MilliSeconds(40), [&]() {
+                        Simulator::ScheduleNow([&]() {
+                            sawConnectedHandoverBeforeFail =
+                                (h.ueRrc->GetState() == NrUeRrc::CONNECTED_HANDOVER &&
+                                 h.hoStartCount == 1u && h.hoEndOkCount == 0u);
+                            h.ueRrc->GetNrUeCmacSapUser(1)->NotifyRandomAccessFailed();
+                        });
+                    });
+                });
+
+                Simulator::Stop(MilliSeconds(100));
+                Simulator::Run();
+
+                Check(err,
+                      sawConnectedHandoverBeforeFail,
+                      "Precondition: NotifyRandomAccessFailed must run in CONNECTED_HANDOVER "
+                      "before RACH-less ScheduleNow fires");
+                Check(err,
+                      h.hoEndErrorCount == 1u,
+                      "HandoverEndError must fire once on RandomAccessFailed");
+                Check(err,
+                      h.raSuccessCount == 1u && h.hoEndOkCount == 0u,
+                      "Tracked RACH-less DoNotifyRandomAccessSuccessful must be cancelled after "
+                      "RandomAccessFailed");
+                const NrUeRrc::State expectedState = attachRealNas
+                                                         ? NrUeRrc::IDLE_CELL_SEARCH
+                                                         : NrUeRrc::CONNECTED_PHY_PROBLEM;
+                Check(err,
+                      h.ueRrc->GetState() == expectedState,
+                      "UE must remain in expected post-failure state without crashing");
+            });
+        }
+    }
+
+    /**
+     * @brief Sub-test 2D: Same-timestamp NrUeRrc::DoDispose() before RACH-less
+     *        DoNotifyRandomAccessSuccessful fires must cancel the tracked event both when a
+     *        Ptr<NrUeRrc> is retained and when all Ptr references are dropped (preventing
+     *        raw-this heap UAF).
+     */
+    void VerifyRachLessEventCancelledOnDisposeAndDestroy()
+    {
+        for (bool dropAllRefsForHeapUafCheck : {false, true})
+        {
+            const std::string tag =
+                dropAllRefsForHeapUafCheck
+                    ? "[Sub-test 2D: RACH-less HO + Dispose & Destroy (heap UAF guard)] "
+                    : "[Sub-test 2D: RACH-less HO + Dispose (retained Ptr)] ";
+            RunIsolatedSubtest(tag, [dropAllRefsForHeapUafCheck](std::ostringstream& err) {
+                HoRlcMaxRetxHarness h;
+                h.Init(true, false, false, true, false);
+                h.ScheduleAttachWithAmDrb();
+
+                bool sawConnectedHandoverBeforeDispose = false;
+                uint32_t rrcRefCountBeforeRelease = 0;
+                uint32_t reconfigDoneBeforeHo = 0;
+                std::vector<std::vector<uint8_t>> heapPoison;
+
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    reconfigDoneBeforeHo = h.rrcUserSpy.reconfigCompletedCount;
+                    Simulator::Schedule(MilliSeconds(40), [&]() {
+                        auto hoCmd = h.MakeCell2HoReconfig();
+                        h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(*hoCmd);
+                    });
+                    Simulator::Schedule(MilliSeconds(40), [&]() {
+                        Simulator::ScheduleNow([&]() {
+                            sawConnectedHandoverBeforeDispose =
+                                (h.ueRrc->GetState() == NrUeRrc::CONNECTED_HANDOVER &&
+                                 h.hoStartCount == 1u && h.hoEndOkCount == 0u &&
+                                 h.raSuccessCount == 1u);
+                            h.rrcUserSpy.ueRrcSapProvider = nullptr;
+                            h.ueDev->Dispose();
+                            if (dropAllRefsForHeapUafCheck)
+                            {
+                                h.ueDev = nullptr;
+                                h.ueNode->Dispose();
+                                h.ueNode = nullptr;
+                                h.ueMob = nullptr;
+                                rrcRefCountBeforeRelease = h.ueRrc->GetReferenceCount();
+                                h.ueRrc = nullptr;
+                                // Overwrite recently freed heap slots of sizeof(NrUeRrc) so any
+                                // dangling raw-this ScheduleNow invocation fails deterministically.
+                                heapPoison.resize(16);
+                                for (auto& blk : heapPoison)
+                                {
+                                    blk.assign(sizeof(NrUeRrc), 0xDD);
+                                }
+                            }
+                        });
+                    });
+                });
+
+                Simulator::Stop(MilliSeconds(100));
+                Simulator::Run();
+
+                Check(err,
+                      sawConnectedHandoverBeforeDispose,
+                      "Precondition: DoDispose must run in CONNECTED_HANDOVER before RACH-less "
+                      "ScheduleNow fires");
+                if (dropAllRefsForHeapUafCheck)
+                {
+                    Check(err,
+                          rrcRefCountBeforeRelease == 1u,
+                          "Precondition: NrUeRrc reference count must be 1 before dropping final "
+                          "Ptr so ~NrUeRrc() frees the object before the scheduled event");
+                }
+                Check(err,
+                      h.raSuccessCount == 1u,
+                      "DoDispose() must cancel tracked RACH-less DoNotifyRandomAccessSuccessful "
+                      "so it never fires on a disposed or destroyed NrUeRrc");
+                Check(err,
+                      h.hoEndOkCount == 0u &&
+                          (h.rrcUserSpy.reconfigCompletedCount - reconfigDoneBeforeHo) == 0u,
+                      "Disposed NrUeRrc must not complete handover or emit "
+                      "RRCReconfigurationComplete");
+            });
+        }
+    }
+
+    /**
+     * @brief Sub-test 2E: Autonomous CHO (CondEventT1) with RACH-less HO followed at the same
+     *        timestamp by DoDisconnect() or DoDispose()+destroy must cancel the tracked RACH-less
+     *        event cleanly.
+     */
+    void VerifyAutonomousChoRachLessEventCancelledOnDisconnectAndDispose()
+    {
+        for (bool doDisposeDestroy : {false, true})
+        {
+            const std::string tag =
+                doDisposeDestroy
+                    ? "[Sub-test 2E: Autonomous CHO RACH-less + Dispose & Destroy] "
+                    : "[Sub-test 2E: Autonomous CHO RACH-less + DoDisconnect] ";
+            RunIsolatedSubtest(tag, [doDisposeDestroy](std::ostringstream& err) {
+                HoRlcMaxRetxHarness h;
+                h.Init(true, true, false, true, false);
+                h.ScheduleAttachWithAmDrb();
+
+                bool sawConnectedHandoverBeforeAction = false;
+                uint32_t rrcRefCountBeforeRelease = 0;
+                std::vector<std::vector<uint8_t>> heapPoison;
+
+                // t = 10 ms: Configure CHO T1 at t = 50 ms (OnChoT1Start gets UID_1 at 50 ms).
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    NrRrcSap::RrcConnectionReconfiguration msg{};
+                    msg.rrcTransactionIdentifier = static_cast<uint8_t>((h.nextTxId++) % 4);
+                    msg.haveConditionalReconfiguration = true;
+                    NrRrcSap::CondReconfigToAddMod item{};
+                    item.condReconfigId = 1;
+                    NrRrcSap::CondTriggerConfig t1{};
+                    t1.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+                    t1.t1Threshold = MilliSeconds(50);
+                    t1.t1Duration = MilliSeconds(100);
+                    item.condExecutionCond.push_back(t1);
+                    item.condRrcReconfig = h.MakeCell2HoReconfig();
+                    msg.conditionalReconfiguration.condReconfigToAddModList.push_back(item);
+                    h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(msg);
+                });
+
+                // t = 15 ms: Schedule UID_2 > UID_1 at t = 50 ms that queues action at UID_4 >
+                // UID_3 (ExecutePendingConditionalHandover), strictly before UID_5 (RACH-less RA).
+                Simulator::Schedule(MilliSeconds(15), [&]() {
+                    Simulator::Schedule(MilliSeconds(35), [&]() {
+                        Simulator::ScheduleNow([&]() {
+                            sawConnectedHandoverBeforeAction =
+                                (h.ueRrc->GetState() == NrUeRrc::CONNECTED_HANDOVER &&
+                                 h.hoStartCount == 1u && h.hoEndOkCount == 0u &&
+                                 h.raSuccessCount == 1u);
+                            if (doDisposeDestroy)
+                            {
+                                h.rrcUserSpy.ueRrcSapProvider = nullptr;
+                                h.ueDev->Dispose();
+                                h.ueDev = nullptr;
+                                h.ueNode->Dispose();
+                                h.ueNode = nullptr;
+                                h.ueMob = nullptr;
+                                rrcRefCountBeforeRelease = h.ueRrc->GetReferenceCount();
+                                h.ueRrc = nullptr;
+                                heapPoison.resize(16);
+                                for (auto& blk : heapPoison)
+                                {
+                                    blk.assign(sizeof(NrUeRrc), 0xDD);
+                                }
+                            }
+                            else
+                            {
+                                h.ueRrc->GetAsSapProvider()->Disconnect();
+                            }
+                        });
+                    });
+                });
+
+                Simulator::Stop(MilliSeconds(100));
+                Simulator::Run();
+
+                Check(err,
+                      sawConnectedHandoverBeforeAction,
+                      "Precondition: CHO must be in CONNECTED_HANDOVER before action runs");
+                if (doDisposeDestroy)
+                {
+                    Check(err,
+                          rrcRefCountBeforeRelease == 1u,
+                          "Precondition: NrUeRrc refcount must be 1 before destruction");
+                }
+                else
+                {
+                    Check(err,
+                          h.ueRrc->GetState() == NrUeRrc::IDLE_CELL_SEARCH,
+                          "UE must remain in IDLE_CELL_SEARCH after CHO DoDisconnect");
+                }
+                Check(err,
+                      h.raSuccessCount == 1u && h.hoEndOkCount == 0u,
+                      "Tracked RACH-less event scheduled by autonomous CHO must be cancelled on "
+                      "disconnect or disposal");
+            });
+        }
+    }
+
+    void DoRun() override
+    {
+        // Part 1: Pending m_rlcMaxRetxRlfEvent cancellation and ResetRlfParams() on HO/CHO entry.
+        VerifyReactiveRachLessHoCancelsRlcMaxRetxRlfAndResetsRlfParams();
+        VerifyAutonomousChoRachLessCancelsRlcMaxRetxRlfAndResetsRlfParams();
+        VerifyStandardRachHoAndChoCancelPendingRlcMaxRetxWithPostHoControl();
+        VerifySourceSrb1RlcMaxRetxCancelledOnRachLessHo();
+
+        // Part 2: Tracked RACH-less DoNotifyRandomAccessSuccessful event cancellation on
+        // teardown, release, RA failure, and NrUeRrc disposal/destruction.
+        VerifyRachLessEventCancelledOnLeaveConnectedMode();
+        VerifyRachLessEventCancelledOnRrcConnectionRelease();
+        VerifyRachLessEventCancelledOnRandomAccessFailed();
+        VerifyRachLessEventCancelledOnDisposeAndDestroy();
+        VerifyAutonomousChoRachLessEventCancelledOnDisconnectAndDispose();
+    }
+};
+
+/**
+ * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
  */
 class NrNtnChoGroupHoTestSuite : public TestSuite
@@ -24569,6 +26183,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnChoEmptyOrRestrictedCancelTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSnStatusTransferContextAndRntiGuardTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeRrcChoExecuteEventGuardTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUeRrcHoRlcMaxRetxAndRachLessEventTestCase(), Duration::QUICK);
     }
 };
 
