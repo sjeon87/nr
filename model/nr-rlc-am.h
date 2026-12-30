@@ -61,6 +61,7 @@ class NR_EXPORT NrRlcAm : public NrRlc
      * entity ID, and reports a zeroed BSR to MAC for this LCID.
      */
     void Reestablish() override;
+    void ReestablishRxSide() override;
 
   private:
     /**
@@ -91,8 +92,6 @@ class NR_EXPORT NrRlcAm : public NrRlc
     //   void ReassembleOutsideWindow ();
     //   void ReassembleSnLessThan (uint16_t seqNumber);
     //
-
-    void ReestablishRxSide() override;
 
     /**
      * Reassemble and deliver

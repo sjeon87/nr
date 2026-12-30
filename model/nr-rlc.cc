@@ -324,6 +324,12 @@ NrRlc::ReassembleSdus(std::list<Ptr<Packet>>& dataFields,
 void
 NrRlc::DeliverPdcpPdu(Ptr<Packet> p)
 {
+    NS_LOG_FUNCTION(this << p);
+    if (!m_rlcSapUser || !p)
+    {
+        NS_LOG_LOGIC("Dropping reassembled PDCP PDU because NrRlcSapUser is detached");
+        return;
+    }
     m_rlcSapUser->ReceivePdcpPdu(p);
 }
 

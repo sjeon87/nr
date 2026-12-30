@@ -894,7 +894,7 @@ NrRlcUm::DeliverOutOfOrder(nr::SequenceNumber10 seqNumber)
 
     for (const auto& sdu : dataFields)
     {
-        m_rlcSapUser->ReceivePdcpPdu(sdu);
+        DeliverPdcpPdu(sdu);
     }
 
     if (!segments.m_head && !segments.m_tail)
@@ -983,7 +983,7 @@ NrRlcUm::DeliverSegmentedSdu(uint16_t boundary)
 
     NS_LOG_LOGIC("Delivering an SDU reassembled from SNs " << chain.front() << " to "
                                                            << chain.back());
-    m_rlcSapUser->ReceivePdcpPdu(sdu);
+    DeliverPdcpPdu(sdu);
 }
 
 void
