@@ -28894,12 +28894,1151 @@ class NrNtnRlcAmTxBsrHeaderAndStatusSizeTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.322 Sec. 5.3.4 and TS 38.321 Sec. 5.4.3.1.2 truncated UL STATUS
+ *        TxOpportunity admission in NrUeMac::SendNewStatusData() so large NrNtnRlcAm STATUS
+ *        PDUs (6 + 3 * missingCount bytes) do not deadlock on narrow/low-MCS NTN UL grants or
+ *        trigger false gNB max-retx RLF, while guarding < 9 B zero-progress grants, preserving
+ *        legacy NrRlcAm 4 B safety, and serving multi-LC STATUS in LCP priority order.
+ */
+class NrUeMacTruncatedUlStatusTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrUeMacTruncatedUlStatusTestCase()
+        : TestCase("NrUeMac truncated UL STATUS TxOpportunities for oversized NrNtnRlcAm STATUS "
+                   "PDUs, multi-wave burst-loss recovery, and LCP priority (TS 38.322 Sec. 5.3.4, "
+                   "TS 38.321 Sec. 5.4.3.1.2)")
+    {
+    }
+
+  private:
+    /**
+     * Create a packet filled uniformly with @p marker for byte-level integrity checks.
+     *
+     * @param size Packet payload size in bytes.
+     * @param marker Fill byte value.
+     * @return Newly allocated packet.
+     */
+    static Ptr<Packet> MakeUniformPacket(uint32_t size, uint8_t marker)
+    {
+        std::vector<uint8_t> buf(size, marker);
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * Build a synthetic NrNtnRlcAm DATA PDU with NrRlcTag attached.
+     *
+     * @param is18Bit True for 18-bit SN, false for 12-bit SN.
+     * @param sn Sequence number.
+     * @param payloadSize Payload byte length.
+     * @param marker Fill byte value.
+     * @param poll Polling bit.
+     * @return Serialized DATA PDU packet.
+     */
+    static Ptr<Packet> MakeDataPdu(bool is18Bit,
+                                   uint32_t sn,
+                                   uint32_t payloadSize,
+                                   uint8_t marker,
+                                   bool poll)
+    {
+        NrNtnRlcAmHeader hdr;
+        hdr.SetDataPdu(is18Bit);
+        hdr.SetSequenceNumber(sn);
+        hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
+        hdr.SetPollingBit(poll);
+        Ptr<Packet> pkt = MakeUniformPacket(payloadSize, marker);
+        pkt->AddHeader(hdr);
+        NrRlcTag tag(Simulator::Now());
+        pkt->AddByteTag(tag);
+        return pkt;
+    }
+
+    /**
+     * Build a new-TX UL DCI message for RNTI 1 with transport block size @p tbSize.
+     *
+     * @param tbSize Transport block size in bytes.
+     * @param harqId UL HARQ process ID.
+     * @return Newly constructed UL DCI message.
+     */
+    static Ptr<NrUlDciMessage> MakeUlDci(uint32_t tbSize, uint8_t harqId)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(1,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        10,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        1);
+        dci->m_harqProcess = harqId;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(2);
+        return msg;
+    }
+
+    /**
+     * Build a UE logical channel configuration with explicit priority and LCG.
+     *
+     * @param priority Logical channel priority (lower value = higher priority).
+     * @param lcg Logical channel group index (0..3).
+     * @return Populated LogicalChannelConfig.
+     */
+    static NrUeCmacSapProvider::LogicalChannelConfig MakeLcConfig(uint8_t priority, uint8_t lcg)
+    {
+        NrUeCmacSapProvider::LogicalChannelConfig lc{};
+        lc.priority = priority;
+        lc.fiveQi =
+            (priority == 1) ? NrQosFlow::GBR_CONV_VOICE : NrQosFlow::NGBR_VIDEO_TCP_DEFAULT;
+        lc.prioritizedBitRateKbps = 1000;
+        lc.bucketSizeDurationMs = 100;
+        lc.logicalChannelGroup = lcg;
+        return lc;
+    }
+
+    /**
+     * Subtest 1: Verify real NrUeMac offers truncated STATUS TxOpportunities when statusPduSize
+     * exceeds a single UL TB across the 16 B minimum truncated floor, narrow NTN UL slots (60 B,
+     * 100 B), the 127/128 B MAC subheader boundary (134..138 B), and interleaved received SDUs
+     * (TS 38.322 Sec. 5.3.4 and Sec. 6.2.3.14).
+     *
+     * @param snBits RLC AM sequence number bit length (18 or 12).
+     */
+    void RunOversizedStatusSingleSlotTruncationAndBoundary(uint8_t snBits)
+    {
+        const bool is18 = (snBits >= 18);
+        const std::string tag = std::string("[TruncStatusSlot ") + std::to_string(snBits) + "b] ";
+
+        // --- 1A: K = 50 missing SDUs (156 B STATUS, needs 164 B TB full) on UL TBs < 164 B ---
+        struct SlotCase
+        {
+            uint32_t ulTbSize;
+            uint32_t expectedNacks;
+        };
+        const std::vector<SlotCase> cases = {
+            {16u, 1u},   // tbLimit=11 B -> 9 B (1 NACK, min truncated STATUS)
+            {60u, 15u},  // tbLimit=55 B -> 53 B max -> 51 B (15 NACKs)
+            {100u, 29u}, // tbLimit=95 B -> 93 B exact (29 NACKs)
+            {134u, 40u}, // tbLimit=129 B -> 126..127 B -> 126 B (40 NACKs, 2 B MAC hdr)
+            {135u, 40u}, // tbLimit=130 B -> 127 B -> 126 B (40 NACKs, 2 B MAC hdr)
+            {136u, 40u}, // tbLimit=131 B -> 128 B (3 B hdr prevents 129 B) -> 126 B (40 NACKs)
+            {137u, 41u}, // tbLimit=132 B -> 129 B + 3 B MAC hdr + 5 B BSR == 137 B exact
+            {138u, 41u}, // tbLimit=133 B -> 130 B -> 129 B (41 NACKs, 3 B MAC hdr)
+        };
+
+        for (const auto& tc : cases)
+        {
+            Config::Reset();
+            UlRetxCapturePhySapProvider uePhy;
+            NtnRlcTxStatusSpyMacProvider ueSpyMac;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                ueSpyMac.forward = nullptr;
+                if (ueRlc)
+                {
+                    ueRlc->SetNrMacSapProvider(nullptr);
+                    ueRlc->SetNrRlcSapUser(nullptr);
+                    ueRlc->Dispose();
+                    ueRlc = nullptr;
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            ueRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+            ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            ueSpyMac.forward = ueMac->GetUeMacSapProvider();
+            ueRlc->SetNrMacSapProvider(&ueSpyMac);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), ueRlc->GetNrMacSapUser());
+
+            // SN 0..49 missing, SN 50 received -> after t-Reassembly: 50 missing -> 156 B STATUS.
+            ueRlc->GetNrMacSapUser()->ReceivePdu({MakeDataPdu(is18, 50, 20, 0x41, false), 1, 3});
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueSpyMac.lastBsr.statusPduSize),
+                                  156u,
+                                  tag << "[tb=" << tc.ulTbSize
+                                      << "B] Precondition: 50 missing SDUs must report 156 B");
+
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 3, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(tc.ulTbSize, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueSpyMac.txStatuses.size(),
+                1u,
+                tag << "[tb=" << tc.ulTbSize
+                    << "B] NrUeMac must offer truncated STATUS TxOpportunity instead of stalling");
+            if (!ueSpyMac.txStatuses.empty())
+            {
+                const auto& st = ueSpyMac.txStatuses[0];
+                const uint32_t expectedPduBytes = 6u + 3u * tc.expectedNacks;
+                NS_TEST_EXPECT_MSG_EQ(st.nacks.size(),
+                                      tc.expectedNacks,
+                                      tag << "[tb=" << tc.ulTbSize
+                                          << "B] Truncated STATUS NACK count mismatch");
+                NS_TEST_EXPECT_MSG_EQ(st.pduBytes,
+                                      expectedPduBytes,
+                                      tag << "[tb=" << tc.ulTbSize
+                                          << "B] Truncated STATUS serialized size mismatch");
+                NS_TEST_EXPECT_MSG_EQ(st.ackSn,
+                                      tc.expectedNacks,
+                                      tag << "[tb=" << tc.ulTbSize
+                                          << "B] Truncated STATUS ACK_SN must equal first "
+                                             "unreported missing SN");
+                if (!st.nacks.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(st.nacks.front(),
+                                          0u,
+                                          tag << "[tb=" << tc.ulTbSize << "B] First NACK SN");
+                    NS_TEST_EXPECT_MSG_EQ(st.nacks.back(),
+                                          tc.expectedNacks - 1u,
+                                          tag << "[tb=" << tc.ulTbSize << "B] Last NACK SN");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(uePhy.sawShortBsr,
+                                  true,
+                                  tag << "[tb=" << tc.ulTbSize << "B] SHORT_BSR must be present");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                uePhy.totalMacBytes,
+                tc.ulTbSize,
+                tag << "[tb=" << tc.ulTbSize << "B] Truncated STATUS + subheader + SHORT_BSR must "
+                       "not overflow UL TB");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueSpyMac.lastBsr.statusPduSize),
+                                  0u,
+                                  tag << "[tb=" << tc.ulTbSize
+                                      << "B] t-StatusProhibit must suppress immediate re-BSR");
+        }
+
+        // --- 1B: Interleaved complete SDUs with truncated STATUS PDU (TS 38.322 Sec. 6.2.3.14) ---
+        {
+            Config::Reset();
+            UlRetxCapturePhySapProvider uePhy;
+            NtnRlcTxStatusSpyMacProvider ueSpyMac;
+            NtnRlcTxStatusSpyMacProvider gnbSpyMac;
+            UlRetxSduVerifier ueUser;
+
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> gnbRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                uePhy.gnbRlcPeer = nullptr;
+                ueSpyMac.forward = nullptr;
+                gnbSpyMac.peer = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&ueRlc, &gnbRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            ueRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+            ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            gnbRlc->SetAttribute("PollRetransmitTimer", TimeValue(Seconds(10)));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(3);
+
+            ueSpyMac.forward = ueMac->GetUeMacSapProvider();
+            ueRlc->SetNrMacSapProvider(&ueSpyMac);
+            ueRlc->SetNrRlcSapUser(&ueUser);
+            gnbSpyMac.peer = ueRlc->GetNrMacSapUser();
+            // Drop SN 0..9 and SN 15..49 once; deliver SN 10..14 and SN 50 (45 missing SDUs).
+            for (uint32_t sn = 0; sn < 10; ++sn)
+            {
+                gnbSpyMac.dropOnceDataSns.insert(sn);
+            }
+            for (uint32_t sn = 15; sn < 50; ++sn)
+            {
+                gnbSpyMac.dropOnceDataSns.insert(sn);
+            }
+            gnbRlc->SetNrMacSapProvider(&gnbSpyMac);
+            uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), ueRlc->GetNrMacSapUser());
+
+            for (uint32_t i = 0; i <= 50; ++i)
+            {
+                gnbRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                    {MakeUniformPacket(20, static_cast<uint8_t>((i % 200u) + 1u)), 1, 3});
+                gnbRlc->GetNrMacSapUser()->NotifyTxOpportunity({60, 0, 0, 0, 1, 3});
+            }
+
+            // Wait past two 20 ms t-Reassembly windows so RX_Highest_Status advances past
+            // SN 10..14 (first trigger at SN 11) all the way to SN 51 (45 missing SDUs).
+            Simulator::Stop(MilliSeconds(45));
+            Simulator::Run();
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueSpyMac.lastBsr.statusPduSize),
+                                  141u,
+                                  tag << "[Interleaved] 45 missing SDUs must report 141 B STATUS");
+
+            // 50 B UL TB -> tbLimit=45 B -> 43 B max RLC -> 12 NACKs (42 B): [0..9, 15, 16],
+            // ACK_SN=17 (positively acknowledging complete SNs 10..14 without NACKing them).
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 3, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(50u, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses.size(),
+                                  1u,
+                                  tag << "[Interleaved] 50 B UL TB must emit 1 truncated STATUS");
+            const std::vector<uint32_t> expectedNacks = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16};
+            if (!ueSpyMac.txStatuses.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses[0].ackSn,
+                                      17u,
+                                      tag << "[Interleaved] ACK_SN must skip complete 10..14 and "
+                                             "stop at first unreported missing SN 17");
+                NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses[0].nacks.size(),
+                                      expectedNacks.size(),
+                                      tag << "[Interleaved] Must carry 12 NACKs");
+                if (ueSpyMac.txStatuses[0].nacks.size() == expectedNacks.size())
+                {
+                    for (std::size_t idx = 0; idx < expectedNacks.size(); ++idx)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses[0].nacks[idx],
+                                              expectedNacks[idx],
+                                              tag << "[Interleaved] NACK index " << idx);
+                    }
+                }
+            }
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        50u,
+                                        tag << "[Interleaved] Must not overflow 50 B UL TB");
+
+            // Grant gNB DL room: must retransmit ONLY the 12 NACKed SNs [0..9, 15, 16], allowing
+            // UE to deliver all 17 contiguous SDUs 0..16 (including previously buffered 10..14).
+            gnbSpyMac.ClearPdus();
+            gnbRlc->GetNrMacSapUser()->NotifyTxOpportunity({2000, 0, 1, 0, 1, 3});
+            NS_TEST_EXPECT_MSG_EQ(gnbSpyMac.txDatas.size(),
+                                  expectedNacks.size(),
+                                  tag << "[Interleaved] gNB must retransmit only the 12 NACKed "
+                                         "SDUs (not positively ACKed 10..14 or unreported 17..49)");
+            NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes.size(),
+                                  17u,
+                                  tag << "[Interleaved] UE must deliver contiguous SDUs 0..16");
+        }
+    }
+
+    /**
+     * Subtest 2: Verify negative small-TB boundaries (< 16 B, where truncated TxOpp < 9 B cannot
+     * carry even 1 NACK), bidirectional DRB coexistence with UL TX data, and legacy 4 B NrRlcAm
+     * safety on 9-11 B UL grants.
+     *
+     * @param snBits RLC AM sequence number bit length (18 or 12).
+     */
+    void RunNegativeSmallTbBoundariesAndLegacyNrRlcAmSafety(uint8_t snBits)
+    {
+        const bool is18 = (snBits >= 18);
+        const uint32_t baseHdr = is18 ? 4u : 3u;
+        const std::string tag = std::string("[TruncNegBound ") + std::to_string(snBits) + "b] ";
+
+        // --- 2A: Oversized 156 B STATUS with NO UL data on UL TBs {5, 10, 13, 14, 15} B (< 16) ---
+        for (const uint32_t smallTb : {5u, 10u, 13u, 14u, 15u})
+        {
+            Config::Reset();
+            UlRetxCapturePhySapProvider uePhy;
+            NtnRlcTxStatusSpyMacProvider ueSpyMac;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                ueSpyMac.forward = nullptr;
+                if (ueRlc)
+                {
+                    ueRlc->SetNrMacSapProvider(nullptr);
+                    ueRlc->SetNrRlcSapUser(nullptr);
+                    ueRlc->Dispose();
+                    ueRlc = nullptr;
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            ueRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+            ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            ueSpyMac.forward = ueMac->GetUeMacSapProvider();
+            ueRlc->SetNrMacSapProvider(&ueSpyMac);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), ueRlc->GetNrMacSapUser());
+
+            ueRlc->GetNrMacSapUser()->ReceivePdu({MakeDataPdu(is18, 50, 20, 0x51, false), 1, 3});
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueSpyMac.lastBsr.statusPduSize),
+                                  156u,
+                                  tag << "[smallTb=" << smallTb << "B] Precondition 156 B STATUS");
+
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 3, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(smallTb, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses.size(),
+                                  0u,
+                                  tag << "[smallTb=" << smallTb
+                                      << "B] UL TB < 16 B (truncated room < 9 B) must NOT emit a "
+                                         "zero-progress STATUS PDU");
+            NS_TEST_EXPECT_MSG_EQ(uePhy.sawShortBsr,
+                                  true,
+                                  tag << "[smallTb=" << smallTb << "B] SHORT_BSR must be sent");
+            NS_TEST_EXPECT_MSG_EQ(uePhy.totalMacBytes,
+                                  5u,
+                                  tag << "[smallTb=" << smallTb << "B] Only 5 B SHORT_BSR emitted");
+            NS_TEST_EXPECT_MSG_GT(static_cast<uint32_t>(uePhy.lastBsrLevels[1]),
+                                  0u,
+                                  tag << "[smallTb=" << smallTb
+                                      << "B] Deferred 156 B STATUS must NOT be wiped from BSR");
+
+            // Immediate 16 B UL TB at the SAME timestamp (well before 50 ms t-StatusProhibit) must
+            // immediately emit a 9 B 1-NACK truncated STATUS PDU.
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 4, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(16u, 1));
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueSpyMac.txStatuses.size(),
+                1u,
+                tag << "[smallTb=" << smallTb
+                    << "B] Immediate follow-up 16 B UL TB must emit 1-NACK truncated STATUS "
+                       "(cached statusPduSize preserved and t-StatusProhibit unarmed)");
+            if (!ueSpyMac.txStatuses.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses[0].pduBytes,
+                                      9u,
+                                      tag << "[smallTb=" << smallTb << "B] 9 B truncated STATUS");
+                NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses[0].nacks.size(),
+                                      1u,
+                                      tag << "[smallTb=" << smallTb << "B] 1 NACK");
+                NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses[0].ackSn,
+                                      1u,
+                                      tag << "[smallTb=" << smallTb << "B] ACK_SN == 1");
+            }
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        16u,
+                                        tag << "[smallTb=" << smallTb
+                                            << "B] Follow-up 16 B TB must not overflow");
+        }
+
+        // --- 2B: Bidirectional DRB (156 B oversized STATUS + 40 B UL TX DATA on LCID 3) ---
+        {
+            Config::Reset();
+            UlRetxCapturePhySapProvider uePhy;
+            NtnRlcTxStatusSpyMacProvider ueSpyMac;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                ueSpyMac.forward = nullptr;
+                if (ueRlc)
+                {
+                    ueRlc->SetNrMacSapProvider(nullptr);
+                    ueRlc->SetNrRlcSapUser(nullptr);
+                    ueRlc->Dispose();
+                    ueRlc = nullptr;
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            ueRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+            ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            ueSpyMac.forward = ueMac->GetUeMacSapProvider();
+            ueRlc->SetNrMacSapProvider(&ueSpyMac);
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), ueRlc->GetNrMacSapUser());
+
+            ueRlc->GetNrMacSapUser()->ReceivePdu({MakeDataPdu(is18, 50, 20, 0x52, false), 1, 3});
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+            ueRlc->GetNrRlcSapProvider()->TransmitPdcpPdu({MakeUniformPacket(40, 0x53), 1, 3});
+
+            // Grant #1: 14 B UL TB (tbLimit=9 B -> 7 B < 9 B) skips STATUS and sends UL DATA.
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 3, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(14u, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses.size(),
+                                  0u,
+                                  tag << "[BidirOversized] 14 B UL TB must defer 156 B STATUS");
+            NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txDatas.size(),
+                                  1u,
+                                  tag << "[BidirOversized] 14 B UL TB must send UL DATA segment");
+            if (!ueSpyMac.txDatas.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txDatas[0].payloadBytes,
+                                      7u - baseHdr,
+                                      tag << "[BidirOversized] 7 B TxOpp UL DATA payload");
+            }
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ueSpyMac.lastBsr.statusPduSize),
+                                  156u,
+                                  tag << "[BidirOversized] 156 B STATUS BSR must remain intact");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        14u,
+                                        tag << "[BidirOversized] Must not overflow 14 B TB");
+
+            // Grant #2 (1 ms later): 60 B UL TB must prioritize truncated STATUS (51 B, 15 NACKs)
+            // over remaining UL TX DATA and preserve non-zero UL DATA BSR.
+            Simulator::Stop(MilliSeconds(1));
+            Simulator::Run();
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 4, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(60u, 1));
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueSpyMac.txStatuses.size(),
+                1u,
+                tag << "[BidirOversized] 60 B UL TB must prioritize truncated STATUS over UL DATA");
+            if (!ueSpyMac.txStatuses.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txStatuses[0].nacks.size(),
+                                      15u,
+                                      tag << "[BidirOversized] 60 B UL TB must carry 15 NACKs");
+            }
+            NS_TEST_EXPECT_MSG_EQ(ueSpyMac.txDatas.size(),
+                                  1u,
+                                  tag << "[BidirOversized] No extra UL DATA may overflow 60 B TB");
+            NS_TEST_EXPECT_MSG_GT(static_cast<uint32_t>(uePhy.lastBsrLevels[1]),
+                                  0u,
+                                  tag << "[BidirOversized] Remaining UL TX DATA must stay in BSR");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        60u,
+                                        tag << "[BidirOversized] Must not overflow 60 B TB");
+        }
+
+        // --- 2C: Legacy NrRlcAm (4 B STATUS) safety on 9 B, 10 B, and 11 B UL TBs ---
+        if (snBits == 18)
+        {
+            Config::Reset();
+            SmallGrantCapturePhySapProvider uePhy;
+            UlRetxSduVerifier ueUser;
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrRlcAm> legacyRlc = CreateObject<NrRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                if (legacyRlc)
+                {
+                    legacyRlc->SetNrMacSapProvider(nullptr);
+                    legacyRlc->SetNrRlcSapUser(nullptr);
+                    legacyRlc->Dispose();
+                    legacyRlc = nullptr;
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            legacyRlc->SetRnti(1);
+            legacyRlc->SetLcId(3);
+            legacyRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(1)));
+            legacyRlc->SetNrMacSapProvider(ueMac->GetUeMacSapProvider());
+            legacyRlc->SetNrRlcSapUser(&ueUser);
+            ueMac->GetUeCmacSapProvider()->AddLc(3,
+                                                 MakeLcConfig(2, 1),
+                                                 legacyRlc->GetNrMacSapUser());
+
+            // Deliver SN 3 (SN 0 missing) so legacy NrRlcAm requests a 4 B STATUS PDU.
+            Ptr<Packet> amd = Create<Packet>(20);
+            NrRlcAmHeader h;
+            h.SetDataPdu();
+            h.SetSequenceNumber(nr::SequenceNumber10(3));
+            h.SetResegmentationFlag(NrRlcAmHeader::PDU);
+            h.SetLastSegmentFlag(NrRlcAmHeader::LAST_PDU_SEGMENT);
+            h.SetSegmentOffset(0);
+            h.SetFramingInfo(0);
+            h.SetPollingBit(NrRlcAmHeader::STATUS_REPORT_NOT_REQUESTED);
+            h.PushExtensionBit(NrRlcAmHeader::DATA_FIELD_FOLLOWS);
+            amd->AddHeader(h);
+            NrRlcTag rlcTag(Simulator::Now());
+            amd->AddByteTag(rlcTag, 1, h.GetSerializedSize());
+            legacyRlc->GetNrMacSapUser()->ReceivePdu(
+                NrMacSapUser::ReceivePduParameters(amd, 1, 3));
+
+            Simulator::Stop(MilliSeconds(2));
+            Simulator::Run();
+
+            // 9 B and 10 B UL TBs (< 4 + 2 + 5 = 11 B) must defer legacy 4 B STATUS without
+            // triggering NrRlcAm's NS_ASSERT_MSG(txOpParams.bytes < m_statusPduBufferSize).
+            for (const uint32_t undersizedTb : {9u, 10u})
+            {
+                uePhy.ResetSlotCapture();
+                ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+                ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(undersizedTb, 0));
+                NS_TEST_EXPECT_MSG_EQ(uePhy.dataSubPdus.size(),
+                                      0u,
+                                      tag << "[LegacyNrRlcAm tb=" << undersizedTb
+                                          << "B] Undersized grant must defer 4 B legacy STATUS");
+                NS_TEST_EXPECT_MSG_GT(static_cast<uint32_t>(uePhy.lastBsrLevels[1]),
+                                      0u,
+                                      tag << "[LegacyNrRlcAm tb=" << undersizedTb
+                                          << "B] Deferred legacy STATUS must stay in BSR");
+            }
+
+            // 11 B UL TB (4 + 2 + 5 = 11 B) must transmit the 4 B legacy STATUS cleanly.
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 2, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(11u, 1));
+            NS_TEST_EXPECT_MSG_EQ(uePhy.dataSubPdus.size(),
+                                  1u,
+                                  tag << "[LegacyNrRlcAm tb=11B] Exact 11 B UL TB must emit "
+                                         "legacy 4 B STATUS");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        11u,
+                                        tag << "[LegacyNrRlcAm tb=11B] Must not overflow 11 B TB");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(uePhy.lastBsrLevels[1]),
+                                  0u,
+                                  tag << "[LegacyNrRlcAm tb=11B] BSR must drain to 0");
+        }
+    }
+
+    /**
+     * Subtest 3: Verify closed-loop DL burst loss recovery over repeating narrow NTN UL grants
+     * with real NrUeMac + UE/gNB NrNtnRlcAm:
+     *  - 3A: 35 missing SDUs (111 B STATUS) on repeating 60 B UL grants with MaxRetxThreshold=3
+     *        -> zero false gNB RLF, TX_Next_Ack == 36, all 36 SDUs delivered intact.
+     *  - 3B: 500 missing SDUs (1506 B STATUS, 50 ms fade at 100 Mbps) on repeating 100 B UL
+     *        grants -> multi-wave truncated STATUS recovery, zero false RLF, TX_Next_Ack == 501,
+     *        all 501 SDUs delivered with byte-level integrity.
+     *
+     * @param snBits RLC AM sequence number bit length (18 or 12).
+     */
+    void RunDlBurstLossMultiWaveRecoveryAndNoFalseRlf(uint8_t snBits)
+    {
+        const std::string tag = std::string("[BurstRecovery ") + std::to_string(snBits) + "b] ";
+
+        struct BurstCase
+        {
+            const char* label;
+            uint32_t missingCount;
+            uint32_t ulTbSize;
+            uint32_t dlGrantBytes;
+            uint32_t pollRetxMs;
+            uint32_t numSteps;
+            uint32_t minNackWaves;
+        };
+        const std::vector<BurstCase> cases = {
+            {"35Missing-60B", 35u, 60u, 1500u, 30u, 15u, 3u},
+            {"500Missing-100B", 500u, 100u, 2500u, 80u, 30u, 18u},
+        };
+
+        for (const auto& tc : cases)
+        {
+            Config::Reset();
+            UlRetxCapturePhySapProvider uePhy;
+            NtnRlcTxStatusSpyMacProvider ueSpyMac;
+            NtnRlcTxStatusSpyMacProvider gnbSpyMac;
+            UlRetxSduVerifier ueUser;
+            uint32_t gnbRlfCount = 0;
+
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> ueRlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> gnbRlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                uePhy.gnbRlcPeer = nullptr;
+                ueSpyMac.forward = nullptr;
+                gnbSpyMac.peer = nullptr;
+                if (gnbRlc)
+                {
+                    gnbRlc->SetMaxRetxReachedCallback(MakeNullCallback<void>());
+                }
+                for (Ptr<NrNtnRlcAm>* ptr : {&ueRlc, &gnbRlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            ueRlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            ueRlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+            ueRlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(5)));
+            gnbRlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+            gnbRlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(tc.pollRetxMs)));
+            gnbRlc->SetAttribute("MaxRetxThreshold", UintegerValue(3));
+            gnbRlc->SetAttribute("PollPdu", UintegerValue(16));
+            ueRlc->SetRnti(1);
+            ueRlc->SetLcId(3);
+            gnbRlc->SetRnti(1);
+            gnbRlc->SetLcId(3);
+            gnbRlc->SetMaxRetxReachedCallback(
+                MakeBoundCallback(+[](uint32_t* count) { ++(*count); }, &gnbRlfCount));
+
+            ueSpyMac.forward = ueMac->GetUeMacSapProvider();
+            ueRlc->SetNrMacSapProvider(&ueSpyMac);
+            ueRlc->SetNrRlcSapUser(&ueUser);
+            gnbSpyMac.peer = ueRlc->GetNrMacSapUser();
+            for (uint32_t sn = 0; sn < tc.missingCount; ++sn)
+            {
+                gnbSpyMac.dropOnceDataSns.insert(sn);
+            }
+            gnbRlc->SetNrMacSapProvider(&gnbSpyMac);
+            uePhy.gnbRlcPeer = gnbRlc->GetNrMacSapUser();
+            ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), ueRlc->GetNrMacSapUser());
+
+            const uint32_t totalSdus = tc.missingCount + 1u;
+            Simulator::Schedule(MilliSeconds(1), [&, totalSdus]() {
+                for (uint32_t i = 0; i < totalSdus; ++i)
+                {
+                    gnbRlc->GetNrRlcSapProvider()->TransmitPdcpPdu(
+                        {MakeUniformPacket(20, static_cast<uint8_t>((i % 251u) + 1u)), 1, 3});
+                    gnbRlc->GetNrMacSapUser()->NotifyTxOpportunity({60, 0, 0, 0, 1, 3});
+                }
+            });
+
+            uint32_t maxObservedUlMacBytes = 0;
+            for (uint32_t step = 0; step < tc.numSteps; ++step)
+            {
+                const uint32_t tMs = 5u + step * 10u;
+                Simulator::Schedule(MilliSeconds(tMs), [&, step, tMs]() {
+                    uePhy.ResetSlotCapture();
+                    ueMac->GetPhySapUser()->SlotIndication(
+                        SfnSf(0,
+                              static_cast<uint8_t>((tMs / 10u) % 10u),
+                              static_cast<uint16_t>(tMs % 10u),
+                              0));
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(
+                        MakeUlDci(tc.ulTbSize, static_cast<uint8_t>(step % 16u)));
+                    maxObservedUlMacBytes = std::max(maxObservedUlMacBytes, uePhy.totalMacBytes);
+                    gnbRlc->GetNrMacSapUser()->NotifyTxOpportunity(
+                        {tc.dlGrantBytes, 0, 0, 0, 1, 3});
+                });
+            }
+
+            Simulator::Stop(MilliSeconds(15u + tc.numSteps * 10u));
+            Simulator::Run();
+
+            uint32_t nackBearingWaves = 0;
+            for (const auto& st : ueSpyMac.txStatuses)
+            {
+                if (!st.nacks.empty())
+                {
+                    ++nackBearingWaves;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                gnbRlfCount,
+                0u,
+                tag << "[" << tc.label
+                    << "] Truncated UL STATUS must prevent DL deadlock and false gNB max-retx RLF");
+            NS_TEST_EXPECT_MSG_EQ(gnbRlc->GetTxNextAck(),
+                                  totalSdus,
+                                  tag << "[" << tc.label
+                                      << "] gNB TX_Next_Ack must acknowledge all " << totalSdus
+                                      << " DL SDUs");
+            NS_TEST_EXPECT_MSG_EQ(ueUser.rxSizes.size(),
+                                  totalSdus,
+                                  tag << "[" << tc.label << "] UE must receive all " << totalSdus
+                                      << " DL SDUs after multi-wave recovery");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(nackBearingWaves,
+                                        tc.minNackWaves,
+                                        tag << "[" << tc.label
+                                            << "] Recovery must progress via truncated STATUS "
+                                               "waves");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(maxObservedUlMacBytes,
+                                        tc.ulTbSize,
+                                        tag << "[" << tc.label << "] No UL TB overflow");
+            bool allIntact = (ueUser.rxSizes.size() == totalSdus);
+            for (uint32_t i = 0; allIntact && i < totalSdus; ++i)
+            {
+                if (ueUser.rxSizes[i] != 20u || !ueUser.rxUniform[i] ||
+                    ueUser.rxMarkers[i] != static_cast<uint8_t>((i % 251u) + 1u))
+                {
+                    allIntact = false;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(allIntact,
+                                  true,
+                                  tag << "[" << tc.label
+                                      << "] Every recovered DL SDU must match size and payload");
+        }
+    }
+
+    /**
+     * Subtest 4: Verify 3GPP TS 38.321 Sec. 5.4.3.1.2 LCP priority ordering in
+     * NrUeMac::SendNewStatusData() when multiple LCs have pending STATUS and an oversized DRB
+     * STATUS is present, independent of LC registration order.
+     *
+     * @param snBits RLC AM sequence number bit length (18 or 12).
+     */
+    void RunMultiLcStatusPriorityAndOversizedCoexistence(uint8_t snBits)
+    {
+        const bool is18 = (snBits >= 18);
+        const std::string tag = std::string("[MultiLcStatusPrio ") + std::to_string(snBits) + "b] ";
+
+        // --- 4A: SRB1 (LCID 1, prio 1, 6 B ACK) + DRB1 (LCID 3, prio 2, 156 B) on 60 B UL TB ---
+        for (const bool drbFirst : {true, false})
+        {
+            Config::Reset();
+            const std::string subTag = tag + (drbFirst ? "[SRB1+DRB1 drbFirst] "
+                                                       : "[SRB1+DRB1 srbFirst] ");
+            SmallGrantCapturePhySapProvider uePhy;
+            NtnRlcTxStatusSpyMacProvider srb1SpyMac;
+            NtnRlcTxStatusSpyMacProvider drb1SpyMac;
+
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> srb1Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> drb1Rlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                srb1SpyMac.forward = nullptr;
+                drb1SpyMac.forward = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&srb1Rlc, &drb1Rlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            for (Ptr<NrNtnRlcAm> rlc : {srb1Rlc, drb1Rlc})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+                rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+                rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+                rlc->SetRnti(1);
+            }
+            srb1Rlc->SetLcId(1);
+            drb1Rlc->SetLcId(3);
+            srb1SpyMac.forward = ueMac->GetUeMacSapProvider();
+            drb1SpyMac.forward = ueMac->GetUeMacSapProvider();
+            srb1Rlc->SetNrMacSapProvider(&srb1SpyMac);
+            drb1Rlc->SetNrMacSapProvider(&drb1SpyMac);
+
+            if (drbFirst)
+            {
+                ueMac->GetUeCmacSapProvider()->AddLc(3,
+                                                     MakeLcConfig(2, 1),
+                                                     drb1Rlc->GetNrMacSapUser());
+                ueMac->GetUeCmacSapProvider()->AddLc(1,
+                                                     MakeLcConfig(1, 0),
+                                                     srb1Rlc->GetNrMacSapUser());
+            }
+            else
+            {
+                ueMac->GetUeCmacSapProvider()->AddLc(1,
+                                                     MakeLcConfig(1, 0),
+                                                     srb1Rlc->GetNrMacSapUser());
+                ueMac->GetUeCmacSapProvider()->AddLc(3,
+                                                     MakeLcConfig(2, 1),
+                                                     drb1Rlc->GetNrMacSapUser());
+            }
+
+            // Trigger 156 B STATUS on DRB1 and 6 B ACK STATUS on SRB1.
+            drb1Rlc->GetNrMacSapUser()->ReceivePdu({MakeDataPdu(is18, 50, 20, 0x61, false), 1, 3});
+            if (!drbFirst)
+            {
+                srb1Rlc->GetNrMacSapUser()->ReceivePdu(
+                    {MakeDataPdu(is18, 0, 20, 0x60, true), 1, 1});
+            }
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+            if (drbFirst)
+            {
+                srb1Rlc->GetNrMacSapUser()->ReceivePdu(
+                    {MakeDataPdu(is18, 0, 20, 0x60, true), 1, 1});
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(srb1SpyMac.lastBsr.statusPduSize),
+                                  6u,
+                                  subTag << "Precondition: SRB1 6 B ACK STATUS");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(drb1SpyMac.lastBsr.statusPduSize),
+                                  156u,
+                                  subTag << "Precondition: DRB1 156 B oversized STATUS");
+
+            // 60 B UL TB (tbLimit=55 B): SRB1 takes 6+2=8 B FIRST, leaving 47 B room -> DRB1
+            // takes 45 B truncated STATUS (13 NACKs) + 2 B hdr = 47 B; + 5 B SHORT_BSR = 60 B.
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 3, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(60u, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(uePhy.dataSubPdus.size(),
+                                  2u,
+                                  subTag << "60 B TB must pack SRB1 ACK + DRB1 truncated STATUS");
+            if (uePhy.dataSubPdus.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(uePhy.dataSubPdus[0].lcid),
+                                      1u,
+                                      subTag << "SRB1 (LCID 1, priority 1) must be served first");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(uePhy.dataSubPdus[1].lcid),
+                                      3u,
+                                      subTag
+                                          << "DRB1 (LCID 3, priority 2) must use remaining room");
+            }
+            NS_TEST_EXPECT_MSG_EQ(srb1SpyMac.txStatuses.size(),
+                                  1u,
+                                  subTag << "SRB1 must transmit its 6 B ACK STATUS");
+            NS_TEST_EXPECT_MSG_EQ(drb1SpyMac.txStatuses.size(),
+                                  1u,
+                                  subTag << "DRB1 must transmit a truncated STATUS in leftover TB");
+            if (!drb1SpyMac.txStatuses.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(drb1SpyMac.txStatuses[0].nacks.size(),
+                                      13u,
+                                      subTag << "DRB1 remaining 47 B room must fit 13 NACKs");
+                NS_TEST_EXPECT_MSG_EQ(drb1SpyMac.txStatuses[0].ackSn,
+                                      13u,
+                                      subTag << "DRB1 truncated ACK_SN must be 13");
+            }
+            NS_TEST_EXPECT_MSG_EQ(uePhy.totalMacBytes,
+                                  60u,
+                                  subTag << "8 B SRB1 + 47 B DRB1 + 5 B SHORT_BSR == 60 B");
+        }
+
+        // --- 4B: Two oversized DRBs (LCID 3 prio 2 vs LCID 4 prio 3) on consecutive 60 B TBs ---
+        for (const bool lowPrioFirst : {true, false})
+        {
+            Config::Reset();
+            const std::string subTag = tag + (lowPrioFirst ? "[2OversizedDrb lowFirst] "
+                                                           : "[2OversizedDrb highFirst] ");
+            SmallGrantCapturePhySapProvider uePhy;
+            NtnRlcTxStatusSpyMacProvider drb1SpyMac;
+            NtnRlcTxStatusSpyMacProvider drb2SpyMac;
+
+            Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+            Ptr<NrNtnRlcAm> drb1Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> drb2Rlc = CreateObject<NrNtnRlcAm>();
+
+            ScopedCleanupGuard cleanup([&]() {
+                drb1SpyMac.forward = nullptr;
+                drb2SpyMac.forward = nullptr;
+                for (Ptr<NrNtnRlcAm>* ptr : {&drb1Rlc, &drb2Rlc})
+                {
+                    if (*ptr)
+                    {
+                        (*ptr)->SetNrMacSapProvider(nullptr);
+                        (*ptr)->SetNrRlcSapUser(nullptr);
+                        (*ptr)->Dispose();
+                        *ptr = nullptr;
+                    }
+                }
+                if (ueMac)
+                {
+                    ueMac->Dispose();
+                    ueMac = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            ueMac->SetNumHarqProcess(16);
+            ueMac->SetPhySapProvider(&uePhy);
+            ueMac->GetUeCmacSapProvider()->SetRnti(1);
+
+            for (Ptr<NrNtnRlcAm> rlc : {drb1Rlc, drb2Rlc})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(snBits));
+                rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(20)));
+                rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(50)));
+                rlc->SetRnti(1);
+            }
+            drb1Rlc->SetLcId(3);
+            drb2Rlc->SetLcId(4);
+            drb1SpyMac.forward = ueMac->GetUeMacSapProvider();
+            drb2SpyMac.forward = ueMac->GetUeMacSapProvider();
+            drb1Rlc->SetNrMacSapProvider(&drb1SpyMac);
+            drb2Rlc->SetNrMacSapProvider(&drb2SpyMac);
+
+            if (lowPrioFirst)
+            {
+                ueMac->GetUeCmacSapProvider()->AddLc(4,
+                                                     MakeLcConfig(3, 2),
+                                                     drb2Rlc->GetNrMacSapUser());
+                ueMac->GetUeCmacSapProvider()->AddLc(3,
+                                                     MakeLcConfig(2, 1),
+                                                     drb1Rlc->GetNrMacSapUser());
+                drb2Rlc->GetNrMacSapUser()->ReceivePdu(
+                    {MakeDataPdu(is18, 50, 20, 0x72, false), 1, 4});
+                drb1Rlc->GetNrMacSapUser()->ReceivePdu(
+                    {MakeDataPdu(is18, 50, 20, 0x71, false), 1, 3});
+            }
+            else
+            {
+                ueMac->GetUeCmacSapProvider()->AddLc(3,
+                                                     MakeLcConfig(2, 1),
+                                                     drb1Rlc->GetNrMacSapUser());
+                ueMac->GetUeCmacSapProvider()->AddLc(4,
+                                                     MakeLcConfig(3, 2),
+                                                     drb2Rlc->GetNrMacSapUser());
+                drb1Rlc->GetNrMacSapUser()->ReceivePdu(
+                    {MakeDataPdu(is18, 50, 20, 0x71, false), 1, 3});
+                drb2Rlc->GetNrMacSapUser()->ReceivePdu(
+                    {MakeDataPdu(is18, 50, 20, 0x72, false), 1, 4});
+            }
+
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+
+            // Grant #1 (60 B): higher-priority DRB1 (LCID 3) served first (15 NACKs, 51+2=53 B);
+            // DRB2 (LCID 4) deferred with intact BSR on LCG 2.
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 3, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(60u, 0));
+
+            NS_TEST_EXPECT_MSG_EQ(uePhy.dataSubPdus.size(),
+                                  1u,
+                                  subTag << "Grant #1 fits only 1 truncated STATUS PDU");
+            if (!uePhy.dataSubPdus.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(uePhy.dataSubPdus[0].lcid),
+                                      3u,
+                                      subTag << "Higher-priority DRB1 (LCID 3) must be served "
+                                                "before DRB2 (LCID 4)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(drb1SpyMac.txStatuses.size(),
+                                  1u,
+                                  subTag << "DRB1 must transmit 15-NACK truncated STATUS");
+            NS_TEST_EXPECT_MSG_EQ(drb2SpyMac.txStatuses.size(),
+                                  0u,
+                                  subTag << "DRB2 must be deferred when only 2 B remain");
+            NS_TEST_EXPECT_MSG_GT(static_cast<uint32_t>(uePhy.lastBsrLevels[2]),
+                                  0u,
+                                  subTag << "Deferred DRB2 LCG 2 BSR must stay non-zero");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        60u,
+                                        subTag << "Grant #1 must not overflow 60 B TB");
+
+            // Grant #2 (60 B, 1 ms later): DRB1 is in t-StatusProhibit, so deferred DRB2 is
+            // served immediately.
+            Simulator::Stop(MilliSeconds(1));
+            Simulator::Run();
+            uePhy.ResetSlotCapture();
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 4, 0));
+            ueMac->GetPhySapUser()->ReceiveControlMessage(MakeUlDci(60u, 1));
+
+            NS_TEST_EXPECT_MSG_EQ(drb2SpyMac.txStatuses.size(),
+                                  1u,
+                                  subTag << "Grant #2 must immediately serve deferred DRB2");
+            if (!drb2SpyMac.txStatuses.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(drb2SpyMac.txStatuses[0].nacks.size(),
+                                      15u,
+                                      subTag << "DRB2 Grant #2 must carry 15 NACKs");
+                NS_TEST_EXPECT_MSG_EQ(drb2SpyMac.txStatuses[0].ackSn,
+                                      15u,
+                                      subTag << "DRB2 Grant #2 ACK_SN must be 15");
+            }
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(uePhy.totalMacBytes,
+                                        60u,
+                                        subTag << "Grant #2 must not overflow 60 B TB");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunOversizedStatusSingleSlotTruncationAndBoundary(18);
+        RunOversizedStatusSingleSlotTruncationAndBoundary(12);
+
+        RunNegativeSmallTbBoundariesAndLegacyNrRlcAmSafety(18);
+        RunNegativeSmallTbBoundariesAndLegacyNrRlcAmSafety(12);
+
+        RunDlBurstLossMultiWaveRecoveryAndNoFalseRlf(18);
+        RunDlBurstLossMultiWaveRecoveryAndNoFalseRlf(12);
+
+        RunMultiLcStatusPriorityAndOversizedCoexistence(18);
+        RunMultiLcStatusPriorityAndOversizedCoexistence(12);
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
     NrNtnPhase2TestSuite()
         : TestSuite("nr-ntn-phase2", Type::SYSTEM)
     {
+        AddTestCase(new NrUeMacTruncatedUlStatusTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmTxBsrHeaderAndStatusSizeTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGeoHarqDisabledTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSib19AndClosedLoopTaTestCase(), Duration::QUICK);

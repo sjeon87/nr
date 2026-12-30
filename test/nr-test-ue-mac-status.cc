@@ -677,6 +677,7 @@ class BoundaryStatusProducer : public NrMacSapUser
     void NotifyTxOpportunity(TxOpportunityParameters params) override
     {
         ++count;
+        lastOfferedBytes = params.bytes;
         NrMacSapProvider::TransmitPduParameters tx{};
         tx.pdu = Create<Packet>(std::min(m_size, params.bytes));
         tx.rnti = params.rnti;
@@ -702,6 +703,7 @@ class BoundaryStatusProducer : public NrMacSapUser
 
     static constexpr uint32_t REENTRANT_DATA_BYTES = 2; ///< New data reported on each opportunity
     uint32_t count{0};                                  ///< Opportunities received
+    uint32_t lastOfferedBytes{0};                       ///< Bytes offered in last TxOpportunity
 
   private:
     NrMacSapProvider* m_mac;   ///< UE MAC SAP
@@ -712,8 +714,10 @@ class BoundaryStatusProducer : public NrMacSapUser
 /**
  * @ingroup nr-test
  *
- * Check STATUS admission around the 2/3-byte MAC subheader boundary, and that a
- * BSR reported from within the transmission opportunity is preserved.
+ * Check STATUS admission around the 2/3-byte MAC subheader boundary: a grant
+ * fitting the full STATUS admits all bytes, while a grant 1 B short truncates
+ * the TxOpportunity to fit with its subheader and SHORT_BSR per 3GPP TS 38.322
+ * Sec. 5.3.4, and any BSR reported from within the opportunity is preserved.
  */
 class StatusBoundaryCase : public TestCase
 {
@@ -722,11 +726,11 @@ class StatusBoundaryCase : public TestCase
      * Constructor.
      *
      * @param size STATUS size.
-     * @param fits Whether the first grant has room for the subheader and the SHORT_BSR.
+     * @param fits Whether the first grant has room for the full STATUS, subheader, and SHORT_BSR.
      */
     StatusBoundaryCase(uint32_t size, bool fits)
         : TestCase("STATUS header boundary " + std::to_string(size) +
-                   (fits ? " fits" : " deferred")),
+                   (fits ? " fits" : " truncated")),
           m_size(size),
           m_fits(fits)
     {
@@ -748,21 +752,29 @@ class StatusBoundaryCase : public TestCase
         NrMacHeaderVs header;
         header.SetSize(m_size);
         const uint32_t tbs = m_size + header.GetSerializedSize() + SHORT_BSR_BYTES;
-        bench.Grant(m_fits ? tbs : tbs - 1);
-        NS_TEST_ASSERT_MSG_EQ(producer.count, m_fits ? 1 : 0, "Admission includes the overhead");
-        NS_TEST_ASSERT_MSG_EQ(bench.pendingStatus, m_fits ? 0 : m_size, "Deferred STATUS kept");
-        if (!m_fits)
-        {
-            bench.Grant(tbs);
-        }
-        NS_TEST_ASSERT_MSG_EQ(producer.count, 1, "STATUS sent exactly once");
+        const uint32_t grantedTbs = m_fits ? tbs : tbs - 1;
+        bench.Grant(grantedTbs);
+        const uint32_t expectedBytes = m_fits ? m_size : m_size - 1;
+        NrMacHeaderVs actualHeader;
+        actualHeader.SetSize(expectedBytes);
+        NS_TEST_ASSERT_MSG_EQ(producer.count, 1, "STATUS admitted once");
+        NS_TEST_ASSERT_MSG_EQ(producer.lastOfferedBytes,
+                              expectedBytes,
+                              "Admission accounts for the 2/3-byte subheader and SHORT_BSR");
         NS_TEST_ASSERT_MSG_EQ(bench.pendingStatus, 0, "Sent STATUS cleared");
         NS_TEST_ASSERT_MSG_EQ(bench.pendingData,
                               BoundaryStatusProducer::REENTRANT_DATA_BYTES,
                               "Reentrant BSR preserved");
-        NS_TEST_ASSERT_MSG_EQ(bench.phy.packets.at(bench.phy.packets.size() - 2)->GetSize(),
-                              tbs - SHORT_BSR_BYTES,
-                              "STATUS serialized with its subheader");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(bench.phy.packets.size(),
+                                    2u,
+                                    "TB carries STATUS and SHORT_BSR");
+        if (bench.phy.packets.size() >= 2u)
+        {
+            NS_TEST_ASSERT_MSG_EQ(bench.phy.packets.at(bench.phy.packets.size() - 2)->GetSize(),
+                                  expectedBytes + actualHeader.GetSerializedSize(),
+                                  "STATUS serialized with its subheader");
+        }
+        NS_TEST_ASSERT_MSG_LT_OR_EQ(bench.BytesSince(0), grantedTbs, "Granted TB respected");
     }
 
     uint32_t m_size; ///< STATUS size
