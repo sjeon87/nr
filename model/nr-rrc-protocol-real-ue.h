@@ -16,8 +16,10 @@
 #include "ns3/object.h"
 #include "ns3/ptr.h"
 
+#include <functional>
 #include <map>
 #include <stdint.h>
+#include <unordered_map>
 
 namespace ns3
 {
@@ -25,10 +27,12 @@ namespace ns3
 class NrUeRrcSapProvider;
 class NrUeRrcSapUser;
 class NrUeRrc;
+class NrGnbRrc;
 class NrGnbNetDevice;
 
 namespace nr
 {
+class NrGnbRrcProtocolReal;
 /**
  * @ingroup nr
  *
@@ -144,8 +148,53 @@ class NR_EXPORT UeRrcProtocolReal : public Object
      */
     void DoSendIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId);
 
-    /// Set gNB RRC SAP provider
+    /// Bind UE RRC SAP provider and UE RRC on the peer gNB RRC protocol
     void SetGnbRrcSapProvider();
+
+    /**
+     * @brief Resolve the peer gNB RRC and Real protocol aggregate for the UE's current cell and
+     *        register this UE's DL RRC SAP provider and RRC instance on the gNB protocol.
+     *
+     * @param gnbProtoOut Resolved peer NrGnbRrcProtocolReal instance.
+     * @param gnbRrcOut Resolved peer NrGnbRrc instance.
+     * @return True if the peer gNB RRC protocol was resolved; false if disposed or unwired.
+     */
+    bool ResolveGnbRrcTarget(Ptr<NrGnbRrcProtocolReal>& gnbProtoOut, Ptr<NrGnbRrc>& gnbRrcOut);
+
+    /**
+     * @brief Resolve the currently active NrGnbRrcSapProvider from a live peer gNB Real RRC
+     *        protocol aggregate without caching raw non-refcounted proxy pointers across events.
+     *
+     * @param gnbProto Peer NrGnbRrcProtocolReal instance.
+     * @param gnbRrc Peer NrGnbRrc instance.
+     * @return Active NrGnbRrcSapProvider pointer, or nullptr if either peer object is disposed.
+     */
+    NrGnbRrcSapProvider* ResolveLiveGnbRrcSapProvider(Ptr<NrGnbRrcProtocolReal> gnbProto,
+                                                      Ptr<NrGnbRrc> gnbRrc) const;
+
+    /**
+     * @brief Schedule an out-of-band ideal UL indication to be resolved against the peer gNB's
+     *        live SAP provider at delivery time.
+     *
+     * @param gnbProto Peer NrGnbRrcProtocolReal captured at send time.
+     * @param gnbRrc Peer NrGnbRrc captured at send time.
+     * @param fn Delivery callback invoking the target NrGnbRrcSapProvider method.
+     */
+    void ScheduleIdealUlToGnb(Ptr<NrGnbRrcProtocolReal> gnbProto,
+                              Ptr<NrGnbRrc> gnbRrc,
+                              std::function<void(NrGnbRrcSapProvider*)> fn);
+
+    /**
+     * @brief Deliver a scheduled out-of-band ideal UL indication via the peer gNB's live SAP
+     *        provider.
+     *
+     * @param gnbProto Peer NrGnbRrcProtocolReal captured at send time.
+     * @param gnbRrc Peer NrGnbRrc captured at send time.
+     * @param fn Delivery callback invoking the target NrGnbRrcSapProvider method.
+     */
+    void DeliverIdealUlToGnb(Ptr<NrGnbRrcProtocolReal> gnbProto,
+                             Ptr<NrGnbRrc> gnbRrc,
+                             std::function<void(NrGnbRrcSapProvider*)> fn);
     /**
      * Receive PDCP PDU function
      *
@@ -159,16 +208,15 @@ class NR_EXPORT UeRrcProtocolReal : public Object
      */
     void DoReceivePdcpSdu(NrPdcpSapUser::ReceivePdcpSduParameters params);
 
-    Ptr<NrUeRrc> m_rrc;                       ///< the RRC
-    uint16_t m_rnti;                          ///< the RNTI
-    NrUeRrcSapProvider* m_ueRrcSapProvider;   ///< UE RRC SAP provider
-    NrUeRrcSapUser* m_ueRrcSapUser;           ///< UE RRC SAP user
-    NrGnbRrcSapProvider* m_gnbRrcSapProvider; ///< gNB RRC SAP provider
+    Ptr<NrUeRrc> m_rrc;                     ///< the RRC
+    uint16_t m_rnti;                        ///< the RNTI
+    NrUeRrcSapProvider* m_ueRrcSapProvider; ///< UE RRC SAP provider
+    NrUeRrcSapUser* m_ueRrcSapUser;         ///< UE RRC SAP user
 
     NrUeRrcSapUser::SetupParameters m_setupParameters; ///< setup parameters
     NrUeRrcSapProvider::CompleteSetupParameters
         m_completeSetupParameters; ///< complete setup parameters
-    std::unordered_map<uint16_t, Ptr<NrGnbNetDevice>> m_knownGnb;
+    std::unordered_map<uint16_t, Ptr<NrGnbNetDevice>> m_knownGnb; ///< Cached gNB devices by cellId
 };
 
 } // namespace nr
