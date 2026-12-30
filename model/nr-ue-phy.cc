@@ -511,6 +511,19 @@ NrUePhy::SendRachPreamble(uint32_t PreambleId, uint32_t Rnti)
 }
 
 void
+NrUePhy::ClearRachPreamble()
+{
+    NS_LOG_FUNCTION(this);
+    m_raPreambleId = 255;
+}
+
+bool
+NrUePhy::IsRaResponseWindowOpen() const
+{
+    return !m_phySapUser || m_phySapUser->IsRaResponseWindowOpen();
+}
+
+void
 NrUePhy::ProcessSrsDci(const SfnSf& ulSfnSf, const std::shared_ptr<DciInfoElementTdma>& dciInfoElem)
 {
     NS_LOG_FUNCTION(this);
@@ -915,6 +928,19 @@ void
 NrUePhy::ProcessRar(const Ptr<NrRarMessage>& rarMsg)
 {
     NS_LOG_FUNCTION(this);
+    if (m_raPreambleId == 255)
+    {
+        NS_LOG_DEBUG("Skipping RAR, no active RA preamble (m_raPreambleId == 255).");
+        return;
+    }
+    if (!IsRaResponseWindowOpen())
+    {
+        NS_LOG_DEBUG("Skipping RAR in slot "
+                     << m_currentSlot
+                     << ", ra-ResponseWindow is not open (preserving m_raPreambleId: "
+                     << m_raPreambleId << ")");
+        return;
+    }
     bool myRar = false;
     {
         for (auto it = rarMsg->RarListBegin(); it != rarMsg->RarListEnd(); ++it)
@@ -937,12 +963,16 @@ NrUePhy::ProcessRar(const Ptr<NrRarMessage>& rarMsg)
                     ApplyRarTaToAllBwps(it->rarPayload.timingAdvanceCommand);
                 }
                 myRar = true;
+                // reset RACH variables with out of range values before notifying MAC
+                m_raPreambleId = 255;
                 // notify MAC and above about transmission opportunity
-                m_phySapUser->ReceiveControlMessage(rarMsg);
+                if (m_phySapUser)
+                {
+                    m_phySapUser->ReceiveControlMessage(rarMsg);
+                }
                 // fire CTRL msg trace
                 m_phyRxedCtrlMsgsTrace(m_currentSlot, GetCellId(), m_rnti, GetBwpId(), rarMsg);
-                // reset RACH variables with out of range values
-                m_raPreambleId = 255;
+                break;
             }
         }
         if (!myRar)
@@ -3706,8 +3736,9 @@ NrUePhy::IsDlCtrlMsgRelevantForHdFdd(const Ptr<const NrControlMessage>& msg) con
     }
     case NrControlMessage::RAR: {
         Ptr<const NrUePhy> ulPhy = HasUlSlot() ? Ptr<const NrUePhy>(this) : GetPairedUlPhy();
-        const uint32_t activePreamble = ulPhy ? ulPhy->m_raPreambleId : m_raPreambleId;
-        if (activePreamble == 255)
+        const NrUePhy* raPhy = ulPhy ? PeekPointer(ulPhy) : this;
+        const uint32_t activePreamble = raPhy->m_raPreambleId;
+        if (activePreamble == 255 || !raPhy->IsRaResponseWindowOpen())
         {
             return false;
         }
