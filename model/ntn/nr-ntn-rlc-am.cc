@@ -915,9 +915,18 @@ NrNtnRlcAm::DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpPara
         transmittedAny = true;
     }
 
-    if (transmittedAny)
+    const bool hasPendingBuffer = (m_txQueueBytes > 0 || m_retxBytes > 0 ||
+                                   (m_statusTriggered && !m_statusProhibitTimer.IsPending()));
+    if (transmittedAny || hasPendingBuffer)
     {
+        // TS 38.321 Sec. 5.4.5 / TS 38.322 Sec. 5.5: report updated buffer volume after
+        // transmission, or restore un-transmitted volume synchronously on zero-progress
+        // TxOpportunities (e.g., sub-9 B STATUS room or TX window stall).
         SendBufferStatusReport();
+        if (hasPendingBuffer && !m_bsrTimer.IsPending())
+        {
+            m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+        }
     }
 
     if (scheduleMaxRetxCallback)
@@ -1267,6 +1276,7 @@ NrNtnRlcAm::Reestablish()
     m_pollRetransmitPending = false;
     m_maxRetxReachedNotified = false;
 
+    m_statusTriggered = false;
     ReestablishRxSide();
     ResetEntityEpoch();
     SendBufferStatusReport();
@@ -1277,6 +1287,7 @@ NrNtnRlcAm::ReestablishRxSide()
 {
     NS_LOG_FUNCTION(this << m_rnti << static_cast<uint32_t>(m_lcid));
 
+    const bool hadPendingStatus = (m_statusTriggered && !m_statusProhibitTimer.IsPending());
     m_rxMap.clear();
     m_rxNext = 0;
     m_rxHighestStatus = 0;
@@ -1285,6 +1296,11 @@ NrNtnRlcAm::ReestablishRxSide()
     m_statusTriggered = false;
     m_reassemblyTimer.Cancel();
     m_statusProhibitTimer.Cancel();
+
+    if (hadPendingStatus)
+    {
+        SendBufferStatusReport();
+    }
 }
 
 void
