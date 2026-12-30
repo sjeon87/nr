@@ -12,6 +12,7 @@
 #include "nr-rrc-header.h"
 #include "nr-ue-net-device.h"
 #include "nr-ue-rrc.h"
+#include "ntn/nr-ntn-common.h"
 
 #include "ns3/boolean.h"
 #include "ns3/fatal-error.h"
@@ -20,8 +21,8 @@
 #include "ns3/node-list.h"
 #include "ns3/node.h"
 #include "ns3/nstime.h"
-#include "ntn/nr-ntn-common.h"
 #include "ns3/simulator.h"
+#include "ns3/vector.h"
 
 namespace ns3
 {
@@ -367,8 +368,13 @@ NrGnbRrcProtocolReal::DoSendSystemInformation(uint16_t cellId, NrRrcSap::SystemI
                         Ptr<MobilityModel> ueMob = node->GetObject<MobilityModel>();
                         if (ueMob)
                         {
-                            delay = Seconds(gnbMob->GetDistanceFrom(ueMob) /
-                                            nr_ntn::SPEED_OF_LIGHT_MPS);
+                            // Compute distance in ECEF so mixed ENU/ECEF mobility models
+                            // (e.g., SGP4/LEO satellite with GeocentricConstantPosition UE)
+                            // yield true physical propagation delay (3GPP TR 38.821 Sec. 6.2.1).
+                            const double distanceM =
+                                CalculateDistance(nr_ntn::GetEcefPosition(gnbMob),
+                                                  nr_ntn::GetEcefPosition(ueMob));
+                            delay = Seconds(distanceM / nr_ntn::SPEED_OF_LIGHT_MPS);
                         }
                     }
                     NS_LOG_LOGIC("sending SI to IMSI " << ueDev->GetImsi() << " with delay "

@@ -10,6 +10,7 @@
 #include "ns3/core-module.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
 #include "ns3/geocentric-ecef-mobility-model.h"
+#include "ns3/geographic-positions.h"
 #include "ns3/internet-module.h"
 #include "ns3/isotropic-antenna-model.h"
 #include "ns3/leo-circular-orbit-mobility-model.h"
@@ -53,6 +54,7 @@
 #include "ns3/nr-rlc-header.h"
 #include "ns3/nr-rlc-tag.h"
 #include "ns3/nr-rlc-um.h"
+#include "ns3/nr-rrc-protocol-real-gnb.h"
 #include "ns3/nr-simple-ue-component-carrier-manager.h"
 #include "ns3/nr-spectrum-phy.h"
 #include "ns3/nr-spectrum-signal-parameters.h"
@@ -65,6 +67,7 @@
 #include "ns3/packet-burst.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/propagation-delay-model.h"
+#include "ns3/propagation-loss-model.h"
 #include "ns3/test.h"
 #include "ns3/uniform-planar-array.h"
 
@@ -7516,7 +7519,8 @@ class NrNtnMimoCsiFeederCascadeTestCase : public TestCase
         satMob->SetAttribute("Altitude", DoubleValue(satAltM / 1000.0));
         satMob->SetAttribute("Inclination", DoubleValue(53.0));
         satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
-        satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
         gnbNodes.Get(0)->AggregateObject(satMob);
         satMob->SetPosition(Vector(0.0, 0.0, 0.0));
 
@@ -32039,12 +32043,916 @@ class NrRlcAmRetxAckDrainZeroBsrAndOllaLivelockTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Minimal no-op UE CMAC SAP provider for isolated NrGnbRrcProtocolReal SIB2 air-delay
+ *        tests.
+ */
+class Sib2EcefNoopUeCmacSapProvider : public NrUeCmacSapProvider
+{
+  public:
+    void ConfigureRach(RachConfig) override
+    {
+    }
+
+    void StartContentionBasedRandomAccessProcedure() override
+    {
+    }
+
+    void StartNonContentionBasedRandomAccessProcedure(uint16_t, uint8_t, uint8_t) override
+    {
+    }
+
+    void AddLc(uint8_t, LogicalChannelConfig, NrMacSapUser*) override
+    {
+    }
+
+    void RemoveLc(uint8_t) override
+    {
+    }
+
+    void Reset() override
+    {
+    }
+
+    void SetRnti(uint16_t) override
+    {
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    void SetImsi(uint64_t) override
+    {
+    }
+
+    void RegisterToGnb(uint16_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op UE CCM RRC SAP provider for isolated NrGnbRrcProtocolReal SIB2 air-delay
+ *        tests.
+ */
+class Sib2EcefNoopUeCcmRrcSapProvider : public NrUeCcmRrcSapProvider
+{
+  public:
+    std::vector<LcsConfig> AddLc(uint8_t,
+                                 NrUeCmacSapProvider::LogicalChannelConfig,
+                                 NrMacSapUser*) override
+    {
+        return {};
+    }
+
+    std::vector<uint16_t> RemoveLc(uint8_t) override
+    {
+        return {};
+    }
+
+    void Reset() override
+    {
+    }
+
+    void NotifyConnectionReconfigurationMsg() override
+    {
+    }
+
+    NrMacSapUser* ConfigureSignalBearer(uint8_t,
+                                        NrUeCmacSapProvider::LogicalChannelConfig,
+                                        NrMacSapUser* msu) override
+    {
+        return msu;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op UE MAC SAP provider for isolated NrGnbRrcProtocolReal SIB2 air-delay
+ *        tests.
+ */
+class Sib2EcefNoopMacSapProvider : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters) override
+    {
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal no-op UE AS SAP user for isolated NrGnbRrcProtocolReal SIB2 air-delay tests.
+ */
+class Sib2EcefNoopAsSapUser : public NrAsSapUser
+{
+  public:
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    void NotifyConnectionFailed() override
+    {
+    }
+
+    void NotifyConnectionReleased() override
+    {
+    }
+
+    void DeactivateQosFlow(uint8_t) override
+    {
+    }
+
+    void RecvData(Ptr<Packet>, uint8_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight NrUeNetDevice stub skipping NAS initialization during Node::Initialize()
+ *        so isolated NrGnbRrcProtocolReal SIB2 tests can register UE devices in NodeList.
+ */
+class Sib2EcefStubUeNetDevice : public NrUeNetDevice
+{
+  protected:
+    void DoInitialize() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII harness wiring a real NrGnbRrcProtocolReal entity and one or more camped NrUeRrc
+ *        instances to measure exact SIB2 air propagation delay under diverse ECEF and topocentric
+ *        ENU mobility pairings.
+ *
+ * Stack-allocated SAP stubs and trace maps are declared before ns-3 smart pointers, and the
+ * destructor disposes all ns-3 objects and calls Simulator::Destroy() before any stack stub
+ * unwinds.
+ */
+struct Sib2RealAirDelayEcefRig
+{
+    static constexpr uint16_t kCellId = 1;    ///< Serving cell ID
+    static constexpr uint32_t kDlArfcn = 100; ///< Serving DL ARFCN
+
+    // Stack SAP stubs and trace storage declared FIRST so they outlive ns-3 objects.
+    std::deque<DeferredMaxRetxMockCphySapProvider> cphyStubs; ///< Pointer-stable UE CPHY stubs
+    std::deque<Sib2EcefNoopUeCmacSapProvider> cmacStubs;      ///< Pointer-stable UE CMAC stubs
+    std::deque<DeferredMaxRetxMockUeRrcSapUser> rrcUserStubs; ///< Pointer-stable UE RRC user stubs
+    Sib2EcefNoopUeCcmRrcSapProvider ccmStub;                  ///< Shared UE CCM stub
+    Sib2EcefNoopMacSapProvider macStub;                       ///< Shared UE MAC SAP stub
+    Sib2EcefNoopAsSapUser asStub;                             ///< Shared UE AS SAP user stub
+    std::map<uint64_t, std::vector<Time>> sib2RxTimesByImsi;  ///< Recorded Sib2Received times
+
+    Ptr<Node> gnbNode;                       ///< gNB host node in NodeList
+    Ptr<NrGnbNetDevice> gnbDev;              ///< gNB NetDevice carrying kCellId
+    Ptr<nr::NrGnbRrcProtocolReal> protoReal; ///< Real gNB RRC protocol under test
+    std::vector<Ptr<Node>> ueNodes;          ///< UE host nodes in NodeList
+    std::vector<Ptr<NrUeNetDevice>> ueDevs;  ///< UE NetDevices registered on ueNodes
+    std::vector<Ptr<NrUeRrc>> ueRrcs;        ///< Real NrUeRrc instances receiving SIB2
+
+    /**
+     * @brief Initialize the gNB node, mobility model, and NrGnbRrcProtocolReal entity.
+     *
+     * @param gnbMob Mobility model aggregated on the gNB node.
+     * @param useRealAirDelay Value for NrGnbRrcProtocolReal::UseRealAirDelayForSib2.
+     */
+    void InitGnb(Ptr<MobilityModel> gnbMob, bool useRealAirDelay)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbNode = CreateObject<Node>();
+        gnbNode->AggregateObject(gnbMob);
+
+        gnbDev = CreateObject<HarqNdiStubGnbNetDevice>();
+        gnbDev->SetCellId(kCellId);
+        gnbNode->AddDevice(gnbDev);
+
+        protoReal = CreateObject<nr::NrGnbRrcProtocolReal>();
+        protoReal->SetCellId(kCellId);
+        protoReal->SetAttribute("UseRealAirDelayForSib2", BooleanValue(useRealAirDelay));
+    }
+
+    /**
+     * @brief Attach a UE node with @p ueMob and camp its real NrUeRrc on kCellId by t = 1 ms.
+     *
+     * @param imsi Unique UE IMSI used to index sib2RxTimesByImsi.
+     * @param ueMob Mobility model aggregated on the UE node.
+     */
+    void AddCampedUe(uint64_t imsi, Ptr<MobilityModel> ueMob)
+    {
+        Ptr<Node> ueNode = CreateObject<Node>();
+        ueNode->AggregateObject(ueMob);
+
+        cphyStubs.emplace_back();
+        cphyStubs.back().arfcn = kDlArfcn;
+        cmacStubs.emplace_back();
+        rrcUserStubs.emplace_back();
+
+        Ptr<NrUeRrc> ueRrc = CreateObject<NrUeRrc>();
+        ueRrc->SetUseRlcSm(false);
+        ueRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(1);
+        ueRrc->InitializeSap();
+        ueRrc->SetNrCcmRrcSapProvider(&ccmStub);
+        ueRrc->SetNrMacSapProvider(&macStub);
+        ueRrc->SetNrUeCphySapProvider(&cphyStubs.back(), 0);
+        ueRrc->SetNrUeCmacSapProvider(&cmacStubs.back(), 0);
+        ueRrc->SetNrUeRrcSapUser(&rrcUserStubs.back());
+        ueRrc->SetAsSapUser(&asStub);
+        ueRrc->SetImsi(imsi);
+
+        Ptr<NrUeNetDevice> ueDev = CreateObject<Sib2EcefStubUeNetDevice>();
+        ueDev->SetAttribute("NrUeRrc", PointerValue(ueRrc));
+        ueDev->SetImsi(imsi);
+        ueNode->AddDevice(ueDev);
+
+        ueRrc->TraceConnectWithoutContext(
+            "Sib2Received",
+            MakeBoundCallback(
+                +[](std::map<uint64_t, std::vector<Time>>* out,
+                    uint64_t rxImsi,
+                    uint16_t,
+                    uint16_t) { (*out)[rxImsi].push_back(Simulator::Now()); },
+                &sib2RxTimesByImsi));
+
+        Simulator::Schedule(MilliSeconds(1), [ueRrc]() {
+            ueRrc->GetAsSapProvider()->ForceCampedOnGnb(kCellId, kDlArfcn);
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = 25;
+            mib.numerology = 0;
+            ueRrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(kCellId, kDlArfcn, mib);
+        });
+
+        ueNodes.push_back(ueNode);
+        ueDevs.push_back(ueDev);
+        ueRrcs.push_back(ueRrc);
+    }
+
+    /**
+     * @brief Build a valid SystemInformation (SIB2) payload for kCellId.
+     *
+     * @return Populated NrRrcSap::SystemInformation message with haveSib2=true.
+     */
+    static NrRrcSap::SystemInformation MakeSib2()
+    {
+        NrRrcSap::SystemInformation si{};
+        si.haveSib2 = true;
+        si.cellId = kCellId;
+        si.sib2.freqInfo.ulCarrierFreq = kDlArfcn;
+        si.sib2.freqInfo.ulBandwidth = 25;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles = 52;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax = 10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.raResponseWindowSize =
+            10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 2;
+        si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 30;
+        return si;
+    }
+
+    /**
+     * @brief Dispose all ns-3 entities and destroy the simulator before stack stubs unwind.
+     */
+    ~Sib2RealAirDelayEcefRig()
+    {
+        if (protoReal)
+        {
+            protoReal->SetNrGnbRrcSapProvider(nullptr);
+            protoReal->Dispose();
+            protoReal = nullptr;
+        }
+        for (auto& dev : ueDevs)
+        {
+            if (dev)
+            {
+                dev->Dispose();
+            }
+        }
+        ueDevs.clear();
+        ueRrcs.clear();
+        ueNodes.clear();
+        if (gnbDev)
+        {
+            gnbDev->Dispose();
+            gnbDev = nullptr;
+        }
+        gnbNode = nullptr;
+        Simulator::Destroy();
+        Config::Reset();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TR 38.821 Sec. 6.2.1 and TS 38.331 Sec. 5.2.2.4 NTN SIB2 real air
+ *        propagation delay computation in NrGnbRrcProtocolReal::DoSendSystemInformation() using
+ *        ECEF positions via nr_ntn::GetEcefPosition() instead of MobilityModel::GetDistanceFrom().
+ *
+ * Covers:
+ *  - Sub-test 1: 600 km LEO LeoCircularOrbitMobilityModel (ECEF DoGetPosition()) paired with
+ *    GeocentricConstantPositionMobilityModel UE (topocentric ENU DoGetPosition()) verifying
+ *    ~2.00 ms physical delay rather than >11x distorted ~23.25 ms delay;
+ *  - Sub-test 2: Direct-MobilityModel ECEF satellite (ConstantPositionMobilityModel fallback path
+ *    in nr_ntn::GetEcefPosition()) broadcasting to two GeocentricConstantPositionMobilityModel UEs
+ *    (custom local refPoint at nadir and default (0,0,0) refPoint off-nadir slant range);
+ *  - Sub-test 3: GeocentricConstantPositionMobilityModel gNB (ENU) paired with both a
+ *    GeocentricEcefMobilityModel UE (ECEF) and a GeocentricConstantPositionMobilityModel UE having
+ *    a different GeographicReferencePoint, ensuring both endpoints convert to ECEF;
+ *  - Sub-test 4: 35,786 km GEO LeoCircularOrbitMobilityModel paired with
+ *    GeocentricConstantPositionMobilityModel UE (~119.37 ms vs buggy ~140.62 ms);
+ *  - Sub-test 5: Anti-regression for plain Cartesian ConstantPositionMobilityModel pairs and
+ *    UseRealAirDelayForSib2=false 0 ms bypass;
+ *  - Sub-test 6: Full-stack NrHelper Real RRC (UseIdealRrc=false, UseRealAirDelayForSib2=true)
+ *    with 600 km LEO LeoCircularOrbitMobilityModel gNB and GeocentricConstantPositionMobilityModel
+ *    UE verifying first periodic NrGnbRrc SIB2 delivery at t = 16 ms + d_ecef / c.
+ */
+class NrNtnSib2RealAirDelayEcefTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnSib2RealAirDelayEcefTestCase()
+        : TestCase("3GPP TR 38.821 6.2.1 and TS 38.331 5.2.2.4 NTN SIB2 real air delay uses "
+                   "ECEF positions instead of MobilityModel::GetDistanceFrom")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-test 1: 600 km LEO orbital satellite (ECEF DoGetPosition()) +
+     *        GeocentricConstantPositionMobilityModel UE (topocentric ENU DoGetPosition()).
+     */
+    void VerifyLeoOrbitalSatAndGeocentricEnuUe()
+    {
+        const std::string tag = "[Sub-test 1: LEO 600km orbital + Geocentric ENU UE] ";
+        Sib2RealAirDelayEcefRig rig;
+
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(600.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        const Vector satGeo = satMob->GetGeographicPosition();
+        const Vector ueGeo(satGeo.x, satGeo.y, 0.0);
+        Ptr<GeocentricConstantPositionMobilityModel> ueMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        ueMob->SetCoordinateTranslationReferencePoint(ueGeo);
+        ueMob->SetGeographicPosition(ueGeo);
+
+        rig.InitGnb(satMob, true);
+        rig.AddCampedUe(1, ueMob);
+
+        const Time tSend = MilliSeconds(10);
+        double rawDistM = 0.0;
+        double ecefDistM = 0.0;
+        Simulator::Schedule(tSend, [&]() {
+            rawDistM = Ptr<const MobilityModel>(satMob)->GetDistanceFrom(ueMob);
+            ecefDistM =
+                CalculateDistance(nr_ntn::GetEcefPosition(satMob), nr_ntn::GetEcefPosition(ueMob));
+            rig.protoReal->GetNrGnbRrcSapUser()->SendSystemInformation(
+                Sib2RealAirDelayEcefRig::kCellId,
+                Sib2RealAirDelayEcefRig::MakeSib2());
+        });
+
+        Simulator::Stop(MilliSeconds(100));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT(
+            rawDistM,
+            6.9e6,
+            tag + "Precondition: raw MobilityModel::GetDistanceFrom must show >6,900 km ENU/ECEF "
+                  "mismatch");
+        NS_TEST_ASSERT_MSG_EQ_TOL(ecefDistM,
+                                  600000.0,
+                                  100.0,
+                                  tag + "Precondition: true ECEF nadir distance must be ~600 km");
+        NS_TEST_ASSERT_MSG_GT(rawDistM / ecefDistM,
+                              11.0,
+                              tag + "Precondition: raw/ECEF distance ratio must exceed 11x");
+
+        const auto it = rig.sib2RxTimesByImsi.find(1);
+        NS_TEST_ASSERT_MSG_EQ((it != rig.sib2RxTimesByImsi.end() && it->second.size() == 1u),
+                              true,
+                              tag + "UE must receive exactly one SIB2 broadcast");
+
+        const Time measuredDelay = it->second[0] - tSend;
+        const Time expectedDelay = Seconds(ecefDistM / nr_ntn::SPEED_OF_LIGHT_MPS);
+        NS_TEST_EXPECT_MSG_EQ_TOL(measuredDelay.GetSeconds(),
+                                  expectedDelay.GetSeconds(),
+                                  1e-9,
+                                  tag + "SIB2 air delay must match ECEF d/c (~2.00 ms), not "
+                                        "distorted GetDistanceFrom/c (~23.25 ms)");
+        NS_TEST_EXPECT_MSG_LT(measuredDelay,
+                              MilliSeconds(3),
+                              tag + "LEO 600 km nadir SIB2 air delay must stay under 3 ms");
+    }
+
+    /**
+     * @brief Sub-test 2: Direct-MobilityModel ECEF satellite (ConstantPositionMobilityModel)
+     *        serving two GeocentricConstantPositionMobilityModel UEs (nadir with local refPoint
+     *        and off-nadir slant range with default (0,0,0) refPoint).
+     */
+    void VerifyDirectEcefSatAndMultiUeGeocentricEnuSlantRanges()
+    {
+        const std::string tag = "[Sub-test 2: Direct ECEF sat + multi-UE Geocentric ENU] ";
+        Sib2RealAirDelayEcefRig rig;
+
+        const Vector satGeo(37.5665, 126.9780, 600000.0);
+        const Vector satEcef =
+            GeographicPositions::GeographicToCartesianCoordinates(satGeo.x,
+                                                                  satGeo.y,
+                                                                  satGeo.z,
+                                                                  GeographicPositions::SPHERE);
+        Ptr<ConstantPositionMobilityModel> satMob = CreateObject<ConstantPositionMobilityModel>();
+        satMob->SetPosition(satEcef);
+
+        const Vector ue1Geo(37.5665, 126.9780, 0.0);
+        Ptr<GeocentricConstantPositionMobilityModel> ue1Mob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        ue1Mob->SetCoordinateTranslationReferencePoint(ue1Geo);
+        ue1Mob->SetGeographicPosition(ue1Geo);
+
+        const Vector ue2Geo(42.0, 132.0, 0.0);
+        Ptr<GeocentricConstantPositionMobilityModel> ue2Mob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        ue2Mob->SetGeographicPosition(ue2Geo);
+
+        rig.InitGnb(satMob, true);
+        rig.AddCampedUe(1, ue1Mob);
+        rig.AddCampedUe(2, ue2Mob);
+
+        const double rawDist1 = Ptr<const MobilityModel>(satMob)->GetDistanceFrom(ue1Mob);
+        const double ecefDist1 =
+            CalculateDistance(nr_ntn::GetEcefPosition(satMob), nr_ntn::GetEcefPosition(ue1Mob));
+        const double rawDist2 = Ptr<const MobilityModel>(satMob)->GetDistanceFrom(ue2Mob);
+        const double ecefDist2 =
+            CalculateDistance(nr_ntn::GetEcefPosition(satMob), nr_ntn::GetEcefPosition(ue2Mob));
+
+        const Time tSend = MilliSeconds(10);
+        Simulator::Schedule(tSend, [&]() {
+            rig.protoReal->GetNrGnbRrcSapUser()->SendSystemInformation(
+                Sib2RealAirDelayEcefRig::kCellId,
+                Sib2RealAirDelayEcefRig::MakeSib2());
+        });
+
+        Simulator::Stop(MilliSeconds(120));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT(
+            rawDist1,
+            6.9e6,
+            tag + "Precondition: UE1 raw GetDistanceFrom must exceed 6,900 km");
+        NS_TEST_ASSERT_MSG_EQ_TOL(ecefDist1,
+                                  600000.0,
+                                  1.0,
+                                  tag + "Precondition: UE1 ECEF nadir distance must be 600 km");
+        NS_TEST_ASSERT_MSG_GT(
+            std::abs(rawDist2 - ecefDist2),
+            1.0e6,
+            tag + "Precondition: UE2 default-refPoint ENU vs ECEF error must exceed 1,000 km");
+        NS_TEST_ASSERT_MSG_GT(
+            ecefDist2,
+            ecefDist1 + 1.0e5,
+            tag + "Precondition: off-nadir UE2 slant range must exceed nadir UE1 by >100 km");
+
+        const auto it1 = rig.sib2RxTimesByImsi.find(1);
+        const auto it2 = rig.sib2RxTimesByImsi.find(2);
+        NS_TEST_ASSERT_MSG_EQ((it1 != rig.sib2RxTimesByImsi.end() && it1->second.size() == 1u),
+                              true,
+                              tag + "UE1 must receive exactly one SIB2 broadcast");
+        NS_TEST_ASSERT_MSG_EQ((it2 != rig.sib2RxTimesByImsi.end() && it2->second.size() == 1u),
+                              true,
+                              tag + "UE2 must receive exactly one SIB2 broadcast");
+
+        const Time delay1 = it1->second[0] - tSend;
+        const Time delay2 = it2->second[0] - tSend;
+        const Time expectedDelay1 = Seconds(ecefDist1 / nr_ntn::SPEED_OF_LIGHT_MPS);
+        const Time expectedDelay2 = Seconds(ecefDist2 / nr_ntn::SPEED_OF_LIGHT_MPS);
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(delay1.GetSeconds(),
+                                  expectedDelay1.GetSeconds(),
+                                  1e-9,
+                                  tag + "UE1 SIB2 delay must match nadir ECEF distance / c");
+        NS_TEST_EXPECT_MSG_EQ_TOL(delay2.GetSeconds(),
+                                  expectedDelay2.GetSeconds(),
+                                  1e-9,
+                                  tag + "UE2 SIB2 delay must match off-nadir ECEF slant range / c");
+        NS_TEST_EXPECT_MSG_LT(delay1,
+                              delay2,
+                              tag + "Nadir UE1 must receive SIB2 strictly before off-nadir UE2");
+    }
+
+    /**
+     * @brief Sub-test 3: GeocentricConstantPositionMobilityModel gNB (ENU) paired with a
+     *        GeocentricEcefMobilityModel UE (ECEF) and a GeocentricConstantPositionMobilityModel
+     *        UE with a distinct GeographicReferencePoint.
+     */
+    void VerifyGeocentricEnuGnbMixedAndMismatchedRefPoints()
+    {
+        const std::string tag = "[Sub-test 3: Geocentric ENU gNB + ECEF / mismatched-ref UEs] ";
+        Sib2RealAirDelayEcefRig rig;
+
+        const Vector localRef(37.5665, 126.9780, 0.0);
+        const Vector satGeo(37.5665, 126.9780, 600000.0);
+
+        Ptr<GeocentricConstantPositionMobilityModel> satMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        satMob->SetCoordinateTranslationReferencePoint(localRef);
+        satMob->SetGeographicPosition(satGeo);
+
+        // UE 1: GeocentricEcefMobilityModel (DoGetPosition() returns ECEF)
+        Ptr<GeocentricEcefMobilityModel> ue1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        ue1Mob->SetGeographicPosition(localRef);
+
+        // UE 2: GeocentricConstantPositionMobilityModel with default (0,0,0) reference point
+        Ptr<GeocentricConstantPositionMobilityModel> ue2Mob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        ue2Mob->SetGeographicPosition(localRef);
+
+        rig.InitGnb(satMob, true);
+        rig.AddCampedUe(1, ue1Mob);
+        rig.AddCampedUe(2, ue2Mob);
+
+        const double rawDist1 = Ptr<const MobilityModel>(satMob)->GetDistanceFrom(ue1Mob);
+        const double ecefDist1 =
+            CalculateDistance(nr_ntn::GetEcefPosition(satMob), nr_ntn::GetEcefPosition(ue1Mob));
+        const double rawDist2 = Ptr<const MobilityModel>(satMob)->GetDistanceFrom(ue2Mob);
+        const double ecefDist2 =
+            CalculateDistance(nr_ntn::GetEcefPosition(satMob), nr_ntn::GetEcefPosition(ue2Mob));
+
+        const Time tSend = MilliSeconds(10);
+        Simulator::Schedule(tSend, [&]() {
+            rig.protoReal->GetNrGnbRrcSapUser()->SendSystemInformation(
+                Sib2RealAirDelayEcefRig::kCellId,
+                Sib2RealAirDelayEcefRig::MakeSib2());
+        });
+
+        Simulator::Stop(MilliSeconds(120));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT(
+            rawDist1,
+            5.0e6,
+            tag + "Precondition: ENU gNB vs ECEF UE1 GetDistanceFrom must exceed 5,000 km");
+        NS_TEST_ASSERT_MSG_EQ_TOL(ecefDist1,
+                                  600000.0,
+                                  1.0,
+                                  tag + "Precondition: UE1 ECEF distance must be 600 km");
+        NS_TEST_ASSERT_MSG_GT(
+            rawDist2,
+            5.0e6,
+            tag + "Precondition: mismatched-refPoint ENU gNB vs ENU UE2 GetDistanceFrom must "
+                  "exceed 5,000 km");
+        NS_TEST_ASSERT_MSG_EQ_TOL(ecefDist2,
+                                  600000.0,
+                                  1.0,
+                                  tag + "Precondition: UE2 ECEF distance must be 600 km");
+
+        const auto it1 = rig.sib2RxTimesByImsi.find(1);
+        const auto it2 = rig.sib2RxTimesByImsi.find(2);
+        NS_TEST_ASSERT_MSG_EQ((it1 != rig.sib2RxTimesByImsi.end() && it1->second.size() == 1u),
+                              true,
+                              tag + "UE1 must receive exactly one SIB2 broadcast");
+        NS_TEST_ASSERT_MSG_EQ((it2 != rig.sib2RxTimesByImsi.end() && it2->second.size() == 1u),
+                              true,
+                              tag + "UE2 must receive exactly one SIB2 broadcast");
+
+        const Time expectedDelay1 = Seconds(ecefDist1 / nr_ntn::SPEED_OF_LIGHT_MPS);
+        const Time expectedDelay2 = Seconds(ecefDist2 / nr_ntn::SPEED_OF_LIGHT_MPS);
+        NS_TEST_EXPECT_MSG_EQ_TOL((it1->second[0] - tSend).GetSeconds(),
+                                  expectedDelay1.GetSeconds(),
+                                  1e-9,
+                                  tag + "ENU gNB to ECEF UE1 SIB2 delay must use ECEF for both "
+                                        "endpoints");
+        NS_TEST_EXPECT_MSG_EQ_TOL((it2->second[0] - tSend).GetSeconds(),
+                                  expectedDelay2.GetSeconds(),
+                                  1e-9,
+                                  tag + "Mismatched-refPoint ENU gNB to ENU UE2 SIB2 delay must "
+                                        "use ECEF for both endpoints");
+    }
+
+    /**
+     * @brief Sub-test 4: 35,786 km GEO orbital satellite + GeocentricConstantPositionMobilityModel
+     *        UE verifying ~119.37 ms physical delay rather than Earth-radius-inflated ~140.62 ms.
+     */
+    void VerifyGeo35786KmEcefSib2AirDelay()
+    {
+        const std::string tag = "[Sub-test 4: GEO 35786km orbital + Geocentric ENU UE] ";
+        Sib2RealAirDelayEcefRig rig;
+
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(35786.0));
+        satMob->SetAttribute("Inclination", DoubleValue(0.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod",
+                             TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        const Vector satGeo = satMob->GetGeographicPosition();
+        const Vector ueGeo(satGeo.x, satGeo.y, 0.0);
+        Ptr<GeocentricConstantPositionMobilityModel> ueMob =
+            CreateObject<GeocentricConstantPositionMobilityModel>();
+        ueMob->SetCoordinateTranslationReferencePoint(ueGeo);
+        ueMob->SetGeographicPosition(ueGeo);
+
+        rig.InitGnb(satMob, true);
+        rig.AddCampedUe(1, ueMob);
+
+        const Time tSend = MilliSeconds(10);
+        double rawDistM = 0.0;
+        double ecefDistM = 0.0;
+        Simulator::Schedule(tSend, [&]() {
+            rawDistM = Ptr<const MobilityModel>(satMob)->GetDistanceFrom(ueMob);
+            ecefDistM =
+                CalculateDistance(nr_ntn::GetEcefPosition(satMob), nr_ntn::GetEcefPosition(ueMob));
+            rig.protoReal->GetNrGnbRrcSapUser()->SendSystemInformation(
+                Sib2RealAirDelayEcefRig::kCellId,
+                Sib2RealAirDelayEcefRig::MakeSib2());
+        });
+
+        Simulator::Stop(MilliSeconds(250));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT(rawDistM - ecefDistM,
+                              6.3e6,
+                              tag + "Precondition: raw GetDistanceFrom must overcount by ~R_earth");
+        NS_TEST_ASSERT_MSG_EQ_TOL(ecefDistM,
+                                  35786000.0,
+                                  100.0,
+                                  tag + "Precondition: true GEO ECEF distance must be ~35,786 km");
+
+        const auto it = rig.sib2RxTimesByImsi.find(1);
+        NS_TEST_ASSERT_MSG_EQ((it != rig.sib2RxTimesByImsi.end() && it->second.size() == 1u),
+                              true,
+                              tag + "GEO UE must receive exactly one SIB2 broadcast");
+
+        const Time measuredDelay = it->second[0] - tSend;
+        const Time expectedDelay = Seconds(ecefDistM / nr_ntn::SPEED_OF_LIGHT_MPS);
+        NS_TEST_EXPECT_MSG_EQ_TOL(measuredDelay.GetSeconds(),
+                                  expectedDelay.GetSeconds(),
+                                  1e-9,
+                                  tag + "GEO SIB2 air delay must match ~119.37 ms ECEF d/c, not "
+                                        "~140.62 ms GetDistanceFrom/c");
+    }
+
+    /**
+     * @brief Sub-test 5: Anti-regression checks for plain Cartesian ConstantPositionMobilityModel
+     *        pairs (UseRealAirDelayForSib2=true) and 0 ms bypass (UseRealAirDelayForSib2=false).
+     */
+    void VerifyCartesianAndBypassAntiRegression()
+    {
+        // Part 5a: Plain Cartesian ConstantPositionMobilityModel pair with real air delay
+        {
+            const std::string tag = "[Sub-test 5a: Cartesian ConstantPosition anti-regression] ";
+            Sib2RealAirDelayEcefRig rig;
+
+            Ptr<ConstantPositionMobilityModel> gnbMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            gnbMob->SetPosition(Vector(0.0, 0.0, 600000.0));
+            Ptr<ConstantPositionMobilityModel> ueMob =
+                CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+            rig.InitGnb(gnbMob, true);
+            rig.AddCampedUe(1, ueMob);
+
+            const Time tSend = MilliSeconds(10);
+            Simulator::Schedule(tSend, [&]() {
+                rig.protoReal->GetNrGnbRrcSapUser()->SendSystemInformation(
+                    Sib2RealAirDelayEcefRig::kCellId,
+                    Sib2RealAirDelayEcefRig::MakeSib2());
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            const auto it = rig.sib2RxTimesByImsi.find(1);
+            NS_TEST_ASSERT_MSG_EQ((it != rig.sib2RxTimesByImsi.end() && it->second.size() == 1u),
+                                  true,
+                                  tag + "Cartesian UE must receive exactly one SIB2 broadcast");
+            const Time expectedDelay = Seconds(600000.0 / nr_ntn::SPEED_OF_LIGHT_MPS);
+            NS_TEST_EXPECT_MSG_EQ_TOL((it->second[0] - tSend).GetSeconds(),
+                                      expectedDelay.GetSeconds(),
+                                      1e-9,
+                                      tag + "Cartesian pair must preserve exact d/c delay");
+        }
+
+        // Part 5b: UseRealAirDelayForSib2=false bypass must deliver with 0 ms delay
+        {
+            const std::string tag = "[Sub-test 5b: UseRealAirDelayForSib2=false bypass] ";
+            Sib2RealAirDelayEcefRig rig;
+
+            Ptr<LeoCircularOrbitMobilityModel> satMob =
+                CreateObject<LeoCircularOrbitMobilityModel>();
+            satMob->SetAttribute("Altitude", DoubleValue(600.0));
+            satMob->SetAttribute("Inclination", DoubleValue(53.0));
+            satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+            satMob->SetAttribute("EarthRotationPeriod",
+                                 TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+            satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+            const Vector satGeo = satMob->GetGeographicPosition();
+            const Vector ueGeo(satGeo.x, satGeo.y, 0.0);
+            Ptr<GeocentricConstantPositionMobilityModel> ueMob =
+                CreateObject<GeocentricConstantPositionMobilityModel>();
+            ueMob->SetCoordinateTranslationReferencePoint(ueGeo);
+            ueMob->SetGeographicPosition(ueGeo);
+
+            rig.InitGnb(satMob, false);
+            rig.AddCampedUe(1, ueMob);
+
+            const Time tSend = MilliSeconds(10);
+            Simulator::Schedule(tSend, [&]() {
+                rig.protoReal->GetNrGnbRrcSapUser()->SendSystemInformation(
+                    Sib2RealAirDelayEcefRig::kCellId,
+                    Sib2RealAirDelayEcefRig::MakeSib2());
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            const auto it = rig.sib2RxTimesByImsi.find(1);
+            NS_TEST_ASSERT_MSG_EQ((it != rig.sib2RxTimesByImsi.end() && it->second.size() == 1u),
+                                  true,
+                                  tag + "Bypass-mode UE must receive exactly one SIB2 broadcast");
+            NS_TEST_EXPECT_MSG_EQ(it->second[0],
+                                  tSend,
+                                  tag + "UseRealAirDelayForSib2=false must deliver with 0 ms "
+                                        "delay");
+        }
+    }
+
+    /**
+     * @brief Sub-test 6: Full-stack NrHelper Real RRC (UseIdealRrc=false,
+     *        UseRealAirDelayForSib2=true) with 600 km LEO LeoCircularOrbitMobilityModel gNB and
+     *        GeocentricConstantPositionMobilityModel UE verifying NrGnbRrc's first periodic SIB2
+     *        at t = 16 ms arrives at 16 ms + d_ecef / c (~18.00 ms, not ~39.25 ms).
+     */
+    void VerifyFullStackNrHelperRealRrcSib2AirDelay()
+    {
+        const std::string tag = "[Sub-test 6: Full-stack NrHelper Real RRC LEO + Geocentric UE] ";
+
+        bool hasRealProto = false;
+        double rawDistAt16Ms = 0.0;
+        double ecefDistAt16Ms = 0.0;
+        Time firstSib2Time = Seconds(0);
+
+        {
+            struct FullStackSib2CleanupGuard
+            {
+                ~FullStackSib2CleanupGuard()
+                {
+                    Simulator::Destroy();
+                    Config::Reset();
+                }
+            };
+            FullStackSib2CleanupGuard cleanup;
+
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            Config::SetDefault("ns3::NrGnbRrcProtocolReal::UseRealAirDelayForSib2",
+                               BooleanValue(true));
+            Config::SetDefault("ns3::NrGnbRrc::SystemInformationPeriodicity",
+                               TimeValue(MilliSeconds(80)));
+            Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(2)));
+            Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(5)));
+
+            Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+            Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+            nrHelper->SetEpcHelper(epcHelper);
+            nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+            nrHelper->SetUeAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
+            nrHelper->SetGnbAntennaTypeId(IsotropicAntennaModel::GetTypeId().GetName());
+
+            Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+            chHelper->ConfigurePropagationFactory(FixedRssLossModel::GetTypeId());
+            chHelper->SetPathlossAttribute("Rss", DoubleValue(-70.0));
+            Ptr<RandomPropagationDelayModel> zeroDelay =
+                CreateObject<RandomPropagationDelayModel>();
+            zeroDelay->SetAttribute("Variable",
+                                    StringValue("ns3::ConstantRandomVariable[Constant=0.0]"));
+            chHelper->SetPropagationDelayModel(zeroDelay);
+
+            CcBwpCreator ccBwpCreator;
+            OperationBandInfo band0 = ccBwpCreator.CreateOperationBandContiguousCc(
+                CcBwpCreator::SimpleOperationBandConf(2.0e9, 10e6, static_cast<uint8_t>(1)));
+            chHelper->AssignChannelsToBands({band0}, NrChannelHelper::INIT_PROPAGATION);
+            BandwidthPartInfoPtrVector bwps = CcBwpCreator::GetAllBwps({band0});
+
+            NodeContainer gnbNodes;
+            gnbNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            Ptr<LeoCircularOrbitMobilityModel> satMob =
+                CreateObject<LeoCircularOrbitMobilityModel>();
+            satMob->SetAttribute("Altitude", DoubleValue(600.0));
+            satMob->SetAttribute("Inclination", DoubleValue(53.0));
+            satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+            satMob->SetAttribute("EarthRotationPeriod",
+                                 TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+            gnbNodes.Get(0)->AggregateObject(satMob);
+            satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+            const Vector satGeo = satMob->GetGeographicPosition();
+            const Vector ueGeo(satGeo.x, satGeo.y, 0.0);
+            Ptr<GeocentricConstantPositionMobilityModel> ueMob =
+                CreateObject<GeocentricConstantPositionMobilityModel>();
+            ueMob->SetCoordinateTranslationReferencePoint(ueGeo);
+            ueMob->SetGeographicPosition(ueGeo);
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(gnbNodes, bwps);
+            NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, bwps);
+            NrHelper::GetGnbPhy(gnbDevs.Get(0), 0)->SetAttribute("Numerology", UintegerValue(0));
+
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+            hasRealProto =
+                (gnbDev->GetRrc()->GetObject<nr::NrGnbRrcProtocolReal>() != nullptr);
+
+            InternetStackHelper inetStack;
+            inetStack.Install(ueNodes);
+            epcHelper->AssignUeIpv4Address(ueDevs);
+            nrHelper->AttachToGnb(ueDev, gnbDev);
+
+            ueDev->GetRrc()->TraceConnectWithoutContext(
+                "Sib2Received",
+                MakeBoundCallback(
+                    +[](Time* firstOut, uint64_t, uint16_t, uint16_t) {
+                        if (*firstOut == Seconds(0))
+                        {
+                            *firstOut = Simulator::Now();
+                        }
+                    },
+                    &firstSib2Time));
+
+            Simulator::Schedule(MilliSeconds(16), [&]() {
+                rawDistAt16Ms = Ptr<const MobilityModel>(satMob)->GetDistanceFrom(ueMob);
+                ecefDistAt16Ms = CalculateDistance(nr_ntn::GetEcefPosition(satMob),
+                                                   nr_ntn::GetEcefPosition(ueMob));
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(hasRealProto,
+                              true,
+                              tag + "Precondition: gNB must aggregate NrGnbRrcProtocolReal");
+        NS_TEST_ASSERT_MSG_GT(
+            rawDistAt16Ms,
+            6.9e6,
+            tag + "Precondition: raw GetDistanceFrom at t=16 ms must exceed 6,900 km");
+        NS_TEST_ASSERT_MSG_EQ_TOL(
+            ecefDistAt16Ms,
+            600000.0,
+            200.0,
+            tag + "Precondition: true ECEF distance at t=16 ms must be ~600 km");
+        NS_TEST_ASSERT_MSG_GT(firstSib2Time,
+                              Seconds(0),
+                              tag + "UE must receive NrGnbRrc's first periodic SIB2 before 60 ms");
+
+        const Time measuredDelay = firstSib2Time - MilliSeconds(16);
+        const Time expectedDelay = Seconds(ecefDistAt16Ms / nr_ntn::SPEED_OF_LIGHT_MPS);
+        NS_TEST_EXPECT_MSG_EQ_TOL(measuredDelay.GetSeconds(),
+                                  expectedDelay.GetSeconds(),
+                                  1e-6,
+                                  tag + "Full-stack first SIB2 air delay must match ECEF d/c "
+                                        "(~2.00 ms), not distorted GetDistanceFrom/c (~23.25 ms)");
+    }
+
+    void DoRun() override
+    {
+        VerifyLeoOrbitalSatAndGeocentricEnuUe();
+        VerifyDirectEcefSatAndMultiUeGeocentricEnuSlantRanges();
+        VerifyGeocentricEnuGnbMixedAndMismatchedRefPoints();
+        VerifyGeo35786KmEcefSib2AirDelay();
+        VerifyCartesianAndBypassAntiRegression();
+        VerifyFullStackNrHelperRealRrcSib2AirDelay();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
     NrNtnPhase2TestSuite()
         : TestSuite("nr-ntn-phase2", Type::SYSTEM)
     {
+        AddTestCase(new NrNtnSib2RealAirDelayEcefTestCase(), Duration::QUICK);
         AddTestCase(new NrRlcAmRetxAckDrainZeroBsrAndOllaLivelockTestCase(), Duration::QUICK);
         AddTestCase(new NrUeMacTruncatedUlStatusTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnRlcAmTxBsrHeaderAndStatusSizeTestCase(), Duration::QUICK);
