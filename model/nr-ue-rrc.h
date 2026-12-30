@@ -421,17 +421,19 @@ class NR_EXPORT NrUeRrc : public Object
     double GetCellIndividualOffset(uint16_t cellId) const;
 
     /**
-     * Configures the UE physical layer based on the SIB1 information corresponding to a given cell
-     * ID and BWP ID.
+     * Configures the UE physical and MAC layers based on the SIB1 or RRC reconfiguration
+     * information corresponding to a given cell ID and BWP ID.
      *
-     * This function retrieves the necessary configuration parameters from a gNB associated with the
-     * specified cell ID and bandwidth part (BWP) ID. These parameters include DL/UL control
-     * symbols, numerology, resource block overhead, and other physical layer settings. The
-     * retrieved values are then set in the provided UE PHY SAP provider.
-     *
-     * This method assumes that the mapped gNB, its PHY, MAC, and scheduler for the specified BWP
-     * ID, exist and are valid.
-     *
+     * @param bwpId Local UE BWP index.
+     * @param cellId Serving or target cell ID.
+     * @param dlCtrlSym Number of DL control symbols.
+     * @param ulCtrlSym Number of UL control symbols.
+     * @param symPerSlot Number of OFDM symbols per slot.
+     * @param numerology Subcarrier spacing numerology index.
+     * @param tddPattern Slot pattern string for this BWP.
+     * @param numRbsPerRbg Number of RBs per RBG.
+     * @param numHarqProcesses Number of HARQ processes configured for this BWP (3GPP TS 38.331
+     *        nrofHARQ-ProcessesForPUSCH-r17; 0 leaves the current UE MAC setting unchanged).
      */
     void ReconfigureFromSib1(const uint8_t bwpId,
                              const uint16_t cellId,
@@ -440,7 +442,8 @@ class NR_EXPORT NrUeRrc : public Object
                              const uint32_t symPerSlot,
                              const uint16_t numerology,
                              const std::string& tddPattern,
-                             const uint8_t numRbsPerRbg);
+                             const uint8_t numRbsPerRbg,
+                             const uint8_t numHarqProcesses = 0);
 
     /**
      * TracedCallback signature for imsi, cellId and rnti events.

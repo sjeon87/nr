@@ -790,6 +790,11 @@ NrRrcAsn1Header::SerializeServingCellConfigCommon(
     // rbgSize: number of RBs per RBG
     SerializeInteger(servingCellConfigCommon.rbgSize, 0, 255);
 
+    // numHarqProcesses / ulNumHarqProcesses (3GPP TS 38.331 nrofHARQ-ProcessesForPUSCH-r17):
+    // 0 = unspecified, >0 = configured HARQ process count (e.g., 16 for TN, 32 for Rel-17 NTN).
+    SerializeInteger(servingCellConfigCommon.numHarqProcesses, 0, 255);
+    SerializeInteger(servingCellConfigCommon.ulNumHarqProcesses, 0, 255);
+
     // tddPattern: variable-length string (e.g. "DL|DL|DL|DL|UL"). Encode the
     // length as a constrained INTEGER, then each character as an octet so the
     // round-trip is exact regardless of pattern content/length.
@@ -3844,6 +3849,12 @@ NrRrcAsn1Header::DeserializeServingCellConfigCommon(
     bIterator = DeserializeInteger(&n, 0, 255, bIterator);
     servingCellConfigCommon->rbgSize = static_cast<uint8_t>(n);
 
+    bIterator = DeserializeInteger(&n, 0, 255, bIterator);
+    servingCellConfigCommon->numHarqProcesses = static_cast<uint8_t>(n);
+
+    bIterator = DeserializeInteger(&n, 0, 255, bIterator);
+    servingCellConfigCommon->ulNumHarqProcesses = static_cast<uint8_t>(n);
+
     // tddPattern: length-prefixed character sequence.
     int patternLength;
     bIterator = DeserializeInteger(&patternLength, 0, 255, bIterator);
@@ -6413,6 +6424,8 @@ NrRrcConnectionReconfigurationHeader::Print(std::ostream& os) const
             os << "  scc.dlCtrlSymsNum: " << (int)scc.dlCtrlSymsNum << std::endl;
             os << "  scc.ulCtrlSymsNum: " << (int)scc.ulCtrlSymsNum << std::endl;
             os << "  scc.rbgSize: " << (int)scc.rbgSize << std::endl;
+            os << "  scc.numHarqProcesses: " << (int)scc.numHarqProcesses << std::endl;
+            os << "  scc.ulNumHarqProcesses: " << (int)scc.ulNumHarqProcesses << std::endl;
             os << "  scc.tddPattern: " << scc.tddPattern << std::endl;
         }
         os << "haveNtnConfig: " << m_mobilityControlInfo.haveNtnConfig << std::endl;

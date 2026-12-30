@@ -242,11 +242,13 @@ class NR_EXPORT NrUeMac : public Object
         std::string nameFunc);
 
     /**
-     * @brief Sets the number of HARQ processes.
-     * Called by the helper at the moment of UE attachment
-     * @param numHarqProcesses the maximum number of harq processes
+     * @brief Sets the number of HARQ processes (3GPP TS 38.331 nrofHARQ-ProcessesForPUSCH-r17).
+     *
+     * Called upon UE attachment, cell selection, or RRC reconfiguration/handover.
+     *
+     * @param numHarqProcess the maximum number of HARQ processes
      */
-    void SetNumHarqProcess(uint8_t numHarqProcesses);
+    void SetNumHarqProcess(uint8_t numHarqProcess);
 
     /**
      * @brief Please remember that this number is obtained by the GNB, the UE
@@ -412,6 +414,14 @@ class NR_EXPORT NrUeMac : public Object
     void FlushUlHarqBuffers();
 
     /**
+     * @brief Ensure UL HARQ process tables can index @p harqProcessId without out-of-bounds
+     *        access (3GPP TS 38.321 Sec. 5.4.2.1 / TS 38.212 Sec. 7.3.1.1 5-bit HARQ PID).
+     *
+     * @param harqProcessId UL HARQ process ID (0..31 for Rel-17 NTN).
+     */
+    void EnsureUlHarqProcessCapacity(uint8_t harqProcessId);
+
+    /**
      * @brief Process the received UL DCI
      * @param dciMsg the UL DCI received
      *
@@ -487,7 +497,7 @@ class NR_EXPORT NrUeMac : public Object
     NrMacSapProvider* m_macSapProvider{nullptr};
 
     SfnSf m_currentSlot;          //!< The current slot
-    uint8_t m_numHarqProcess{20}; //!< number of HARQ processes
+    uint8_t m_numHarqProcess{16}; //!< number of HARQ processes
 
     std::shared_ptr<DciInfoElementTdma>
         m_ulDci;                  //!< Received a DCI. While we process it, store it here.
