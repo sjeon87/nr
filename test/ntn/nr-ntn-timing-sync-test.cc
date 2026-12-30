@@ -57,6 +57,7 @@
 #include "ns3/nr-ue-phy.h"
 #include "ns3/nr-ue-rrc.h"
 #include "ns3/packet-burst.h"
+#include "ns3/phased-array-spectrum-propagation-loss-model.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/test.h"
 #include "ns3/uniform-planar-array.h"
@@ -36720,6 +36721,1528 @@ class NrNtnConnectedSrTransMaxFallbackRachTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Minimal unit-gain PhasedArraySpectrumPropagationLossModel preserving the channel-converted
+ *        RX PSD and leaving spectrumChannelMatrix null so NrSpectrumPhy::StartRx() constructs a
+ *        1x1 MIMO channel matrix matching the receiver's pre-switch SpectrumModel.
+ */
+class FlatUnitGainPhasedArrayLossModel : public PhasedArraySpectrumPropagationLossModel
+{
+  public:
+    /**
+     * @brief Get the object TypeId.
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::FlatUnitGainPhasedArrayLossModel")
+                                .SetParent<PhasedArraySpectrumPropagationLossModel>()
+                                .AddConstructor<FlatUnitGainPhasedArrayLossModel>();
+        return tid;
+    }
+
+  protected:
+    int64_t DoAssignStreams(int64_t) override
+    {
+        return 0;
+    }
+
+  private:
+    Ptr<SpectrumSignalParameters> DoCalcRxPowerSpectralDensity(
+        Ptr<const SpectrumSignalParameters> params,
+        Ptr<const MobilityModel>,
+        Ptr<const MobilityModel>,
+        Ptr<const PhasedArrayModel>,
+        Ptr<const PhasedArrayModel>,
+        const PhasedArrayModel::ComplexVector&,
+        const PhasedArrayModel::ComplexVector&) const override
+    {
+        return params->Copy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief CPHY SAP user mock forwarding MIB and SIB1 receptions to test hooks so tests can
+ *        synchronously trigger SetDlBandwidth() / SetNumerology() exactly like NrUeRrc.
+ */
+class ContractedBwSwitchCphySapUser : public AbortTestUeCphySapUser
+{
+  public:
+    void RecvMasterInformationBlock(uint16_t cellId,
+                                    uint32_t arfcn,
+                                    NrRrcSap::MasterInformationBlock mib) override
+    {
+        ++mibRxCount;
+        if (onMibRx)
+        {
+            onMibRx(cellId, arfcn, mib);
+        }
+    }
+
+    void RecvSystemInformationBlockType1(uint16_t cellId,
+                                         uint32_t arfcn,
+                                         NrRrcSap::SystemInformationBlockType1 sib1) override
+    {
+        ++sib1RxCount;
+        if (onSib1Rx)
+        {
+            onSib1Rx(cellId, arfcn, sib1);
+        }
+    }
+
+    uint32_t mibRxCount{0};  ///< Count of received MIB messages
+    uint32_t sib1RxCount{0}; ///< Count of received SIB1 messages
+    std::function<void(uint16_t, uint32_t, const NrRrcSap::MasterInformationBlock&)>
+        onMibRx; ///< Optional synchronous MIB handler
+    std::function<void(uint16_t, uint32_t, const NrRrcSap::SystemInformationBlockType1&)>
+        onSib1Rx; ///< Optional synchronous SIB1 handler
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring a real 52-RB gNB TX NrSpectrumPhy -> MultiModelSpectrumChannel
+ *        (with real approaching delay model and phased-array MIMO loss) -> real NrUePhy +
+ *        InspectableAbortNrSpectrumPhy (initially on 6 RBs with m_hasRnti == false).
+ */
+struct ContractedBwSwitchSpectrumRig
+{
+    static constexpr uint16_t CELL_ID = 1;       ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 7;       ///< Target UE RNTI assigned after initial search
+    static constexpr uint16_t OTHER_RNTI = 42;   ///< Connected peer UE RNTI on the same cell
+    static constexpr uint8_t LCID = 3;           ///< Logical channel ID for NrRadioBearerTag
+    static constexpr uint32_t TX_RBS = 52;       ///< Serving gNB carrier width (52 RBs at mu = 0)
+    static constexpr uint32_t TB_SIZE = 128;     ///< Transport block size in bytes
+    static constexpr uint8_t MCS = 4;            ///< Robust MCS for deterministic ACK at +20 dB
+    static constexpr double CENTER_FREQ = 2.185e9; ///< S-band DL carrier center frequency [Hz]
+    static constexpr double SNR_LINEAR = 100.0;  ///< +20 dB linear SNR over thermal noise
+
+    // Declare SAP mocks ahead of ns-3 objects so ~ContractedBwSwitchSpectrumRig() detaches and
+    // disposes all ns-3 objects before stack mocks unwind.
+    AbortTestUePhySapUser phySapUser;          ///< MAC-side PHY SAP user mock
+    ContractedBwSwitchCphySapUser cphySapUser; ///< RRC-side CPHY SAP user mock
+
+    Ptr<Node> ueNode;                                    ///< Owning UE node
+    Ptr<ConstantVelocityMobilityModel> txMob;            ///< Approaching satellite TX mobility
+    Ptr<ConstantPositionMobilityModel> rxMob;            ///< Stationary ground UE RX mobility
+    Ptr<PropagationDelayModel> delayModel;               ///< Propagation delay model
+    Ptr<FlatUnitGainPhasedArrayLossModel> phasedLoss;    ///< Unit-gain MIMO phased-array loss
+    Ptr<MultiModelSpectrumChannel> channel;              ///< Multi-model spectrum channel
+    Ptr<NrUeNetDevice> ueDev;                            ///< UE NetDevice for IMSI traces
+    Ptr<NrAmc> dlAmc;                                    ///< DL AMC for NrUePhy::ComputeCqi()
+    Ptr<NrUePhy> uePhy;                                  ///< Real UE PHY under test
+    Ptr<InspectableAbortNrSpectrumPhy> ueSpecPhy;        ///< Probe UE NrSpectrumPhy under test
+    Ptr<NrGnbPhy> txStubPhy;                             ///< Minimal gNB TX NrPhy handle
+    Ptr<NrSpectrumPhy> txSpecPhy;                        ///< gNB TX NrSpectrumPhy on 52 RBs
+    Ptr<NrAlwaysOnAccessManager> cam;                    ///< Always-on channel access manager
+    Ptr<NrChunkProcessor> dataSinrProc;                  ///< Data SISO chunk processor
+    Ptr<NrChunkProcessor> dlCtrlSinrProc;                ///< DL CTRL SISO chunk processor
+    Ptr<NrMimoChunkProcessor> dataMimoProc;              ///< Data MIMO chunk processor
+
+    std::vector<Ptr<SpectrumValue>> dataSisoSinrReports;     ///< Recorded data SISO SINRs
+    std::vector<std::vector<MimoSinrChunk>> dataMimoSinrBatches;     ///< Recorded MIMO SINRs
+    std::vector<std::vector<MimoSignalChunk>> dataMimoSignalBatches; ///< Recorded MIMO signals
+    uint32_t deliveredPackets{0}; ///< Count of decoded DL data packets
+    uint32_t dlHarqAckCount{0};   ///< Count of DL HARQ ACKs
+    uint32_t dlHarqNackCount{0};  ///< Count of DL HARQ NACKs
+    uint32_t rxDataTraceCount{0}; ///< Count of RxDataTrace invocations
+    uint32_t pssRxCount{0};       ///< Count of PSS callback invocations
+    std::function<void()> onDataRx; ///< Optional synchronous hook on decoded DL DATA packet
+
+    /**
+     * @brief Construct an approaching-LEO NrUePhy + NrSpectrumPhy initial-search rig.
+     *
+     * @param radialVelMps Z-axis velocity of the satellite at (0, 0, 1000 km) in m/s (negative =
+     *        approaching UE at origin).
+     * @param customDelay Optional propagation delay model (defaults to
+     *        ConstantSpeedPropagationDelayModel).
+     * @param setInitialRnti If non-zero, assign RNTI on UE PHY/SpectrumPhy; if 0, keep
+     *        m_hasRnti == false (initial cell search).
+     * @param initialBw100Khz If non-zero, immediately configure initial DL bandwidth (e.g. 94 for
+     *        52 RBs); if 0, keep SynchronizeWithGnb's 6-RB initial bandwidth.
+     */
+    explicit ContractedBwSwitchSpectrumRig(double radialVelMps,
+                                           Ptr<PropagationDelayModel> customDelay = nullptr,
+                                           uint16_t setInitialRnti = 0,
+                                           uint16_t initialBw100Khz = 0)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        ueNode = CreateObject<Node>();
+        rxMob = CreateObject<ConstantPositionMobilityModel>();
+        rxMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(rxMob);
+
+        txMob = CreateObject<ConstantVelocityMobilityModel>();
+        txMob->SetPosition(Vector(0.0, 0.0, 1000000.0));
+        txMob->SetVelocity(Vector(0.0, 0.0, radialVelMps));
+
+        delayModel = customDelay
+                         ? customDelay
+                         : Ptr<PropagationDelayModel>(
+                               CreateObject<ConstantSpeedPropagationDelayModel>());
+        phasedLoss = CreateObject<FlatUnitGainPhasedArrayLossModel>();
+
+        channel = CreateObject<MultiModelSpectrumChannel>();
+        channel->SetPropagationDelayModel(delayModel);
+        channel->AddPhasedArraySpectrumPropagationLossModel(phasedLoss);
+
+        cam = CreateObject<NrAlwaysOnAccessManager>();
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetImsi(1);
+        ueDev->SetNode(ueNode);
+
+        dlAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+
+        uePhy = CreateObject<NrUePhy>();
+        uePhy->SetBwpId(0);
+        uePhy->SetDevice(ueDev);
+        uePhy->SetDlAmc(dlAmc);
+        uePhy->SetRbOverhead(0.0);
+        uePhy->InstallCentralFrequency(CENTER_FREQ);
+        uePhy->SetNumerology(0);
+        uePhy->SetPattern("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        uePhy->SetDlCtrlSyms(1);
+        uePhy->SetPhySapUser(&phySapUser);
+        uePhy->SetUeCphySapUser(&cphySapUser);
+        uePhy->SetCam(cam);
+
+        ueSpecPhy = CreateObject<InspectableAbortNrSpectrumPhy>();
+        ueSpecPhy->SetIsGnb(false);
+        ueSpecPhy->InstallPhy(uePhy);
+        ueSpecPhy->SetDevice(ueDev);
+        ueSpecPhy->SetMobility(rxMob);
+        ueSpecPhy->SetChannel(channel);
+        Ptr<UniformPlanarArray> rxAntenna = CreateObject<UniformPlanarArray>();
+        rxAntenna->SetBeamformingVector(PhasedArrayModel::ComplexVector(
+            std::vector<std::complex<double>>(rxAntenna->GetNumElems(),
+                                              std::complex<double>(1.0, 0.0))));
+        ueSpecPhy->SetAntenna(rxAntenna);
+        ueSpecPhy->SetDataErrorModelEnabled(true);
+        ueSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        ueSpecPhy->AssignStreams(1);
+        cam->SetNrSpectrumPhy(ueSpecPhy);
+        uePhy->InstallSpectrumPhy(ueSpecPhy);
+
+        dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, ueSpecPhy));
+        dataSinrProc->AddCallback(Callback<void, const SpectrumValue&>(
+            [this](const SpectrumValue& sinr) { dataSisoSinrReports.push_back(sinr.Copy()); }));
+        ueSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        dlCtrlSinrProc = Create<NrChunkProcessor>();
+        ueSpecPhy->AddDlCtrlSinrChunkProcessor(dlCtrlSinrProc);
+
+        dataMimoProc = Create<NrMimoChunkProcessor>();
+        dataMimoProc->AddCallback(
+            MakeCallback(&NrSpectrumPhy::UpdateMimoSinrPerceived, ueSpecPhy));
+        dataMimoProc->AddCallback(MimoSinrChunksCb(
+            [this](const std::vector<MimoSinrChunk>& chunks) {
+                dataMimoSinrBatches.push_back(chunks);
+            }));
+        dataMimoProc->AddCallback(MimoSignalChunksCb(
+            [this](const std::vector<MimoSignalChunk>& chunks) {
+                dataMimoSignalBatches.push_back(chunks);
+            }));
+        ueSpecPhy->AddDataMimoChunkProcessor(dataMimoProc);
+
+        ueSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](ContractedBwSwitchSpectrumRig* rig, const Ptr<Packet>&) {
+                ++rig->deliveredPackets;
+                if (rig->onDataRx)
+                {
+                    rig->onDataRx();
+                }
+            },
+            this));
+
+        ueSpecPhy->SetPhyRxCtrlEndOkCallback(
+            [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                for (const auto& msg : msgs)
+                {
+                    uePhy->PhyCtrlMessagesReceived(msg);
+                }
+            });
+
+        ueSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](ContractedBwSwitchSpectrumRig* rig, const DlHarqInfo& info) {
+                if (info.m_harqStatus == DlHarqInfo::ACK)
+                {
+                    ++rig->dlHarqAckCount;
+                }
+                else
+                {
+                    ++rig->dlHarqNackCount;
+                }
+            },
+            this));
+
+        ueSpecPhy->SetPhyRxPssCallback(MakeBoundCallback(
+            +[](uint32_t* cnt, uint16_t, const Ptr<SpectrumValue>&) { ++(*cnt); },
+            &pssRxCount));
+
+        ueSpecPhy->TraceConnectWithoutContext(
+            "RxDataTrace",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    const SfnSf&,
+                    Ptr<const SpectrumValue>,
+                    const Time&,
+                    uint16_t,
+                    uint16_t) { ++(*cnt); },
+                &rxDataTraceCount));
+
+        // Initial cell synchronization configures 6 RBs (mu = 0) and calls channel->AddRx().
+        uePhy->RegisterToGnb(CELL_ID);
+        uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(CELL_ID);
+        if (initialBw100Khz != 0)
+        {
+            uePhy->GetUeCphySapProvider()->SetDlBandwidth(initialBw100Khz);
+        }
+        if (setInitialRnti != 0)
+        {
+            uePhy->GetUeCphySapProvider()->SetRnti(setInitialRnti);
+        }
+
+        // Configure serving gNB TX NrSpectrumPhy on the full 52-RB carrier at +20 dB over UE noise.
+        txStubPhy = CreateObject<NrGnbPhy>();
+        txStubPhy->DoSetCellId(CELL_ID);
+        txStubPhy->SetBwpId(0);
+        txStubPhy->SetAttribute("Numerology", UintegerValue(0));
+
+        txSpecPhy = CreateObject<NrSpectrumPhy>();
+        txSpecPhy->SetIsGnb(true);
+        txSpecPhy->InstallPhy(txStubPhy);
+        txSpecPhy->SetMobility(txMob);
+        txSpecPhy->SetChannel(channel);
+        Ptr<UniformPlanarArray> txAntenna = CreateObject<UniformPlanarArray>();
+        txAntenna->SetBeamformingVector(PhasedArrayModel::ComplexVector(
+            std::vector<std::complex<double>>(txAntenna->GetNumElems(),
+                                              std::complex<double>(1.0, 0.0))));
+        txSpecPhy->SetAntenna(txAntenna);
+
+        Ptr<const SpectrumModel> txSm =
+            NrSpectrumValueHelper::GetSpectrumModel(TX_RBS, CENTER_FREQ, 15000.0);
+        const double ueNoisePerRb =
+            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(uePhy->GetNoiseFigure(), txSm)
+                ->ValuesAt(0);
+        Ptr<SpectrumValue> txPsd = Create<SpectrumValue>(txSm);
+        *txPsd = SNR_LINEAR * ueNoisePerRb;
+        txSpecPhy->SetTxPowerSpectralDensity(txPsd);
+    }
+
+    /**
+     * @brief RAII destructor: detaches callbacks, disposes ns-3 objects, and destroys the
+     *        simulator before stack mocks unwind.
+     */
+    ~ContractedBwSwitchSpectrumRig()
+    {
+        cphySapUser.onMibRx = nullptr;
+        cphySapUser.onSib1Rx = nullptr;
+        onDataRx = nullptr;
+        if (ueSpecPhy)
+        {
+            ueSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            ueSpecPhy->SetPhyRxCtrlEndOkCallback(nullptr);
+            ueSpecPhy->SetPhyDlHarqFeedbackCallback(
+                NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            ueSpecPhy->SetPhyRxPssCallback(NrSpectrumPhy::NrPhyRxPssCallback());
+            ueSpecPhy->Dispose();
+            ueSpecPhy = nullptr;
+        }
+        if (uePhy)
+        {
+            uePhy->Dispose();
+            uePhy = nullptr;
+        }
+        if (txSpecPhy)
+        {
+            txSpecPhy->Dispose();
+            txSpecPhy = nullptr;
+        }
+        if (txStubPhy)
+        {
+            txStubPhy->Dispose();
+            txStubPhy = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (cam)
+        {
+            cam->Dispose();
+            cam = nullptr;
+        }
+        if (ueNode)
+        {
+            ueNode->Dispose();
+            ueNode = nullptr;
+        }
+        dataSinrProc = nullptr;
+        dlCtrlSinrProc = nullptr;
+        dataMimoProc = nullptr;
+        dlAmc = nullptr;
+        channel = nullptr;
+        phasedLoss = nullptr;
+        delayModel = nullptr;
+        txMob = nullptr;
+        rxMob = nullptr;
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    ContractedBwSwitchSpectrumRig(const ContractedBwSwitchSpectrumRig&) = delete;
+    ContractedBwSwitchSpectrumRig& operator=(const ContractedBwSwitchSpectrumRig&) = delete;
+
+    /**
+     * @brief Arm an expected DL transport block spanning all currently configured UE RBs.
+     *
+     * @param rnti Target UE RNTI.
+     * @param harqId HARQ process ID.
+     * @param symStart Starting OFDM symbol index.
+     * @param numSym Number of OFDM symbols.
+     * @param slotIdx Monotonic slot index.
+     */
+    void ArmCurrentDlTb(uint16_t rnti,
+                        uint8_t harqId,
+                        uint8_t symStart,
+                        uint8_t numSym,
+                        uint32_t slotIdx)
+    {
+        const uint32_t numRbs = uePhy->GetRbNum();
+        std::vector<int> rbBitmap(numRbs);
+        std::iota(rbBitmap.begin(), rbBitmap.end(), 0);
+        ExpectedTb tb(1,
+                      TB_SIZE,
+                      MCS,
+                      1,
+                      rnti,
+                      rbBitmap,
+                      harqId,
+                      0,
+                      true,
+                      symStart,
+                      numSym,
+                      SfnSf(slotIdx / 10,
+                            static_cast<uint8_t>(slotIdx % 10),
+                            0,
+                            static_cast<uint8_t>(uePhy->GetNumerology())),
+                      false);
+        ueSpecPhy->AddExpectedTb(tb);
+    }
+
+    /**
+     * @brief Schedule a 52-RB serving-cell DL CTRL transmission carrying a MIB message.
+     *
+     * @param txTime Simulation time to start TX.
+     * @param duration Transmission duration.
+     * @param dlBw100Khz MIB dlBandwidth field in units of 100 kHz.
+     * @param numerology MIB numerology field (mu).
+     * @param sfn MIB systemFrameNumber field.
+     */
+    void ScheduleTxMibCtrl(Time txTime,
+                           Time duration,
+                           uint16_t dlBw100Khz,
+                           uint8_t numerology,
+                           uint32_t sfn = 1)
+    {
+        Ptr<NrMibMessage> mibMsg = Create<NrMibMessage>();
+        NrRrcSap::MasterInformationBlock mib{};
+        mib.dlBandwidth = dlBw100Khz;
+        mib.numerology = numerology;
+        mib.systemFrameNumber = sfn;
+        mibMsg->SetMib(mib);
+        std::list<Ptr<NrControlMessage>> ctrlMsgs{mibMsg};
+        Simulator::Schedule(txTime,
+                            &NrSpectrumPhy::StartTxDlControlFrames,
+                            txSpecPhy,
+                            ctrlMsgs,
+                            duration);
+    }
+
+    /**
+     * @brief Schedule a 52-RB serving-cell DL CTRL transmission carrying a SIB1 message.
+     *
+     * @param txTime Simulation time to start TX.
+     * @param duration Transmission duration.
+     * @param numerology SIB1 servingCellConfigCommon.numerology value.
+     */
+    void ScheduleTxSib1Ctrl(Time txTime, Time duration, uint8_t numerology)
+    {
+        Ptr<NrSib1Message> sib1Msg = Create<NrSib1Message>();
+        NrRrcSap::SystemInformationBlockType1 sib1{};
+        sib1.cellAccessRelatedInfo.cellIdentity = CELL_ID;
+        sib1.servingCellConfigCommon.numerology = numerology;
+        sib1Msg->SetSib1(sib1);
+        std::list<Ptr<NrControlMessage>> ctrlMsgs{sib1Msg};
+        Simulator::Schedule(txTime,
+                            &NrSpectrumPhy::StartTxDlControlFrames,
+                            txSpecPhy,
+                            ctrlMsgs,
+                            duration);
+    }
+
+    /**
+     * @brief Schedule a 52-RB serving-cell DL DATA transmission over MultiModelSpectrumChannel.
+     *
+     * @param txTime Simulation time to start TX.
+     * @param duration Transmission duration.
+     * @param rnti Target RNTI tagged on the data frame and packet.
+     * @param symStart Starting OFDM symbol index.
+     * @param numSym Number of OFDM symbols.
+     */
+    void ScheduleTxDlData(Time txTime,
+                          Time duration,
+                          uint16_t rnti,
+                          uint8_t symStart,
+                          uint8_t numSym)
+    {
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(TB_SIZE);
+        pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, TB_SIZE));
+        pb->AddPacket(pkt);
+
+        auto dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                        DciInfoElementTdma::DL,
+                                                        symStart,
+                                                        numSym,
+                                                        MCS,
+                                                        1,
+                                                        nullptr,
+                                                        TB_SIZE,
+                                                        1,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        0);
+        dci->m_rbgBitmask.assign(TX_RBS, true);
+        std::list<Ptr<NrControlMessage>> emptyCtrl;
+        Simulator::Schedule(txTime,
+                            &NrSpectrumPhy::StartTxDataFrames,
+                            txSpecPhy,
+                            pb,
+                            emptyCtrl,
+                            dci,
+                            duration);
+    }
+
+    /**
+     * @brief Verify that the most recent post-switch DL DATA reception produced clean noise-only
+     *        SISO and MIMO SINR across @p expectedRbs with a single uninterrupted MIMO chunk.
+     *
+     * @param expectedRbs Expected RB count on the new SpectrumModel.
+     * @param err Output diagnostic string populated on mismatch.
+     * @return True if all SISO and MIMO checks pass.
+     */
+    bool VerifyLastPostSwitchSinr(uint32_t expectedRbs, std::string* err) const
+    {
+        if (dataSisoSinrReports.empty() || dataMimoSinrBatches.empty() ||
+            dataMimoSignalBatches.empty())
+        {
+            *err = "Missing post-switch SISO or MIMO SINR reports";
+            return false;
+        }
+        const auto& siso = dataSisoSinrReports.back();
+        const auto& mimoSinrBatch = dataMimoSinrBatches.back();
+        const auto& mimoSigBatch = dataMimoSignalBatches.back();
+        if (siso->GetValuesN() != expectedRbs)
+        {
+            *err = "Post-switch SISO SINR band count mismatch";
+            return false;
+        }
+        if (mimoSinrBatch.size() != 1u || mimoSigBatch.size() != 1u)
+        {
+            *err = "Post-switch reception was split by a stale subtraction event";
+            return false;
+        }
+        const auto& mimoSinr = mimoSinrBatch[0].mimoSinr;
+        const auto& cov = mimoSigBatch[0].interfNoiseCov;
+        if (mimoSinr.GetNumRbs() != expectedRbs || cov.GetNumPages() != expectedRbs)
+        {
+            *err = "Post-switch MIMO SINR/covariance RB count mismatch";
+            return false;
+        }
+        const double noiseVal =
+            NrSpectrumValueHelper::CreateNoisePowerSpectralDensity(uePhy->GetNoiseFigure(),
+                                                                   uePhy->GetSpectrumModel())
+                ->ValuesAt(0);
+        for (uint32_t rb = 0; rb < expectedRbs; ++rb)
+        {
+            if (std::abs(siso->ValuesAt(rb) - SNR_LINEAR) > 1e-2)
+            {
+                *err = "Post-switch SISO SINR corrupted by phantom interference";
+                return false;
+            }
+            if (std::abs(mimoSinr(0, rb) - SNR_LINEAR) > 1e-2)
+            {
+                *err = "Post-switch MIMO SINR corrupted by phantom interference";
+                return false;
+            }
+            if (std::abs(std::real(cov(0, 0, rb)) - noiseVal) > 1e-5 * noiseVal)
+            {
+                *err = "Post-switch MIMO covariance did not match thermal noise floor";
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Regression test verifying NrSpectrumPhy::StartRx() re-validates SpectrumModel equality
+ *        after MaybeCompleteContractedRx() synchronously triggers a bandwidth or numerology change
+ *        via EndRxCtrlInternal(true) or EndRxDataInternal(true) (3GPP TS 38.331 Sec. 5.2.2.4,
+ *        3GPP TR 38.821 Sec. 6.2.1).
+ *
+ * Covers:
+ * (1) Single-hop approaching LEO (-7500 m/s, 2-sym CORESET, >2 ns contraction) during initial cell
+ *     search (m_hasRnti == false, 6 RBs -> 52 RBs via MIB SetDlBandwidth),
+ * (2) Two-hop transparent approaching LEO (TwoHopContractingDelayModel, -6500 m/s, 1-sym CORESET)
+ *     for both MIB (6 RBs -> 52 RBs) and SIB1 + numerology switch (mu = 0 6 RBs -> mu = 2 13 RBs),
+ * (3) Same-RB-count numerology switch (6 RBs mu = 0 -> 6 RBs mu = 1) catching size-only checks,
+ * (4) Contracted DL CTRL behind MIB DL CTRL, contracted DL CTRL behind RX_DATA BW shrink
+ *     (52 RBs -> 6 RBs), and same-SpectrumModel contracted RX control check, and
+ * (5) Real-stack 2-UE approaching-LEO E2E test (NrHelper, UseIdealRrc = false, ThreeGpp MIMO)
+ *     where a joining UE receives MIB during an active peer UE's contracted DL DATA slot.
+ */
+class NrNtnSpectrumPhyContractedRxBwSwitchTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnSpectrumPhyContractedRxBwSwitchTestCase()
+        : TestCase("Verify NrSpectrumPhy::StartRx re-validates SpectrumModel after "
+                   "MaybeCompleteContractedRx synchronous bandwidth and numerology switch "
+                   "(TS 38.331 Sec. 5.2.2.4, TR 38.821 Sec. 6.2.1)")
+    {
+    }
+
+  private:
+    static constexpr int64_t SYM_NS_MU0 = 71428; ///< OFDM symbol period at mu = 0 (1 ms / 14)
+
+    /**
+     * @brief Sub-test 1: Single-hop approaching LEO (-7500 m/s, 2-sym DL CTRL CORESET, >2 ns
+     *        contraction) during initial cell search (m_hasRnti == false, 6 RBs -> 52 RBs MIB).
+     */
+    void RunSingleHopInitialSearchMibBwExpansionCheck()
+    {
+        std::string outcome;
+        const bool ok = RunIsolatedSpectrumAbortCheck(
+            [](std::string* err) -> bool {
+                ContractedBwSwitchSpectrumRig rig(-7500.0);
+                if (rig.uePhy->GetRbNum() != 6u ||
+                    rig.ueSpecPhy->GetRxSpectrumModel()->GetNumBands() != 6u ||
+                    rig.ueSpecPhy->GetRnti() != 0u)
+                {
+                    *err = "Precondition: UE must start on 6 RBs with no RNTI";
+                    return false;
+                }
+
+                // Mirror NrUeRrc::DoRecvMasterInformationBlock synchronous BW/mu reconfiguration.
+                rig.cphySapUser.onMibRx = [&rig](uint16_t,
+                                                 uint32_t,
+                                                 const NrRrcSap::MasterInformationBlock& mib) {
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(mib.dlBandwidth);
+                    rig.uePhy->GetUeCphySapProvider()->SetNumerology(mib.numerology);
+                };
+
+                const Time tCtrl = MilliSeconds(1);
+                const Time ctrlDur = NanoSeconds(2 * SYM_NS_MU0 - 1);
+                const Time tData = tCtrl + ctrlDur + NanoSeconds(2);
+                const Time dataDur = MilliSeconds(6);
+
+                rig.ScheduleTxMibCtrl(tCtrl, ctrlDur, 94, 0, 1);
+                // Serving-cell DL DATA for another connected UE (rnti = 42); because joining UE
+                // has m_hasRnti == false, MaybeCompleteContractedRx treats it as intended DL DATA.
+                rig.ScheduleTxDlData(tData,
+                                     dataDur,
+                                     ContractedBwSwitchSpectrumRig::OTHER_RNTI,
+                                     2,
+                                     12);
+
+                Time delayAtCtrl;
+                Time delayAtData;
+                NrSpectrumPhy::State stateAfterContractedData = NrSpectrumPhy::RX_DATA;
+                uint32_t rbCountAfterContractedData = 0;
+                uint32_t rxDataTraceAfterContracted = 99;
+
+                Simulator::Schedule(tCtrl, [&rig, &delayAtCtrl]() {
+                    delayAtCtrl = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+                });
+                Simulator::Schedule(tData, [&rig, &delayAtData]() {
+                    delayAtData = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+                });
+
+                // Probe right after contracted DL DATA arrives (~4.478 ms).
+                Simulator::Schedule(tData + MicroSeconds(3450), [&]() {
+                    stateAfterContractedData = rig.ueSpecPhy->GetCurrentState();
+                    rbCountAfterContractedData = rig.uePhy->GetRbNum();
+                    rxDataTraceAfterContracted = rig.rxDataTraceCount;
+                });
+
+                // Transmit a post-switch 52-RB serving DL DATA burst after the MIB switch
+                // (~4.478 ms) so it arrives at ~9.335 ms and straddles the discarded 6-RB burst's
+                // original end (~10.478 ms).
+                const Time tPostData = MilliSeconds(6);
+                const Time postDur = MilliSeconds(2);
+                Simulator::Schedule(MilliSeconds(8), [&rig]() {
+                    rig.uePhy->GetUeCphySapProvider()->SetRnti(
+                        ContractedBwSwitchSpectrumRig::UE_RNTI);
+                    rig.ArmCurrentDlTb(ContractedBwSwitchSpectrumRig::UE_RNTI, 0, 1, 10, 2);
+                });
+                rig.ScheduleTxDlData(tPostData,
+                                     postDur,
+                                     ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                     1,
+                                     10);
+
+                Simulator::Stop(MilliSeconds(15));
+                Simulator::Run();
+
+                if (!(delayAtData < delayAtCtrl) ||
+                    !(tData + delayAtData < tCtrl + delayAtCtrl + ctrlDur))
+                {
+                    *err = "Precondition: 2-sym DL CTRL must contract past 2 ns gap into DL DATA";
+                    return false;
+                }
+                if (rig.cphySapUser.mibRxCount != 1u)
+                {
+                    *err = "Expected exactly 1 MIB received via contracted EndRxCtrlInternal";
+                    return false;
+                }
+                if (rbCountAfterContractedData != 52u ||
+                    rig.ueSpecPhy->GetRxSpectrumModel()->GetNumBands() != 52u)
+                {
+                    *err = "MIB handler must have switched UE SpectrumModel to 52 RBs";
+                    return false;
+                }
+                if (stateAfterContractedData != NrSpectrumPhy::IDLE)
+                {
+                    *err = "Discarded stale 6-RB DL DATA must leave NrSpectrumPhy in IDLE";
+                    return false;
+                }
+                if (rxDataTraceAfterContracted != 0u)
+                {
+                    *err = "Discarded stale 6-RB DL DATA must not enter StartRxData/RxDataTrace";
+                    return false;
+                }
+                if (rig.deliveredPackets != 1u || rig.dlHarqAckCount != 1u ||
+                    rig.dlHarqNackCount != 0u)
+                {
+                    *err = "Post-switch 52-RB DL DATA must decode cleanly with 1 ACK and 0 NACK";
+                    return false;
+                }
+                return rig.VerifyLastPostSwitchSinr(52u, err);
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(
+            ok,
+            true,
+            "Sub-test 1 (Single-hop approaching LEO initial-search MIB 6->52 RB switch): "
+                << outcome);
+    }
+
+    /**
+     * @brief Sub-test 2: Two-hop transparent approaching LEO (TwoHopContractingDelayModel,
+     *        -6500 m/s, 1-sym DL CTRL CORESET, >2 ns contraction per TR 38.821 Sec. 6.2.1):
+     *        (2a) MIB 6 RBs -> 52 RBs (mu = 0), and
+     *        (2b) SIB1 + numerology switch mu = 0 (6 RBs) -> mu = 2 (13 RBs, 60 kHz SCS).
+     */
+    void RunTwoHopTransparentMibAndSib1NumerologySwitchCheck()
+    {
+        // 2a: Two-hop transparent 1-sym MIB (6 RBs -> 52 RBs).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    Ptr<ConstantPositionMobilityModel> gwMob =
+                        CreateObject<ConstantPositionMobilityModel>();
+                    gwMob->SetPosition(Vector(0.0, 0.0, 0.0));
+                    Ptr<TwoHopContractingDelayModel> twoHopDelay =
+                        CreateObject<TwoHopContractingDelayModel>(gwMob, MicroSeconds(20));
+
+                    ContractedBwSwitchSpectrumRig rig(-6500.0, twoHopDelay);
+                    rig.cphySapUser.onMibRx = [&rig](uint16_t,
+                                                     uint32_t,
+                                                     const NrRrcSap::MasterInformationBlock& mib) {
+                        rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(mib.dlBandwidth);
+                        rig.uePhy->GetUeCphySapProvider()->SetNumerology(mib.numerology);
+                    };
+
+                    const Time tCtrl = MilliSeconds(1);
+                    const Time ctrlDur = NanoSeconds(SYM_NS_MU0 - 1);
+                    const Time tData = tCtrl + ctrlDur + NanoSeconds(2);
+                    const Time dataDur = MilliSeconds(10);
+
+                    rig.ScheduleTxMibCtrl(tCtrl, ctrlDur, 94, 0, 1);
+                    rig.ScheduleTxDlData(tData,
+                                         dataDur,
+                                         ContractedBwSwitchSpectrumRig::OTHER_RNTI,
+                                         1,
+                                         13);
+
+                    Time delayAtCtrl;
+                    Time delayAtData;
+                    Simulator::Schedule(tCtrl, [&rig, &delayAtCtrl]() {
+                        delayAtCtrl = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+                    });
+                    Simulator::Schedule(tData, [&rig, &delayAtData]() {
+                        delayAtData = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+                    });
+
+                    // Two-hop delay is ~6.691 ms; verify IDLE right after contracted arrival
+                    // (~7.763 ms), then transmit a post-switch 52-RB burst at 10 ms arriving at
+                    // ~16.69 ms to straddle the discarded 6-RB burst's original end (~17.763 ms).
+                    NrSpectrumPhy::State stateAfterContracted = NrSpectrumPhy::RX_DATA;
+                    Simulator::Schedule(tData + MicroSeconds(6780), [&]() {
+                        stateAfterContracted = rig.ueSpecPhy->GetCurrentState();
+                    });
+
+                    const Time tPostData = MilliSeconds(10);
+                    const Time postDur = MilliSeconds(2);
+                    Simulator::Schedule(MilliSeconds(14), [&rig]() {
+                        rig.uePhy->GetUeCphySapProvider()->SetRnti(
+                            ContractedBwSwitchSpectrumRig::UE_RNTI);
+                        rig.ArmCurrentDlTb(ContractedBwSwitchSpectrumRig::UE_RNTI, 0, 1, 10, 2);
+                    });
+                    rig.ScheduleTxDlData(tPostData,
+                                         postDur,
+                                         ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                         1,
+                                         10);
+
+                    Simulator::Stop(MilliSeconds(22));
+                    Simulator::Run();
+
+                    if (!(tData + delayAtData < tCtrl + delayAtCtrl + ctrlDur))
+                    {
+                        *err = "2a precondition: 2-hop 1-sym DL CTRL must contract past 2 ns gap";
+                        return false;
+                    }
+                    if (rig.cphySapUser.mibRxCount != 1u || rig.uePhy->GetRbNum() != 52u)
+                    {
+                        *err = "2a: MIB must complete and expand UE bandwidth to 52 RBs";
+                        return false;
+                    }
+                    if (stateAfterContracted != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "2a: Stale 6-RB contracted DL DATA must be dropped (state IDLE)";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 1u || rig.dlHarqAckCount != 1u ||
+                        rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "2a: Post-switch 52-RB DL DATA must decode cleanly";
+                        return false;
+                    }
+                    return rig.VerifyLastPostSwitchSinr(52u, err);
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 2a (Two-hop transparent 1-sym MIB 6->52 RB switch): " << outcome);
+        }
+
+        // 2b: Two-hop transparent 1-sym SIB1 -> EvaluateCellForSelection (mu = 0 6 RBs -> mu = 2
+        // 13 RBs at 60 kHz SCS).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    Ptr<ConstantPositionMobilityModel> gwMob =
+                        CreateObject<ConstantPositionMobilityModel>();
+                    gwMob->SetPosition(Vector(0.0, 0.0, 0.0));
+                    Ptr<TwoHopContractingDelayModel> twoHopDelay =
+                        CreateObject<TwoHopContractingDelayModel>(gwMob, MicroSeconds(20));
+
+                    ContractedBwSwitchSpectrumRig rig(-6500.0, twoHopDelay);
+                    // Mirror NrUeRrc::EvaluateCellForSelection() SIB1 sequence verbatim.
+                    rig.cphySapUser.onSib1Rx =
+                        [&rig](uint16_t cellId,
+                               uint32_t arfcn,
+                               const NrRrcSap::SystemInformationBlockType1& sib1) {
+                            rig.uePhy->GetUeCphySapProvider()->SetNumerology(
+                                sib1.servingCellConfigCommon.numerology);
+                            rig.uePhy->GetUeCphySapProvider()->SynchronizeWithGnb(cellId, arfcn);
+                            rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(94);
+                        };
+
+                    const Time tCtrl = MilliSeconds(1);
+                    const Time ctrlDur = NanoSeconds(SYM_NS_MU0 - 1);
+                    const Time tData = tCtrl + ctrlDur + NanoSeconds(2);
+                    const Time dataDur = MilliSeconds(10);
+
+                    rig.ScheduleTxSib1Ctrl(tCtrl, ctrlDur, 2);
+                    rig.ScheduleTxDlData(tData,
+                                         dataDur,
+                                         ContractedBwSwitchSpectrumRig::OTHER_RNTI,
+                                         1,
+                                         13);
+
+                    Time delayAtCtrl;
+                    Time delayAtData;
+                    Simulator::Schedule(tCtrl, [&rig, &delayAtCtrl]() {
+                        delayAtCtrl = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+                    });
+                    Simulator::Schedule(tData, [&rig, &delayAtData]() {
+                        delayAtData = rig.delayModel->GetDelay(rig.txMob, rig.rxMob);
+                    });
+
+                    const Time tPostData = MilliSeconds(10);
+                    const Time postDur = MilliSeconds(2);
+                    Simulator::Schedule(MilliSeconds(14), [&rig]() {
+                        rig.uePhy->GetUeCphySapProvider()->SetRnti(
+                            ContractedBwSwitchSpectrumRig::UE_RNTI);
+                        rig.ArmCurrentDlTb(ContractedBwSwitchSpectrumRig::UE_RNTI, 0, 1, 12, 2);
+                    });
+                    rig.ScheduleTxDlData(tPostData,
+                                         postDur,
+                                         ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                         1,
+                                         12);
+
+                    Simulator::Stop(MilliSeconds(22));
+                    Simulator::Run();
+
+                    if (!(tData + delayAtData < tCtrl + delayAtCtrl + ctrlDur))
+                    {
+                        *err = "2b precondition: 2-hop 1-sym SIB1 must contract past 2 ns gap";
+                        return false;
+                    }
+                    if (rig.cphySapUser.sib1RxCount != 1u || rig.uePhy->GetNumerology() != 2u ||
+                        rig.uePhy->GetRbNum() != 13u)
+                    {
+                        *err = "2b: SIB1 handler must switch UE to mu = 2 (13 RBs)";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 1u || rig.dlHarqAckCount != 1u ||
+                        rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "2b: Post-switch mu = 2 (13-RB) DL DATA must decode cleanly";
+                        return false;
+                    }
+                    return rig.VerifyLastPostSwitchSinr(13u, err);
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 2b (Two-hop transparent 1-sym SIB1 mu=0 6-RB -> mu=2 13-RB switch): "
+                    << outcome);
+        }
+    }
+
+    /**
+     * @brief Sub-test 3: Same-RB-count SpectrumModel replacement (6 RBs mu = 0 at 15 kHz SCS ->
+     *        6 RBs mu = 1 at 30 kHz SCS) during MaybeCompleteContractedRx().
+     *        Verifies StartRx() checks full SpectrumModel equality rather than only band count.
+     */
+    void RunSameRbCountNumerologySpectrumModelChangeCheck()
+    {
+        std::string outcome;
+        const bool ok = RunIsolatedSpectrumAbortCheck(
+            [](std::string* err) -> bool {
+                ContractedBwSwitchSpectrumRig rig(-7500.0);
+                Ptr<const SpectrumModel> oldModel = rig.ueSpecPhy->GetRxSpectrumModel();
+
+                // 22 * 100 kHz = 2.2 MHz; at mu = 1 (360 kHz/RB), floor(2.2e6 / 360e3) = 6 RBs.
+                rig.cphySapUser.onMibRx = [&rig](uint16_t,
+                                                 uint32_t,
+                                                 const NrRrcSap::MasterInformationBlock& mib) {
+                    rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(mib.dlBandwidth);
+                    rig.uePhy->GetUeCphySapProvider()->SetNumerology(mib.numerology);
+                };
+
+                const Time tCtrl = MilliSeconds(1);
+                const Time ctrlDur = NanoSeconds(2 * SYM_NS_MU0 - 1);
+                const Time tData = tCtrl + ctrlDur + NanoSeconds(2);
+                const Time dataDur = MilliSeconds(6);
+
+                rig.ScheduleTxMibCtrl(tCtrl, ctrlDur, 22, 1, 1);
+                rig.ScheduleTxDlData(tData,
+                                     dataDur,
+                                     ContractedBwSwitchSpectrumRig::OTHER_RNTI,
+                                     2,
+                                     12);
+
+                const Time tPostData = MilliSeconds(6);
+                const Time postDur = MilliSeconds(2);
+                Simulator::Schedule(MilliSeconds(8), [&rig]() {
+                    rig.uePhy->GetUeCphySapProvider()->SetRnti(
+                        ContractedBwSwitchSpectrumRig::UE_RNTI);
+                    rig.ArmCurrentDlTb(ContractedBwSwitchSpectrumRig::UE_RNTI, 0, 1, 12, 2);
+                });
+                rig.ScheduleTxDlData(tPostData,
+                                     postDur,
+                                     ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                     1,
+                                     12);
+
+                Simulator::Stop(MilliSeconds(15));
+                Simulator::Run();
+
+                Ptr<const SpectrumModel> newModel = rig.ueSpecPhy->GetRxSpectrumModel();
+                if (rig.uePhy->GetRbNum() != 6u || rig.uePhy->GetNumerology() != 1u ||
+                    oldModel->GetNumBands() != 6u || newModel->GetNumBands() != 6u ||
+                    oldModel == newModel)
+                {
+                    *err = "Precondition: expected distinct 6-RB SpectrumModels (mu=0 vs mu=1)";
+                    return false;
+                }
+                if (rig.cphySapUser.mibRxCount != 1u)
+                {
+                    *err = "Expected 1 MIB received before same-RB-count numerology switch";
+                    return false;
+                }
+                if (rig.deliveredPackets != 1u || rig.dlHarqAckCount != 1u ||
+                    rig.dlHarqNackCount != 0u)
+                {
+                    *err = "Post-switch 6-RB mu = 1 DL DATA must decode cleanly";
+                    return false;
+                }
+                return rig.VerifyLastPostSwitchSinr(6u, err);
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(
+            ok,
+            true,
+            "Sub-test 3 (Same-RB-count 6-RB mu=0 -> 6-RB mu=1 SpectrumModel switch): " << outcome);
+    }
+
+    /**
+     * @brief Sub-test 4: Additional StartRx() paths after MaybeCompleteContractedRx():
+     *        (4a) Active RX_DL_CTRL (MIB 6 -> 52 RBs) + contracted serving-cell DL CTRL (verifies
+     *             m_interferenceData, m_interferenceCtrl, PSS callback, and StartRxDlCtrl guards),
+     *        (4b) Active RX_DATA (RRC reconfig BW shrink 52 -> 6 RBs via EndRxDataInternal(true))
+     *             + contracted serving-cell DL CTRL, and
+     *        (4c) Control check: same-SpectrumModel contracted RX_DL_CTRL -> DL DATA still decodes.
+     */
+    void RunContractedDlCtrlAndRxDataBwSwitchPathsCheck()
+    {
+        // 4a: Contracted DL CTRL behind MIB DL CTRL (6 RBs -> 52 RBs).
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    ContractedBwSwitchSpectrumRig rig(-7500.0);
+                    rig.cphySapUser.onMibRx = [&rig](uint16_t,
+                                                     uint32_t,
+                                                     const NrRrcSap::MasterInformationBlock& mib) {
+                        if (mib.systemFrameNumber == 1)
+                        {
+                            rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(mib.dlBandwidth);
+                            rig.uePhy->GetUeCphySapProvider()->SetNumerology(mib.numerology);
+                        }
+                    };
+
+                    const Time tCtrl1 = MilliSeconds(1);
+                    const Time dur1 = NanoSeconds(3 * SYM_NS_MU0 - 1);
+                    const Time tCtrl2 = tCtrl1 + dur1 + NanoSeconds(1);
+                    const Time dur2 = NanoSeconds(SYM_NS_MU0 - 1);
+                    // Post-switch 52-RB DL CTRL transmitted after the ~4.550 ms switch so it
+                    // arrives cleanly on the new 52-RB SpectrumModel at ~8.335 ms.
+                    const Time tCtrl3 = MilliSeconds(5);
+                    const Time dur3 = NanoSeconds(SYM_NS_MU0 - 1);
+
+                    rig.ScheduleTxMibCtrl(tCtrl1, dur1, 94, 0, 1);
+                    rig.ScheduleTxMibCtrl(tCtrl2, dur2, 94, 0, 2);
+                    rig.ScheduleTxMibCtrl(tCtrl3, dur3, 94, 0, 3);
+
+                    NrSpectrumPhy::State stateAfterStaleCtrl2 = NrSpectrumPhy::RX_DL_CTRL;
+                    uint32_t mibCountAfterStaleCtrl2 = 99;
+                    uint32_t pssCountAfterStaleCtrl2 = 99;
+                    // One-way delay at 1000 km is ~3.335 ms; probe at tCtrl2 + 3.45 ms (~4.664 ms),
+                    // strictly between stale Ctrl2 (~4.550 ms) and Ctrl3 (~8.335 ms) arrivals.
+                    Simulator::Schedule(tCtrl2 + MicroSeconds(3450), [&]() {
+                        stateAfterStaleCtrl2 = rig.ueSpecPhy->GetCurrentState();
+                        mibCountAfterStaleCtrl2 = rig.cphySapUser.mibRxCount;
+                        pssCountAfterStaleCtrl2 = rig.pssRxCount;
+                    });
+
+                    Simulator::Stop(MilliSeconds(12));
+                    Simulator::Run();
+
+                    if (stateAfterStaleCtrl2 != NrSpectrumPhy::IDLE)
+                    {
+                        *err = "4a: Stale 6-RB contracted DL CTRL must not enter RX_DL_CTRL";
+                        return false;
+                    }
+                    if (mibCountAfterStaleCtrl2 != 1u || pssCountAfterStaleCtrl2 != 1u)
+                    {
+                        *err = "4a: Stale 6-RB contracted DL CTRL must not emit MIB or PSS";
+                        return false;
+                    }
+                    if (rig.cphySapUser.mibRxCount != 2u || rig.pssRxCount != 2u ||
+                        rig.uePhy->GetRbNum() != 52u)
+                    {
+                        *err = "4a: Post-switch 52-RB DL CTRL #3 must be received cleanly";
+                        return false;
+                    }
+                    return true;
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 4a (Contracted DL CTRL behind MIB 6->52 RB switch): " << outcome);
+        }
+
+        // 4b: Active RX_DATA (52 RBs) -> EndRxDataInternal(true) synchronously shrinks BW 52 -> 6
+        // RBs -> contracted serving-cell 52-RB DL CTRL discarded cleanly.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    ContractedBwSwitchSpectrumRig rig(-7500.0,
+                                                      nullptr,
+                                                      ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                                      94);
+                    if (rig.uePhy->GetRbNum() != 52u)
+                    {
+                        *err = "4b precondition: UE must start connected on 52 RBs";
+                        return false;
+                    }
+
+                    bool shrunk = false;
+                    rig.onDataRx = [&rig, &shrunk]() {
+                        if (!shrunk)
+                        {
+                            shrunk = true;
+                            rig.uePhy->GetUeCphySapProvider()->SetDlBandwidth(11); // 6 RBs
+                        }
+                    };
+
+                    const Time tData = MilliSeconds(1);
+                    const Time dataDur = NanoSeconds(13 * SYM_NS_MU0 - 2);
+                    const Time tCtrl = tData + dataDur + NanoSeconds(1);
+                    const Time ctrlDur = MilliSeconds(5);
+
+                    rig.ArmCurrentDlTb(ContractedBwSwitchSpectrumRig::UE_RNTI, 0, 1, 13, 1);
+                    rig.ScheduleTxDlData(tData,
+                                         dataDur,
+                                         ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                         1,
+                                         13);
+                    rig.ScheduleTxMibCtrl(tCtrl, ctrlDur, 11, 0, 2);
+
+                    const Time tPostData = MilliSeconds(6);
+                    const Time postDur = MilliSeconds(2);
+                    Simulator::Schedule(MilliSeconds(8), [&rig]() {
+                        rig.ArmCurrentDlTb(ContractedBwSwitchSpectrumRig::UE_RNTI, 1, 1, 6, 2);
+                    });
+                    rig.ScheduleTxDlData(tPostData,
+                                         postDur,
+                                         ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                         1,
+                                         6);
+
+                    Simulator::Stop(MilliSeconds(15));
+                    Simulator::Run();
+
+                    if (!shrunk || rig.uePhy->GetRbNum() != 6u)
+                    {
+                        *err = "4b: EndRxDataInternal(true) callback must shrink BW to 6 RBs";
+                        return false;
+                    }
+                    if (rig.cphySapUser.mibRxCount != 0u)
+                    {
+                        *err = "4b: Stale 52-RB contracted DL CTRL must be discarded after shrink";
+                        return false;
+                    }
+                    if (rig.deliveredPackets != 2u || rig.dlHarqAckCount != 2u ||
+                        rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "4b: Both pre-shrink 52-RB and post-shrink 6-RB TBs must ACK";
+                        return false;
+                    }
+                    return rig.VerifyLastPostSwitchSinr(6u, err);
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 4b (Active RX_DATA 52->6 RB shrink before contracted DL CTRL): "
+                    << outcome);
+        }
+
+        // 4c: Control check -- same-SpectrumModel contracted RX_DL_CTRL -> DL DATA still decodes.
+        {
+            std::string outcome;
+            const bool ok = RunIsolatedSpectrumAbortCheck(
+                [](std::string* err) -> bool {
+                    ContractedBwSwitchSpectrumRig rig(-7500.0,
+                                                      nullptr,
+                                                      ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                                      94);
+                    rig.cphySapUser.onMibRx = [&rig](uint16_t,
+                                                     uint32_t,
+                                                     const NrRrcSap::MasterInformationBlock&) {
+                        rig.ArmCurrentDlTb(ContractedBwSwitchSpectrumRig::UE_RNTI, 0, 2, 12, 1);
+                    };
+
+                    const Time tCtrl = MilliSeconds(1);
+                    const Time ctrlDur = NanoSeconds(2 * SYM_NS_MU0 - 1);
+                    const Time tData = tCtrl + ctrlDur + NanoSeconds(2);
+                    const Time dataDur = NanoSeconds(12 * SYM_NS_MU0 - 2);
+
+                    rig.ScheduleTxMibCtrl(tCtrl, ctrlDur, 94, 0, 1);
+                    rig.ScheduleTxDlData(tData,
+                                         dataDur,
+                                         ContractedBwSwitchSpectrumRig::UE_RNTI,
+                                         2,
+                                         12);
+
+                    Simulator::Stop(MilliSeconds(10));
+                    Simulator::Run();
+
+                    if (rig.cphySapUser.mibRxCount != 1u || rig.deliveredPackets != 1u ||
+                        rig.dlHarqAckCount != 1u || rig.dlHarqNackCount != 0u)
+                    {
+                        *err = "4c: Same-SpectrumModel contracted DL CTRL -> DL DATA must decode";
+                        return false;
+                    }
+                    return rig.VerifyLastPostSwitchSinr(52u, err);
+                },
+                &outcome);
+            NS_TEST_EXPECT_MSG_EQ(
+                ok,
+                true,
+                "Sub-test 4c (Control: same-SpectrumModel contracted DL CTRL -> DL DATA): "
+                    << outcome);
+        }
+    }
+
+    /**
+     * @brief Sub-test 5: Full real-stack 2-UE two-hop transparent approaching-LEO E2E test
+     *        (NrHelper, Real RRC, ThreeGpp MIMO, 1-sym DL CTRL CORESET,
+     *        BidirectionalTwoHopDelayModel, standalone NR without aerospace).
+     *        UE 0 connects first and saturates DL slots (including MIB slots) with UDP traffic;
+     *        UE 1 begins initial cell search (m_hasRnti == false, initial 5-RB SpectrumModel)
+     *        mid-flow so UE 0's contracted serving-cell DL DATA arrives >2 ns early behind UE 1's
+     *        MIB DL CTRL, synchronously triggering NrUeRrc::DoRecvMasterInformationBlock ->
+     *        SetDlBandwidth -> SetNoisePowerSpectralDensity(53-RB).
+     */
+    void RunApproachingLeoRealRrcInitialSearchE2eCheck()
+    {
+        std::string outcome;
+        const bool ok = RunIsolatedSpectrumAbortCheck(
+            [](std::string* err) -> bool {
+                Config::Reset();
+                RngSeedManager::SetSeed(1);
+                RngSeedManager::SetRun(1);
+                NtnTaSimulatorCleanupGuard cleanup;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                Ptr<LeoCircularOrbitMobilityModel> satMob =
+                    CreateObject<LeoCircularOrbitMobilityModel>();
+                satMob->SetAttribute("Altitude", DoubleValue(600.0));
+                satMob->SetAttribute("Inclination", DoubleValue(53.0));
+                satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+                satMob->SetAttribute("EarthRotationPeriod",
+                                     TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+                satNodes.Get(0)->AggregateObject(satMob);
+                satMob->SetPosition(Vector(0.0, -8.0, 0.0));
+
+                Ptr<GeocentricEcefMobilityModel> gwMob =
+                    CreateObject<GeocentricEcefMobilityModel>();
+                gwMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+
+                NodeContainer ueNodes;
+                ueNodes.Create(2);
+                Ptr<GeocentricEcefMobilityModel> ue0Mob =
+                    CreateObject<GeocentricEcefMobilityModel>();
+                ue0Mob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+                ueNodes.Get(0)->AggregateObject(ue0Mob);
+
+                Ptr<GeocentricEcefMobilityModel> ue1Mob =
+                    CreateObject<GeocentricEcefMobilityModel>();
+                ue1Mob->SetGeographicPosition(Vector(0.01, 0.01, 0.0));
+                ueNodes.Get(1)->AggregateObject(ue1Mob);
+
+                Ptr<BidirectionalTwoHopDelayModel> delayModel =
+                    CreateObject<BidirectionalTwoHopDelayModel>(satMob, gwMob, MicroSeconds(20));
+                const Time initialOneWay = delayModel->GetDelay(satMob, ue0Mob);
+                const Time maxRtt = initialOneWay * 2;
+                const Time slotPeriod = MilliSeconds(1);
+                const uint32_t kOffsetSlots =
+                    NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+                const uint32_t harqTimeoutSlots = kOffsetSlots + 32;
+
+                CcBwpCreator ccBwpCreator;
+                CcBwpCreator::SimpleOperationBandConf bandConfDl(2.185e9, 10e6, 1);
+                CcBwpCreator::SimpleOperationBandConf bandConfUl(1.995e9, 10e6, 1);
+                OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(bandConfDl);
+                OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(bandConfUl);
+
+                Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+                channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+                channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+                channelHelper->SetPropagationDelayModel(delayModel);
+                channelHelper->AssignChannelsToBands({bandDl, bandUl});
+                BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+                Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+                epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+                Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+                bfHelper->SetAttribute("BeamformingMethod",
+                                       TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+                Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+                nrHelper->SetEpcHelper(epcHelper);
+                nrHelper->SetBeamformingHelper(bfHelper);
+                nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+                nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+                nrHelper->SetSchedulerAttribute("DlCtrlSymbols", UintegerValue(1));
+                nrHelper->SetSchedulerAttribute("HarqTimeoutSlots",
+                                                UintegerValue(harqTimeoutSlots));
+                nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting",
+                                                BooleanValue(true));
+
+                nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+                nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+                nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+                nrHelper->SetUeMacAttribute("SrProhibitTimer",
+                                            TimeValue(maxRtt + MilliSeconds(20)));
+
+                Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(100000));
+                Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                                   TimeValue(maxRtt * 2 + MilliSeconds(200)));
+                Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                                   TimeValue(maxRtt * 3 + MilliSeconds(300)));
+                Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(400)));
+                Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                                   TimeValue(maxRtt * 3 + MilliSeconds(200)));
+
+                nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+                nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+                nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+                nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+                nrHelper->SetGnbAntennaAttribute(
+                    "AntennaElement",
+                    PointerValue(CreateObjectWithAttributes<IsotropicAntennaModel>(
+                        "Gain",
+                        DoubleValue(45.0))));
+
+                nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+                nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+                nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+                nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+                nrHelper->SetUeAntennaAttribute(
+                    "AntennaElement",
+                    PointerValue(CreateObjectWithAttributes<IsotropicAntennaModel>(
+                        "Gain",
+                        DoubleValue(35.0))));
+
+                NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+                NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+                Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+                Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+                gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+                gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+                gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+                gnbDlPhy->SetAttribute("CsiRsPeriodicity", UintegerValue(20));
+                gnbDlPhy->SetTxPower(46.0);
+
+                gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+                gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+                gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+                gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                         TimeValue(NanoSeconds(4700)));
+
+                for (uint32_t i = 0; i < 2; ++i)
+                {
+                    Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(i), 0);
+                    Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(i), 1);
+                    ueDlPhy->SetDlCtrlSyms(1);
+                    ueDlPhy->SetTxPower(45.0);
+                    ueUlPhy->SetTxPower(45.0);
+
+                    Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+                    ta->SetUeMobility(ueNodes.Get(i)->GetObject<MobilityModel>());
+                    ta->SetSatelliteMobility(satMob);
+                    ta->SetPropagationDelayModel(delayModel);
+                    ueDlPhy->SetNtnTimingAdvance(ta);
+                    ueUlPhy->SetNtnTimingAdvance(ta);
+                }
+
+                auto [remoteHost, remoteHostAddr] =
+                    epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+                InternetStackHelper internet;
+                internet.Install(ueNodes);
+                Ipv4InterfaceContainer ueIpIfaces = epcHelper->AssignUeIpv4Address(ueDevs);
+
+                // Attach UE 0 at t = 0 so it connects and saturates DL slots before UE 1 joins.
+                nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+                Ptr<NrUePhy> ue1DlPhy = NrHelper::GetUePhy(ueDevs.Get(1), 0);
+                Ptr<NrUeRrc> ue0Rrc = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc();
+                Ptr<NrUeRrc> ue1Rrc = DynamicCast<NrUeNetDevice>(ueDevs.Get(1))->GetRrc();
+
+                // Continuous DL UDP traffic to UE 0 across t = 120..260 ms (every 1 ms slot).
+                PacketSinkHelper ue0SinkHelper("ns3::UdpSocketFactory",
+                                               InetSocketAddress(Ipv4Address::GetAny(), 5100));
+                ApplicationContainer ue0SinkApps = ue0SinkHelper.Install(ueNodes.Get(0));
+                ue0SinkApps.Start(MilliSeconds(100));
+                ue0SinkApps.Stop(MilliSeconds(500));
+
+                UdpClientHelper ue0Client(ueIpIfaces.GetAddress(0), 5100);
+                ue0Client.SetAttribute("MaxPackets", UintegerValue(120));
+                ue0Client.SetAttribute("PacketSize", UintegerValue(500));
+                ue0Client.SetAttribute("Interval", TimeValue(MilliSeconds(1)));
+                ApplicationContainer ue0ClientApps = ue0Client.Install(remoteHost);
+                ue0ClientApps.Start(MilliSeconds(120));
+                ue0ClientApps.Stop(MilliSeconds(260));
+
+                // Post-attach DL UDP traffic to UE 1 across t = 340..420 ms.
+                PacketSinkHelper ue1SinkHelper("ns3::UdpSocketFactory",
+                                               InetSocketAddress(Ipv4Address::GetAny(), 5101));
+                ApplicationContainer ue1SinkApps = ue1SinkHelper.Install(ueNodes.Get(1));
+                ue1SinkApps.Start(MilliSeconds(300));
+                ue1SinkApps.Stop(MilliSeconds(500));
+
+                UdpClientHelper ue1Client(ueIpIfaces.GetAddress(1), 5101);
+                ue1Client.SetAttribute("MaxPackets", UintegerValue(6));
+                ue1Client.SetAttribute("PacketSize", UintegerValue(500));
+                ue1Client.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+                ApplicationContainer ue1ClientApps = ue1Client.Install(remoteHost);
+                ue1ClientApps.Start(MilliSeconds(340));
+                ue1ClientApps.Stop(MilliSeconds(420));
+
+                // Track gNB DL DATA TX timestamps and verify UE 1's first MIB expansion coincided
+                // with an active peer DL DATA burst on the same slot.
+                std::vector<Time> gnbDlDataTxTimes;
+                gnbDlPhy->GetSpectrumPhy()->TraceConnectWithoutContext(
+                    "TxDataTrace",
+                    MakeBoundCallback(
+                        +[](std::vector<Time>* times, Time) {
+                            times->push_back(Simulator::Now());
+                        },
+                        &gnbDlDataTxTimes));
+
+                NrUeRrc::State ue0StateAtUe1Join = NrUeRrc::IDLE_START;
+                NrUeRrc::State ue1StateAtJoin = NrUeRrc::IDLE_START;
+                uint32_t ue1RbsAtJoin = 0;
+                uint16_t ue1RntiAtJoin = 999;
+                bool ue1MibCoincidedWithPeerDlData = false;
+                Time ue1FirstMibTime = Time::Min();
+
+                ue1Rrc->TraceConnectWithoutContext(
+                    "MibReceived",
+                    MakeBoundCallback(
+                        +[](Time* firstMibTime,
+                            bool* coincided,
+                            const std::vector<Time>* txTimes,
+                            Ptr<NrUePhy> ue1Phy,
+                            Ptr<PropagationDelayModel> dModel,
+                            Ptr<MobilityModel> sMob,
+                            Ptr<MobilityModel> uMob,
+                            uint64_t,
+                            uint16_t,
+                            uint16_t,
+                            uint16_t) {
+                            if (*firstMibTime != Time::Min())
+                            {
+                                return;
+                            }
+                            *firstMibTime = Simulator::Now();
+                            const Time oneWay = dModel->GetDelay(sMob, uMob);
+                            for (const Time& txT : *txTimes)
+                            {
+                                const Time approxRx = txT + oneWay;
+                                const Time diff = (approxRx >= *firstMibTime)
+                                                      ? (approxRx - *firstMibTime)
+                                                      : (*firstMibTime - approxRx);
+                                if (diff < MicroSeconds(500) && ue1Phy->GetRbNum() >= 52u)
+                                {
+                                    *coincided = true;
+                                    break;
+                                }
+                            }
+                        },
+                        &ue1FirstMibTime,
+                        &ue1MibCoincidedWithPeerDlData,
+                        &gnbDlDataTxTimes,
+                        ue1DlPhy,
+                        Ptr<PropagationDelayModel>(delayModel),
+                        Ptr<MobilityModel>(satMob),
+                        Ptr<MobilityModel>(ue1Mob)));
+
+                Simulator::Schedule(MilliSeconds(165), [&]() {
+                    ue0StateAtUe1Join = ue0Rrc->GetState();
+                    nrHelper->AttachToGnb(ueDevs.Get(1), gnbDevs.Get(0));
+                    ue1StateAtJoin = ue1Rrc->GetState();
+                    ue1RbsAtJoin = ue1DlPhy->GetRbNum();
+                    ue1RntiAtJoin = ue1DlPhy->GetSpectrumPhy()->GetRnti();
+                });
+
+                Simulator::Stop(MilliSeconds(500));
+                Simulator::Run();
+
+                if (ue0StateAtUe1Join != NrUeRrc::CONNECTED_NORMALLY)
+                {
+                    *err = "E2E precondition: UE 0 must be CONNECTED_NORMALLY when UE 1 joins";
+                    return false;
+                }
+                if (ue1StateAtJoin != NrUeRrc::IDLE_WAIT_MIB || ue1RbsAtJoin == 0u ||
+                    ue1RbsAtJoin > 6u || ue1RntiAtJoin != 0u)
+                {
+                    std::ostringstream oss;
+                    oss << "E2E precondition: UE 1 must enter IDLE_WAIT_MIB on initial <=6 RBs "
+                           "with RNTI=0 (got state="
+                        << static_cast<int>(ue1StateAtJoin) << " rbs=" << ue1RbsAtJoin
+                        << " rnti=" << ue1RntiAtJoin << ")";
+                    *err = oss.str();
+                    return false;
+                }
+                if (!ue1MibCoincidedWithPeerDlData)
+                {
+                    *err = "E2E precondition: UE 1 initial MIB slot must coincide with peer "
+                           "DL DATA";
+                    return false;
+                }
+                if (ue1Rrc->GetState() != NrUeRrc::CONNECTED_NORMALLY ||
+                    ue1DlPhy->GetRbNum() < 52u)
+                {
+                    *err = "E2E: UE 1 must expand to full BW and reach CONNECTED_NORMALLY";
+                    return false;
+                }
+                const uint64_t ue0Rx = DynamicCast<PacketSink>(ue0SinkApps.Get(0))->GetTotalRx();
+                const uint64_t ue1Rx = DynamicCast<PacketSink>(ue1SinkApps.Get(0))->GetTotalRx();
+                if (ue0Rx < 50u * 500u || ue1Rx != 6u * 500u)
+                {
+                    *err = "E2E: Both UE 0 and UE 1 must receive DL UDP traffic cleanly";
+                    return false;
+                }
+                return true;
+            },
+            &outcome);
+        NS_TEST_EXPECT_MSG_EQ(
+            ok,
+            true,
+            "Sub-test 5 (Real-stack 2-UE approaching-LEO initial search E2E): " << outcome);
+    }
+
+    void DoRun() override
+    {
+        RunSingleHopInitialSearchMibBwExpansionCheck();
+        RunTwoHopTransparentMibAndSib1NumerologySwitchCheck();
+        RunSameRbCountNumerologySpectrumModelChangeCheck();
+        RunContractedDlCtrlAndRxDataBwSwitchPathsCheck();
+        RunApproachingLeoRealRrcInitialSearchE2eCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -36816,6 +38339,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnTransparentGnssErrorTwoHopTaTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUePhyProcessRarWindowGatingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnConnectedSrTransMaxFallbackRachTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSpectrumPhyContractedRxBwSwitchTestCase(), Duration::QUICK);
     }
 };
 

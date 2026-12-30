@@ -749,6 +749,12 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
         return;
     }
 
+    if (!m_rxSpectrumModel || rxPsd->GetSpectrumModel() != m_rxSpectrumModel)
+    {
+        NS_LOG_INFO("Dropping signal whose SpectrumModel does not match receiver SpectrumModel.");
+        return;
+    }
+
     // phased-array mimo expects a channel
     if (!params->spectrumChannelMatrix &&
         GetSpectrumChannel()->GetPhasedArraySpectrumPropagationLossModel())
@@ -887,6 +893,17 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
     // so that a consecutive burst arrives before the uncompressed end of the previous burst,
     // complete and clean up the previous burst before adding this signal to interference tracking.
     MaybeCompleteContractedRx(nrDataRxParams, dlCtrlRxParams, ulCtrlRxParams, duration);
+
+    // MaybeCompleteContractedRx() may synchronously deliver MIB/SIB1 or RRC reconfiguration
+    // (3GPP TS 38.331 Sec. 5.2.2.4, TR 38.821 Sec. 6.2.1), invoking SetNoisePowerSpectralDensity()
+    // which replaces m_rxSpectrumModel and recreates all interference calculators on the new
+    // bandwidth or numerology. Discard this signal if its pre-converted PSD is now stale.
+    if (!m_rxSpectrumModel || params->psd->GetSpectrumModel() != m_rxSpectrumModel)
+    {
+        NS_LOG_INFO("Dropping signal converted for stale SpectrumModel after contracted RX "
+                    "reconfiguration.");
+        return;
+    }
 
     // pass it to interference calculations regardless of the type (nr or non-nr)
     m_interferenceData->AddSignalMimo(params, duration);
