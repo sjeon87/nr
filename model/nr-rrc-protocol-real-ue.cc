@@ -33,8 +33,8 @@ const Time RRC_REAL_MSG_DELAY = MilliSeconds(0);
 NS_OBJECT_ENSURE_REGISTERED(UeRrcProtocolReal);
 
 UeRrcProtocolReal::UeRrcProtocolReal()
-    : m_ueRrcSapProvider(nullptr),
-      m_gnbRrcSapProvider(nullptr)
+    : m_rnti(0),
+      m_ueRrcSapProvider(nullptr)
 {
     m_ueRrcSapUser = new MemberNrUeRrcSapUser<UeRrcProtocolReal>(this);
     m_completeSetupParameters.srb0SapUser = new NrRlcSpecificNrRlcSapUser<UeRrcProtocolReal>(this);
@@ -51,9 +51,15 @@ UeRrcProtocolReal::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     delete m_ueRrcSapUser;
+    m_ueRrcSapUser = nullptr;
     delete m_completeSetupParameters.srb0SapUser;
+    m_completeSetupParameters.srb0SapUser = nullptr;
     delete m_completeSetupParameters.srb1SapUser;
+    m_completeSetupParameters.srb1SapUser = nullptr;
+    m_ueRrcSapProvider = nullptr;
     m_rrc = nullptr;
+    m_knownGnb.clear();
+    Object::DoDispose();
 }
 
 TypeId
@@ -194,37 +200,51 @@ void
 UeRrcProtocolReal::DoSendIdealUeContextRemoveRequest(uint16_t rnti)
 {
     NS_LOG_FUNCTION(this << rnti);
+    if (!m_rrc)
+    {
+        return;
+    }
     uint16_t cellId = m_rrc->GetCellId();
-    // re-initialize the RNTI and get the GnbNrRrcSapProvider for the
-    // gNB we are currently attached to or attempting random access to
-    // a target gNB
+    // re-initialize the RNTI and capture the peer gNB protocol for the cell we are currently
+    // attached to or attempting random access to (before LeaveConnectedMode clears UE cell/RNTI)
     m_rnti = m_rrc->GetRnti();
 
     NS_LOG_DEBUG("RNTI " << rnti << " sending UE context remove request to cell id " << cellId);
     NS_ABORT_MSG_IF(m_rnti != rnti, "RNTI mismatch");
 
-    SetGnbRrcSapProvider(); // the provider has to be reset since the cell might
-                            //  have changed due to handover
-    // ideally informing gNB
-    Simulator::Schedule(RRC_REAL_MSG_DELAY,
-                        &NrGnbRrcSapProvider::RecvIdealUeContextRemoveRequest,
-                        m_gnbRrcSapProvider,
-                        rnti);
+    Ptr<NrGnbRrcProtocolReal> gnbProto;
+    Ptr<NrGnbRrc> gnbRrc;
+    if (!ResolveGnbRrcTarget(gnbProto, gnbRrc))
+    {
+        return;
+    }
+
+    ScheduleIdealUlToGnb(gnbProto, gnbRrc, [rnti](NrGnbRrcSapProvider* provider) {
+        provider->RecvIdealUeContextRemoveRequest(rnti);
+    });
 }
 
 void
 UeRrcProtocolReal::DoSendIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId)
 {
     NS_LOG_FUNCTION(this << rnti << +bwpId);
+    if (!m_rrc)
+    {
+        return;
+    }
     m_rnti = m_rrc->GetRnti();
     NS_ABORT_MSG_IF(m_rnti != rnti, "RNTI mismatch");
 
-    SetGnbRrcSapProvider();
-    Simulator::Schedule(RRC_REAL_MSG_DELAY,
-                        &NrGnbRrcSapProvider::RecvIdealBwpSwitchIndication,
-                        m_gnbRrcSapProvider,
-                        rnti,
-                        bwpId);
+    Ptr<NrGnbRrcProtocolReal> gnbProto;
+    Ptr<NrGnbRrc> gnbRrc;
+    if (!ResolveGnbRrcTarget(gnbProto, gnbRrc))
+    {
+        return;
+    }
+
+    ScheduleIdealUlToGnb(gnbProto, gnbRrc, [rnti, bwpId](NrGnbRrcSapProvider* provider) {
+        provider->RecvIdealBwpSwitchIndication(rnti, bwpId);
+    });
 }
 
 void
@@ -271,6 +291,20 @@ void
 UeRrcProtocolReal::SetGnbRrcSapProvider()
 {
     NS_LOG_FUNCTION(this);
+    Ptr<NrGnbRrcProtocolReal> gnbProto;
+    Ptr<NrGnbRrc> gnbRrc;
+    ResolveGnbRrcTarget(gnbProto, gnbRrc);
+}
+
+bool
+UeRrcProtocolReal::ResolveGnbRrcTarget(Ptr<NrGnbRrcProtocolReal>& gnbProtoOut,
+                                       Ptr<NrGnbRrc>& gnbRrcOut)
+{
+    NS_LOG_FUNCTION(this);
+    if (m_ueRrcSapUser == nullptr || !m_rrc)
+    {
+        return false;
+    }
 
     uint16_t cellId = m_rrc->GetCellId();
 
@@ -284,8 +318,8 @@ UeRrcProtocolReal::SetGnbRrcSapProvider()
         for (auto i = NodeList::Begin(); i != listEnd; ++i)
         {
             Ptr<Node> node = *i;
-            int nDevs = node->GetNDevices();
-            for (int j = 0; j < nDevs; j++)
+            uint32_t nDevs = node->GetNDevices();
+            for (uint32_t j = 0; j < nDevs; j++)
             {
                 gnbDev = node->GetDevice(j)->GetObject<NrGnbNetDevice>();
                 if (!gnbDev)
@@ -294,22 +328,70 @@ UeRrcProtocolReal::SetGnbRrcSapProvider()
                 }
                 // Populate a table to avoid repeating this
                 m_knownGnb[gnbDev->GetCellId()] = gnbDev;
+                if (gnbDev->GetRrc() && gnbDev->GetRrc()->HasCellId(cellId))
+                {
+                    m_knownGnb[cellId] = gnbDev;
+                }
             }
         }
         NS_ABORT_MSG_IF(m_knownGnb.find(cellId) == m_knownGnb.end(),
                         " Unable to find gNB with CellId =" << cellId);
     }
-    Ptr<NrGnbRrc> gnbRrc = m_knownGnb.at(cellId)->GetRrc();
-    Ptr<NrGnbRrcProtocolReal> gnbRrcProtocolReal = gnbRrc->GetObject<NrGnbRrcProtocolReal>();
-    NS_ASSERT_MSG(gnbRrcProtocolReal != nullptr,
+    gnbRrcOut = m_knownGnb.at(cellId)->GetRrc();
+    NS_ASSERT_MSG(gnbRrcOut != nullptr,
+                  "Unable to find NrGnbRrc on gNB with CellId = " << cellId);
+    gnbProtoOut = gnbRrcOut->GetObject<NrGnbRrcProtocolReal>();
+    NS_ASSERT_MSG(gnbProtoOut != nullptr,
                   "Unable to find NrGnbRrcProtocolReal on gNB with CellId = " << cellId);
-    m_gnbRrcSapProvider = gnbRrcProtocolReal->GetNrGnbRrcSapProvider();
-    if (m_gnbRrcSapProvider == nullptr)
+    gnbProtoOut->SetUeRrcSapProvider(m_rnti, m_ueRrcSapProvider);
+    gnbProtoOut->SetUeRrc(m_rnti, m_rrc);
+    return true;
+}
+
+NrGnbRrcSapProvider*
+UeRrcProtocolReal::ResolveLiveGnbRrcSapProvider(Ptr<NrGnbRrcProtocolReal> gnbProto,
+                                                Ptr<NrGnbRrc> gnbRrc) const
+{
+    if (m_ueRrcSapUser == nullptr || !gnbProto || !gnbRrc ||
+        gnbProto->GetNrGnbRrcSapUser() == nullptr ||
+        gnbRrc->GetNrGnbRrcSapProvider() == nullptr)
     {
-        m_gnbRrcSapProvider = gnbRrc->GetNrGnbRrcSapProvider();
+        return nullptr;
     }
-    gnbRrcProtocolReal->SetUeRrcSapProvider(m_rnti, m_ueRrcSapProvider);
-    gnbRrcProtocolReal->SetUeRrc(m_rnti, m_rrc);
+    NrGnbRrcSapProvider* provider = gnbProto->GetNrGnbRrcSapProvider();
+    if (provider == nullptr)
+    {
+        provider = gnbRrc->GetNrGnbRrcSapProvider();
+    }
+    return provider;
+}
+
+void
+UeRrcProtocolReal::ScheduleIdealUlToGnb(Ptr<NrGnbRrcProtocolReal> gnbProto,
+                                        Ptr<NrGnbRrc> gnbRrc,
+                                        std::function<void(NrGnbRrcSapProvider*)> fn)
+{
+    Simulator::Schedule(RRC_REAL_MSG_DELAY,
+                        &UeRrcProtocolReal::DeliverIdealUlToGnb,
+                        Ptr<UeRrcProtocolReal>(this),
+                        gnbProto,
+                        gnbRrc,
+                        std::move(fn));
+}
+
+void
+UeRrcProtocolReal::DeliverIdealUlToGnb(Ptr<NrGnbRrcProtocolReal> gnbProto,
+                                       Ptr<NrGnbRrc> gnbRrc,
+                                       std::function<void(NrGnbRrcSapProvider*)> fn)
+{
+    NrGnbRrcSapProvider* provider = ResolveLiveGnbRrcSapProvider(gnbProto, gnbRrc);
+    if (provider == nullptr)
+    {
+        NS_LOG_WARN("UeRrcProtocolReal: dropping ideal UL RRC indication because peer gNB RRC "
+                    "protocol or RRC is disposed");
+        return;
+    }
+    fn(provider);
 }
 
 void

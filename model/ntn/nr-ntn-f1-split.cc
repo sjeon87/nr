@@ -779,28 +779,32 @@ NrNtnF1CProxy::~NrNtnF1CProxy()
 bool
 NrNtnF1CProxy::IsRrcAlive() const
 {
-    return (m_realProto && m_realProto->GetNrGnbRrcSapUser() != nullptr) ||
-           (m_idealProto && m_idealProto->GetNrGnbRrcSapUser() != nullptr);
+    return m_rrc && m_rrc->GetNrGnbRrcSapProvider() != nullptr &&
+           ((m_realProto && m_realProto->GetNrGnbRrcSapUser() != nullptr) ||
+            (m_idealProto && m_idealProto->GetNrGnbRrcSapUser() != nullptr));
 }
 
 void
 NrNtnF1CProxy::DetachFromRrc()
 {
+    const bool rrcAlive = (m_rrc && m_rrc->GetNrGnbRrcSapProvider() != nullptr);
     const bool realProtoAlive = (m_realProto && m_realProto->GetNrGnbRrcSapUser() != nullptr);
     const bool idealProtoAlive = (m_idealProto && m_idealProto->GetNrGnbRrcSapUser() != nullptr);
     const bool protoAlive = realProtoAlive || idealProtoAlive;
 
     if (m_rrc && m_rrc->GetNrGnbRrcSapUser() == this)
     {
-        m_rrc->SetNrGnbRrcSapUser(protoAlive ? m_realUser : nullptr);
+        m_rrc->SetNrGnbRrcSapUser((rrcAlive && protoAlive) ? m_realUser : nullptr);
     }
     if (m_realProto && m_realProto->GetNrGnbRrcSapProvider() == this)
     {
-        m_realProto->SetNrGnbRrcSapProvider(realProtoAlive ? m_realProvider : nullptr);
+        m_realProto->SetNrGnbRrcSapProvider((realProtoAlive && rrcAlive) ? m_realProvider
+                                                                         : nullptr);
     }
     if (m_idealProto && m_idealProto->GetNrGnbRrcSapProvider() == this)
     {
-        m_idealProto->SetNrGnbRrcSapProvider(idealProtoAlive ? m_realProvider : nullptr);
+        m_idealProto->SetNrGnbRrcSapProvider((idealProtoAlive && rrcAlive) ? m_realProvider
+                                                                           : nullptr);
     }
 
     m_rrc = nullptr;
@@ -1087,6 +1091,10 @@ NrNtnF1CProxy::Install(Ptr<NrGnbNetDevice> gnbDev, DelayProviderCallback delayCb
     Ptr<NrGnbRrc> rrc = gnbDev->GetRrc();
     NrGnbRrcSapProvider* realProvider = rrc->GetNrGnbRrcSapProvider();
     NrGnbRrcSapUser* realUser = rrc->GetNrGnbRrcSapUser();
+    if (realProvider == nullptr || realUser == nullptr)
+    {
+        return false;
+    }
 
     if (auto realProto = rrc->GetObject<nr::NrGnbRrcProtocolReal>())
     {

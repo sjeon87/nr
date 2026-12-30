@@ -11,6 +11,8 @@
 #include "ns3/object.h"
 #include "ns3/ptr.h"
 
+#include <cstdint>
+#include <functional>
 #include <map>
 
 namespace ns3
@@ -19,6 +21,8 @@ namespace ns3
 class NrUeRrcSapProvider;
 class NrUeRrcSapUser;
 class NrGnbRrcSapProvider;
+class NrGnbRrc;
+class NrGnbRrcProtocolIdeal;
 class NrUeRrc;
 
 /**
@@ -102,13 +106,54 @@ class NR_EXPORT NrUeRrcProtocolIdeal : public Object
      */
     void DoSendIdealBwpSwitchIndication(uint16_t rnti, uint8_t bwpId);
 
-    void SetGnbRrcSapProvider();
+    /**
+     * @brief Resolve the peer gNB RRC and Ideal protocol aggregate for the UE's current cell
+     *        and bind this UE's DL RRC SAP provider and RRC instance on the gNB protocol.
+     *
+     * @param gnbProtoOut Resolved peer NrGnbRrcProtocolIdeal instance.
+     * @param gnbRrcOut Resolved peer NrGnbRrc instance.
+     * @return True if the peer gNB RRC protocol was resolved; false if disposed or unwired.
+     */
+    bool ResolveGnbRrcTarget(Ptr<NrGnbRrcProtocolIdeal>& gnbProtoOut, Ptr<NrGnbRrc>& gnbRrcOut);
 
-    Ptr<NrUeRrc> m_rrc;
-    uint16_t m_rnti;
-    NrUeRrcSapProvider* m_ueRrcSapProvider;
-    NrUeRrcSapUser* m_ueRrcSapUser;
-    NrGnbRrcSapProvider* m_gnbRrcSapProvider;
+    /**
+     * @brief Resolve the currently active NrGnbRrcSapProvider from a live peer gNB protocol
+     *        aggregate without caching raw non-refcounted proxy pointers across simulator events.
+     *
+     * @param gnbProto Peer NrGnbRrcProtocolIdeal instance.
+     * @param gnbRrc Peer NrGnbRrc instance.
+     * @return Active NrGnbRrcSapProvider pointer, or nullptr if either peer object is disposed.
+     */
+    NrGnbRrcSapProvider* ResolveLiveGnbRrcSapProvider(Ptr<NrGnbRrcProtocolIdeal> gnbProto,
+                                                      Ptr<NrGnbRrc> gnbRrc) const;
+
+    /**
+     * @brief Schedule an ideal UL RRC message to be resolved against the peer gNB's live SAP
+     *        provider at delivery time.
+     *
+     * @param gnbProto Peer NrGnbRrcProtocolIdeal captured at send time.
+     * @param gnbRrc Peer NrGnbRrc captured at send time.
+     * @param fn Delivery callback invoking the target NrGnbRrcSapProvider method.
+     */
+    void ScheduleUlToGnb(Ptr<NrGnbRrcProtocolIdeal> gnbProto,
+                         Ptr<NrGnbRrc> gnbRrc,
+                         std::function<void(NrGnbRrcSapProvider*)> fn);
+
+    /**
+     * @brief Deliver a scheduled ideal UL RRC message via the peer gNB's live SAP provider.
+     *
+     * @param gnbProto Peer NrGnbRrcProtocolIdeal captured at send time.
+     * @param gnbRrc Peer NrGnbRrc captured at send time.
+     * @param fn Delivery callback invoking the target NrGnbRrcSapProvider method.
+     */
+    void DeliverUlToGnb(Ptr<NrGnbRrcProtocolIdeal> gnbProto,
+                        Ptr<NrGnbRrc> gnbRrc,
+                        std::function<void(NrGnbRrcSapProvider*)> fn);
+
+    Ptr<NrUeRrc> m_rrc;                     ///< Peer UE RRC instance
+    uint16_t m_rnti;                        ///< Last known UE C-RNTI
+    NrUeRrcSapProvider* m_ueRrcSapProvider; ///< UE RRC SAP provider
+    NrUeRrcSapUser* m_ueRrcSapUser;         ///< UE RRC SAP user
 };
 
 /**
@@ -170,6 +215,15 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
     NrRrcSap::RrcConnectionReconfiguration DoDecodeHandoverCommand(Ptr<Packet> p);
 
     /**
+     * @brief Resolve the UE RRC instance matching a UE RRC SAP provider when SetUeRrc() has not
+     *        been explicitly invoked.
+     *
+     * @param ueSap UE RRC SAP provider pointer to match.
+     * @return Matching UE RRC pointer, or nullptr if not found.
+     */
+    Ptr<NrUeRrc> FindUeRrcBySap(NrUeRrcSapProvider* ueSap) const;
+
+    /**
      * @brief Check whether a tracked UE is still attached to a cell of this gNB with the
      *        expected RNTI.
      *
@@ -178,6 +232,40 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
      * @return True if the UE is still attached (or untracked); false if detached or moved.
      */
     bool IsUeAttachedToGnb(uint16_t rnti, Ptr<NrUeRrc> ueRrc) const;
+
+    /**
+     * @brief Validate that @p rnti maps to a non-null UE SAP provider and that any tracked UE is
+     *        still attached to this gNB with @p rnti before scheduling a DL RRC message.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param methodName Caller method name for diagnostic logging.
+     * @param ueSapOut Resolved non-null UE RRC SAP provider on success.
+     * @param ueRrcOut Resolved tracked UE RRC instance (may be null if untracked).
+     * @param generationOut Active context setup generation for @p rnti on success.
+     * @return True if the DL target is valid and attached; false if the message must be dropped.
+     */
+    bool ValidateDlUeTarget(uint16_t rnti,
+                            const char* methodName,
+                            NrUeRrcSapProvider*& ueSapOut,
+                            Ptr<NrUeRrc>& ueRrcOut,
+                            uint64_t& generationOut) const;
+
+    /**
+     * @brief Re-validate at 0-delay delivery time that @p rnti still belongs to the same UE
+     *        context generation and SAP provider and that the UE remains attached to this gNB.
+     *
+     * @param rnti Expected UE C-RNTI at this gNB.
+     * @param ueSap UE RRC SAP provider captured at send time.
+     * @param ueRrc Tracked UE RRC instance captured at send time (may be null if untracked).
+     * @param generation Context setup generation captured at send time.
+     * @param msgName Message name for diagnostic logging.
+     * @return True if delivery should proceed; false if the scheduled message is stale.
+     */
+    bool ValidateScheduledDlUeDelivery(uint16_t rnti,
+                                       NrUeRrcSapProvider* ueSap,
+                                       Ptr<NrUeRrc> ueRrc,
+                                       uint64_t generation,
+                                       const char* msgName) const;
 
     /**
      * @brief Deliver a scheduled SystemInformation message if the UE is still camped on or
@@ -192,17 +280,68 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
                                   NrRrcSap::SystemInformation msg);
 
     /**
+     * @brief Deliver a scheduled RrcConnectionSetup if the UE context is still active and the UE
+     *        remains attached to this gNB with @p rnti (3GPP TS 38.331 Sec. 5.3.3.4).
+     *
+     * @param rnti Expected UE RNTI at this gNB.
+     * @param ueSap UE RRC SAP provider to invoke.
+     * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @param generation Context setup generation captured at send time.
+     * @param msg RrcConnectionSetup message to deliver.
+     */
+    void DeliverRrcConnectionSetup(uint16_t rnti,
+                                   NrUeRrcSapProvider* ueSap,
+                                   Ptr<NrUeRrc> ueRrc,
+                                   uint64_t generation,
+                                   NrRrcSap::RrcConnectionSetup msg);
+
+    /**
      * @brief Deliver a scheduled RrcConnectionReconfiguration if the UE is still attached.
      *
      * @param rnti Expected UE RNTI at this gNB.
      * @param ueSap UE RRC SAP provider to invoke.
      * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @param generation Context setup generation captured at send time.
      * @param msg RrcConnectionReconfiguration message to deliver.
      */
     void DeliverRrcConnectionReconfiguration(uint16_t rnti,
                                              NrUeRrcSapProvider* ueSap,
                                              Ptr<NrUeRrc> ueRrc,
+                                             uint64_t generation,
                                              NrRrcSap::RrcConnectionReconfiguration msg);
+
+    /**
+     * @brief Deliver a scheduled RrcConnectionReestablishment if the UE context is still active
+     *        and the UE remains attached to this gNB with @p rnti.
+     *
+     * @param rnti Expected UE RNTI at this gNB.
+     * @param ueSap UE RRC SAP provider to invoke.
+     * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @param generation Context setup generation captured at send time.
+     * @param msg RrcConnectionReestablishment message to deliver.
+     */
+    void DeliverRrcConnectionReestablishment(uint16_t rnti,
+                                             NrUeRrcSapProvider* ueSap,
+                                             Ptr<NrUeRrc> ueRrc,
+                                             uint64_t generation,
+                                             NrRrcSap::RrcConnectionReestablishment msg);
+
+    /**
+     * @brief Deliver a scheduled RrcConnectionReestablishmentReject if the UE context is still
+     *        active and the UE remains attached to this gNB with @p rnti.
+     *
+     * @param rnti Expected UE RNTI at this gNB.
+     * @param ueSap UE RRC SAP provider to invoke.
+     * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @param generation Context setup generation captured at send time.
+     * @param msg RrcConnectionReestablishmentReject message to deliver.
+     */
+    void DeliverRrcConnectionReestablishmentReject(
+        uint16_t rnti,
+        NrUeRrcSapProvider* ueSap,
+        Ptr<NrUeRrc> ueRrc,
+        uint64_t generation,
+        NrRrcSap::RrcConnectionReestablishmentReject msg);
 
     /**
      * @brief Deliver a scheduled RrcConnectionRelease if the UE is still attached.
@@ -217,11 +356,29 @@ class NR_EXPORT NrGnbRrcProtocolIdeal : public Object
                                      Ptr<NrUeRrc> ueRrc,
                                      NrRrcSap::RrcConnectionRelease msg);
 
-    uint16_t m_rnti;
-    NrGnbRrcSapProvider* m_gnbRrcSapProvider;
-    NrGnbRrcSapUser* m_gnbRrcSapUser;
-    std::map<uint16_t, NrUeRrcSapProvider*> m_gnbRrcSapProviderMap;
-    std::map<uint16_t, Ptr<NrUeRrc>> m_ueRrcMap; ///< Tracked UE RRC per RNTI
+    /**
+     * @brief Deliver a scheduled RrcConnectionReject if the UE context is still active and the UE
+     *        remains attached to this gNB with @p rnti (3GPP TS 38.331 Sec. 5.3.3.5).
+     *
+     * @param rnti Expected UE RNTI at this gNB.
+     * @param ueSap UE RRC SAP provider to invoke.
+     * @param ueRrc Tracked UE RRC instance (may be null if untracked).
+     * @param generation Context setup generation captured at send time.
+     * @param msg RrcConnectionReject message to deliver.
+     */
+    void DeliverRrcConnectionReject(uint16_t rnti,
+                                    NrUeRrcSapProvider* ueSap,
+                                    Ptr<NrUeRrc> ueRrc,
+                                    uint64_t generation,
+                                    NrRrcSap::RrcConnectionReject msg);
+
+    uint16_t m_rnti;                                     ///< Legacy RNTI field
+    NrGnbRrcSapProvider* m_gnbRrcSapProvider;            ///< Configured gNB RRC SAP provider
+    NrGnbRrcSapUser* m_gnbRrcSapUser;                    ///< gNB RRC SAP user owned by this entity
+    std::map<uint16_t, NrUeRrcSapProvider*> m_gnbRrcSapProviderMap; ///< UE SAP provider per RNTI
+    std::map<uint16_t, Ptr<NrUeRrc>> m_ueRrcMap;         ///< Tracked UE RRC per RNTI
+    uint64_t m_nextRntiGeneration{0};                    ///< Monotonic context setup generation
+    std::map<uint16_t, uint64_t> m_rntiGenerationMap;    ///< Active setup generation per RNTI
 };
 
 } // namespace ns3
