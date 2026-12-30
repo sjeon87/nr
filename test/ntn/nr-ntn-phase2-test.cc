@@ -36121,6 +36121,1347 @@ class NrNtnClosedLoopTaNumerologyHdFddAndRarTrackingTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Stub NrPhySapProvider capturing UL SlotAllocInfo and exposing configurable NTN K2
+ *        delay, L1-L2 control latency, and cell-side timing advance for feedback-disabled
+ *        in-flight BSR accounting tests.
+ */
+class DisabledHarqInflightBsrStubPhySapProvider : public NrPhySapProvider
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param rbNum Number of configured RBs on the UL BWP.
+     * @param k2DelaySlots UL DCI-to-PUSCH K2 delay in slots (N2 + CellSpecificKoffset).
+     * @param l1l2CtrlLatency L1-L2 control latency in slots.
+     */
+    DisabledHarqInflightBsrStubPhySapProvider(uint32_t rbNum,
+                                              uint32_t k2DelaySlots,
+                                              uint32_t l1l2CtrlLatency = 2)
+        : m_rbNum(rbNum),
+          m_k2DelaySlots(k2DelaySlots),
+          m_l1l2CtrlLatency(l1l2CtrlLatency)
+    {
+    }
+
+    void SendMacPdu(const Ptr<Packet>&, const SfnSf&, uint8_t, uint16_t) override
+    {
+    }
+
+    void SendControlMessage(Ptr<NrControlMessage>) override
+    {
+    }
+
+    void SendRachPreamble(uint8_t, uint8_t) override
+    {
+    }
+
+    void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override
+    {
+        m_lastSlotAlloc = slotAllocInfo;
+        m_hasSlotAlloc = true;
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    BeamId GetBeamId(uint8_t) const override
+    {
+        return BeamId(0, 0);
+    }
+
+    Ptr<const SpectrumModel> GetSpectrumModel() override
+    {
+        return nullptr;
+    }
+
+    uint16_t GetBwpId() const override
+    {
+        return 0;
+    }
+
+    uint16_t GetCellId() const override
+    {
+        return 1;
+    }
+
+    uint32_t GetSymbolsPerSlot() const override
+    {
+        return 14;
+    }
+
+    Time GetSlotPeriod() const override
+    {
+        return MilliSeconds(1);
+    }
+
+    uint32_t GetL1L2CtrlLatency() const override
+    {
+        return m_l1l2CtrlLatency;
+    }
+
+    uint32_t GetUlK2Delay(const SfnSf&) const override
+    {
+        return m_k2DelaySlots;
+    }
+
+    Time GetUeTimingAdvance(uint16_t) const override
+    {
+        const uint32_t taSlots = (m_k2DelaySlots > 2) ? (m_k2DelaySlots - 2) : 0;
+        return MilliSeconds(taSlots);
+    }
+
+    uint32_t GetRbNum() const override
+    {
+        return m_rbNum;
+    }
+
+    void RegisterToGnb(uint16_t) override
+    {
+    }
+
+    uint32_t GetArfcn() const override
+    {
+        return 0;
+    }
+
+    /**
+     * Clear the previously captured SlotAllocInfo before invoking the next UL slot trigger.
+     */
+    void ClearLastSlotAlloc()
+    {
+        m_hasSlotAlloc = false;
+        m_lastSlotAlloc = SlotAllocInfo(SfnSf(0, 0, 0, 0));
+    }
+
+    /**
+     * Check whether SetSlotAllocInfo() was called since the last ClearLastSlotAlloc().
+     *
+     * @return True if an allocation was captured.
+     */
+    bool HasSlotAlloc() const
+    {
+        return m_hasSlotAlloc;
+    }
+
+    /**
+     * Retrieve the last SlotAllocInfo installed by NrGnbMac.
+     *
+     * @return Reference to the last captured SlotAllocInfo.
+     */
+    const SlotAllocInfo& GetLastSlotAlloc() const
+    {
+        return m_lastSlotAlloc;
+    }
+
+  private:
+    uint32_t m_rbNum{50};                             ///< Configured number of UL RBs
+    uint32_t m_k2DelaySlots{22};                      ///< UL K2 delay in slots
+    uint32_t m_l1l2CtrlLatency{2};                    ///< L1-L2 control latency in slots
+    bool m_hasSlotAlloc{false};                       ///< Whether a slot allocation was captured
+    SlotAllocInfo m_lastSlotAlloc{SfnSf(0, 0, 0, 0)}; ///< Last captured SlotAllocInfo
+};
+
+/**
+ * @ingroup tests
+ * @brief Loopback NrCcmMacSapUser forwarding received BSR MAC CEs back to NrGnbMac,
+ *        matching BwpManagerGnb::DoUlReceiveMacCe().
+ */
+class DisabledHarqInflightBsrStubCcmMacSapUser : public NrCcmMacSapUser
+{
+  public:
+    /**
+     * Bind the target NrCcmMacSapProvider on the gNB MAC under test.
+     *
+     * @param provider CCM MAC SAP provider exposed by NrGnbMac.
+     */
+    void SetProvider(NrCcmMacSapProvider* provider)
+    {
+        m_provider = provider;
+    }
+
+    void UlReceiveMacCe(nr::MacCeListElement_s bsr, uint8_t) override
+    {
+        if (m_provider)
+        {
+            m_provider->ReportMacCeToScheduler(bsr);
+        }
+    }
+
+    void UlReceiveSr(uint16_t rnti, uint8_t) override
+    {
+        if (m_provider)
+        {
+            m_provider->ReportSrToScheduler(rnti);
+        }
+    }
+
+    void NotifyPrbOccupancy(double, uint8_t) override
+    {
+    }
+
+    void NotifyTxOpportunity(TxOpportunityParameters) override
+    {
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+    void ReceivePdu(ReceivePduParameters) override
+    {
+    }
+
+  private:
+    NrCcmMacSapProvider* m_provider{nullptr}; ///< Target NrGnbMac CCM SAP provider
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring a real NrGnbMac to a real NrMacSchedulerNs3 subclass with
+ *        physically faithful NTN SlotUlIndication(currentSlot + L1L2 + K2) progression and
+ *        deterministic teardown before stack mocks go out of scope.
+ */
+struct DisabledHarqInflightBsrRig
+{
+    static constexpr uint32_t NUM_RBS = 50;          ///< UL BWP width in RBs (1 RB per RBG)
+    static constexpr uint8_t UL_MCS = 14;            ///< Fixed UL MCS (~131 B/symbol)
+    static constexpr uint32_t L1L2_CTRL_LATENCY = 2; ///< Default NR L1-L2 control latency in slots
+
+    DisabledHarqInflightBsrStubPhySapProvider phyProvider; ///< Stub PHY SAP provider
+    DisabledHarqInflightBsrStubCcmMacSapUser ccmUser;      ///< Loopback CCM SAP user
+    Ptr<NrGnbMac> mac;                                     ///< Real NrGnbMac under test
+    Ptr<NrMacSchedulerNs3> sched;                          ///< Real NR scheduler under test
+    Ptr<NrAmc> ulAmc;                                      ///< UL AMC installed on scheduler
+    uint32_t k2DelaySlots;                                 ///< Configured UL K2 delay in slots
+    SfnSf nextCurrentSlot{1, 0, 0, 0};                     ///< Next gNB on-air current slot
+
+    /**
+     * Construct a gNB MAC + scheduler test rig with configurable NTN HARQ feedback disabling,
+     * blind HARQ retransmission count, K2 delay, HARQ process count, and scheduler type.
+     *
+     * @param enableInflightAccounting Value for EnableNtnInflightBsrAccounting.
+     * @param disableUlHarqFeedback Value for DisableUlHarqFeedback.
+     * @param blindHarqRetxCount Value for BlindHarqRetxCount (0..3).
+     * @param k2Slots UL K2 delay in slots (N2 + CellSpecificKoffset).
+     * @param harqTimeoutSlots Value for HarqTimeoutSlots.
+     * @param numHarqProcesses Number of configured HARQ processes on NrGnbMac.
+     * @param useOfdma True to instantiate NrMacSchedulerOfdmaRR, false for NrMacSchedulerTdmaRR.
+     * @param initialRntis Initial UE RNTIs to attach with 4 UL LCGs each.
+     */
+    DisabledHarqInflightBsrRig(bool enableInflightAccounting,
+                               bool disableUlHarqFeedback,
+                               uint8_t blindHarqRetxCount,
+                               uint32_t k2Slots,
+                               uint32_t harqTimeoutSlots,
+                               uint8_t numHarqProcesses = 32,
+                               bool useOfdma = false,
+                               const std::vector<uint16_t>& initialRntis = {1})
+        : phyProvider(NUM_RBS, k2Slots, L1L2_CTRL_LATENCY),
+          k2DelaySlots(k2Slots)
+    {
+        Config::Reset();
+
+        mac = CreateObject<NrGnbMac>();
+        mac->SetAttribute("NumHarqProcess", UintegerValue(numHarqProcesses));
+        mac->SetNumRbPerRbg(1);
+
+        if (useOfdma)
+        {
+            sched = CreateObject<NrMacSchedulerOfdmaRR>();
+        }
+        else
+        {
+            sched = CreateObject<NrMacSchedulerTdmaRR>();
+        }
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(UL_MCS));
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(UL_MCS));
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(harqTimeoutSlots));
+        sched->SetAttribute("EnableNtnInflightBsrAccounting",
+                            BooleanValue(enableInflightAccounting));
+        sched->SetAttribute("DisableUlHarqFeedback", BooleanValue(disableUlHarqFeedback));
+        sched->SetAttribute("BlindHarqRetxCount", UintegerValue(blindHarqRetxCount));
+        sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+        sched->SetAttribute("MaxHarqReTx", UintegerValue(3));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+
+        ulAmc = CreateObject<NrAmc>();
+        sched->InstallDlAmc(CreateObject<NrAmc>());
+        sched->InstallUlAmc(ulAmc);
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+
+        mac->SetPhySapProvider(&phyProvider);
+        mac->SetNrCcmMacSapUser(&ccmUser);
+        ccmUser.SetProvider(mac->GetNrCcmMacSapProvider());
+        mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        mac->SetNrMacCschedSapProvider(sched->GetMacCschedSapProvider());
+        sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+        sched->SetMacCschedSapUser(mac->GetNrMacCschedSapUser());
+
+        mac->GetGnbCmacSapProvider()->ConfigureMac(NUM_RBS, NUM_RBS);
+        for (uint16_t rnti : initialRntis)
+        {
+            AttachUe(rnti);
+        }
+    }
+
+    /**
+     * Detach SAP pointers, dispose ns-3 objects, and destroy simulator state cleanly.
+     */
+    ~DisabledHarqInflightBsrRig()
+    {
+        ccmUser.SetProvider(nullptr);
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (mac)
+        {
+            mac->SetNrMacSchedSapProvider(nullptr);
+            mac->SetNrMacCschedSapProvider(nullptr);
+            mac->SetPhySapProvider(nullptr);
+            mac->SetNrCcmMacSapUser(nullptr);
+            mac->Dispose();
+            mac = nullptr;
+        }
+        ulAmc = nullptr;
+        Simulator::Destroy();
+    }
+
+    DisabledHarqInflightBsrRig(const DisabledHarqInflightBsrRig&) = delete;
+    DisabledHarqInflightBsrRig& operator=(const DisabledHarqInflightBsrRig&) = delete;
+
+    /**
+     * Register a UE RNTI and its 4 UL LCGs (LCG 0..3 -> LCIDs 1, 3, 4, 5) on NrGnbMac.
+     *
+     * @param rnti UE C-RNTI to attach.
+     */
+    void AttachUe(uint16_t rnti)
+    {
+        mac->GetGnbCmacSapProvider()->AddUe(rnti);
+        const std::array<std::pair<uint8_t, uint8_t>, 4> lcMap = {
+            {{0, 1}, {1, 3}, {2, 4}, {3, 5}}};
+        for (const auto& [lcg, lcId] : lcMap)
+        {
+            NrGnbCmacSapProvider::LcInfo lcInfo{};
+            lcInfo.rnti = rnti;
+            lcInfo.lcId = lcId;
+            lcInfo.lcGroup = lcg;
+            lcInfo.fiveQi = 9;
+            lcInfo.resourceType = nr::LogicalChannelConfigListElement_s::QBT_NON_GBR;
+            mac->GetGnbCmacSapProvider()->AddLc(lcInfo, nullptr);
+        }
+    }
+
+    /**
+     * Release a UE RNTI from NrGnbMac and the scheduler.
+     *
+     * @param rnti UE C-RNTI to release.
+     */
+    void ReleaseUe(uint16_t rnti)
+    {
+        mac->GetGnbCmacSapProvider()->RemoveUe(rnti);
+    }
+
+    /**
+     * Inject a real SHORT_BSR MAC CE packet through NrGnbMac::DoReceivePhyPdu().
+     *
+     * @param rnti Reporting UE C-RNTI.
+     * @param lcgLevels Four 5-bit Short BSR buffer size levels for LCGs 0..3.
+     */
+    void DeliverShortBsr(uint16_t rnti, const std::array<uint8_t, 4>& lcgLevels)
+    {
+        Ptr<Packet> pkt = Create<Packet>();
+        NrMacShortBsrCe bsrCe;
+        bsrCe.m_bufferSizeLevel_0 = lcgLevels[0];
+        bsrCe.m_bufferSizeLevel_1 = lcgLevels[1];
+        bsrCe.m_bufferSizeLevel_2 = lcgLevels[2];
+        bsrCe.m_bufferSizeLevel_3 = lcgLevels[3];
+        pkt->AddHeader(bsrCe);
+        NrRadioBearerTag tag(rnti, NrMacHeaderFsUl::SHORT_BSR, 0);
+        pkt->AddPacketTag(tag);
+        mac->GetPhySapUser()->ReceivePhyPdu(pkt);
+    }
+
+    /**
+     * Inject a UL HARQ feedback indication into NrGnbMac::DoUlHarqFeedback().
+     *
+     * @param rnti UE C-RNTI.
+     * @param harqProcessId HARQ process ID.
+     * @param ok True for ACK (UlHarqInfo::Ok), false for NACK (UlHarqInfo::NotOk).
+     * @param numRetx Previous retransmission count (RV index).
+     */
+    void DeliverUlHarqFeedback(uint16_t rnti, uint8_t harqProcessId, bool ok, uint8_t numRetx = 0)
+    {
+        UlHarqInfo info{};
+        info.m_rnti = rnti;
+        info.m_harqProcessId = harqProcessId;
+        info.m_bwpIndex = 0;
+        info.m_tpc = 0;
+        info.m_numRetx = numRetx;
+        info.m_receptionStatus = ok ? UlHarqInfo::Ok : UlHarqInfo::NotOk;
+        mac->GetPhySapUser()->UlHarqFeedback(info);
+    }
+
+    /**
+     * Advance one gNB UL slot indication mirroring NrGnbPhy::CallMacForSlotIndication(), where
+     * currentSlot is on air and targetSlot = currentSlot + L1L2_CTRL_LATENCY + k2DelaySlots.
+     *
+     * @return Vector of all UL DATA DCIs allocated in this slot.
+     */
+    std::vector<std::shared_ptr<DciInfoElementTdma>> StepUlSlotAll()
+    {
+        const SfnSf currentSlot = nextCurrentSlot;
+        SfnSf targetSlot = currentSlot;
+        targetSlot.Add(L1L2_CTRL_LATENCY + k2DelaySlots);
+        nextCurrentSlot.Add(1);
+
+        phyProvider.ClearLastSlotAlloc();
+        mac->GetPhySapUser()->SetCurrentSfn(currentSlot);
+        mac->GetPhySapUser()->SlotUlIndication(targetSlot, LteNrTddSlotType::UL);
+
+        std::vector<std::shared_ptr<DciInfoElementTdma>> out;
+        if (!phyProvider.HasSlotAlloc())
+        {
+            return out;
+        }
+        for (const auto& alloc : phyProvider.GetLastSlotAlloc().m_varTtiAllocInfo)
+        {
+            if (alloc.m_dci && alloc.m_dci->m_format == DciInfoElementTdma::UL &&
+                alloc.m_dci->m_type == DciInfoElementTdma::DATA)
+            {
+                out.push_back(alloc.m_dci);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Advance one gNB UL slot indication and return the UL DATA DCI allocated to @p rnti, if any.
+     *
+     * @param rnti Target UE C-RNTI (default 1).
+     * @return Shared pointer to the allocated UL DATA DCI, or nullptr if none was scheduled.
+     */
+    std::shared_ptr<DciInfoElementTdma> StepUlSlot(uint16_t rnti = 1)
+    {
+        auto dcis = StepUlSlotAll();
+        for (const auto& dci : dcis)
+        {
+            if (dci->m_rnti == rnti)
+            {
+                return dci;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * Find the UL DATA DCI for @p rnti in a list of slot allocations.
+     *
+     * @param dcis List of UL DATA DCIs returned by StepUlSlotAll().
+     * @param rnti Target UE C-RNTI.
+     * @return Matching DCI pointer, or nullptr if absent.
+     */
+    static std::shared_ptr<DciInfoElementTdma> FindDciForRnti(
+        const std::vector<std::shared_ptr<DciInfoElementTdma>>& dcis,
+        uint16_t rnti)
+    {
+        for (const auto& dci : dcis)
+        {
+            if (dci && dci->m_rnti == rnti)
+            {
+                return dci;
+            }
+        }
+        return nullptr;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.321 Sec. 5.4.5 and Sec. 5.4.2.1 in-flight UL grant byte accounting
+ *        for feedback-disabled HARQ processes under EnableNtnInflightBsrAccounting:
+ *        (1) global DisableUlHarqFeedback with BlindHarqRetxCount == 0 across GEO-scale K2 RTT,
+ *            partial subtraction, multi-grant accumulation, UE-wide 4-LCG single deduction,
+ *            post-arrival retirement (no self-TB starvation before HarqTimeoutSlots), and
+ *            EnableNtnInflightBsrAccounting == false baseline;
+ *        (2) per-UE SetUeUlHarqFeedbackDisabledMask (full mask and partial enabled+disabled mix
+ *            with concurrent enabled ACK and NACK/RETX);
+ *        (3) feedback-disabled grants with BlindHarqRetxCount > 0 (tracking during blind retx
+ *            slots and after m_ulHarq erase across RTT, deducting 1x initial-TX TBS rather than
+ *            multi-counting blind repetitions, post-arrival retirement, and partial mask mix);
+ *        (4) multi-UE co-scheduling under TDMA RR and OFDMA RR verifying zero PRB waste and zero
+ *            starvation of co-scheduled UEs;
+ *        (5) UE release and numeric RNTI reuse cleanup; and
+ *        (6) end-to-end GEO 35,786 km FDD NTN UL burst verifying bounded total UL grants and full
+ *            packet delivery with DisableUlHarqFeedback = true.
+ */
+class NrNtnDisabledHarqInflightBsrTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnDisabledHarqInflightBsrTestCase()
+        : TestCase("NTN inflight BSR accounting for feedback-disabled UL HARQ processes "
+                   "(3GPP TS 38.321 Sec. 5.4.5, 5.4.2.1)")
+    {
+    }
+
+  private:
+    static constexpr uint8_t BSR_L8 = 8;   ///< 3GPP Table 6.1.3-1 level 8 = 102 B
+    static constexpr uint8_t BSR_L11 = 11; ///< 3GPP Table 6.1.3-1 level 11 = 276 B
+    static constexpr uint8_t BSR_L12 = 12; ///< 3GPP Table 6.1.3-1 level 12 = 384 B
+    static constexpr uint8_t BSR_L13 = 13; ///< 3GPP Table 6.1.3-1 level 13 = 535 B
+    static constexpr uint8_t BSR_L14 = 14; ///< 3GPP Table 6.1.3-1 level 14 = 745 B
+    static constexpr uint8_t BSR_L15 = 15; ///< 3GPP Table 6.1.3-1 level 15 = 1038 B
+    static constexpr uint8_t BSR_L31 = 31; ///< 3GPP Table 6.1.3-1 level 31 > 150000 B
+
+    static constexpr uint32_t BSR_L8_BYTES = 102;   ///< Bytes for BSR_L8
+    static constexpr uint32_t BSR_L11_BYTES = 276;  ///< Bytes for BSR_L11
+    static constexpr uint32_t BSR_L12_BYTES = 384;  ///< Bytes for BSR_L12
+    static constexpr uint32_t BSR_L14_BYTES = 745;  ///< Bytes for BSR_L14
+    static constexpr uint32_t BSR_L15_BYTES = 1038; ///< Bytes for BSR_L15
+
+    /**
+     * Sub-test 1: Global DisableUlHarqFeedback = true with BlindHarqRetxCount = 0 under GEO-scale
+     * K2 = 277 slots: immediate and RTT-long stale BSR suppression, post-arrival retirement well
+     * before HarqTimeoutSlots, partial subtraction, multi-grant accumulation, UE-wide 4-LCG
+     * deduction, and EnableNtnInflightBsrAccounting = false baseline.
+     */
+    void RunGlobalDisableZeroBlindRetxGeoRttCheck()
+    {
+        // 1a + 1b: GEO-scale K2 = 277 (N2=2 + K_offset=275), L1L2 = 2, HarqTimeoutSlots = 340.
+        {
+            constexpr uint32_t geoK2 = 277;
+            constexpr uint32_t harqTimeout = 340;
+            DisabledHarqInflightBsrRig rig(true, true, 0, geoK2, harqTimeout);
+
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[1a] Initial GEO UL grant must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(dci0->m_harqFeedbackDisabled,
+                                  true,
+                                  "[1a] Initial GEO UL grant must have HARQ feedback disabled");
+            NS_TEST_ASSERT_MSG_EQ(dci0->m_ndi, 1, "[1a] Initial GEO UL grant must have NDI = 1");
+            NS_TEST_ASSERT_MSG_EQ(dci0->m_rv, 0, "[1a] Initial GEO UL grant must have RV = 0");
+            const uint32_t tbs0 = dci0->m_tbSize;
+            NS_TEST_ASSERT_MSG_GT(tbs0,
+                                  BSR_L12_BYTES,
+                                  "[1a] Precondition: initial grant TBS must exceed 384 B");
+
+            // Probe stale BSRs at Step 1 (immediately after m_ulHarq.Erase) and across GEO RTT
+            // through Step geoK2 - 2 (275 slots later, still before UL TB arrives at gNB).
+            const std::set<uint32_t> staleProbeSteps = {1, 2, 50, 150, geoK2 - 2};
+            uint32_t redundantGrants = 0;
+            for (uint32_t step = 1; step <= geoK2 - 2; ++step)
+            {
+                if (staleProbeSteps.count(step) > 0)
+                {
+                    rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+                }
+                auto dci = rig.StepUlSlot(1);
+                if (dci != nullptr)
+                {
+                    ++redundantGrants;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                redundantGrants,
+                0u,
+                "[1a] Feedback-disabled GEO UL grant (tbs0="
+                    << tbs0
+                    << " B) must remain tracked across K2 RTT and suppress all stale 384 B BSRs");
+
+            // Advance past targetSlot arrival + decode to Step = L1L2 + geoK2 + 4 = 283, which is
+            // 57 slots BEFORE HarqTimeoutSlots (340). Grant dci0 must now be retired so a post-
+            // arrival BSR (276 B < tbs0) is NOT wiped out by self-TB subtraction.
+            const uint32_t postArrivalStep =
+                DisabledHarqInflightBsrRig::L1L2_CTRL_LATENCY + geoK2 + 4;
+            for (uint32_t step = geoK2 - 1; step < postArrivalStep; ++step)
+            {
+                rig.StepUlSlot(1);
+            }
+            rig.DeliverShortBsr(1, {0, BSR_L11, 0, 0});
+            auto dciPost = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciPost,
+                nullptr,
+                "[1b] Feedback-disabled UL grant must retire after UL TB arrival (step "
+                    << postArrivalStep << " << HarqTimeoutSlots=" << harqTimeout
+                    << ") so post-arrival DRB BSR is not starved");
+            if (dciPost)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dciPost->m_ndi,
+                                      1,
+                                      "[1b] Post-arrival UL grant must be new TX (NDI = 1)");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    dciPost->m_tbSize,
+                    BSR_L11_BYTES,
+                    "[1b] Post-arrival UL grant must cover full 276 B DRB buffer");
+            }
+
+            // Also verify small SRB1 BSR (102 B) after dciPost retires.
+            for (uint32_t s = 0; s < DisabledHarqInflightBsrRig::L1L2_CTRL_LATENCY + geoK2 + 4; ++s)
+            {
+                rig.StepUlSlot(1);
+            }
+            rig.DeliverShortBsr(1, {BSR_L8, 0, 0, 0});
+            auto dciSrb = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciSrb,
+                nullptr,
+                "[1b] Post-arrival SRB1 BSR on LCG 0 must not be starved after grant retirement");
+            if (dciSrb)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dciSrb->m_tbSize,
+                                            BSR_L8_BYTES,
+                                            "[1b] Post-arrival SRB1 grant must cover full 102 B");
+            }
+        }
+
+        // 1c-i: Partial subtraction and multi-grant accumulation with DisableUlHarqFeedback = true.
+        {
+            DisabledHarqInflightBsrRig rig(true, true, 0, 22, 90);
+
+            rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[1c] Step 0 grant must be scheduled");
+            const uint32_t tbs0 = dci0->m_tbSize;
+            NS_TEST_ASSERT_MSG_LT(tbs0,
+                                  BSR_L15_BYTES,
+                                  "[1c] Precondition: tbs0 must be strictly less than 1038 B");
+
+            // Step 1: BSR reports 1038 B (> tbs0) -> schedule only residual delta (1038 - tbs0).
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dci1 = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(dci1,
+                                  nullptr,
+                                  "[1c] Partial subtraction must schedule residual delta");
+            if (dci1)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dci1->m_harqFeedbackDisabled,
+                                      true,
+                                      "[1c] Residual delta grant must have feedback disabled");
+                NS_TEST_EXPECT_MSG_EQ(dci1->m_ndi, 1, "[1c] Residual delta grant must have NDI=1");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dci1->m_tbSize,
+                                            BSR_L15_BYTES - tbs0,
+                                            "[1c] Residual delta grant must cover 1038 B - tbs0");
+                NS_TEST_EXPECT_MSG_LT(dci1->m_tbSize,
+                                      BSR_L15_BYTES,
+                                      "[1c] Feedback-disabled tbs0 must be subtracted from 1038 B");
+
+                // Step 2: With BOTH dci0 and dci1 in flight (tbs0 + tbs1 >= 1038 B), stale 1038 B
+                // BSR must be fully suppressed (verifying multi-grant accumulation).
+                NS_TEST_ASSERT_MSG_GT_OR_EQ(
+                    tbs0 + dci1->m_tbSize,
+                    BSR_L15_BYTES,
+                    "[1c] Precondition: accumulated tbs0 + tbs1 must cover 1038 B");
+                rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+                auto dci2 = rig.StepUlSlot(1);
+                NS_TEST_EXPECT_MSG_EQ(
+                    dci2,
+                    nullptr,
+                    "[1c] Multiple in-flight feedback-disabled grants (tbs0 + tbs1) must "
+                    "accumulate and suppress stale 1038 B BSR");
+            }
+        }
+
+        // 1c-ii: Single UE-wide deduction across 4 active LCGs (no 4x per-LCG over-subtraction).
+        {
+            DisabledHarqInflightBsrRig rig(true, true, 0, 22, 90);
+
+            rig.DeliverShortBsr(1, {0, 0, 0, BSR_L13});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[1c-4lcg] Step 0 grant must be scheduled");
+            const uint32_t tbs0 = dci0->m_tbSize;
+            NS_TEST_ASSERT_MSG_GT(tbs0,
+                                  BSR_L12_BYTES,
+                                  "[1c-4lcg] Precondition: tbs0 must exceed per-LCG 384 B");
+
+            constexpr uint32_t totalReported = 4 * BSR_L12_BYTES; // 1536 B >> tbs0
+            rig.DeliverShortBsr(1, {BSR_L12, BSR_L12, BSR_L12, BSR_L12});
+            auto dci1 = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dci1,
+                nullptr,
+                "[1c-4lcg] Feedback-disabled inflight grant must be subtracted once UE-wide, "
+                "NOT 4x per LCG (1536 B - tbs0 must remain scheduled)");
+            if (dci1)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    dci1->m_tbSize,
+                    totalReported - tbs0,
+                    "[1c-4lcg] Grant must cover at least 1536 B - tbs0 across the 4 LCGs");
+                NS_TEST_EXPECT_MSG_LT(
+                    dci1->m_tbSize,
+                    totalReported,
+                    "[1c-4lcg] Feedback-disabled tbs0 must still be deducted once from 1536 B");
+            }
+        }
+
+        // 1d: EnableNtnInflightBsrAccounting = false baseline must NOT subtract disabled grants.
+        {
+            DisabledHarqInflightBsrRig rig(false, true, 0, 22, 90);
+
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[1d] Step 0 grant must be scheduled");
+
+            rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+            auto dci1 = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dci1,
+                nullptr,
+                "[1d] EnableNtnInflightBsrAccounting = false must NOT subtract disabled grants");
+            if (dci1)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    dci1->m_tbSize,
+                    BSR_L12_BYTES,
+                    "[1d] Disabled accounting baseline must grant >= 384 B");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2: Per-UE SetUeUlHarqFeedbackDisabledMask (full disabled mask and partial
+     * feedback-enabled + feedback-disabled mix with concurrent enabled ACK and NACK/RETX).
+     */
+    void RunPerUeMaskAndPartialHarqMixCheck()
+    {
+        constexpr uint32_t k2 = 22;
+        constexpr uint32_t harqTimeout = 80;
+
+        // 2a: Per-UE full disabled mask 0xFFFFFFFFu (with global DisableUlHarqFeedback = false).
+        {
+            DisabledHarqInflightBsrRig rig(true, false, 0, k2, harqTimeout, 32, false, {1, 2});
+            rig.sched->SetUeUlHarqFeedbackDisabledMask(1, 0xFFFFFFFFu);
+            rig.sched->SetUeUlHarqFeedbackDisabledMask(2, 0u);
+
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[2a] UE 1 initial grant must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(dci0->m_harqFeedbackDisabled,
+                                  true,
+                                  "[2a] UE 1 per-UE mask 0xFFFFFFFF must disable UL HARQ feedback");
+            NS_TEST_ASSERT_MSG_GT(dci0->m_tbSize,
+                                  BSR_L12_BYTES,
+                                  "[2a] Precondition: UE 1 tbs0 > 384 B");
+
+            // Stale BSRs at Step 1 and Step k2 - 2 must be suppressed.
+            uint32_t ue1OverGrants = 0;
+            for (uint32_t step = 1; step <= k2 - 2; ++step)
+            {
+                if (step == 1 || step == k2 - 2)
+                {
+                    rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+                }
+                if (rig.StepUlSlot(1) != nullptr)
+                {
+                    ++ue1OverGrants;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                ue1OverGrants,
+                0u,
+                "[2a] Per-UE m_ulHarqFeedbackDisabledMask must suppress stale BSRs across RTT");
+
+            // Post-arrival retirement at Step L1L2 + k2 + 4.
+            const uint32_t postStep = DisabledHarqInflightBsrRig::L1L2_CTRL_LATENCY + k2 + 4;
+            for (uint32_t step = k2 - 1; step < postStep; ++step)
+            {
+                rig.StepUlSlot(1);
+            }
+            rig.DeliverShortBsr(1, {0, BSR_L11, 0, 0});
+            auto dciPost = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciPost,
+                nullptr,
+                "[2a] Per-UE disabled-mask grant must retire after UL TB arrival");
+            if (dciPost)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dciPost->m_tbSize,
+                                            BSR_L11_BYTES,
+                                            "[2a] Post-arrival grant must cover 276 B");
+            }
+        }
+
+        // 2b-i: Partial per-UE mask (NumHarqProcess = 2, mask = 0x2u: PID 0 enabled, PID 1
+        // disabled): combined inflight sum (enabled + disabled) and same-TTI enabled ACK.
+        {
+            DisabledHarqInflightBsrRig rig(true, false, 0, k2, harqTimeout, 2, false, {1});
+            rig.sched->SetUeUlHarqFeedbackDisabledMask(1, 0x00000002u);
+
+            // Step 0: PID 0 (feedback-enabled) scheduled.
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dciEn = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciEn, nullptr, "[2b] Step 0 enabled PID 0 grant expected");
+            NS_TEST_ASSERT_MSG_EQ(dciEn->m_harqFeedbackDisabled,
+                                  false,
+                                  "[2b] PID 0 must have HARQ feedback enabled");
+            const uint8_t pidEn = dciEn->m_harqProcess;
+            const uint32_t tbsEn = dciEn->m_tbSize;
+
+            // Step 1: BSR = 1038 B -> residual overflows to PID 1 (feedback-disabled).
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dciDis = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciDis, nullptr, "[2b] Step 1 disabled PID 1 grant expected");
+            NS_TEST_ASSERT_MSG_EQ(dciDis->m_harqFeedbackDisabled,
+                                  true,
+                                  "[2b] Overflow PID 1 must have HARQ feedback disabled");
+            NS_TEST_ASSERT_MSG_NE(dciDis->m_harqProcess,
+                                  pidEn,
+                                  "[2b] Disabled PID must differ from active enabled PID");
+            const uint32_t tbsDis = dciDis->m_tbSize;
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(tbsEn + tbsDis,
+                                        BSR_L15_BYTES,
+                                        "[2b] Precondition: tbsEn + tbsDis >= 1038 B");
+            NS_TEST_ASSERT_MSG_LT(tbsDis,
+                                  BSR_L14_BYTES,
+                                  "[2b] Precondition: tbsDis < 745 B");
+            NS_TEST_ASSERT_MSG_GT(tbsEn + tbsDis,
+                                  BSR_L14_BYTES,
+                                  "[2b] Precondition: tbsEn + tbsDis > 745 B");
+
+            // Step 2: Both PID 0 (enabled) and PID 1 (disabled) are in flight. Stale 1038 B BSR
+            // must be suppressed by combined inflight bytes (tbsEn + tbsDis).
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dciDup = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_EQ(
+                dciDup,
+                nullptr,
+                "[2b] Combined enabled (tbsEn=" << tbsEn << ") + disabled (tbsDis=" << tbsDis
+                                                << ") inflight grants must suppress stale 1038 B");
+
+            // Step 3: Enabled PID 0 is ACKed in the same TTI as BSR = 745 B while disabled PID 1
+            // remains in flight. Only tbsDis must be deducted -> grant covers 745 - tbsDis (< 745).
+            rig.DeliverUlHarqFeedback(1, pidEn, true, 0);
+            rig.DeliverShortBsr(1, {0, BSR_L14, 0, 0});
+            auto dciAfterAck = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciAfterAck,
+                nullptr,
+                "[2b] After enabled PID 0 ACK, residual 745 B - tbsDis must be scheduled");
+            if (dciAfterAck)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    dciAfterAck->m_tbSize,
+                    BSR_L14_BYTES - tbsDis,
+                    "[2b] Post-ACK grant must cover 745 B minus still-inflight disabled tbsDis");
+                NS_TEST_EXPECT_MSG_LT(
+                    dciAfterAck->m_tbSize,
+                    BSR_L14_BYTES,
+                    "[2b] Still-inflight disabled PID 1 (tbsDis) must be subtracted from 745 B");
+            }
+        }
+
+        // 2b-ii: Partial per-UE mask where enabled PID 0 is NACKed into an active HARQ RETX
+        // (NDI = 0, RV = 1 -> contributes 0) while disabled PID 1 remains in flight (contributes
+        // tbsDis).
+        {
+            DisabledHarqInflightBsrRig rig(true, false, 0, k2, harqTimeout, 2, false, {1});
+            rig.sched->SetUeUlHarqFeedbackDisabledMask(1, 0x00000002u);
+
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dciEn = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciEn, nullptr, "[2b-retx] Enabled PID 0 grant expected");
+            const uint8_t pidEn = dciEn->m_harqProcess;
+
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dciDis = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciDis, nullptr, "[2b-retx] Disabled PID 1 grant expected");
+            NS_TEST_ASSERT_MSG_EQ(dciDis->m_harqFeedbackDisabled,
+                                  true,
+                                  "[2b-retx] PID 1 must be feedback-disabled");
+            const uint32_t tbsDis = dciDis->m_tbSize;
+            NS_TEST_ASSERT_MSG_LT(tbsDis, BSR_L14_BYTES, "[2b-retx] Precondition: tbsDis < 745 B");
+
+            // NACK enabled PID 0 -> Step 2 schedules RETX of PID 0 (NDI = 0, RV = 1).
+            rig.DeliverUlHarqFeedback(1, pidEn, false, 0);
+            auto dciRetx = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciRetx, nullptr, "[2b-retx] PID 0 HARQ RETX expected");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx->m_harqProcess, pidEn, "[2b-retx] RETX must use PID 0");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx->m_ndi, 0, "[2b-retx] RETX must have NDI = 0");
+
+            // Step 3: Enabled PID 0 RETX contributes 0 while disabled PID 1 contributes tbsDis.
+            rig.DeliverShortBsr(1, {0, BSR_L14, 0, 0});
+            auto dciDelta = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciDelta,
+                nullptr,
+                "[2b-retx] Enabled RETX (0 B) + disabled PID 1 (tbsDis) leaves 745 - tbsDis > 0");
+            if (dciDelta)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dciDelta->m_ndi, 1, "[2b-retx] Delta grant must be new TX");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dciDelta->m_tbSize,
+                                            BSR_L14_BYTES - tbsDis,
+                                            "[2b-retx] Enabled RETX must contribute 0 B");
+                NS_TEST_EXPECT_MSG_LT(dciDelta->m_tbSize,
+                                      BSR_L14_BYTES,
+                                      "[2b-retx] Disabled PID 1 (tbsDis) must still be subtracted");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 3: Feedback-disabled UL grants with BlindHarqRetxCount = 2:
+     * (3a) stale BSR suppression during blind retx #1, blind retx #2, and across RTT after
+     *      m_ulHarq.Erase(id);
+     * (3b) anti-multi-counting guard verifying 1 initial TX + 2 blind retxs deducts exactly
+     *      1 * tbs0 (not 2x or 3x) both during and after the blind retx sequence;
+     * (3c) post-arrival retirement well before HarqTimeoutSlots; and
+     * (3d) partial per-UE mask + BlindHarqRetxCount = 2.
+     */
+    void RunBlindHarqRetxInflightAccountingCheck()
+    {
+        constexpr uint8_t blindRetxCount = 2;
+        constexpr uint32_t k2 = 30;
+        constexpr uint32_t harqTimeout = 100;
+
+        // 3a + 3c: Stale BSR during blind retx #1, blind retx #2, and across RTT after erase,
+        // followed by clean post-arrival retirement.
+        {
+            DisabledHarqInflightBsrRig rig(true, true, blindRetxCount, k2, harqTimeout);
+
+            // Step 0: Initial TX (NDI = 1, RV = 0, harqFeedbackDisabled = true).
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[3a] Initial blind-HARQ UL grant expected");
+            NS_TEST_ASSERT_MSG_EQ(dci0->m_harqFeedbackDisabled,
+                                  true,
+                                  "[3a] Initial grant must have HARQ feedback disabled");
+            NS_TEST_ASSERT_MSG_EQ(dci0->m_ndi, 1, "[3a] Initial grant must have NDI = 1");
+            NS_TEST_ASSERT_MSG_EQ(dci0->m_rv, 0, "[3a] Initial grant must have RV = 0");
+            const uint8_t pid0 = dci0->m_harqProcess;
+            const uint32_t tbs0 = dci0->m_tbSize;
+            NS_TEST_ASSERT_MSG_GT(tbs0,
+                                  BSR_L12_BYTES,
+                                  "[3a] Precondition: tbs0 must exceed stale 384 B BSR");
+
+            // Step 1: Blind retx #1 slot; inject stale 384 B BSR while pid0 is RECEIVED_FEEDBACK.
+            rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+            auto dciRetx1 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciRetx1, nullptr, "[3a] Blind retx #1 expected on Step 1");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx1->m_harqProcess, pid0, "[3a] Blind retx #1 reuses pid0");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx1->m_ndi, 0, "[3a] Blind retx #1 has NDI = 0");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx1->m_rv, 1, "[3a] Blind retx #1 has RV = 1");
+
+            // Step 2: Blind retx #2 slot; inject stale 384 B BSR while pid0 has m_txAttempts=2,
+            // NDI=0, RV=1; ScheduleUl erases pid0 at the end of Step 2.
+            rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+            auto dciRetx2 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciRetx2, nullptr, "[3a] Blind retx #2 expected on Step 2");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx2->m_harqProcess, pid0, "[3a] Blind retx #2 reuses pid0");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx2->m_ndi, 0, "[3a] Blind retx #2 has NDI = 0");
+            NS_TEST_ASSERT_MSG_EQ(dciRetx2->m_rv, 2, "[3a] Blind retx #2 has RV = 2");
+
+            // Step 3: NO new BSR! If Step 1 or Step 2 failed to deduct tbs0, leftover 384 B in
+            // m_ulLCG would trigger a bogus new-TX grant immediately after blind retx finishes.
+            auto dciStep3 = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_EQ(
+                dciStep3,
+                nullptr,
+                "[3a] Stale 384 B BSR delivered during blind retx #1/#2 must be deducted so no "
+                "bogus new-TX grant fires on Step 3");
+
+            // Steps 4 .. k2 - 2: pid0 is already erased from m_ulHarq, but the UL TB has not yet
+            // arrived at gNB. Stale 384 B BSRs must continue to be suppressed across the RTT.
+            uint32_t postEraseOverGrants = 0;
+            for (uint32_t step = 4; step <= k2 - 2; ++step)
+            {
+                if (step == 4 || step == k2 / 2 || step == k2 - 2)
+                {
+                    rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+                }
+                if (rig.StepUlSlot(1) != nullptr)
+                {
+                    ++postEraseOverGrants;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                postEraseOverGrants,
+                0u,
+                "[3a] After BlindHarqRetxCount=2 erases m_ulHarq, in-flight initial-TX tbs0="
+                    << tbs0 << " B must suppress stale 384 B BSRs across RTT");
+
+            // 3c: Post-arrival retirement (Step = L1L2 + k2 + blindRetxCount + 4 = 38 << 100).
+            const uint32_t postStep =
+                DisabledHarqInflightBsrRig::L1L2_CTRL_LATENCY + k2 + blindRetxCount + 4;
+            for (uint32_t step = k2 - 1; step < postStep; ++step)
+            {
+                rig.StepUlSlot(1);
+            }
+            rig.DeliverShortBsr(1, {0, BSR_L11, 0, 0});
+            auto dciPost = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciPost,
+                nullptr,
+                "[3c] Blind-HARQ in-flight grant must retire after UL TB arrival (step "
+                    << postStep << " << HarqTimeoutSlots=" << harqTimeout << ")");
+            if (dciPost)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dciPost->m_ndi, 1, "[3c] Post-arrival grant must be new TX");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dciPost->m_tbSize,
+                                            BSR_L11_BYTES,
+                                            "[3c] Post-arrival grant must cover full 276 B");
+            }
+        }
+
+        // 3b-i: Anti-multi-counting guard DURING blind retx sequence (TS 38.321 Sec. 5.4.2.1):
+        // BSR = 1038 B arrives on Step 1 (blind retx #1) when tbs0 < 1038 B < 2 * tbs0.
+        // Exactly 1 * tbs0 must be deducted so Step 3 schedules residual 1038 - tbs0.
+        {
+            DisabledHarqInflightBsrRig rig(true, true, blindRetxCount, k2, harqTimeout);
+
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[3b-during] Initial grant expected");
+            const uint32_t tbs0 = dci0->m_tbSize;
+            NS_TEST_ASSERT_MSG_LT(tbs0,
+                                  BSR_L15_BYTES,
+                                  "[3b-during] Precondition: 1 * tbs0 < 1038 B");
+            NS_TEST_ASSERT_MSG_GT(2 * tbs0,
+                                  BSR_L15_BYTES,
+                                  "[3b-during] Precondition: 2 * tbs0 > 1038 B");
+
+            // Step 1: deliver 1038 B BSR during blind retx #1.
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dciR1 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciR1, nullptr, "[3b-during] Blind retx #1 expected");
+            NS_TEST_ASSERT_MSG_EQ(dciR1->m_ndi, 0, "[3b-during] Step 1 must be blind retx #1");
+
+            // Step 2: blind retx #2 (no new BSR).
+            auto dciR2 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciR2, nullptr, "[3b-during] Blind retx #2 expected");
+            NS_TEST_ASSERT_MSG_EQ(dciR2->m_ndi, 0, "[3b-during] Step 2 must be blind retx #2");
+
+            // Step 3: residual 1038 - tbs0 must be scheduled (not wiped by 2x/3x counting, and not
+            // left unsubtracted at full 1038 B).
+            auto dciRes = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciRes,
+                nullptr,
+                "[3b-during] Blind retx must deduct only 1 * tbs0 (not 2x/3x), preserving "
+                "1038 B - tbs0 > 0");
+            if (dciRes)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dciRes->m_ndi, 1, "[3b-during] Residual grant has NDI = 1");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dciRes->m_tbSize,
+                                            BSR_L15_BYTES - tbs0,
+                                            "[3b-during] Residual grant must cover 1038 B - tbs0");
+                NS_TEST_EXPECT_MSG_LT(dciRes->m_tbSize,
+                                      BSR_L15_BYTES,
+                                      "[3b-during] Initial tbs0 must be deducted from 1038 B");
+            }
+        }
+
+        // 3b-ii: Anti-multi-counting guard AFTER blind retx erase (Step 3):
+        // BSR = 1038 B delivered on Step 3 after 1 initial TX + 2 blind retxs of tbs0 must deduct
+        // exactly 1 * tbs0 (not 0 and not 3 * tbs0).
+        {
+            DisabledHarqInflightBsrRig rig(true, true, blindRetxCount, k2, harqTimeout);
+
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[3b-after] Initial grant expected");
+            const uint32_t tbs0 = dci0->m_tbSize;
+            NS_TEST_ASSERT_MSG_LT(tbs0, BSR_L15_BYTES, "[3b-after] Precondition: tbs0 < 1038 B");
+            NS_TEST_ASSERT_MSG_GT(2 * tbs0,
+                                  BSR_L15_BYTES,
+                                  "[3b-after] Precondition: 2 * tbs0 > 1038 B");
+
+            auto dciR1 = rig.StepUlSlot(1);
+            auto dciR2 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciR1, nullptr, "[3b-after] Blind retx #1 expected");
+            NS_TEST_ASSERT_MSG_NE(dciR2, nullptr, "[3b-after] Blind retx #2 expected");
+
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dciRes = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_NE(
+                dciRes,
+                nullptr,
+                "[3b-after] 1 initial TX + 2 blind retxs must deduct exactly 1 * tbs0 (not 3x)");
+            if (dciRes)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dciRes->m_ndi, 1, "[3b-after] Residual grant must be new TX");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(dciRes->m_tbSize,
+                                            BSR_L15_BYTES - tbs0,
+                                            "[3b-after] Residual grant must cover 1038 B - tbs0");
+                NS_TEST_EXPECT_MSG_LT(dciRes->m_tbSize,
+                                      BSR_L15_BYTES,
+                                      "[3b-after] Initial tbs0 must be deducted from 1038 B");
+            }
+        }
+
+        // 3d: Partial per-UE mask (NumHarqProcess = 2, mask = 0x2u) + BlindHarqRetxCount = 2.
+        {
+            DisabledHarqInflightBsrRig rig(true, false, blindRetxCount, k2, harqTimeout, 2, false);
+            rig.sched->SetUeUlHarqFeedbackDisabledMask(1, 0x00000002u);
+
+            // Step 0: Enabled PID 0 initial TX.
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dciEn = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciEn, nullptr, "[3d] Enabled PID 0 grant expected");
+            NS_TEST_ASSERT_MSG_EQ(dciEn->m_harqFeedbackDisabled,
+                                  false,
+                                  "[3d] PID 0 must be feedback-enabled");
+
+            // Step 1: Overflow residual to disabled PID 1 initial TX.
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dciDis = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciDis, nullptr, "[3d] Disabled PID 1 initial TX expected");
+            NS_TEST_ASSERT_MSG_EQ(dciDis->m_harqFeedbackDisabled,
+                                  true,
+                                  "[3d] PID 1 must be feedback-disabled");
+
+            // Steps 2 & 3: Disabled PID 1 executes blind retx #1 and #2, then erases PID 1.
+            auto dciR1 = rig.StepUlSlot(1);
+            auto dciR2 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dciR1, nullptr, "[3d] Disabled PID 1 blind retx #1 expected");
+            NS_TEST_ASSERT_MSG_NE(dciR2, nullptr, "[3d] Disabled PID 1 blind retx #2 expected");
+            NS_TEST_ASSERT_MSG_EQ(dciR1->m_ndi, 0, "[3d] Blind retx #1 must have NDI = 0");
+            NS_TEST_ASSERT_MSG_EQ(dciR2->m_ndi, 0, "[3d] Blind retx #2 must have NDI = 0");
+
+            // Step 4: Enabled PID 0 is active in m_ulHarq and disabled PID 1 is erased after blind
+            // retx yet still in flight. Stale 1038 B BSR must be fully suppressed.
+            rig.DeliverShortBsr(1, {0, BSR_L15, 0, 0});
+            auto dciDup = rig.StepUlSlot(1);
+            NS_TEST_EXPECT_MSG_EQ(
+                dciDup,
+                nullptr,
+                "[3d] Partial mask + BlindHarqRetxCount=2 must retain disabled PID 1 bytes "
+                "alongside enabled PID 0 after blind retx erase");
+        }
+    }
+
+    /**
+     * Sub-test 4: Multi-UE co-scheduling under both TDMA RR and OFDMA RR with
+     * DisableUlHarqFeedback = true: UE 1's stale RTT BSRs must trigger 0 redundant over-grants
+     * and steal 0 UL symbols/RBGs from co-scheduled UE 2.
+     */
+    void RunMultiUeCoSchedulingNoStarvationCheck()
+    {
+        constexpr uint32_t k2 = 24;
+        constexpr uint32_t harqTimeout = 90;
+        constexpr uint32_t probeSlots = 20; // strictly < k2 - 2
+        constexpr uint32_t dataSymPerUlSlot = 13;
+        constexpr uint64_t expectedFullSlotRbgSym =
+            static_cast<uint64_t>(dataSymPerUlSlot) * DisabledHarqInflightBsrRig::NUM_RBS;
+
+        for (bool useOfdma : {false, true})
+        {
+            const std::string tag = useOfdma ? "[4-OFDMA] " : "[4-TDMA] ";
+            DisabledHarqInflightBsrRig rig(true, true, 0, k2, harqTimeout, 32, useOfdma, {1, 2});
+
+            // Step 0: UE 1 reports a single finite 535 B burst -> covered by dci0 (tbs0 > 384 B).
+            rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+            auto dci0 = rig.StepUlSlot(1);
+            NS_TEST_ASSERT_MSG_NE(dci0, nullptr, tag << "UE 1 initial grant must be scheduled");
+            NS_TEST_ASSERT_MSG_GT(dci0->m_tbSize,
+                                  BSR_L12_BYTES,
+                                  tag << "Precondition: UE 1 initial grant TBS > 384 B");
+
+            // Steps 1 .. 20: UE 1 delivers stale 384 B BSRs while co-scheduled UE 2 has heavy
+            // backlog (BSR_L31 = 1.2 MB). UE 1 must get 0 over-grants and UE 2 must get 100% of
+            // UL time-frequency resources on every slot.
+            uint32_t ue1OverGrants = 0;
+            uint32_t ue2GrantedSlots = 0;
+            uint64_t ue2TotalRbgSym = 0;
+            for (uint32_t step = 1; step <= probeSlots; ++step)
+            {
+                rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+                rig.DeliverShortBsr(2, {0, BSR_L31, 0, 0});
+                auto dcis = rig.StepUlSlotAll();
+                if (DisabledHarqInflightBsrRig::FindDciForRnti(dcis, 1) != nullptr)
+                {
+                    ++ue1OverGrants;
+                }
+                if (auto ue2Dci = DisabledHarqInflightBsrRig::FindDciForRnti(dcis, 2))
+                {
+                    ++ue2GrantedSlots;
+                    const uint64_t activeRbgs = static_cast<uint64_t>(
+                        std::count(ue2Dci->m_rbgBitmask.begin(), ue2Dci->m_rbgBitmask.end(), true));
+                    ue2TotalRbgSym += activeRbgs * ue2Dci->m_numSym;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ue1OverGrants,
+                0u,
+                tag << "UE 1 stale RTT BSRs must produce 0 redundant feedback-disabled UL grants");
+            NS_TEST_EXPECT_MSG_EQ(
+                ue2GrantedSlots,
+                probeSlots,
+                tag << "Co-scheduled UE 2 must be scheduled on every UL slot without starvation");
+            NS_TEST_EXPECT_MSG_EQ(
+                ue2TotalRbgSym,
+                probeSlots * expectedFullSlotRbgSym,
+                tag << "Co-scheduled UE 2 must receive 100% of UL RBG*symbol resources without "
+                       "PRB waste stolen by UE 1 over-grants");
+        }
+    }
+
+    /**
+     * Sub-test 5: Releasing a UE while a feedback-disabled UL grant is in flight and immediately
+     * reusing the same numeric RNTI must not deduct the released UE's grant from the new UE's BSR.
+     */
+    void RunUeReleaseRntiReuseCleanupCheck()
+    {
+        DisabledHarqInflightBsrRig rig(true, true, 0, 30, 100, 32, false, {1});
+
+        rig.DeliverShortBsr(1, {0, BSR_L13, 0, 0});
+        auto dci0 = rig.StepUlSlot(1);
+        NS_TEST_ASSERT_MSG_NE(dci0, nullptr, "[5] Original UE 1 grant must be scheduled");
+        NS_TEST_ASSERT_MSG_GT(dci0->m_tbSize,
+                              BSR_L12_BYTES,
+                              "[5] Precondition: original UE 1 tbs0 > 384 B");
+
+        rig.ReleaseUe(1);
+        rig.AttachUe(1);
+
+        rig.DeliverShortBsr(1, {0, BSR_L12, 0, 0});
+        auto dciNewUe = rig.StepUlSlot(1);
+        NS_TEST_EXPECT_MSG_NE(
+            dciNewUe,
+            nullptr,
+            "[5] New UE reusing RNTI 1 must NOT inherit released UE's in-flight disabled grant");
+        if (dciNewUe)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dciNewUe->m_tbSize,
+                BSR_L12_BYTES,
+                "[5] New UE reusing RNTI 1 must receive full >= 384 B UL grant");
+        }
+    }
+
+    /**
+     * Sub-test 6: End-to-end GEO 35,786 km FDD NTN finite UL UDP burst over real gNB/UE PHY, MAC,
+     * RLC-UM, and scheduler with DisableUlHarqFeedback = true and EnableNtnInflightBsrAccounting =
+     * true. Verifies full burst delivery (no self-TB starvation) and bounded total UL granted TBS
+     * (no RTT-long quadratic over-grant storm).
+     */
+    void RunE2eGeoDisabledUlHarqBurstNoOverGrantCheck()
+    {
+        struct E2eUlAudit
+        {
+            Time burstStart{Seconds(1.2)};
+            uint32_t ulDataDcis{0};
+            uint32_t ulEnabledDcis{0};
+            uint64_t totalUlGrantedBytes{0};
+        };
+
+        E2eUlAudit audit;
+        HdFddSimDestroyGuard simGuard;
+
+        auto s = BuildFddNtnLink(35786000.0, true, true, false, false);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+
+        // Enable Rel-17 GEO UL HARQ feedback disabling alongside EnableNtnInflightBsrAccounting.
+        Ptr<NrMacSchedulerNs3> ulSched = DynamicCast<NrMacSchedulerNs3>(gnbDev->GetScheduler(1));
+        NS_TEST_ASSERT_MSG_NE(ulSched, nullptr, "[6] UL scheduler must be NrMacSchedulerNs3");
+        ulSched->SetAttribute("DisableUlHarqFeedback", BooleanValue(true));
+
+        gnbDev->GetPhy(0)->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](E2eUlAudit* st,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg || Simulator::Now() < st->burstStart)
+                    {
+                        return;
+                    }
+                    if (msg->GetMessageType() == NrControlMessage::UL_DCI)
+                    {
+                        auto dciMsg =
+                            ConstCast<NrUlDciMessage>(DynamicCast<const NrUlDciMessage>(msg));
+                        auto dci = dciMsg ? dciMsg->GetDciInfoElement() : nullptr;
+                        if (!dci || dci->m_type != DciInfoElementTdma::DATA || dci->m_rnti != 1)
+                        {
+                            return;
+                        }
+                        ++st->ulDataDcis;
+                        st->totalUlGrantedBytes += dci->m_tbSize;
+                        if (!dci->m_harqFeedbackDisabled)
+                        {
+                            ++st->ulEnabledDcis;
+                        }
+                    }
+                },
+                &audit));
+
+        constexpr uint16_t ulPort = 8450;
+        constexpr uint32_t numPackets = 40;
+        constexpr uint32_t packetSize = 1400;
+        constexpr uint64_t expectedRxBytes = static_cast<uint64_t>(numPackets) * packetSize;
+
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto ulSinkApps = ulSink.Install(s.remoteHost);
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(3.2));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+        ulClient.SetAttribute("Interval", TimeValue(MicroSeconds(500)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(packetSize));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(audit.burstStart);
+        ulClientApps.Stop(Seconds(1.5));
+
+        Simulator::Stop(Seconds(3.2));
+        Simulator::Run();
+
+        const uint64_t rxBytes = DynamicCast<PacketSink>(ulSinkApps.Get(0))->GetTotalRx();
+        NS_TEST_ASSERT_MSG_EQ(ueDev->GetRrc()->GetRnti(),
+                              1u,
+                              "[6] GEO E2E UE must attach with RNTI 1");
+        NS_TEST_EXPECT_MSG_EQ(
+            audit.ulEnabledDcis,
+            0u,
+            "[6] All post-burst UL DATA DCIs must have HARQ feedback disabled");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxBytes,
+            expectedRxBytes,
+            "[6] GEO E2E finite UL burst must deliver all 40 packets (56000 B) without starvation");
+        NS_TEST_EXPECT_MSG_GT(audit.ulDataDcis,
+                              0u,
+                              "[6] GEO E2E UL burst must schedule feedback-disabled UL DATA DCIs");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            audit.totalUlGrantedBytes,
+            expectedRxBytes * 2,
+            "[6] GEO E2E feedback-disabled UL burst must not suffer RTT-long over-granting "
+            "(totalUlGrantedBytes="
+                << audit.totalUlGrantedBytes << " B vs payload=" << expectedRxBytes << " B across "
+                << audit.ulDataDcis << " UL DATA DCIs)");
+    }
+
+    void DoRun() override
+    {
+        RunGlobalDisableZeroBlindRetxGeoRttCheck();
+        RunPerUeMaskAndPartialHarqMixCheck();
+        RunBlindHarqRetxInflightAccountingCheck();
+        RunMultiUeCoSchedulingNoStarvationCheck();
+        RunUeReleaseRntiReuseCleanupCheck();
+        RunE2eGeoDisabledUlHarqBurstNoOverGrantCheck();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -36156,6 +37497,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrUeMacSmallGrantMultiLcDeadlockTestCase(), Duration::QUICK);
         AddTestCase(new NrMacSchedulerOllaDeferredHarqTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnClosedLoopTaNumerologyHdFddAndRarTrackingTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnDisabledHarqInflightBsrTestCase(), Duration::QUICK);
     }
 };
 

@@ -949,6 +949,26 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
 
     void BSRReceivedFromUe(const MacCeElement& bsr);
 
+    /**
+     * @brief Resolve the current gNB on-air normalized slot index for a UL scheduling trigger.
+     *
+     * Uses the exact on-air SfnSf reported by NrGnbMac when available and consistent with
+     * @p targetUlSfn, falling back to subtracting GetUlK2Delay() + GetL1L2CtrlLatency() from
+     * @p targetUlSfn for mock SAP users.
+     *
+     * @param targetUlSfn Scheduled target UL slot passed to DoSchedUlTriggerReq().
+     * @return Normalized gNB on-air slot index.
+     */
+    uint64_t ResolveCurrentUlSlotIdx(const SfnSf& targetUlSfn) const;
+
+    /**
+     * @brief Retire feedback-disabled in-flight UL initial-TX grants whose scheduled reception
+     *        slot has elapsed before @p currentSlotIdx (3GPP TS 38.321 Sec. 5.4.5, 5.4.2.1).
+     *
+     * @param currentSlotIdx Normalized gNB on-air slot index.
+     */
+    void RetireExpiredDisabledUlGrants(uint64_t currentSlotIdx);
+
     template <typename T>
     std::vector<T> MergeHARQ(std::vector<T>* existingFeedbacks,
                              const std::vector<T>& inFeedbacks,
@@ -1400,6 +1420,26 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     std::list<uint16_t> m_srList; //!< List of RNTI of UEs that asked for a SR
     std::vector<MacCeElement>
         m_pendingUlBsr; ///< Deferred UL BSR CEs applied after same-TTI UL HARQ feedback
+
+    /**
+     * @brief Bookkeeping for an in-flight feedback-disabled UL initial-TX grant
+     *        (3GPP TS 38.321 Sec. 5.4.5, Sec. 5.4.2.1).
+     *
+     * Because feedback-disabled UL HARQ processes are erased from m_ulHarq immediately
+     * (BlindHarqRetxCount == 0) or after blind repetitions (BlindHarqRetxCount > 0), long
+     * before the UL TB arrives at the gNB across an NTN K2 RTT, the scheduler retains the
+     * initial-TX grant's scheduled reception slot and TBS until that slot has elapsed.
+     */
+    struct InflightDisabledUlGrant
+    {
+        uint64_t m_arrivalSlotIdx{0}; ///< Normalized gNB on-air slot when the UL TB arrives
+        uint32_t m_tbSize{0};         ///< Initial-TX Transport Block Size in bytes
+    };
+
+    /**
+     * @brief In-flight feedback-disabled initial-TX UL grants keyed by UE RNTI.
+     */
+    std::unordered_map<uint16_t, std::vector<InflightDisabledUlGrant>> m_inflightDisabledUlGrants;
 
     std::vector<struct nr::RachListElement_s> m_rachList; //!< rach list
     std::unordered_map<uint16_t, uint32_t>
