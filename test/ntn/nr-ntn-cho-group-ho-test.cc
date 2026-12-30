@@ -66,6 +66,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -169,6 +170,10 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
         {
             onConnSetup(rnti, msg);
         }
+        if (dropAllConnSetups)
+        {
+            return;
+        }
         m_inner->SendRrcConnectionSetup(rnti, msg);
     }
 
@@ -236,6 +241,7 @@ class SpyGnbRrcSapUser : public NrGnbRrcSapUser
     }
 
     bool dropAllReconfigs{false};     ///< Drop Uu RRC Reconfig from source gNB when true
+    bool dropAllConnSetups{false};    ///< Drop Uu RRC Connection Setup when true
     uint32_t nonHoReconfigCount{0};   ///< Count of RRC Reconfigs with haveMobilityControlInfo=false
     uint32_t reactiveHoCmdCount{0};   ///< Count of RRC Reconfigs with haveMobilityControlInfo=true
     uint32_t droppedReconfigCount{0}; ///< Count of dropped source RRC Reconfigs after cut
@@ -21496,6 +21502,1680 @@ class NrNtnChoEmptyOrRestrictedCancelTestCase : public TestCase
 
 /**
  * @ingroup tests
+ * @brief Verify 3GPP TS 38.423 Sec. 8.2.2 and Sec. 9.1.1.4 X2 SN STATUS TRANSFER source-context
+ *        validation, missing-DRB resilience, and RNTI reservation while awaiting SN status
+ *        transfer across NTN X2 ISL delay:
+ *        1. NrGnbRrc::DoRecvSnStatusTransfer() must validate sourceCellId, oldGnbUeX2apId, and
+ *           m_awaitingSnStatusTransfer before dispatching to NrUeManager::RecvSnStatusTransfer()
+ *           (rejecting wrong sourceCellId, wrong oldGnbUeX2apId, freshly attached UEs, duplicate
+ *           post-sync messages, and late post-timeout messages without overwriting AM PDCP SNs
+ *           or prematurely draining buffered DL/UL packets);
+ *        2. NrUeManager::RecvSnStatusTransfer() must gracefully skip missing/released DRBs in
+ *           m_drbMap without hitting NS_ASSERT_MSG(drbIt != m_drbMap.end()), while still syncing
+ *           surviving AM DRBs and draining buffered DL traffic;
+ *        3. NrGnbRrc::RemoveUe() must reserve the RNTI when removing a UE in CONNECTED_NORMALLY
+ *           or CONNECTION_RECONFIGURATION that is still awaiting X2 SN STATUS TRANSFER (for
+ *           RntiReservationDuration, without reserving already-synced UEs or leaking the RNTI
+ *           after expiry), and post-expiry RNTI reuse remains protected against ultra-late
+ *           SN STATUS TRANSFER;
+ *        4. Delayed X2 SN STATUS TRANSFER arriving after ResetContextForFreshConnection() clears
+ *           m_drbMap and resets m_awaitingSnStatusTransfer must neither crash while m_drbMap is
+ *           empty nor overwrite recreated AM DRB PDCP SNs after fresh reconnect;
+ *        5. Full-stack 2-satellite NTN CHO over a 40 ms X2 ISL delay where Path Switch Ack moves
+ *           the target UE to CONNECTED_NORMALLY and ResetContextForFreshConnection() runs before
+ *           the source satellite's real serialized X2 SN STATUS TRANSFER arrives over NrEpcX2.
+ */
+class NrNtnSnStatusTransferContextAndRntiGuardTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnSnStatusTransferContextAndRntiGuardTestCase()
+        : TestCase("3GPP TS 38.423 8.2.2 and 9.1.1.4 X2 SN STATUS TRANSFER source context "
+                   "validation, missing-DRB resilience, and RNTI reservation while awaiting "
+                   "SN status transfer")
+    {
+    }
+
+  private:
+    /**
+     * @brief Record a failure diagnostic into @p err when @p cond is false.
+     *
+     * @param err Output diagnostic stream.
+     * @param cond Boolean condition that must hold.
+     * @param msg Failure description to record if @p cond is false.
+     */
+    static void Check(std::ostringstream& err, bool cond, const std::string& msg)
+    {
+        if (!cond)
+        {
+            if (!err.str().empty())
+            {
+                err << " | ";
+            }
+            err << msg;
+        }
+    }
+
+    /**
+     * @brief Run @p fn in an isolated child process (when fork is available) so any
+     *        NS_ASSERT_MSG abort in unfixed code fails cleanly with exit code 1 instead of
+     *        killing the test-runner process with SIGABRT.
+     *
+     * @param tag Sub-test label prefix for failure diagnostics.
+     * @param fn Sub-test body recording any failure diagnostics to its output stream.
+     */
+    void RunIsolatedSubtest(const std::string& tag,
+                            const std::function<void(std::ostringstream&)>& fn)
+    {
+#ifdef NR_NTN_CHO_TEST_HAS_FORK
+        std::cout.flush();
+        std::cerr.flush();
+        std::clog.flush();
+        std::fflush(nullptr);
+
+        int pipeFd[2] = {-1, -1};
+        if (pipe(pipeFd) != 0)
+        {
+            NS_TEST_EXPECT_MSG_EQ(false, true, tag << "pipe() failed before isolated sub-test");
+            return;
+        }
+
+        const pid_t pid = fork();
+        if (pid < 0)
+        {
+            close(pipeFd[0]);
+            close(pipeFd[1]);
+            NS_TEST_EXPECT_MSG_EQ(false, true, tag << "fork() failed for isolated sub-test");
+            return;
+        }
+
+        if (pid == 0)
+        {
+            close(pipeFd[0]);
+            std::ostringstream err;
+            fn(err);
+            const std::string msg = err.str();
+            const char* data = msg.data();
+            std::size_t remaining = msg.size();
+            while (remaining > 0)
+            {
+                const ssize_t written = write(pipeFd[1], data, remaining);
+                if (written > 0)
+                {
+                    data += written;
+                    remaining -= static_cast<std::size_t>(written);
+                }
+                else if (written < 0 && errno == EINTR)
+                {
+                    continue;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            close(pipeFd[1]);
+            _exit(msg.empty() ? 0 : 2);
+        }
+
+        close(pipeFd[1]);
+        std::string childMsg;
+        char buf[512];
+        for (;;)
+        {
+            const ssize_t n = read(pipeFd[0], buf, sizeof(buf));
+            if (n > 0)
+            {
+                childMsg.append(buf, static_cast<std::size_t>(n));
+            }
+            else if (n < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            else
+            {
+                break;
+            }
+        }
+        close(pipeFd[0]);
+
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0)
+        {
+            if (errno != EINTR)
+            {
+                NS_TEST_EXPECT_MSG_EQ(false, true, tag << "waitpid() failed");
+                return;
+            }
+        }
+
+        if (WIFSIGNALED(status))
+        {
+            NS_TEST_EXPECT_MSG_EQ(false,
+                                  true,
+                                  tag << "aborted with signal " << WTERMSIG(status)
+                                      << " (target gNB must validate X2 SN STATUS TRANSFER and "
+                                         "handle missing DRBs without hitting NS_ASSERT_MSG)");
+            return;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                false,
+                true,
+                tag << (childMsg.empty() ? "sub-test exited with non-zero status" : childMsg));
+        }
+#else
+        std::ostringstream err;
+        fn(err);
+        NS_TEST_EXPECT_MSG_EQ(err.str().empty(), true, tag << err.str());
+#endif
+    }
+
+    /**
+     * @brief Admit a handover-joining UE via X2 HANDOVER REQUEST on @p h.
+     *
+     * @param h Standalone gNB RRC harness.
+     * @param sourceCellId Source physical cell ID.
+     * @param oldX2apId Source gNB UE X2AP ID.
+     * @param imsi UE IMSI.
+     * @param qfis QoS flow IDs to establish on the target gNB.
+     * @param cause X2 handover cause.
+     * @param nextTeid Monotonic TEID counter (incremented per bearer).
+     * @return Allocated target C-RNTI (newGnbUeX2apId).
+     */
+    static uint16_t AdmitHandoverUe(HoDrbQfiGnbHarness& h,
+                                    uint16_t sourceCellId,
+                                    uint16_t oldX2apId,
+                                    uint64_t imsi,
+                                    const std::vector<uint8_t>& qfis,
+                                    uint16_t cause,
+                                    uint32_t& nextTeid)
+    {
+        NrEpcX2SapUser::HandoverRequestParams req{};
+        req.oldGnbUeX2apId = oldX2apId;
+        req.cause = cause;
+        req.sourceCellId = sourceCellId;
+        req.targetCellId = 1;
+        req.mmeUeS1apId = imsi;
+        for (uint8_t qfi : qfis)
+        {
+            NrEpcX2Sap::ErabToBeSetupItem item{};
+            item.erabId = qfi;
+            item.erabLevelQosParameters = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+            item.dlForwarding = false;
+            item.transportLayerAddress = Ipv4Address("10.0.0.1");
+            item.gtpTeid = nextTeid++;
+            req.bearers.push_back(item);
+        }
+        h.gnbRrc->GetEpcX2SapUser()->RecvHandoverRequest(req);
+        return h.x2Spy.lastNewGnbUeX2apId;
+    }
+
+    /**
+     * @brief Build an X2 SN STATUS TRANSFER parameter struct targeting cell 1.
+     *
+     * @param sourceCellId Source physical cell ID.
+     * @param oldX2apId Source gNB UE X2AP ID.
+     * @param newX2apId Target gNB UE X2AP ID (target C-RNTI).
+     * @param items Vector of (erabId/QFI, dlPdcpSn, ulPdcpSn) tuples.
+     * @return Populated SnStatusTransferParams.
+     */
+    static NrEpcX2SapUser::SnStatusTransferParams MakeSnStatusParams(
+        uint16_t sourceCellId,
+        uint16_t oldX2apId,
+        uint16_t newX2apId,
+        const std::vector<std::tuple<uint8_t, uint32_t, uint32_t>>& items)
+    {
+        NrEpcX2SapUser::SnStatusTransferParams params{};
+        params.oldGnbUeX2apId = oldX2apId;
+        params.newGnbUeX2apId = newX2apId;
+        params.sourceCellId = sourceCellId;
+        params.targetCellId = 1;
+        for (const auto& [qfi, dlSn, ulSn] : items)
+        {
+            NrEpcX2Sap::ErabsSubjectToStatusTransferItem st{};
+            st.erabId = qfi;
+            st.dlPdcpSn = dlSn;
+            st.ulPdcpSn = ulSn;
+            params.erabsSubjectToStatusTransferList.push_back(st);
+        }
+        return params;
+    }
+
+    /**
+     * @brief Advance NrGnbRrc's monotonic 16-bit RNTI allocator until m_lastAllocatedRnti == 65535
+     *        so the very next allocation probes RNTI 1 first.
+     *
+     * @param h Standalone gNB RRC harness.
+     * @return True if m_lastAllocatedRnti reached 65535 within 65536 steps.
+     */
+    static bool AdvanceRntiAllocatorToMax(HoDrbQfiGnbHarness& h)
+    {
+        for (uint32_t step = 0; step < 65536u; ++step)
+        {
+            const uint16_t tmp = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+            if (tmp == 0)
+            {
+                return false;
+            }
+            h.gnbRrc->GetUeManager(tmp)->SendRrcConnectionRelease();
+            if (tmp == std::numeric_limits<uint16_t>::max())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief Schedule handover completion on @p h so @p rnti transitions from HANDOVER_JOINING
+     *        through HANDOVER_PATH_SWITCH (and any post-PathSwitchAck CONNECTION_RECONFIGURATION)
+     *        into CONNECTED_NORMALLY without disturbing m_awaitingSnStatusTransfer.
+     *
+     * @param h Standalone gNB RRC harness.
+     * @param rnti Target C-RNTI.
+     * @param tReconfigComplete Time to deliver initial RRCConnectionReconfigurationComplete.
+     * @param tPathSwitchAck Time to deliver S1 PathSwitchRequestAcknowledge (and follow-up
+     *                       RRCConnectionReconfigurationComplete if pending).
+     */
+    static void ScheduleCompleteHandoverToConnectedNormally(HoDrbQfiGnbHarness& h,
+                                                            uint16_t rnti,
+                                                            Time tReconfigComplete,
+                                                            Time tPathSwitchAck)
+    {
+        Simulator::Schedule(tReconfigComplete, [&h, rnti]() {
+            NrRrcSap::RrcConnectionReconfigurationCompleted comp{};
+            comp.rrcTransactionIdentifier = 0;
+            h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(rnti,
+                                                                                          comp);
+        });
+        Simulator::Schedule(tPathSwitchAck, [&h, rnti]() {
+            NrEpcGnbS1SapUser::PathSwitchRequestAcknowledgeParameters ack{};
+            ack.rnti = rnti;
+            h.gnbRrc->GetS1SapUser()->PathSwitchRequestAcknowledge(ack);
+            if (h.gnbRrc->HasUeManager(rnti) &&
+                h.gnbRrc->GetUeManager(rnti)->GetState() == NrUeManager::CONNECTION_RECONFIGURATION)
+            {
+                NrRrcSap::RrcConnectionReconfigurationCompleted postPsComp{};
+                postPsComp.rrcTransactionIdentifier = 0;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(
+                    rnti,
+                    postPsComp);
+            }
+        });
+    }
+
+    /**
+     * @brief Sub-tests 1A & 1B: While a target handover UE has m_awaitingSnStatusTransfer == true
+     *        (both in HANDOVER_JOINING and after PathSwitchAck in CONNECTED_NORMALLY), X2 SN
+     *        STATUS TRANSFER messages with mismatched sourceCellId or oldGnbUeX2apId must be
+     *        ignored without overwriting AM PDCP SNs or prematurely draining buffered DL/UL
+     *        packets, and a subsequent matching SN STATUS TRANSFER must still synchronize and
+     *        drain cleanly.
+     *
+     * @param afterPathSwitch If true, test post-PathSwitchAck CONNECTED_NORMALLY with NTN AM RLC
+     *                        and 18-bit PDCP SNs; if false, test HANDOVER_JOINING with AM RLC and
+     *                        12-bit PDCP SNs.
+     */
+    void VerifySourceContextMismatchGuards(bool afterPathSwitch)
+    {
+        const std::string tag =
+            afterPathSwitch
+                ? "[Sub-test 1A/1B (CONNECTED_NORMALLY NTN-AM 18b): Source context validation] "
+                : "[Sub-test 1A/1B (HANDOVER_JOINING AM 12b): Source context validation] ";
+
+        RunIsolatedSubtest(tag, [afterPathSwitch](std::ostringstream& err) {
+            HoDrbQfiGnbHarness h;
+            h.Init();
+
+            const uint8_t snBits = afterPathSwitch ? 18 : 12;
+            const uint32_t expectedDlSn = afterPathSwitch ? 150120u : 120u;
+            const uint32_t expectedUlSn = afterPathSwitch ? 150240u : 240u;
+
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(snBits));
+            if (afterPathSwitch)
+            {
+                Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(snBits));
+                h.gnbRrc->SetAttribute("QosFlowToRlcMapping",
+                                       EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+            }
+
+            uint32_t nextTeid = 5001;
+            const uint16_t rnti =
+                AdmitHandoverUe(h,
+                                99,
+                                17,
+                                1001,
+                                {1},
+                                afterPathSwitch ? NrEpcX2Sap::ConditionalHandover
+                                                : NrEpcX2Sap::HandoverDesirableForRadioReason,
+                                nextTeid);
+            Check(err, rnti != 0 && h.gnbRrc->HasUeManager(rnti), "Target UE must be admitted");
+            if (rnti == 0 || !h.gnbRrc->HasUeManager(rnti))
+            {
+                return;
+            }
+            Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+            if (afterPathSwitch)
+            {
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+            }
+
+            // t = 3 ms: buffer 1 DL packet and 1 pre-sync UL PDCP PDU while awaiting SN sync.
+            Simulator::Schedule(MilliSeconds(3), [&]() {
+                const NrUeManager::State expectedState = afterPathSwitch
+                                                             ? NrUeManager::CONNECTED_NORMALLY
+                                                             : NrUeManager::HANDOVER_JOINING;
+                Check(err,
+                      ueMgr->GetState() == expectedState,
+                      "Precondition: UE must be in expected target state before mismatch tests");
+
+                Ptr<Packet> dlPkt = Create<Packet>(64);
+                NrQosFlowTag tagQfi(rnti, 1);
+                dlPkt->AddPacketTag(tagQfi);
+                h.gnbRrc->SendData(dlPkt);
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                        RrcDispBuildPdcpDataPdu(expectedUlSn, 48, snBits));
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 0u && st.rxSn == 0u,
+                          "Precondition: AM DRB 3 PDCP SNs must start at 0/0 while awaiting sync");
+                }
+                Check(err,
+                      h.macSpy.bsrByLc[{rnti, 3}] == 0u && h.ulForwarded.empty(),
+                      "Precondition: DL packet and UL PDU must remain buffered while awaiting "
+                      "SN STATUS TRANSFER");
+            });
+
+            // t = 4 ms: inject wrong sourceCellId (88 != 99) with matching oldGnbUeX2apId (17).
+            Simulator::Schedule(MilliSeconds(4), [&]() {
+                h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                    MakeSnStatusParams(88, 17, rnti, {{1, 999u, 888u}}));
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 0u && st.rxSn == 0u,
+                          "Wrong sourceCellId (88 != 99) must NOT overwrite AM PDCP SNs (got "
+                          "txSn=" +
+                              std::to_string(st.txSn) + ", rxSn=" + std::to_string(st.rxSn) + ")");
+                }
+                Check(err,
+                      h.macSpy.bsrByLc[{rnti, 3}] == 0u && h.ulForwarded.empty(),
+                      "Wrong sourceCellId must NOT clear m_awaitingSnStatusTransfer or drain "
+                      "buffered DL/UL traffic");
+            });
+
+            // t = 5 ms: inject wrong oldGnbUeX2apId (42 != 17) with matching sourceCellId (99).
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                    MakeSnStatusParams(99, 42, rnti, {{1, 777u, 666u}}));
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 0u && st.rxSn == 0u,
+                          "Wrong oldGnbUeX2apId (42 != 17) must NOT overwrite AM PDCP SNs (got "
+                          "txSn=" +
+                              std::to_string(st.txSn) + ", rxSn=" + std::to_string(st.rxSn) + ")");
+                }
+                Check(err,
+                      h.macSpy.bsrByLc[{rnti, 3}] == 0u && h.ulForwarded.empty(),
+                      "Wrong oldGnbUeX2apId must NOT clear m_awaitingSnStatusTransfer or drain "
+                      "buffered DL/UL traffic");
+            });
+
+            // t = 6 ms: deliver the legitimate SN STATUS TRANSFER (sourceCellId=99, oldX2apId=17).
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                    MakeSnStatusParams(99, 17, rnti, {{1, expectedDlSn, expectedUlSn}}));
+            });
+
+            if (!afterPathSwitch)
+            {
+                Simulator::Schedule(MilliSeconds(7), [&]() {
+                    NrRrcSap::RrcConnectionReconfigurationCompleted comp{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(
+                        rnti,
+                        comp);
+                });
+            }
+
+            Simulator::Stop(MilliSeconds(10));
+            Simulator::Run();
+
+            auto it3 = ueMgr->GetDrbMap().find(3);
+            Check(err,
+                  it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp,
+                  "DRB 3 must exist at end of test");
+            if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+            {
+                const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                Check(err,
+                      st.txSn == expectedDlSn + 1u,
+                      "Valid SN STATUS TRANSFER after rejected mismatches must sync txSn and "
+                      "drain the buffered DL packet (expected " +
+                          std::to_string(expectedDlSn + 1u) + ", got " + std::to_string(st.txSn) +
+                          ")");
+                Check(err,
+                      st.rxSn == expectedUlSn + 1u,
+                      "Valid SN STATUS TRANSFER after rejected mismatches must sync rxSn and "
+                      "replay the pre-sync UL PDU (expected " +
+                          std::to_string(expectedUlSn + 1u) + ", got " + std::to_string(st.rxSn) +
+                          ")");
+            }
+            Check(err,
+                  h.macSpy.bsrByLc[{rnti, 3}] >= 1u,
+                  "Buffered DL packet must drain to MAC LCID 3 after valid SN STATUS TRANSFER");
+            const std::vector<std::pair<uint16_t, uint8_t>> expectedUl = {{rnti, 1}};
+            Check(err,
+                  h.ulForwarded == expectedUl,
+                  "Pre-sync UL PDU must be replayed and forwarded with QFI 1 after valid sync");
+        });
+    }
+
+    /**
+     * @brief Sub-test 1C: Verify NrGnbRrc::DoRecvSnStatusTransfer() rejects messages when
+     *        m_awaitingSnStatusTransfer is false:
+     *        (i) freshly attached UE (never handed in) plus unknown/zero RNTI;
+     *        (ii) duplicate/replayed SN STATUS TRANSFER with matching (sourceCellId,
+     *             oldGnbUeX2apId) after handover already synced;
+     *        (iii) late SN STATUS TRANSFER with matching (sourceCellId, oldGnbUeX2apId) after
+     *              OnSnStatusSyncTimeout() already expired.
+     */
+    void VerifyNotAwaitingSnStatusTransferGuards()
+    {
+        // 1C-i: Freshly attached UE + zero/unknown RNTI.
+        RunIsolatedSubtest(
+            "[Sub-test 1C-i: Freshly attached UE rejects unsolicited SN STATUS TRANSFER] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+
+                const uint16_t rnti = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+                Simulator::Schedule(MilliSeconds(1), [&]() {
+                    NrRrcSap::RrcConnectionRequest creq{};
+                    creq.ueIdentity = 1101;
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, creq);
+                });
+                Simulator::Schedule(MilliSeconds(2), [&]() {
+                    NrRrcSap::RrcConnectionSetupCompleted sc{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti, sc);
+                });
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters drbReq{};
+                    drbReq.rnti = rnti;
+                    drbReq.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                    drbReq.qfi = 1;
+                    drbReq.gtpTeid = 5101;
+                    drbReq.transportLayerAddress = Ipv4Address("10.0.0.1");
+                    h.gnbRrc->GetS1SapUser()->DataRadioBearerSetupRequest(drbReq);
+
+                    NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ics{};
+                    ics.rnti = rnti;
+                    h.gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ics);
+                });
+                Simulator::Schedule(MilliSeconds(4), [&]() {
+                    NrRrcSap::RrcConnectionReconfigurationCompleted rc{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(
+                        rnti,
+                        rc);
+                });
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    for (uint32_t i = 0; i < 3u; ++i)
+                    {
+                        Ptr<Packet> p = Create<Packet>(64);
+                        NrQosFlowTag tagQfi(rnti, 1);
+                        p->AddPacketTag(tagQfi);
+                        h.gnbRrc->SendData(p);
+                    }
+                    auto it3 = ueMgr->GetDrbMap().find(3);
+                    if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                    {
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(0, 48, 12));
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(1, 48, 12));
+                    }
+
+                    // Zero RNTI, unknown RNTI, and unsolicited message targeting active fresh UE.
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, 0, {{1, 800u, 900u}}));
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, 4321, {{1, 800u, 900u}}));
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti, {{1, 888u, 999u}}));
+                });
+
+                Simulator::Stop(MilliSeconds(8));
+                Simulator::Run();
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 3u && st.rxSn == 2u,
+                          "Freshly attached UE AM PDCP SNs must remain 3/2 (got txSn=" +
+                              std::to_string(st.txSn) + ", rxSn=" + std::to_string(st.rxSn) + ")");
+                }
+            });
+
+        // 1C-ii: Duplicate/replayed SN STATUS TRANSFER with matching source context after sync.
+        RunIsolatedSubtest(
+            "[Sub-test 1C-ii: Duplicate SN STATUS TRANSFER after sync is rejected] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+
+                uint32_t nextTeid = 5201;
+                const uint16_t rnti = AdmitHandoverUe(h,
+                                                      99,
+                                                      17,
+                                                      1102,
+                                                      {1},
+                                                      NrEpcX2Sap::HandoverDesirableForRadioReason,
+                                                      nextTeid);
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+                // First (legitimate) SN STATUS TRANSFER clears m_awaitingSnStatusTransfer.
+                h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                    MakeSnStatusParams(99, 17, rnti, {{1, 100u, 200u}}));
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: synced UE must reach CONNECTED_NORMALLY");
+                    for (uint32_t i = 0; i < 2u; ++i)
+                    {
+                        Ptr<Packet> p = Create<Packet>(64);
+                        NrQosFlowTag tagQfi(rnti, 1);
+                        p->AddPacketTag(tagQfi);
+                        h.gnbRrc->SendData(p);
+                    }
+                    auto it3 = ueMgr->GetDrbMap().find(3);
+                    if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                    {
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(200, 48, 12));
+                    }
+
+                    // Replayed SN STATUS TRANSFER with identical sourceCellId & oldGnbUeX2apId.
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti, {{1, 50u, 60u}}));
+                });
+
+                Simulator::Stop(MilliSeconds(6));
+                Simulator::Run();
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 102u && st.rxSn == 201u,
+                          "Duplicate post-sync SN STATUS TRANSFER must NOT overwrite live SNs "
+                          "(expected 102/201, got " +
+                              std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                }
+            });
+
+        // 1C-iii: Late SN STATUS TRANSFER arriving after OnSnStatusSyncTimeout() expired.
+        RunIsolatedSubtest(
+            "[Sub-test 1C-iii: Late SN STATUS TRANSFER after sync timeout is rejected] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+                h.gnbRrc->SetAttribute("HandoverJoiningTimeoutDuration",
+                                       TimeValue(MilliSeconds(200)));
+
+                uint32_t nextTeid = 5301;
+                const uint16_t rnti = AdmitHandoverUe(h,
+                                                      99,
+                                                      17,
+                                                      1103,
+                                                      {1},
+                                                      NrEpcX2Sap::ConditionalHandover,
+                                                      nextTeid);
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+
+                // t = 220 ms: OnSnStatusSyncTimeout() has fired at 201 ms; advance live PDCP SNs.
+                Simulator::Schedule(MilliSeconds(220), [&]() {
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: UE must be CONNECTED_NORMALLY after PathSwitchAck");
+                    for (uint32_t i = 0; i < 2u; ++i)
+                    {
+                        Ptr<Packet> p = Create<Packet>(64);
+                        NrQosFlowTag tagQfi(rnti, 1);
+                        p->AddPacketTag(tagQfi);
+                        h.gnbRrc->SendData(p);
+                    }
+                    auto it3 = ueMgr->GetDrbMap().find(3);
+                    if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                    {
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(0, 48, 12));
+                    }
+                });
+
+                // t = 230 ms: late SN STATUS TRANSFER with matching (sourceCellId=99,
+                // oldX2apId=17).
+                Simulator::Schedule(MilliSeconds(230), [&]() {
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti, {{1, 400u, 500u}}));
+                });
+
+                Simulator::Stop(MilliSeconds(240));
+                Simulator::Run();
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 2u && st.rxSn == 1u,
+                          "Late post-timeout SN STATUS TRANSFER must NOT overwrite live SNs "
+                          "(expected 2/1, got " +
+                              std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                }
+            });
+    }
+
+    /**
+     * @brief Sub-test 2: Verify NrUeManager::RecvSnStatusTransfer() gracefully skips missing DRBs
+     *        (never crashes on NS_ASSERT_MSG(drbIt != m_drbMap.end())) while still applying SN
+     *        status to surviving bearers and draining buffered DL packets:
+     *        (2A) Mid-sync release of QFI 3 (DRB 5) in CONNECTED_NORMALLY before delayed SN
+     *             STATUS TRANSFER listing [QFI 3 (missing), QFI 1 (surviving)];
+     *        (2B) Un-admitted QFI 4 (DRB 6) listed before admitted QFI 1 (DRB 3) during
+     *             HANDOVER_JOINING with RLC_NTN_AM_ALWAYS and 18-bit PDCP SNs.
+     */
+    void VerifyRecvSnStatusTransferMissingDrbResilience()
+    {
+        // 2A: Bearer released in CONNECTED_NORMALLY while awaiting delayed SN STATUS TRANSFER.
+        RunIsolatedSubtest(
+            "[Sub-test 2A: Missing released DRB 5 skipped, surviving DRB 3 synced and drained] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+
+                constexpr uint64_t kImsi = 2001;
+                uint32_t nextTeid = 6001;
+                const uint16_t rnti = AdmitHandoverUe(h,
+                                                      99,
+                                                      17,
+                                                      kImsi,
+                                                      {1, 3},
+                                                      NrEpcX2Sap::ConditionalHandover,
+                                                      nextTeid);
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTED_NORMALLY &&
+                              ueMgr->GetDrbMap().count(3) == 1u &&
+                              ueMgr->GetDrbMap().count(5) == 1u,
+                          "Precondition: target UE must be CONNECTED_NORMALLY with DRB 3 and "
+                          "DRB 5");
+
+                    Ptr<Packet> dlPkt = Create<Packet>(64);
+                    NrQosFlowTag tagQfi(rnti, 1);
+                    dlPkt->AddPacketTag(tagQfi);
+                    h.gnbRrc->SendData(dlPkt);
+                    Check(err,
+                          h.macSpy.bsrByLc[{rnti, 3}] == 0u,
+                          "Precondition: QFI 1 DL packet must remain buffered before SN sync");
+                });
+                Simulator::Schedule(MilliSeconds(4), [&]() {
+                    h.gnbRrc->DoSendReleaseQosFlow(kImsi, rnti, 3);
+                    Check(err,
+                          ueMgr->GetDrbMap().count(5) == 0u && ueMgr->GetDrbMap().count(3) == 1u,
+                          "Precondition: QFI 3 release must remove DRB 5 while keeping DRB 3");
+                });
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    // List missing DRB 5 (QFI 3) BEFORE surviving DRB 3 (QFI 1) to verify
+                    // RecvSnStatusTransfer continues past missing bearers rather than returning.
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti, {{3, 333u, 444u}, {1, 111u, 222u}}));
+                });
+
+                Simulator::Stop(MilliSeconds(8));
+                Simulator::Run();
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                Check(err,
+                      it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp,
+                      "Surviving DRB 3 must remain intact");
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 112u && st.rxSn == 222u,
+                          "Surviving DRB 3 must sync to 111/222 and drain 1 buffered DL packet "
+                          "(expected 112/222, got " +
+                              std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                }
+                Check(err,
+                      h.macSpy.bsrByLc[{rnti, 3}] >= 1u,
+                      "Buffered DL packet on surviving QFI 1 must drain after SN STATUS TRANSFER");
+            });
+
+        // 2B: Un-admitted QFI 4 (DRB 6) listed before admitted QFI 1 (DRB 3) in HANDOVER_JOINING.
+        RunIsolatedSubtest(
+            "[Sub-test 2B: Missing un-admitted DRB 6 skipped in HANDOVER_JOINING NTN-AM 18b] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(18));
+                Config::SetDefault("ns3::NrNtnRlcAm::SnFieldLength", UintegerValue(18));
+                h.gnbRrc->SetAttribute("QosFlowToRlcMapping",
+                                       EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+
+                uint32_t nextTeid = 6101;
+                const uint16_t rnti = AdmitHandoverUe(h,
+                                                      99,
+                                                      23,
+                                                      2002,
+                                                      {1},
+                                                      NrEpcX2Sap::HandoverDesirableForRadioReason,
+                                                      nextTeid);
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+                Simulator::Schedule(MilliSeconds(1), [&]() {
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99,
+                                           23,
+                                           rnti,
+                                           {{4, 160000u, 160100u}, {1, 150111u, 150222u}}));
+                });
+                Simulator::Schedule(MilliSeconds(2), [&]() {
+                    NrRrcSap::RrcConnectionReconfigurationCompleted comp{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(
+                        rnti,
+                        comp);
+                });
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    NrEpcGnbS1SapUser::PathSwitchRequestAcknowledgeParameters ack{};
+                    ack.rnti = rnti;
+                    h.gnbRrc->GetS1SapUser()->PathSwitchRequestAcknowledge(ack);
+                });
+                Simulator::Schedule(MilliSeconds(4), [&]() {
+                    Ptr<Packet> dlPkt = Create<Packet>(64);
+                    NrQosFlowTag tagQfi(rnti, 1);
+                    dlPkt->AddPacketTag(tagQfi);
+                    h.gnbRrc->SendData(dlPkt);
+                });
+
+                Simulator::Stop(MilliSeconds(7));
+                Simulator::Run();
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 150112u && st.rxSn == 150222u,
+                          "Admitted DRB 3 must sync to 150111/150222 and transmit post-HO DL "
+                          "packet (expected 150112/150222, got " +
+                              std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                }
+                Check(err,
+                      h.macSpy.bsrByLc[{rnti, 3}] >= 1u,
+                      "Post-HO DL packet on admitted QFI 1 must trigger MAC BSR on LCID 3");
+            });
+    }
+
+    /**
+     * @brief Sub-test 3: Verify NrGnbRrc::RemoveUe() reserves the RNTI when a UE is removed in
+     *        CONNECTED_NORMALLY or CONNECTION_RECONFIGURATION while still awaiting X2 SN STATUS
+     *        TRANSFER, does not reserve already-synced CONNECTED_NORMALLY UEs, releases the
+     *        reservation after RntiReservationDuration, and keeps post-expiry RNTI reuse safe
+     *        against ultra-late X2 SN STATUS TRANSFER.
+     */
+    void VerifyRemoveUeReservesRntiWhileAwaitingSnStatusTransfer()
+    {
+        // 3A: RemoveUe in CONNECTED_NORMALLY while awaiting SN STATUS TRANSFER (reactive AM and
+        // CHO NTN-AM).
+        for (bool useChoNtnAm : {false, true})
+        {
+            const std::string tag =
+                useChoNtnAm
+                    ? "[Sub-test 3A-ii (CHO NTN-AM): RemoveUe in CONNECTED_NORMALLY reserves RNTI "
+                      "while awaiting SN sync] "
+                    : "[Sub-test 3A-i (Reactive AM): RemoveUe in CONNECTED_NORMALLY reserves RNTI "
+                      "while awaiting SN sync] ";
+
+            RunIsolatedSubtest(tag, [useChoNtnAm](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                h.gnbRrc->SetAttribute("RntiReservationDuration", TimeValue(MilliSeconds(200)));
+                if (useChoNtnAm)
+                {
+                    h.gnbRrc->SetAttribute("QosFlowToRlcMapping",
+                                           EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+                }
+
+                uint32_t nextTeid = 7001;
+                const uint16_t rnti1 =
+                    AdmitHandoverUe(h,
+                                    99,
+                                    17,
+                                    3001,
+                                    {1},
+                                    useChoNtnAm ? NrEpcX2Sap::ConditionalHandover
+                                                : NrEpcX2Sap::HandoverDesirableForRadioReason,
+                                    nextTeid);
+                Check(err, rnti1 == 1u, "Precondition: first target UE must be assigned RNTI 1");
+                Ptr<NrUeManager> ue1 = h.gnbRrc->GetUeManager(rnti1);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti1,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+
+                // t = 3 ms: verify UE 1 is CONNECTED_NORMALLY and still awaiting SN STATUS
+                // TRANSFER, then remove it via SendRrcConnectionRelease() -> RemoveUe().
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ue1->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: UE 1 must be in CONNECTED_NORMALLY after PathSwitchAck");
+                    Ptr<Packet> dlPkt = Create<Packet>(64);
+                    NrQosFlowTag tagQfi(rnti1, 1);
+                    dlPkt->AddPacketTag(tagQfi);
+                    h.gnbRrc->SendData(dlPkt);
+                    Check(err,
+                          h.macSpy.bsrByLc[{rnti1, 3}] == 0u,
+                          "Precondition: DL packet must buffer, confirming "
+                          "m_awaitingSnStatusTransfer == true in CONNECTED_NORMALLY");
+
+                    ue1->SendRrcConnectionRelease();
+                    Check(err,
+                          !h.gnbRrc->HasUeManager(rnti1),
+                          "Precondition: RemoveUe(rnti1) must remove UE 1 context");
+                });
+
+                // t = 5 ms (within 200 ms RntiReservationDuration): wrap RNTI allocator and verify
+                // rnti1 is RESERVED (skipped for new UE 2).
+                uint16_t rnti2 = 0;
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    const bool wrapped = AdvanceRntiAllocatorToMax(h);
+                    Check(err, wrapped, "RNTI allocator wrap to 65535 must succeed");
+                    rnti2 = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                    Check(err,
+                          rnti2 != 0u && rnti2 != rnti1,
+                          "RemoveUe() in CONNECTED_NORMALLY while awaiting SN STATUS TRANSFER "
+                          "must reserve RNTI " +
+                              std::to_string(rnti1) +
+                              " for RntiReservationDuration (got reused "
+                              "rnti2=" +
+                              std::to_string(rnti2) + ")");
+                });
+
+                // t = 10 ms: delayed SN STATUS TRANSFER for removed (reserved) rnti1 must not
+                // crash or touch UE 2. Only deliver when rnti1 is absent so a reservation bug
+                // reports the exact rnti2 != rnti1 diagnostic cleanly instead of masking it via
+                // SIGABRT on UE 2's empty m_drbMap (which Sub-test 3D-i covers separately).
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    if (!h.gnbRrc->HasUeManager(rnti1))
+                    {
+                        h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                            MakeSnStatusParams(99, 17, rnti1, {{1, 500u, 600u}}));
+                    }
+                    if (rnti2 != 0u && h.gnbRrc->HasUeManager(rnti2))
+                    {
+                        h.gnbRrc->GetUeManager(rnti2)->SendRrcConnectionRelease();
+                    }
+                });
+
+                // t = 250 ms (after 200 ms RntiReservationDuration expires at t = 203 ms): wrap
+                // allocator again and verify rnti1 is reusable (no permanent RNTI leak).
+                Simulator::Schedule(MilliSeconds(250), [&]() {
+                    const bool wrapped = AdvanceRntiAllocatorToMax(h);
+                    Check(err, wrapped, "Post-expiry RNTI allocator wrap must succeed");
+                    const uint16_t rnti3 =
+                        h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                    Check(err,
+                          rnti3 == rnti1,
+                          "Reserved RNTI " + std::to_string(rnti1) +
+                              " must become allocatable again after RntiReservationDuration "
+                              "expires (got rnti3=" +
+                              std::to_string(rnti3) + ")");
+                });
+
+                Simulator::Stop(MilliSeconds(260));
+                Simulator::Run();
+            });
+        }
+
+        // 3B: Negative control -- already-synced CONNECTED_NORMALLY UE must NOT reserve RNTI.
+        RunIsolatedSubtest(
+            "[Sub-test 3B: Already-synced CONNECTED_NORMALLY RemoveUe does not reserve RNTI] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                h.gnbRrc->SetAttribute("RntiReservationDuration", TimeValue(MilliSeconds(200)));
+
+                uint32_t nextTeid = 7101;
+                const uint16_t rnti1 = AdmitHandoverUe(h,
+                                                       99,
+                                                       17,
+                                                       3002,
+                                                       {1},
+                                                       NrEpcX2Sap::HandoverDesirableForRadioReason,
+                                                       nextTeid);
+                Ptr<NrUeManager> ue1 = h.gnbRrc->GetUeManager(rnti1);
+
+                // Receive valid SN STATUS TRANSFER so m_awaitingSnStatusTransfer becomes false.
+                h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                    MakeSnStatusParams(99, 17, rnti1, {{1, 10u, 20u}}));
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti1,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ue1->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: synced UE 1 must reach CONNECTED_NORMALLY");
+                    ue1->SendRrcConnectionRelease();
+                });
+                Simulator::Schedule(MilliSeconds(4), [&]() {
+                    const bool wrapped = AdvanceRntiAllocatorToMax(h);
+                    Check(err, wrapped, "Allocator wrap must succeed");
+                    const uint16_t rnti2 =
+                        h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                    Check(err,
+                          rnti2 == rnti1,
+                          "Already-synced CONNECTED_NORMALLY UE must NOT reserve its RNTI on "
+                          "RemoveUe (expected immediate reuse of " +
+                              std::to_string(rnti1) + ", got " + std::to_string(rnti2) + ")");
+                });
+
+                Simulator::Stop(MilliSeconds(10));
+                Simulator::Run();
+            });
+
+        // 3C: RemoveUe in CONNECTION_RECONFIGURATION while still awaiting SN STATUS TRANSFER.
+        RunIsolatedSubtest(
+            "[Sub-test 3C: RemoveUe in CONNECTION_RECONFIGURATION reserves RNTI while awaiting SN "
+            "sync] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                h.gnbRrc->SetAttribute("RntiReservationDuration", TimeValue(MilliSeconds(200)));
+
+                uint32_t nextTeid = 7201;
+                const uint16_t rnti1 = AdmitHandoverUe(h,
+                                                       99,
+                                                       17,
+                                                       3003,
+                                                       {1},
+                                                       NrEpcX2Sap::ConditionalHandover,
+                                                       nextTeid);
+                Ptr<NrUeManager> ue1 = h.gnbRrc->GetUeManager(rnti1);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti1,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ue1->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: UE 1 must reach CONNECTED_NORMALLY before adding QFI 3");
+                    NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters drbReq{};
+                    drbReq.rnti = rnti1;
+                    drbReq.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                    drbReq.qfi = 3;
+                    drbReq.gtpTeid = nextTeid++;
+                    drbReq.transportLayerAddress = Ipv4Address("10.0.0.1");
+                    h.gnbRrc->GetS1SapUser()->DataRadioBearerSetupRequest(drbReq);
+                    Check(err,
+                          ue1->GetState() == NrUeManager::CONNECTION_RECONFIGURATION,
+                          "Precondition: adding QFI 3 must move UE 1 to "
+                          "CONNECTION_RECONFIGURATION while still awaiting SN sync");
+                    ue1->SendRrcConnectionRelease();
+                });
+                Simulator::Schedule(MilliSeconds(4), [&]() {
+                    const bool wrapped = AdvanceRntiAllocatorToMax(h);
+                    Check(err, wrapped, "Allocator wrap must succeed");
+                    const uint16_t rnti2 =
+                        h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                    Check(err,
+                          rnti2 != 0u && rnti2 != rnti1,
+                          "RemoveUe() in CONNECTION_RECONFIGURATION while awaiting SN STATUS "
+                          "TRANSFER must reserve RNTI " +
+                              std::to_string(rnti1) +
+                              " (got reused rnti2=" + std::to_string(rnti2) + ")");
+                });
+
+                Simulator::Stop(MilliSeconds(10));
+                Simulator::Run();
+            });
+
+        // 3D-i/ii: Post-expiry RNTI reuse by a freshly attached UE (empty m_drbMap in
+        // CONNECTION_SETUP, then active DRB 3 in CONNECTED_NORMALLY) must ignore ultra-late
+        // SN STATUS TRANSFER without crashing or overwriting SNs.
+        RunIsolatedSubtest(
+            "[Sub-test 3D-i/ii: Post-expiry RNTI reuse by fresh UE ignores ultra-late SN STATUS "
+            "TRANSFER] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+                h.gnbRrc->SetAttribute("RntiReservationDuration", TimeValue(MilliSeconds(10)));
+
+                uint32_t nextTeid = 7301;
+                const uint16_t rnti1 = AdmitHandoverUe(h,
+                                                       99,
+                                                       17,
+                                                       3004,
+                                                       {1},
+                                                       NrEpcX2Sap::ConditionalHandover,
+                                                       nextTeid);
+                Ptr<NrUeManager> ue1 = h.gnbRrc->GetUeManager(rnti1);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti1,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ue1->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: UE 1 must be CONNECTED_NORMALLY before removal");
+                    ue1->SendRrcConnectionRelease();
+                });
+
+                // t = 20 ms (past 10 ms reservation): new UE 2 legitimately reuses rnti1.
+                uint16_t rnti2 = 0;
+                Simulator::Schedule(MilliSeconds(20), [&]() {
+                    const bool wrapped = AdvanceRntiAllocatorToMax(h);
+                    Check(err, wrapped, "Allocator wrap after expiry must succeed");
+                    rnti2 = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                    Check(err,
+                          rnti2 == rnti1,
+                          "Precondition: UE 2 must reuse rnti1 after RntiReservationDuration "
+                          "expires");
+
+                    NrRrcSap::RrcConnectionRequest creq{};
+                    creq.ueIdentity = 3005;
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti2, creq);
+                });
+
+                // t = 21 ms: UE 2 is in CONNECTION_SETUP with empty m_drbMap; ultra-late SN
+                // STATUS TRANSFER for UE 1 must NOT crash on NS_ASSERT_MSG(drbIt != end).
+                Simulator::Schedule(MilliSeconds(21), [&]() {
+                    Ptr<NrUeManager> ue2 = h.gnbRrc->GetUeManager(rnti2);
+                    Check(err,
+                          ue2 && ue2->GetState() == NrUeManager::CONNECTION_SETUP &&
+                              ue2->GetDrbMap().empty(),
+                          "Precondition: UE 2 must be in CONNECTION_SETUP with empty m_drbMap");
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti1, {{1, 500u, 600u}}));
+
+                    NrRrcSap::RrcConnectionSetupCompleted sc{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti2, sc);
+                });
+                Simulator::Schedule(MilliSeconds(22), [&]() {
+                    NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters drbReq{};
+                    drbReq.rnti = rnti2;
+                    drbReq.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                    drbReq.qfi = 1;
+                    drbReq.gtpTeid = nextTeid++;
+                    drbReq.transportLayerAddress = Ipv4Address("10.0.0.1");
+                    h.gnbRrc->GetS1SapUser()->DataRadioBearerSetupRequest(drbReq);
+                    NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ics{};
+                    ics.rnti = rnti2;
+                    h.gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ics);
+                });
+                Simulator::Schedule(MilliSeconds(23), [&]() {
+                    NrRrcSap::RrcConnectionReconfigurationCompleted rc{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(
+                        rnti2,
+                        rc);
+                });
+
+                // t = 24 ms: UE 2 is CONNECTED_NORMALLY with live AM DRB 3 (txSn=4, rxSn=2);
+                // ultra-late SN STATUS TRANSFER for UE 1 must NOT overwrite UE 2's SNs.
+                Simulator::Schedule(MilliSeconds(24), [&]() {
+                    Ptr<NrUeManager> ue2 = h.gnbRrc->GetUeManager(rnti2);
+                    for (uint32_t i = 0; i < 4u; ++i)
+                    {
+                        Ptr<Packet> p = Create<Packet>(64);
+                        NrQosFlowTag tagQfi(rnti2, 1);
+                        p->AddPacketTag(tagQfi);
+                        h.gnbRrc->SendData(p);
+                    }
+                    auto it3 = ue2->GetDrbMap().find(3);
+                    if (it3 != ue2->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                    {
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(0, 48, 12));
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(1, 48, 12));
+                    }
+
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti1, {{1, 555u, 666u}}));
+                });
+
+                Simulator::Stop(MilliSeconds(28));
+                Simulator::Run();
+
+                Ptr<NrUeManager> ue2 = h.gnbRrc->GetUeManager(rnti2);
+                if (ue2 && ue2->GetDrbMap().count(3) == 1u && ue2->GetDrbMap().at(3)->m_pdcp)
+                {
+                    const NrPdcp::Status st = ue2->GetDrbMap().at(3)->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 4u && st.rxSn == 2u,
+                          "Ultra-late SN STATUS TRANSFER for removed UE 1 must NOT overwrite "
+                          "reused RNTI UE 2's AM PDCP SNs (expected 4/2, got " +
+                              std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                }
+            });
+
+        // 3D-iii/iv: Post-expiry RNTI reuse by a NEW incoming handover UE (also awaiting its own
+        // SN STATUS TRANSFER) from a different sourceCellId OR different oldGnbUeX2apId.
+        for (bool sameSourceCellDiffX2apId : {false, true})
+        {
+            const std::string tag =
+                sameSourceCellDiffX2apId
+                    ? "[Sub-test 3D-iv: Reused RNTI new HO UE (same sourceCellId, diff "
+                      "oldX2apId) rejects ultra-late SN STATUS TRANSFER] "
+                    : "[Sub-test 3D-iii: Reused RNTI new HO UE (diff sourceCellId, same "
+                      "oldX2apId) rejects ultra-late SN STATUS TRANSFER] ";
+
+            RunIsolatedSubtest(tag, [sameSourceCellDiffX2apId](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                h.gnbRrc->SetAttribute("RntiReservationDuration", TimeValue(MilliSeconds(10)));
+
+                uint32_t nextTeid = 7401;
+                const uint16_t rnti1 = AdmitHandoverUe(h,
+                                                       99,
+                                                       17,
+                                                       3006,
+                                                       {1},
+                                                       NrEpcX2Sap::ConditionalHandover,
+                                                       nextTeid);
+                Ptr<NrUeManager> ue1 = h.gnbRrc->GetUeManager(rnti1);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti1,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ue1->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: UE 1 must be CONNECTED_NORMALLY before removal");
+                    ue1->SendRrcConnectionRelease();
+                });
+
+                const uint16_t ue2SrcCell = sameSourceCellDiffX2apId ? 99 : 98;
+                const uint16_t ue2OldX2apId = sameSourceCellDiffX2apId ? 25 : 17;
+                uint16_t rnti2 = 0;
+
+                Simulator::Schedule(MilliSeconds(20), [&]() {
+                    const bool wrapped = AdvanceRntiAllocatorToMax(h);
+                    Check(err, wrapped, "Allocator wrap after expiry must succeed");
+                    rnti2 = AdmitHandoverUe(h,
+                                            ue2SrcCell,
+                                            ue2OldX2apId,
+                                            3007,
+                                            {1},
+                                            NrEpcX2Sap::ConditionalHandover,
+                                            nextTeid);
+                    Check(err,
+                          rnti2 == rnti1,
+                          "Precondition: new HO UE 2 must reuse rnti1 after expiry");
+
+                    // Ultra-late SN STATUS TRANSFER from UE 1 (99, 17, rnti1) must be rejected.
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti1, {{1, 500u, 600u}}));
+
+                    Ptr<NrUeManager> ue2 = h.gnbRrc->GetUeManager(rnti2);
+                    if (ue2 && ue2->GetDrbMap().count(3) == 1u && ue2->GetDrbMap().at(3)->m_pdcp)
+                    {
+                        const NrPdcp::Status st = ue2->GetDrbMap().at(3)->m_pdcp->GetStatus();
+                        Check(err,
+                              st.txSn == 0u && st.rxSn == 0u,
+                              "Ultra-late SN STATUS TRANSFER from UE 1 must NOT corrupt new HO "
+                              "UE 2 on reused RNTI (got " +
+                                  std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                    }
+
+                    // UE 2's own matching SN STATUS TRANSFER must still succeed cleanly.
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(ue2SrcCell, ue2OldX2apId, rnti2, {{1, 77u, 88u}}));
+                });
+
+                Simulator::Stop(MilliSeconds(25));
+                Simulator::Run();
+
+                Ptr<NrUeManager> ue2 = h.gnbRrc->GetUeManager(rnti2);
+                if (ue2 && ue2->GetDrbMap().count(3) == 1u && ue2->GetDrbMap().at(3)->m_pdcp)
+                {
+                    const NrPdcp::Status st = ue2->GetDrbMap().at(3)->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 77u && st.rxSn == 88u,
+                          "New HO UE 2's own valid SN STATUS TRANSFER must still sync to 77/88 "
+                          "(got " +
+                              std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                }
+            });
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: After PathSwitchAck moves a target handover UE to CONNECTED_NORMALLY
+     *        while m_awaitingSnStatusTransfer is still true, a fresh RRC Connection Request
+     *        invokes ResetContextForFreshConnection() (clearing m_drbMap and resetting
+     *        m_awaitingSnStatusTransfer = false). Verify BOTH failure modes when the delayed X2
+     *        SN STATUS TRANSFER arrives:
+     *        (4A) Crash path while m_drbMap is empty in CONNECTION_SETUP;
+     *        (4B) Silent PDCP SN overwrite path after fresh attach recreates DRB 3 in
+     *             CONNECTED_NORMALLY.
+     */
+    void VerifyResetContextForFreshConnectionDelayedSnStatusTransfer()
+    {
+        // 4A: Crash path -- delayed SN STATUS TRANSFER arrives while m_drbMap is empty.
+        RunIsolatedSubtest(
+            "[Sub-test 4A: ResetContextForFreshConnection empty m_drbMap no-crash on delayed SN "
+            "STATUS TRANSFER] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+
+                uint32_t nextTeid = 8001;
+                const uint16_t rnti = AdmitHandoverUe(h,
+                                                      99,
+                                                      17,
+                                                      4001,
+                                                      {1, 3},
+                                                      NrEpcX2Sap::ConditionalHandover,
+                                                      nextTeid);
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTED_NORMALLY &&
+                              ueMgr->GetDrbMap().size() == 2u,
+                          "Precondition: target UE must be CONNECTED_NORMALLY with 2 DRBs while "
+                          "awaiting SN sync");
+                    NrRrcSap::RrcConnectionRequest creq{};
+                    creq.ueIdentity = 4001;
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, creq);
+                });
+                Simulator::Schedule(MilliSeconds(4), [&]() {
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTION_SETUP &&
+                              ueMgr->GetDrbMap().empty(),
+                          "Precondition: ResetContextForFreshConnection() must clear m_drbMap and "
+                          "enter CONNECTION_SETUP");
+
+                    // Delayed SN STATUS TRANSFER from old handover arrives while m_drbMap is empty.
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti, {{1, 500u, 600u}, {3, 700u, 800u}}));
+
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTION_SETUP &&
+                              ueMgr->GetDrbMap().empty(),
+                          "UE must remain cleanly in CONNECTION_SETUP after ignoring delayed SN "
+                          "STATUS TRANSFER");
+                });
+
+                Simulator::Stop(MilliSeconds(8));
+                Simulator::Run();
+            });
+
+        // 4B: Silent SN overwrite path -- delayed SN STATUS TRANSFER arrives after fresh DRB 3 is
+        // recreated on the same RNTI.
+        RunIsolatedSubtest(
+            "[Sub-test 4B: ResetContextForFreshConnection recreated DRB 3 rejects delayed SN "
+            "STATUS TRANSFER] ",
+            [](std::ostringstream& err) {
+                HoDrbQfiGnbHarness h;
+                h.Init();
+                Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+
+                uint32_t nextTeid = 8101;
+                const uint16_t rnti = AdmitHandoverUe(h,
+                                                      99,
+                                                      17,
+                                                      4002,
+                                                      {1},
+                                                      NrEpcX2Sap::ConditionalHandover,
+                                                      nextTeid);
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+
+                ScheduleCompleteHandoverToConnectedNormally(h,
+                                                            rnti,
+                                                            MilliSeconds(1),
+                                                            MilliSeconds(2));
+                Simulator::Schedule(MilliSeconds(3), [&]() {
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTED_NORMALLY,
+                          "Precondition: UE must reach CONNECTED_NORMALLY before RLF reconnect");
+                    NrRrcSap::RrcConnectionRequest creq{};
+                    creq.ueIdentity = 4002;
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, creq);
+                });
+                Simulator::Schedule(MilliSeconds(4), [&]() {
+                    NrRrcSap::RrcConnectionSetupCompleted sc{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti, sc);
+                });
+                Simulator::Schedule(MilliSeconds(5), [&]() {
+                    NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters drbReq{};
+                    drbReq.rnti = rnti;
+                    drbReq.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                    drbReq.qfi = 1;
+                    drbReq.gtpTeid = nextTeid++;
+                    drbReq.transportLayerAddress = Ipv4Address("10.0.0.1");
+                    h.gnbRrc->GetS1SapUser()->DataRadioBearerSetupRequest(drbReq);
+
+                    NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ics{};
+                    ics.rnti = rnti;
+                    h.gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ics);
+                });
+                Simulator::Schedule(MilliSeconds(6), [&]() {
+                    NrRrcSap::RrcConnectionReconfigurationCompleted rc{};
+                    h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(
+                        rnti,
+                        rc);
+                });
+                Simulator::Schedule(MilliSeconds(7), [&]() {
+                    Check(err,
+                          ueMgr->GetState() == NrUeManager::CONNECTED_NORMALLY &&
+                              ueMgr->GetDrbMap().count(3) == 1u,
+                          "Precondition: reconnected UE must reach CONNECTED_NORMALLY with fresh "
+                          "DRB 3");
+                    for (uint32_t i = 0; i < 2u; ++i)
+                    {
+                        Ptr<Packet> p = Create<Packet>(64);
+                        NrQosFlowTag tagQfi(rnti, 1);
+                        p->AddPacketTag(tagQfi);
+                        h.gnbRrc->SendData(p);
+                    }
+                    auto it3 = ueMgr->GetDrbMap().find(3);
+                    if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                    {
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(0, 48, 12));
+                    }
+
+                    // Delayed SN STATUS TRANSFER from the abandoned pre-RLF handover arrives.
+                    h.gnbRrc->GetEpcX2SapUser()->RecvSnStatusTransfer(
+                        MakeSnStatusParams(99, 17, rnti, {{1, 555u, 666u}}));
+                });
+
+                Simulator::Stop(MilliSeconds(10));
+                Simulator::Run();
+
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    const NrPdcp::Status st = it3->second->m_pdcp->GetStatus();
+                    Check(err,
+                          st.txSn == 2u && st.rxSn == 1u,
+                          "Delayed pre-reset SN STATUS TRANSFER must NOT overwrite fresh DRB 3 AM "
+                          "PDCP SNs (expected 2/1, got " +
+                              std::to_string(st.txSn) + "/" + std::to_string(st.rxSn) + ")");
+                }
+            });
+    }
+
+    /**
+     * @brief Sub-test 5: Full-stack 2-satellite NTN CHO over a 40 ms one-way X2 ISL delay
+     *        (80 ms RTT for UE CONTEXT RELEASE -> SN STATUS TRANSFER). When target Sat 1 reaches
+     *        CONNECTED_NORMALLY on PathSwitchAck while Sat 0's real serialized X2 SN STATUS
+     *        TRANSFER is still in flight over NrEpcX2, ResetContextForFreshConnection() clears
+     *        m_drbMap before arrival and target Sat 1 must ignore the delayed message cleanly.
+     */
+    void VerifyE2eNtnChoIslDelayResetContextSnStatusTransfer()
+    {
+        RunIsolatedSubtest(
+            "[Sub-test 5: E2E NTN CHO 40ms X2 ISL ResetContextForFreshConnection delayed SN "
+            "STATUS TRANSFER] ",
+            [](std::ostringstream& err) {
+                bool x2DelaySet = false;
+                uint32_t tgtHoEndOkCount = 0;
+                bool resetRan = false;
+                bool drbMapEmptyAfterReset = false;
+                Time resetTime = Seconds(0);
+                std::vector<NrEpcX2Sap::SnStatusTransferParams> capturedSnMsgs;
+                std::vector<Time> capturedSnTimes;
+
+                {
+                    SpyGnbRrcSapUser srcRrcSpy;
+                    SpyGnbRrcSapUser tgtRrcSpy;
+                    SpyForwardingX2SapUser tgtX2Spy;
+                    TaggedUdpReceiver ueDlRx;
+                    TaggedUdpReceiver remoteUlRx;
+                    TaggedUdpSender remoteDlTx;
+                    TaggedUdpSender ueUlTx;
+                    PdcpHoCleanupGuard cleanup;
+                    cleanup.gnbRrcSpies.push_back(&srcRrcSpy);
+                    cleanup.gnbRrcSpies.push_back(&tgtRrcSpy);
+                    cleanup.x2Spies.push_back(&tgtX2Spy);
+                    cleanup.udpReceivers.push_back(&ueDlRx);
+                    cleanup.udpReceivers.push_back(&remoteUlRx);
+                    cleanup.udpSenders.push_back(&remoteDlTx);
+                    cleanup.udpSenders.push_back(&ueUlTx);
+
+                    NtnChoScenario s = BuildNtnChoScenario(
+                        {Vector(0.0, -10.0, 600000.0), Vector(0.0, 0.0, 600000.0)},
+                        Vector(0.0, 0.0, 0.0),
+                        "CondEventT1");
+                    const uint16_t cell0 = s.cellIds[0];
+                    const uint16_t cell1 = s.cellIds[1];
+
+                    // 40 ms one-way X2 ISL delay (80 ms RTT for UE CONTEXT RELEASE -> SN STATUS
+                    // TRANSFER after target Path Switch Ack).
+                    x2DelaySet =
+                        SetX2ChannelDelay(s.satNodes.Get(0), s.satNodes.Get(1), MilliSeconds(40));
+
+                    Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+                    Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+                    Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+                    sat0Rrc->SetAttribute("QosFlowToRlcMapping",
+                                          EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+                    sat1Rrc->SetAttribute("QosFlowToRlcMapping",
+                                          EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+                    sat1Rrc->SetAttribute("ConnectionSetupTimeoutDuration",
+                                          TimeValue(MilliSeconds(500)));
+                    ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(true));
+
+                    Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(12));
+                    Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+
+                    srcRrcSpy.Attach(sat0Rrc);
+                    tgtRrcSpy.Attach(sat1Rrc);
+                    tgtX2Spy.Attach(s.satNodes.Get(1)->GetObject<NrEpcX2>(), sat1Rrc);
+
+                    Ptr<Node> remoteHost;
+                    Ipv4Address remoteHostAddr;
+                    Ipv4Address ueAddr;
+                    AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+                    constexpr uint16_t kDlPort = 9501;
+                    constexpr uint16_t kUlPort = 9502;
+                    ueDlRx.Install(s.ueNodes.Get(0), kDlPort);
+                    remoteUlRx.Install(remoteHost, kUlPort);
+                    remoteDlTx.Install(remoteHost, ueAddr, kDlPort);
+                    ueUlTx.Install(s.ueNodes.Get(0), remoteHostAddr, kUlPort);
+
+                    s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+                    s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(150)));
+
+                    NrNtnChoAlgorithm::CellNtnContext servCtx;
+                    servCtx.cellId = cell0;
+                    servCtx.satMob = s.satMobs[0];
+                    servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+                    servCtx.tServiceStop = MilliSeconds(800);
+                    s.srcChoAlg->RegisterServingCell(servCtx);
+
+                    NrNtnChoAlgorithm::CellNtnContext neighCtx;
+                    neighCtx.cellId = cell1;
+                    neighCtx.satMob = s.satMobs[1];
+                    neighCtx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+                    neighCtx.tServiceStop = Seconds(5.0);
+                    s.srcChoAlg->RegisterNeighborCell(neighCtx);
+
+                    // Prepare CHO at t = 180 ms (completes by ~270 ms with 40 ms ISL delay).
+                    Simulator::Schedule(MilliSeconds(180),
+                                        [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+                    // Cut source Uu reconfigs after CHO prep and send pre-CHO DL/UL traffic so
+                    // Sat 0's AM PDCP SNs are non-zero before autonomous CHO executes at 600 ms.
+                    Simulator::Schedule(MilliSeconds(310),
+                                        [&]() { srcRrcSpy.dropAllReconfigs = true; });
+                    for (uint32_t i = 0; i < 6u; ++i)
+                    {
+                        Simulator::Schedule(MilliSeconds(320 + i * 20), [&, i]() {
+                            remoteDlTx.Send(i, 0xA1);
+                            ueUlTx.Send(i, 0xA2);
+                        });
+                    }
+
+                    // On target Sat 1 HandoverEndOk (Path Switch Ack -> CONNECTED_NORMALLY while
+                    // Sat 0's SN STATUS TRANSFER is ~80 ms away over the 40 ms ISL), invoke
+                    // ResetContextForFreshConnection() on Sat 1 so m_drbMap is empty when Sat 0's
+                    // real serialized X2 SN STATUS TRANSFER arrives.
+                    auto onHoEndOk =
+                        std::make_shared<std::function<void(uint64_t, uint16_t, uint16_t)>>(
+                            [&, sat1Rrc](uint64_t imsi, uint16_t /*cellId*/, uint16_t rnti) {
+                                ++tgtHoEndOkCount;
+                                Simulator::Schedule(MilliSeconds(5), [&, sat1Rrc, imsi, rnti]() {
+                                    tgtRrcSpy.dropAllConnSetups = true;
+                                    NrRrcSap::RrcConnectionRequest creq{};
+                                    creq.ueIdentity = imsi;
+                                    sat1Rrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(
+                                        rnti,
+                                        creq);
+                                    Simulator::Schedule(MilliSeconds(1), [&, sat1Rrc, rnti]() {
+                                        resetRan = true;
+                                        resetTime = Simulator::Now();
+                                        if (sat1Rrc->HasUeManager(rnti))
+                                        {
+                                            Ptr<NrUeManager> mgr = sat1Rrc->GetUeManager(rnti);
+                                            drbMapEmptyAfterReset =
+                                                (mgr->GetState() == NrUeManager::CONNECTION_SETUP &&
+                                                 mgr->GetDrbMap().empty());
+                                        }
+                                    });
+                                });
+                            });
+                    auto hoEndCb = MakeBoundCallback(
+                        +[](std::shared_ptr<std::function<void(uint64_t, uint16_t, uint16_t)>> cb,
+                            uint64_t imsi,
+                            uint16_t cellId,
+                            uint16_t rnti) { (*cb)(imsi, cellId, rnti); },
+                        onHoEndOk);
+                    sat1Rrc->TraceConnectWithoutContext("HandoverEndOk", hoEndCb);
+                    cleanup.extraCleanup = [sat1Rrc, hoEndCb]() {
+                        sat1Rrc->TraceDisconnectWithoutContext("HandoverEndOk", hoEndCb);
+                    };
+
+                    Simulator::Stop(MilliSeconds(1050));
+                    Simulator::Run();
+
+                    capturedSnMsgs = tgtX2Spy.snStatusMsgs;
+                    capturedSnTimes = tgtX2Spy.snStatusTimes;
+                }
+
+                Check(err, x2DelaySet, "40 ms X2 ISL channel delay must be configured");
+                Check(err,
+                      tgtHoEndOkCount == 1u,
+                      "Autonomous CHO must complete HandoverEndOk on target Sat 1");
+                Check(err,
+                      resetRan && drbMapEmptyAfterReset,
+                      "ResetContextForFreshConnection() must clear target Sat 1 m_drbMap and "
+                      "enter CONNECTION_SETUP");
+                Check(err,
+                      capturedSnMsgs.size() == 1u && capturedSnTimes.size() == 1u,
+                      "Target Sat 1 must receive Sat 0's real serialized X2 SN STATUS TRANSFER "
+                      "over NrEpcX2 (got " +
+                          std::to_string(capturedSnMsgs.size()) + ")");
+                if (capturedSnMsgs.size() == 1u && capturedSnTimes.size() == 1u)
+                {
+                    Check(err,
+                          capturedSnTimes[0] > resetTime,
+                          "Delayed X2 SN STATUS TRANSFER must arrive AFTER "
+                          "ResetContextForFreshConnection()");
+                    Check(err,
+                          !capturedSnMsgs[0].erabsSubjectToStatusTransferList.empty() &&
+                              capturedSnMsgs[0].erabsSubjectToStatusTransferList[0].dlPdcpSn >= 3u,
+                          "Delayed X2 SN STATUS TRANSFER must carry non-zero AM DRB PDCP SNs "
+                          "from source Sat 0");
+                }
+            });
+    }
+
+    void DoRun() override
+    {
+        // Part 1: NrGnbRrc::DoRecvSnStatusTransfer() sourceCellId, oldGnbUeX2apId, and
+        // m_awaitingSnStatusTransfer validation.
+        VerifySourceContextMismatchGuards(false);
+        VerifySourceContextMismatchGuards(true);
+        VerifyNotAwaitingSnStatusTransferGuards();
+
+        // Part 2: NrUeManager::RecvSnStatusTransfer() missing-DRB resilience (no NS_ASSERT_MSG).
+        VerifyRecvSnStatusTransferMissingDrbResilience();
+
+        // Part 3: NrGnbRrc::RemoveUe() RNTI reservation while awaiting SN STATUS TRANSFER +
+        // post-expiry RNTI reuse protection.
+        VerifyRemoveUeReservesRntiWhileAwaitingSnStatusTransfer();
+
+        // Part 4: ResetContextForFreshConnection() + delayed X2 SN STATUS TRANSFER (both empty
+        // m_drbMap crash path and recreated DRB 3 silent SN overwrite path).
+        VerifyResetContextForFreshConnectionDelayedSnStatusTransfer();
+
+        // Part 5: Full-stack 2-satellite NTN CHO over 40 ms X2 ISL delay with real NrEpcX2.
+        VerifyE2eNtnChoIslDelayResetContextSnStatusTransfer();
+    }
+};
+
+/**
+ * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
  */
 class NrNtnChoGroupHoTestSuite : public TestSuite
@@ -21526,6 +23206,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnGnbRrcDrbidQfiMappingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHoNonContiguousQfiDrbTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnChoEmptyOrRestrictedCancelTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnSnStatusTransferContextAndRntiGuardTestCase(), Duration::QUICK);
     }
 };
 
