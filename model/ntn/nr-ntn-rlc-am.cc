@@ -966,6 +966,7 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
 
     // Acknowledge all SNs in [m_txNextAck, ackSn) that are not NACKed
     const bool is18 = (m_snFieldLength >= 18);
+    const bool hadRetx = (!m_retxSnQueue.empty() || m_retxBytes > 0U);
     bool erasedAny = false;
     std::vector<Ptr<Packet>> ackedSdus;
     uint32_t sn = oldTxNextAck;
@@ -1012,6 +1013,10 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
                            }),
             m_retxSnQueue.end());
     }
+    if (m_retxSnQueue.empty())
+    {
+        m_retxBytes = 0U;
+    }
 
     // TS 38.322 Sec. 5.2.3.1.1: advance TX_Next_Ack to the smallest unacked SN in
     // [TX_Next_Ack, TX_Next].
@@ -1031,12 +1036,26 @@ NrNtnRlcAm::ProcessStatusPdu(const NrNtnRlcAmHeader& hdr)
         m_pollRetransmitPending = false;
     }
 
-    if (!m_retxSnQueue.empty() || (m_txNextAck != oldTxNextAck && !m_txQueue.empty()))
+    const bool retxDrained = hadRetx && m_retxSnQueue.empty();
+    const bool hasPendingBuffer = (m_txQueueBytes > 0 || m_retxBytes > 0 ||
+                                   (m_statusTriggered && !m_statusProhibitTimer.IsPending()));
+    if (!m_retxSnQueue.empty() || (m_txNextAck != oldTxNextAck && !m_txQueue.empty()) ||
+        retxDrained)
     {
+        // TS 38.322 Sec. 5.2.3.1.1 & 5.5 / TS 38.321 Sec. 5.4.5: report updated buffer volume,
+        // including an explicit zero BSR when a positive STATUS ACK drains the RETX queue to 0,
+        // so MAC/scheduler drops stale RETX occupancy instead of scheduling phantom grants.
         SendBufferStatusReport();
-        if (!m_bsrTimer.IsPending())
+        if (hasPendingBuffer)
         {
-            m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+            if (!m_bsrTimer.IsPending())
+            {
+                m_bsrTimer = Simulator::Schedule(m_bsrTimerVal, &NrNtnRlcAm::ExpireBsrTimer, this);
+            }
+        }
+        else
+        {
+            m_bsrTimer.Cancel();
         }
     }
 

@@ -229,37 +229,60 @@ NrMacSchedulerLCG::AssignedData(uint8_t lcId, uint32_t size, std::string type)
                                   << ", RLC RX=" << m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize
                                   << ", RLC TX=" << m_lcMap.at(lcId)->m_rlcTransmissionQueueSize);
 
+    uint32_t rlcOverhead = 0;
+    // The following logic of selecting the overhead is
+    // inherited from the LTE module scheduler API
+    if (lcId == 1 && type == "DL")
+    {
+        // for SRB1 (using RLC AM) it's better to
+        // overestimate RLC overhead rather than
+        // underestimate it and risk unneeded
+        // segmentation which increases delay
+        rlcOverhead = 4;
+    }
+    else
+    {
+        // minimum RLC overhead due to header
+        rlcOverhead = 2;
+    }
+
     if ((m_lcMap.at(lcId)->m_rlcStatusPduSize > 0) &&
         (size >= m_lcMap.at(lcId)->m_rlcStatusPduSize))
     {
         m_lcMap.at(lcId)->m_rlcStatusPduSize = 0;
     }
-    else if ((m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize > 0) &&
-             (size >= m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize))
+    else if (m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize > 0)
     {
-        m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize = 0;
-    }
-    else if (m_lcMap.at(lcId)->m_rlcTransmissionQueueSize >
-             0) // if not enough size for retransmission use if for transmission if there is any
-                // data to be transmitted
-    {
-        uint32_t rlcOverhead = 0;
-        // The following logic of selecting the overhead is
-        // inherited from the LTE module scheduler API
-        if (lcId == 1 && type == "DL")
+        if (size >= m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize)
         {
-            // for SRB1 (using RLC AM) it's better to
-            // overestimate RLC overhead rather than
-            // underestimate it and risk unneeded
-            // segmentation which increases delay
-            rlcOverhead = 4;
+            m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize = 0;
+        }
+        else if (size <= rlcOverhead)
+        {
+            // Guard against unsigned underflow when the TX opportunity cannot cover RLC overhead.
+            NS_LOG_WARN("Assigned size (" << size << " B) does not exceed RLC overhead ("
+                                          << rlcOverhead << " B) for LCID " << +lcId
+                                          << "; leaving RLC RETX queue unchanged.");
         }
         else
         {
-            // minimum RLC overhead due to header
-            rlcOverhead = 2;
+            // 3GPP TS 38.322 Sec. 5.2.3.1 / 5.5: NR AM RLC supports byte-level re-segmentation
+            // on grants smaller than the queued retransmission, while non-resegmenting NrRlcAm
+            // synchronously restores its exact retxQueueSize when a PDU does not fit. Decrement
+            // by (size - rlcOverhead) so re-segmentation and stale RETX occupancy drain safely.
+            const uint32_t payloadBytes = size - rlcOverhead;
+            if (payloadBytes >= m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize)
+            {
+                m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize = 0;
+            }
+            else
+            {
+                m_lcMap.at(lcId)->m_rlcRetransmissionQueueSize -= payloadBytes;
+            }
         }
-
+    }
+    else if (m_lcMap.at(lcId)->m_rlcTransmissionQueueSize > 0)
+    {
         if (size <= rlcOverhead)
         {
             // Guard against unsigned underflow when the TX opportunity cannot cover RLC overhead.

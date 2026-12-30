@@ -199,9 +199,13 @@ NrRlcAm::DoTransmitPdcpPdu(Ptr<Packet> p)
     }
 
     /** Transmit Buffer Status Report */
-    DoTransmitBufferStatusReport();
-    m_bsrTimer.Cancel();
-    m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+    if (m_txonBufferSize > 0 || m_retxBufferSize > 0 ||
+        (m_statusPduRequested && !m_statusProhibitTimer.IsPending()))
+    {
+        DoTransmitBufferStatusReport();
+        m_bsrTimer.Cancel();
+        m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+    }
 }
 
 /**
@@ -1201,6 +1205,7 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
 
         bool incrementVtA = true;
         bool vtAAdvanced = false;
+        const bool hadRetx = (m_retxBufferSize > 0);
         std::vector<Ptr<Packet>> ackedSdus;
 
         for (sn = m_vtA; sn < ackSn && sn < m_vtS; sn++)
@@ -1324,16 +1329,24 @@ NrRlcAm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
 
         } // loop over SN : VT(A) <= SN < ACK SN
 
-        // 3GPP TS 38.322 Sec. 5.3.2 & 5.5 / TS 38.321 Sec. 5.4.5:
-        // Report pending retransmission volume (or queued TX volume unblocked by
-        // advancing VT(A)) to MAC and re-arm m_bsrTimer so SRB1 and AM DRBs do not
-        // deadlock after m_pollRetransmitTimer is cancelled or if an UL BSR TB is
-        // lost or an UL grant is smaller than the retx PDU.
-        if (m_retxBufferSize > 0 || (vtAAdvanced && m_txonBufferSize > 0))
+        const bool retxDrained = hadRetx && (m_retxBufferSize == 0);
+        const bool hasPendingBuffer =
+            (m_txonBufferSize > 0 || m_retxBufferSize > 0 ||
+             (m_statusPduRequested && !m_statusProhibitTimer.IsPending()));
+
+        // 3GPP TS 38.322 Sec. 5.2.3.1.1, 5.3.2 & 5.5 / TS 38.321 Sec. 5.4.5:
+        // Report pending retransmission volume, queued TX volume unblocked by advancing
+        // VT(A), or an updated/zero BSR when a positive STATUS ACK drains the RETX buffer
+        // from > 0 to 0 so MAC/scheduler drops stale RETX occupancy instead of phantom-DL
+        // scheduling. Cancel m_bsrTimer when all queues are now empty.
+        if (m_retxBufferSize > 0 || (vtAAdvanced && m_txonBufferSize > 0) || retxDrained)
         {
             DoTransmitBufferStatusReport();
             m_bsrTimer.Cancel();
-            m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+            if (hasPendingBuffer)
+            {
+                m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
+            }
         }
 
         if (m_rlcSapUser != nullptr)
@@ -1409,20 +1422,8 @@ NrRlcAm::Reestablish()
     ReestablishRxSide();
     ResetEntityEpoch();
 
-    // Explicitly send an all-zero BSR so MAC/scheduler drops stale DL buffer state
-    // for this LCID (DoTransmitBufferStatusReport suppresses zero-sized reports).
-    if (m_macSapProvider != nullptr)
-    {
-        NrMacSapProvider::BufferStatusReportParameters r{};
-        r.rnti = m_rnti;
-        r.lcid = m_lcid;
-        r.txQueueSize = 0;
-        r.txQueueHolDelay = 0;
-        r.retxQueueSize = 0;
-        r.retxQueueHolDelay = 0;
-        r.statusPduSize = 0;
-        m_macSapProvider->BufferStatusReport(r);
-    }
+    // Report a zeroed BSR so MAC/scheduler drops stale buffer state for this LCID.
+    DoTransmitBufferStatusReport();
 }
 
 void
@@ -1600,19 +1601,12 @@ NrRlcAm::DoTransmitBufferStatusReport()
         r.statusPduSize = 0;
     }
 
-    if (r.txQueueSize != 0 || r.retxQueueSize != 0 || r.statusPduSize != 0)
+    NS_LOG_INFO("Send BufferStatusReport: " << r.txQueueSize << ", " << r.txQueueHolDelay << ", "
+                                            << r.retxQueueSize << ", " << r.retxQueueHolDelay
+                                            << ", " << r.statusPduSize);
+    if (m_macSapProvider != nullptr)
     {
-        NS_LOG_INFO("Send BufferStatusReport: " << r.txQueueSize << ", " << r.txQueueHolDelay
-                                                << ", " << r.retxQueueSize << ", "
-                                                << r.retxQueueHolDelay << ", " << r.statusPduSize);
-        if (m_macSapProvider != nullptr)
-        {
-            m_macSapProvider->BufferStatusReport(r);
-        }
-    }
-    else
-    {
-        NS_LOG_INFO("BufferStatusReport don't needed");
+        m_macSapProvider->BufferStatusReport(r);
     }
 }
 
@@ -1709,10 +1703,10 @@ NrRlcAm::ExpirePollRetransmitTimer()
         }
     }
 
-    DoTransmitBufferStatusReport();
     if (m_txonBufferSize + m_retxBufferSize > 0 ||
         (m_statusPduRequested && !m_statusProhibitTimer.IsPending()))
     {
+        DoTransmitBufferStatusReport();
         m_bsrTimer.Cancel();
         m_bsrTimer = Simulator::Schedule(m_bsrTimerValue, &NrRlcAm::ExpireBsrTimer, this);
     }
