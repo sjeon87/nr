@@ -234,10 +234,12 @@ class NR_EXPORT NrUeManager : public Object
      *        (TS 38.300 Sec. 9.2.3.4 / TS 38.331 Sec. 5.3.5.13) without moving the UE out of
      *        CONNECTED_NORMALLY.
      *
-     * Previously prepared candidates omitted from @p candidates (including when @p candidates
-     * is empty or all entries are restricted/invalid) are cancelled via X2 HANDOVER CANCEL
-     * (TS 38.423 Sec. 8.2.4) and removed on the UE via condReconfigToRemoveList
-     * (TS 38.331 Sec. 5.3.5.13.3).
+     * Previously prepared undelivered candidates omitted from @p candidates are cancelled
+     * immediately via X2 HANDOVER CANCEL (TS 38.423 Sec. 8.2.4). Previously delivered candidates
+     * omitted from @p candidates (including when @p candidates is empty or all entries are
+     * restricted/invalid) are removed on the UE via condReconfigToRemoveList
+     * (TS 38.331 Sec. 5.3.5.13.3), and their X2 HANDOVER CANCEL is deferred until the UE
+     * acknowledges removal via RRCReconfigurationComplete.
      *
      * @param candidates Candidate target cells and their conditional execution criteria.
      */
@@ -350,11 +352,14 @@ class NR_EXPORT NrUeManager : public Object
     void RecvSnStatusTransfer(NrEpcX2SapUser::SnStatusTransferParams params);
 
     /**
-     * Take the necessary actions in response to the reception of an X2 UE CONTEXT RELEASE message
+     * Take the necessary actions in response to the reception of an X2 UE CONTEXT RELEASE message.
      *
-     * @param params the SN STATUS
+     * @param params The UE CONTEXT RELEASE parameters.
+     * @param isChoRelease True when @p params.oldGnbUeX2apId matched a live CHO preparation
+     *        transaction rather than a reactive handover.
      */
-    void RecvUeContextRelease(NrEpcX2SapUser::UeContextReleaseParams params);
+    void RecvUeContextRelease(NrEpcX2SapUser::UeContextReleaseParams params,
+                              bool isChoRelease = false);
 
     /**
      * Take the necessary actions in response to the reception of an X2 UE CONTEXT RELEASE message
@@ -856,9 +861,11 @@ class NR_EXPORT NrUeManager : public Object
     };
 
     /**
-     * @brief Allocate the lowest unused condReconfigId in 1..NrRrcSap::MaxNrofCondCells (1..8).
+     * @brief Allocate an unused condReconfigId in 1..NrRrcSap::MaxNrofCondCells (1..8) among
+     *        active CHO candidates, preferring IDs not pending removal before reusing slots
+     *        queued in condReconfigToRemoveList (TS 38.331 Sec. 5.3.5.13.3).
      *
-     * @return Allocated condReconfigId in 1..8, or 0 if all 8 slots are occupied.
+     * @return Allocated condReconfigId in 1..8, or 0 if all 8 active slots are occupied.
      */
     uint8_t AllocateCondReconfigId() const;
 
@@ -913,8 +920,9 @@ class NR_EXPORT NrUeManager : public Object
     void OnSnStatusSyncTimeout();
 
     /**
-     * @brief Deliver conditionalReconfiguration (haveMobilityControlInfo=false) to the UE
-     *        once all pending CHO candidates have received X2 HANDOVER REQUEST ACK.
+     * @brief Deliver pending condReconfigToRemoveList entries and any ACKed dirty CHO candidates
+     *        in conditionalReconfiguration (haveMobilityControlInfo=false) to the UE without
+     *        blocking behind other still-unacknowledged CHO preparations.
      */
     void SendConditionalReconfigurationIfReady();
 
@@ -2400,6 +2408,7 @@ class NR_EXPORT NrGnbRrc : public Object
     {
         uint16_t rnti{0};                              ///< Source cell C-RNTI of the UE
         uint16_t targetCellId{0};                      ///< Candidate target physical cell ID
+        uint16_t targetX2apId{0};                      ///< Target gNB UE X2AP ID (target RNTI)
         ChoPrepState state{ChoPrepState::ACTIVE_PREP}; ///< Current transaction lifecycle state
         EventId cleanupEvent; ///< Bounded expiry timer for CANCELLED_OR_TIMED_OUT entries
     };
