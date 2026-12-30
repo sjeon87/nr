@@ -5287,6 +5287,16 @@ NrUeRrc::CancelCondEntryTimers(StoredCondReconfig& entry)
 }
 
 void
+NrUeRrc::CancelPendingChoExecution()
+{
+    if (m_choExecuteEvent.IsPending())
+    {
+        Simulator::Cancel(m_choExecuteEvent);
+    }
+    m_choExecuteCondReconfigId = 0;
+}
+
+void
 NrUeRrc::ClearConditionalReconfigurations()
 {
     NS_LOG_FUNCTION(this);
@@ -5294,10 +5304,7 @@ NrUeRrc::ClearConditionalReconfigurations()
     {
         Simulator::Cancel(m_choPeriodicEvalEvent);
     }
-    if (m_choExecuteEvent.IsPending())
-    {
-        Simulator::Cancel(m_choExecuteEvent);
-    }
+    CancelPendingChoExecution();
     for (auto& [id, entry] : m_varConditionalReconfig)
     {
         CancelCondEntryTimers(entry);
@@ -5306,10 +5313,58 @@ NrUeRrc::ClearConditionalReconfigurations()
 }
 
 void
+NrUeRrc::UpdateChoPeriodicEvalTimer()
+{
+    if (m_state != CONNECTED_NORMALLY || m_varConditionalReconfig.empty())
+    {
+        if (m_choPeriodicEvalEvent.IsPending())
+        {
+            Simulator::Cancel(m_choPeriodicEvalEvent);
+        }
+        return;
+    }
+
+    bool hasD1 = false;
+    for (const auto& [id, entry] : m_varConditionalReconfig)
+    {
+        for (const auto& cond : entry.condExecutionCond)
+        {
+            if (cond.eventType == NrRrcSap::CondTriggerConfig::COND_EVENT_D1)
+            {
+                hasD1 = true;
+                break;
+            }
+        }
+        if (hasD1)
+        {
+            break;
+        }
+    }
+
+    if (hasD1)
+    {
+        GetOwnMobilityModel();
+        if (!m_choPeriodicEvalEvent.IsPending() && !m_choExecuteEvent.IsPending())
+        {
+            m_choPeriodicEvalEvent =
+                Simulator::Schedule(MilliSeconds(10), &NrUeRrc::PeriodicChoEvaluate, this);
+        }
+    }
+    else if (m_choPeriodicEvalEvent.IsPending())
+    {
+        Simulator::Cancel(m_choPeriodicEvalEvent);
+    }
+}
+
+void
 NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfiguration& cfg)
 {
     NS_LOG_FUNCTION(this << cfg.condReconfigToRemoveList.size()
                          << cfg.condReconfigToAddModList.size());
+    const bool hadPendingExec = m_choExecuteEvent.IsPending();
+    const uint8_t pendingExecId = m_choExecuteCondReconfigId;
+    bool invalidatePendingExec = false;
+
     for (uint8_t removeId : cfg.condReconfigToRemoveList)
     {
         auto it = m_varConditionalReconfig.find(removeId);
@@ -5317,6 +5372,10 @@ NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfigurat
         {
             CancelCondEntryTimers(it->second);
             m_varConditionalReconfig.erase(it);
+        }
+        if (hadPendingExec && removeId == pendingExecId)
+        {
+            invalidatePendingExec = true;
         }
     }
 
@@ -5354,6 +5413,10 @@ NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfigurat
                     it->second.condRrcReconfig = item.condRrcReconfig;
                 }
                 it->second.condStates.assign(item.condExecutionCond.size(), CondTriggerState{});
+                if (hadPendingExec && item.condReconfigId == pendingExecId)
+                {
+                    invalidatePendingExec = true;
+                }
             }
             else if (item.condRrcReconfig)
             {
@@ -5368,6 +5431,10 @@ NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfigurat
             stored.condRrcReconfig = item.condRrcReconfig;
             stored.condStates.assign(item.condExecutionCond.size(), CondTriggerState{});
             m_varConditionalReconfig[item.condReconfigId] = std::move(stored);
+            if (hadPendingExec && item.condReconfigId == pendingExecId)
+            {
+                invalidatePendingExec = true;
+            }
         }
     }
 
@@ -5377,38 +5444,18 @@ NrUeRrc::ApplyConditionalReconfiguration(const NrRrcSap::ConditionalReconfigurat
         return;
     }
 
-    bool hasD1 = false;
-    for (const auto& [id, entry] : m_varConditionalReconfig)
+    if (m_choExecuteEvent.IsPending())
     {
-        for (const auto& cond : entry.condExecutionCond)
+        auto pendingIt = m_varConditionalReconfig.find(m_choExecuteCondReconfigId);
+        if (invalidatePendingExec || pendingIt == m_varConditionalReconfig.end() ||
+            !IsCondReconfigFulfilled(pendingIt->second))
         {
-            if (cond.eventType == NrRrcSap::CondTriggerConfig::COND_EVENT_D1)
-            {
-                hasD1 = true;
-                break;
-            }
+            CancelPendingChoExecution();
         }
-        if (hasD1)
-        {
-            break;
-        }
-    }
-
-    if (hasD1)
-    {
-        GetOwnMobilityModel();
-        if (!m_choPeriodicEvalEvent.IsPending())
-        {
-            m_choPeriodicEvalEvent =
-                Simulator::Schedule(MilliSeconds(10), &NrUeRrc::PeriodicChoEvaluate, this);
-        }
-    }
-    else if (m_choPeriodicEvalEvent.IsPending())
-    {
-        Simulator::Cancel(m_choPeriodicEvalEvent);
     }
 
     EvaluateConditionalReconfigurations();
+    UpdateChoPeriodicEvalTimer();
 }
 
 bool
@@ -5776,6 +5823,41 @@ NrUeRrc::EvaluateSingleCondTrigger(uint8_t condReconfigId,
 }
 
 bool
+NrUeRrc::IsCondReconfigFulfilled(const StoredCondReconfig& entry)
+{
+    if (!entry.condRrcReconfig || !entry.condRrcReconfig->haveMobilityControlInfo ||
+        entry.condExecutionCond.empty() ||
+        entry.condStates.size() != entry.condExecutionCond.size())
+    {
+        return false;
+    }
+
+    const uint16_t targetCellId = entry.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+    // TS 38.331 Sec. 5.3.5.13.4: ALL conditions in condExecutionCond must be fulfilled (AND).
+    for (std::size_t idx = 0; idx < entry.condExecutionCond.size(); ++idx)
+    {
+        if (!entry.condStates[idx].fulfilled)
+        {
+            return false;
+        }
+        const NrRrcSap::CondTriggerConfig& cond = entry.condExecutionCond[idx];
+        if (cond.eventType == NrRrcSap::CondTriggerConfig::COND_EVENT_T1)
+        {
+            // TS 38.331 Sec. 5.5.4.19: T1 has no TTT; verify the active window still holds now.
+            if (!IsCondEntrySatisfiedNow(cond, targetCellId))
+            {
+                return false;
+            }
+        }
+        else if (cond.timeToTrigger <= Time(0) && IsCondLeavingSatisfiedNow(cond, targetCellId))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool
 NrUeRrc::CheckAndScheduleChoExecution()
 {
     if (m_state != CONNECTED_NORMALLY || m_choExecuteEvent.IsPending())
@@ -5789,24 +5871,7 @@ NrUeRrc::CheckAndScheduleChoExecution()
 
     for (const auto& [id, entry] : m_varConditionalReconfig)
     {
-        if (!entry.condRrcReconfig || !entry.condRrcReconfig->haveMobilityControlInfo ||
-            entry.condExecutionCond.empty() ||
-            entry.condStates.size() != entry.condExecutionCond.size())
-        {
-            continue;
-        }
-
-        // TS 38.331 Sec. 5.3.5.13.4: ALL conditions in condExecutionCond must be fulfilled (AND).
-        bool allFulfilled = true;
-        for (const auto& st : entry.condStates)
-        {
-            if (!st.fulfilled)
-            {
-                allFulfilled = false;
-                break;
-            }
-        }
-        if (!allFulfilled)
+        if (!IsCondReconfigFulfilled(entry))
         {
             continue;
         }
@@ -5829,6 +5894,7 @@ NrUeRrc::CheckAndScheduleChoExecution()
 
     if (found)
     {
+        m_choExecuteCondReconfigId = bestId;
         m_choExecuteEvent =
             Simulator::ScheduleNow(&NrUeRrc::ExecutePendingConditionalHandover, this, bestId);
         return true;
@@ -5840,10 +5906,21 @@ void
 NrUeRrc::EvaluateConditionalReconfigurations()
 {
     NS_LOG_FUNCTION(this);
-    if (m_state != CONNECTED_NORMALLY || m_varConditionalReconfig.empty() ||
-        m_choExecuteEvent.IsPending())
+    if (m_state != CONNECTED_NORMALLY || m_varConditionalReconfig.empty())
     {
         return;
+    }
+    bool invalidatedPendingExec = false;
+    if (m_choExecuteEvent.IsPending())
+    {
+        auto pendingIt = m_varConditionalReconfig.find(m_choExecuteCondReconfigId);
+        if (pendingIt != m_varConditionalReconfig.end() &&
+            IsCondReconfigFulfilled(pendingIt->second))
+        {
+            return;
+        }
+        CancelPendingChoExecution();
+        invalidatedPendingExec = true;
     }
 
     for (auto& [id, entry] : m_varConditionalReconfig)
@@ -5866,20 +5943,29 @@ NrUeRrc::EvaluateConditionalReconfigurations()
     }
 
     CheckAndScheduleChoExecution();
+    if (invalidatedPendingExec)
+    {
+        UpdateChoPeriodicEvalTimer();
+    }
 }
 
 void
 NrUeRrc::ExecutePendingConditionalHandover(uint8_t condReconfigId)
 {
     NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId));
+    m_choExecuteCondReconfigId = 0;
     if (m_state != CONNECTED_NORMALLY)
     {
         return;
     }
     auto it = m_varConditionalReconfig.find(condReconfigId);
-    if (it == m_varConditionalReconfig.end() || !it->second.condRrcReconfig ||
-        !it->second.condRrcReconfig->haveMobilityControlInfo)
+    if (it == m_varConditionalReconfig.end() || !IsCondReconfigFulfilled(it->second))
     {
+        if (!m_varConditionalReconfig.empty())
+        {
+            EvaluateConditionalReconfigurations();
+            UpdateChoPeriodicEvalTimer();
+        }
         return;
     }
 
@@ -5910,24 +5996,54 @@ void
 NrUeRrc::OnChoT1Expiry(uint8_t condReconfigId, std::size_t condIdx)
 {
     NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId) << condIdx);
-    if (m_state != CONNECTED_NORMALLY || !m_varConditionalReconfig.contains(condReconfigId))
+    if (m_state != CONNECTED_NORMALLY)
     {
         return;
     }
+    auto it = m_varConditionalReconfig.find(condReconfigId);
+    if (it == m_varConditionalReconfig.end() || condIdx >= it->second.condExecutionCond.size() ||
+        condIdx >= it->second.condStates.size())
+    {
+        return;
+    }
+
+    const NrRrcSap::CondTriggerConfig& cond = it->second.condExecutionCond[condIdx];
+    CondTriggerState& state = it->second.condStates[condIdx];
+    if (cond.eventType == NrRrcSap::CondTriggerConfig::COND_EVENT_T1 &&
+        IsCondLeavingSatisfiedNow(cond, 0))
+    {
+        // TS 38.331 Sec. 5.5.4.19 leaving condition T1-2: Mt > Thresh1 + Duration
+        state.fulfilled = false;
+        if (state.t1StartTimer.IsPending())
+        {
+            Simulator::Cancel(state.t1StartTimer);
+        }
+        if (state.t1ExpiryTimer.IsPending())
+        {
+            Simulator::Cancel(state.t1ExpiryTimer);
+        }
+        if (m_choExecuteEvent.IsPending() && m_choExecuteCondReconfigId == condReconfigId)
+        {
+            CancelPendingChoExecution();
+        }
+    }
+
     EvaluateConditionalReconfigurations();
+    UpdateChoPeriodicEvalTimer();
 }
 
 void
 NrUeRrc::OnChoConditionTttExpiry(uint8_t condReconfigId, std::size_t condIdx)
 {
     NS_LOG_FUNCTION(this << static_cast<uint16_t>(condReconfigId) << condIdx);
-    if (m_state != CONNECTED_NORMALLY || m_choExecuteEvent.IsPending())
+    if (m_state != CONNECTED_NORMALLY)
     {
         return;
     }
     auto it = m_varConditionalReconfig.find(condReconfigId);
     if (it == m_varConditionalReconfig.end() || condIdx >= it->second.condExecutionCond.size() ||
-        !it->second.condRrcReconfig || !it->second.condRrcReconfig->haveMobilityControlInfo)
+        condIdx >= it->second.condStates.size() || !it->second.condRrcReconfig ||
+        !it->second.condRrcReconfig->haveMobilityControlInfo)
     {
         return;
     }
@@ -5958,7 +6074,8 @@ NrUeRrc::OnChoConditionLeavingTttExpiry(uint8_t condReconfigId, std::size_t cond
     }
     auto it = m_varConditionalReconfig.find(condReconfigId);
     if (it == m_varConditionalReconfig.end() || condIdx >= it->second.condExecutionCond.size() ||
-        !it->second.condRrcReconfig || !it->second.condRrcReconfig->haveMobilityControlInfo)
+        condIdx >= it->second.condStates.size() || !it->second.condRrcReconfig ||
+        !it->second.condRrcReconfig->haveMobilityControlInfo)
     {
         return;
     }
@@ -5976,6 +6093,12 @@ NrUeRrc::OnChoConditionLeavingTttExpiry(uint8_t condReconfigId, std::size_t cond
         IsCondLeavingSatisfiedNow(it->second.condExecutionCond[condIdx], targetCellId))
     {
         state.fulfilled = false;
+        if (m_choExecuteEvent.IsPending() && m_choExecuteCondReconfigId == condReconfigId)
+        {
+            CancelPendingChoExecution();
+            EvaluateConditionalReconfigurations();
+            UpdateChoPeriodicEvalTimer();
+        }
     }
 }
 
@@ -5997,11 +6120,6 @@ NrUeRrc::PeriodicChoEvaluate()
         return;
     }
     EvaluateConditionalReconfigurations();
-    if (m_state == CONNECTED_NORMALLY && !m_varConditionalReconfig.empty() &&
-        !m_choExecuteEvent.IsPending())
-    {
-        m_choPeriodicEvalEvent =
-            Simulator::Schedule(MilliSeconds(10), &NrUeRrc::PeriodicChoEvaluate, this);
-    }
+    UpdateChoPeriodicEvalTimer();
 }
 } // namespace ns3

@@ -1186,6 +1186,26 @@ class NR_EXPORT NrUeRrc : public Object
                                    uint16_t targetCellId);
 
     /**
+     * @brief Cancel a pending ScheduleNow CHO execution event and clear its target ID.
+     */
+    void CancelPendingChoExecution();
+
+    /**
+     * @brief Check whether a stored CHO entry currently satisfies all execution conditions
+     *        (TS 38.331 Sec. 5.3.5.13.4 and Sec. 5.3.5.13.5).
+     *
+     * @param entry Stored conditional reconfiguration entry to verify.
+     * @return True if all execution conditions are currently fulfilled.
+     */
+    bool IsCondReconfigFulfilled(const StoredCondReconfig& entry);
+
+    /**
+     * @brief Synchronize m_choPeriodicEvalEvent with active CondEventD1 entries and pending
+     *        CHO execution state so continuous-velocity D1 evaluation never deadlocks.
+     */
+    void UpdateChoPeriodicEvalTimer();
+
+    /**
      * @brief Check if any candidate in VarConditionalReconfig has all conditions fulfilled and
      *        schedule autonomous execution if so.
      *
@@ -1254,8 +1274,9 @@ class NR_EXPORT NrUeRrc : public Object
 
     std::map<uint8_t, StoredCondReconfig>
         m_varConditionalReconfig;         ///< Stored UE CHO entries (VarConditionalReconfig)
-    EventId m_choPeriodicEvalEvent;       ///< Periodic evaluation timer for active CondEventD1
-    EventId m_choExecuteEvent;            ///< Guarded ScheduleNow event for CHO execution
+    EventId m_choPeriodicEvalEvent;        ///< Periodic evaluation timer for active CondEventD1
+    EventId m_choExecuteEvent;             ///< Guarded ScheduleNow event for CHO execution
+    uint8_t m_choExecuteCondReconfigId{0}; ///< Pending condReconfigId for m_choExecuteEvent
     Ptr<MobilityModel> m_ueMobility;       ///< Cached own UE MobilityModel (GNSS)
     bool m_ueMobilityCourseChangeConnected{false}; ///< True when CourseChange trace is connected
 
