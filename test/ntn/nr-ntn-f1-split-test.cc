@@ -10518,6 +10518,2290 @@ class NrNtnHelperMultiEpcMmeAndPerSatPointingTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Lightweight NrGnbNetDevice subclass skipping full PHY/MAC ConfigureCell() during
+ *        Node::Initialize() so isolated F1-C / RRC protocol lifecycle tests can register
+ *        gNB devices in NodeList without spectrum channels.
+ */
+class F1cLifecycleStubGnbNetDevice : public NrGnbNetDevice
+{
+  public:
+    /**
+     * @brief Get the TypeId.
+     *
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::NrNtnF1cLifecycleStubGnbNetDevice")
+                                .SetParent<NrGnbNetDevice>()
+                                .AddConstructor<F1cLifecycleStubGnbNetDevice>();
+        return tid;
+    }
+
+  protected:
+    void DoInitialize() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrUeCphySapProvider stub for isolated F1-C / Ideal-Real RRC lifecycle tests.
+ */
+class F1cLifecycleStubUeCphySapProvider : public NrUeCphySapProvider
+{
+  public:
+    /**
+     * @brief Construct stub CPHY provider tuned to @p arfcn.
+     *
+     * @param arfcn Carrier ARFCN owned by this UE BWP.
+     */
+    explicit F1cLifecycleStubUeCphySapProvider(uint32_t arfcn = 100)
+        : m_arfcn(arfcn)
+    {
+    }
+
+    void Reset() override
+    {
+    }
+
+    void StartCellSearch(uint32_t arfcn) override
+    {
+        m_arfcn = arfcn;
+    }
+
+    void SynchronizeWithGnb(uint16_t cellId) override
+    {
+        m_cellId = cellId;
+    }
+
+    void SynchronizeWithGnb(uint16_t cellId, uint32_t arfcn) override
+    {
+        m_cellId = cellId;
+        m_arfcn = arfcn;
+    }
+
+    uint16_t GetCellId() override
+    {
+        return m_cellId;
+    }
+
+    uint32_t GetArfcn() override
+    {
+        return m_arfcn;
+    }
+
+    void SetNumerology(uint16_t) override
+    {
+    }
+
+    void SetDlBandwidth(uint16_t) override
+    {
+    }
+
+    void ConfigureUplink(uint32_t, uint16_t) override
+    {
+    }
+
+    void ConfigureReferenceSignalPower(int8_t) override
+    {
+    }
+
+    void SetRnti(uint16_t) override
+    {
+    }
+
+    void SetTransmissionMode(uint8_t) override
+    {
+    }
+
+    void SetSrsConfigurationIndex(uint16_t) override
+    {
+    }
+
+    void SetPa(double) override
+    {
+    }
+
+    void SetRsrpFilterCoefficient(uint8_t) override
+    {
+    }
+
+    void ResetPhyAfterRlf() override
+    {
+    }
+
+    void ResetRlfParams() override
+    {
+    }
+
+    void StartInSyncDetection() override
+    {
+    }
+
+    void StartRadioLinkMonitoring() override
+    {
+    }
+
+    void StopRadioLinkMonitoring() override
+    {
+    }
+
+    Time GetLastDciTime() override
+    {
+        return Seconds(0);
+    }
+
+    void SetImsi(uint64_t) override
+    {
+    }
+
+    void SetSymbolsPerSlot(uint32_t) override
+    {
+    }
+
+    void SetPattern(std::string) override
+    {
+    }
+
+    void SetDlCtrlSyms(uint8_t) override
+    {
+    }
+
+    void SetUlCtrlSyms(uint8_t) override
+    {
+    }
+
+    void SetNumRbPerRbg(uint32_t) override
+    {
+    }
+
+  private:
+    uint16_t m_cellId{0};  ///< Synchronized cell ID
+    uint32_t m_arfcn{100}; ///< Configured carrier ARFCN
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrUeCmacSapProvider stub for isolated F1-C / Ideal-Real RRC lifecycle tests.
+ */
+class F1cLifecycleStubUeCmacSapProvider : public NrUeCmacSapProvider
+{
+  public:
+    void ConfigureRach(RachConfig) override
+    {
+    }
+
+    void StartContentionBasedRandomAccessProcedure() override
+    {
+    }
+
+    void StartNonContentionBasedRandomAccessProcedure(uint16_t, uint8_t, uint8_t) override
+    {
+    }
+
+    void AddLc(uint8_t, LogicalChannelConfig, NrMacSapUser*) override
+    {
+    }
+
+    void RemoveLc(uint8_t) override
+    {
+    }
+
+    void Reset() override
+    {
+    }
+
+    void SetRnti(uint16_t) override
+    {
+    }
+
+    void NotifyConnectionSuccessful() override
+    {
+    }
+
+    void SetImsi(uint64_t) override
+    {
+    }
+
+    void RegisterToGnb(uint16_t) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrUeCcmRrcSapProvider stub for isolated F1-C / Ideal-Real RRC lifecycle tests.
+ */
+class F1cLifecycleStubUeCcmRrcSapProvider : public NrUeCcmRrcSapProvider
+{
+  public:
+    std::vector<LcsConfig> AddLc(uint8_t lcId,
+                                 NrUeCmacSapProvider::LogicalChannelConfig lcConfig,
+                                 NrMacSapUser* msu) override
+    {
+        LcsConfig cfg{};
+        cfg.componentCarrierId = 0;
+        cfg.lcConfig = lcConfig;
+        cfg.msu = msu;
+        (void)lcId;
+        return {cfg};
+    }
+
+    std::vector<uint16_t> RemoveLc(uint8_t) override
+    {
+        return {0};
+    }
+
+    void Reset() override
+    {
+    }
+
+    void NotifyConnectionReconfigurationMsg() override
+    {
+    }
+
+    NrMacSapUser* ConfigureSignalBearer(uint8_t,
+                                        NrUeCmacSapProvider::LogicalChannelConfig,
+                                        NrMacSapUser* msu) override
+    {
+        return msu;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrMacSapProvider stub for UE RLC bearers in isolated F1-C lifecycle tests.
+ */
+class F1cLifecycleStubUeMacSapProvider : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters) override
+    {
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters) override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Recording NrAsSapUser spy tracking UE NAS connection success, failure, and release.
+ */
+class F1cLifecycleSpyAsSapUser : public NrAsSapUser
+{
+  public:
+    void NotifyConnectionSuccessful() override
+    {
+        ++connectionSuccessfulCount;
+    }
+
+    void NotifyConnectionFailed() override
+    {
+        ++connectionFailedCount;
+    }
+
+    void NotifyConnectionReleased() override
+    {
+        ++connectionReleasedCount;
+    }
+
+    void DeactivateQosFlow(uint8_t) override
+    {
+    }
+
+    void RecvData(Ptr<Packet>, uint8_t) override
+    {
+    }
+
+    uint32_t connectionSuccessfulCount{0}; ///< Total NotifyConnectionSuccessful callbacks
+    uint32_t connectionFailedCount{0};     ///< Total NotifyConnectionFailed callbacks
+    uint32_t connectionReleasedCount{0};   ///< Total NotifyConnectionReleased callbacks
+};
+
+/**
+ * @ingroup tests
+ * @brief Recording NrUeRrcSapProvider spy capturing DL RRC messages delivered by
+ *        NrGnbRrcProtocolIdeal without invoking NrUeRrc state assertions.
+ */
+class F1cLifecycleSpyUeRrcSapProvider : public NrUeRrcSapProvider
+{
+  public:
+    void CompleteSetup(CompleteSetupParameters) override
+    {
+        ++completeSetupCount;
+    }
+
+    void RecvSystemInformation(SystemInformation) override
+    {
+        ++sysInfoCount;
+    }
+
+    void RecvRrcConnectionSetup(RrcConnectionSetup msg) override
+    {
+        ++setupCount;
+        lastSetupTid = msg.rrcTransactionIdentifier;
+        lastSetupTime = Simulator::Now();
+    }
+
+    void RecvRrcConnectionReconfiguration(RrcConnectionReconfiguration) override
+    {
+        ++reconfCount;
+    }
+
+    void RecvRrcConnectionReestablishment(RrcConnectionReestablishment msg) override
+    {
+        ++reestCount;
+        lastReestTid = msg.rrcTransactionIdentifier;
+        lastReestTime = Simulator::Now();
+    }
+
+    void RecvRrcConnectionReestablishmentReject(RrcConnectionReestablishmentReject) override
+    {
+        ++reestRejectCount;
+        lastReestRejectTime = Simulator::Now();
+    }
+
+    void RecvRrcConnectionRelease(RrcConnectionRelease) override
+    {
+        ++releaseCount;
+    }
+
+    void RecvRrcConnectionReject(RrcConnectionReject msg) override
+    {
+        ++rejectCount;
+        lastRejectWaitTime = msg.waitTime;
+        lastRejectTime = Simulator::Now();
+    }
+
+    /**
+     * @brief Reset all recorded DL message counts and timestamps.
+     */
+    void ResetCounts()
+    {
+        completeSetupCount = 0;
+        sysInfoCount = 0;
+        setupCount = 0;
+        reconfCount = 0;
+        reestCount = 0;
+        reestRejectCount = 0;
+        releaseCount = 0;
+        rejectCount = 0;
+        lastSetupTid = 0;
+        lastReestTid = 0;
+        lastRejectWaitTime = 0;
+        lastSetupTime = Seconds(0);
+        lastReestTime = Seconds(0);
+        lastReestRejectTime = Seconds(0);
+        lastRejectTime = Seconds(0);
+    }
+
+    uint32_t completeSetupCount{0};      ///< CompleteSetup calls
+    uint32_t sysInfoCount{0};            ///< RecvSystemInformation calls
+    uint32_t setupCount{0};              ///< RecvRrcConnectionSetup calls
+    uint32_t reconfCount{0};             ///< RecvRrcConnectionReconfiguration calls
+    uint32_t reestCount{0};              ///< RecvRrcConnectionReestablishment calls
+    uint32_t reestRejectCount{0};        ///< RecvRrcConnectionReestablishmentReject calls
+    uint32_t releaseCount{0};            ///< RecvRrcConnectionRelease calls
+    uint32_t rejectCount{0};             ///< RecvRrcConnectionReject calls
+    uint8_t lastSetupTid{0};             ///< Transaction ID of last RrcConnectionSetup
+    uint8_t lastReestTid{0};             ///< Transaction ID of last RrcConnectionReestablishment
+    uint8_t lastRejectWaitTime{0};       ///< Wait time of last RrcConnectionReject
+    Time lastSetupTime{Seconds(0)};      ///< Delivery time of last RrcConnectionSetup
+    Time lastReestTime{Seconds(0)};      ///< Delivery time of last RrcConnectionReestablishment
+    Time lastReestRejectTime{Seconds(0)};///< Delivery time of last ReestablishmentReject
+    Time lastRejectTime{Seconds(0)};     ///< Delivery time of last RrcConnectionReject
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight RAII harness hosting one or two real NrGnbRrc gNBs (Ideal or Real RRC) in
+ *        NodeList plus a real NrUeRrc (Ideal or Real RRC) and optional NrNtnF1CProxy /
+ *        NrNtnF1SplitManager instances.
+ */
+struct F1cLifecycleRrcHarness
+{
+    static constexpr uint32_t kDefaultArfcn = 100U; ///< Default carrier ARFCN
+
+    /**
+     * @brief Per-gNB state with heap-pinned SAP spies so vector growth never invalidates pointers.
+     */
+    struct GnbSlot
+    {
+        F1MgrSpyMacSapProvider macSpy;             ///< MAC SAP spy
+        F1MgrStubCmacSapProvider cmacStub;         ///< CMAC SAP stub
+        F1MgrStubCphySapProvider cphyStub;         ///< CPHY SAP stub
+        F1MgrSpyCcmRrcSapProvider ccmSpy{&macSpy}; ///< CCM SAP spy
+        F1MgrSpyX2SapProvider x2Spy;               ///< X2 SAP stub
+
+        uint16_t cellId{1};                           ///< Serving cell ID
+        bool isIdeal{true};                           ///< True for Ideal RRC, false for Real RRC
+        Ptr<Node> node;                               ///< gNB Node registered in NodeList
+        Ptr<F1cLifecycleStubGnbNetDevice> gnbDev;     ///< gNB NetDevice in NodeList
+        Ptr<NrGnbRrc> gnbRrc;                         ///< Real NrGnbRrc instance
+        Ptr<BandwidthPartGnb> bwp;                    ///< Single BWP carrying cellId metadata
+        Ptr<NrGnbRrcProtocolIdeal> protoIdeal;        ///< Aggregated Ideal protocol (if isIdeal)
+        Ptr<nr::NrGnbRrcProtocolReal> protoReal;      ///< Aggregated Real protocol (if !isIdeal)
+        Ptr<NrNtnF1CProxy> keptF1c;                   ///< Retained F1-C handle (Red-safe dispose)
+        Ptr<NrNtnF1CProxy> secondF1c;                 ///< Optional replacement F1-C proxy
+        Ptr<NrNtnF1SplitManager> f1Mgr;               ///< Optional F1 split manager
+
+        uint32_t connEstCount{0};                     ///< gNB ConnectionEstablished trace count
+        Time lastConnEstTime{Seconds(0)};             ///< Last gNB ConnectionEstablished time
+        uint32_t reconfCompCount{0};                  ///< RxRrcConnectionReconfigurationCompleted
+        Time lastReconfCompTime{Seconds(0)};          ///< Last ReconfigurationCompleted time
+        uint32_t measReportCount{0};                  ///< gNB RecvMeasurementReport trace count
+        Time lastMeasReportTime{Seconds(0)};          ///< Last RecvMeasurementReport time
+        uint32_t releaseCount{0};                     ///< gNB NotifyConnectionRelease trace count
+        Time lastReleaseTime{Seconds(0)};             ///< Last NotifyConnectionRelease time
+    };
+
+    // Stack-allocated UE SAP spies/stubs declared BEFORE ns-3 Ptr members.
+    F1cLifecycleStubUeCphySapProvider ueCphyStub{kDefaultArfcn}; ///< UE CPHY SAP stub
+    F1cLifecycleStubUeCmacSapProvider ueCmacStub;                ///< UE CMAC SAP stub
+    F1cLifecycleStubUeCcmRrcSapProvider ueCcmStub;               ///< UE CCM SAP stub
+    F1cLifecycleStubUeMacSapProvider ueMacStub;                  ///< UE MAC SAP stub
+    F1cLifecycleSpyAsSapUser ueAsSpy;                            ///< UE AS SAP spy
+    F1cLifecycleSpyUeRrcSapProvider ueSapSpy;                    ///< Primary DL UE RRC SAP spy
+    F1cLifecycleSpyUeRrcSapProvider ueSapSpyAlt;                 ///< Secondary DL UE RRC SAP spy
+
+    std::vector<std::unique_ptr<GnbSlot>> gnbs;     ///< Managed gNB slots
+    Ptr<NrUeRrc> ueRrc;                             ///< Real NrUeRrc instance
+    Ptr<NrUeRrcProtocolIdeal> ueProtoIdeal;         ///< Aggregated UE Ideal protocol
+    Ptr<nr::UeRrcProtocolReal> ueProtoReal;         ///< Aggregated UE Real protocol
+    uint32_t ueConnEstCount{0};                     ///< UE ConnectionEstablished trace count
+    Time lastUeConnEstTime{Seconds(0)};             ///< Last UE ConnectionEstablished time
+
+    /**
+     * @brief Reset global ns-3 simulation and RNG state before building test objects.
+     */
+    void ResetEnv()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+    }
+
+    /**
+     * @brief Create and register a gNB with cell ID @p cellId in NodeList.
+     *
+     * @param cellId Cell identifier to assign to both NrGnbNetDevice and BWP.
+     * @param useIdealRrc True for NrGnbRrcProtocolIdeal, false for NrGnbRrcProtocolReal.
+     * @return Reference to the newly created GnbSlot.
+     */
+    GnbSlot& AddGnb(uint16_t cellId, bool useIdealRrc)
+    {
+        auto slot = std::make_unique<GnbSlot>();
+        slot->cellId = cellId;
+        slot->isIdeal = useIdealRrc;
+        slot->node = CreateObject<Node>();
+        slot->gnbDev = CreateObject<F1cLifecycleStubGnbNetDevice>();
+        slot->gnbDev->SetCellId(cellId);
+        slot->gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                   PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+
+        slot->gnbRrc = CreateObject<NrGnbRrc>();
+        slot->gnbRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(1);
+        slot->gnbRrc->SetAttribute("UseRrcReestablishment", BooleanValue(true));
+        slot->gnbRrc->SetAttribute("ConnectionRequestTimeoutDuration", TimeValue(MilliSeconds(500)));
+        slot->gnbRrc->SetAttribute("ConnectionSetupTimeoutDuration", TimeValue(MilliSeconds(500)));
+        slot->gnbRrc->SetNrGnbCmacSapProvider(&slot->cmacStub, 0);
+        slot->gnbRrc->SetNrGnbCphySapProvider(&slot->cphyStub, 0);
+        slot->gnbRrc->SetNrCcmRrcSapProvider(&slot->ccmSpy);
+        slot->gnbRrc->SetNrMacSapProvider(&slot->macSpy);
+        slot->gnbRrc->SetEpcX2SapProvider(&slot->x2Spy);
+
+        slot->bwp = CreateObject<BandwidthPartGnb>();
+        slot->bwp->SetCellId(cellId);
+        slot->bwp->SetBwpId(0);
+        Ptr<NrGnbPhy> phy = CreateObject<NrGnbPhy>();
+        Ptr<NrGnbMac> mac = CreateObject<NrGnbMac>();
+        Ptr<NrMacSchedulerTdmaRR> sched = CreateObject<NrMacSchedulerTdmaRR>();
+        phy->SetPhySapUser(mac->GetPhySapUser());
+        mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+        slot->bwp->SetPhy(phy);
+        slot->bwp->SetMac(mac);
+        slot->bwp->SetNrMacScheduler(sched);
+        std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap;
+        ccMap[0] = slot->bwp;
+        slot->gnbRrc->ConfigureCarriers(ccMap);
+
+        if (useIdealRrc)
+        {
+            slot->protoIdeal = CreateObject<NrGnbRrcProtocolIdeal>();
+            slot->protoIdeal->SetNrGnbRrcSapProvider(slot->gnbRrc->GetNrGnbRrcSapProvider());
+            slot->gnbRrc->SetNrGnbRrcSapUser(slot->protoIdeal->GetNrGnbRrcSapUser());
+            slot->gnbRrc->AggregateObject(slot->protoIdeal);
+        }
+        else
+        {
+            slot->protoReal = CreateObject<nr::NrGnbRrcProtocolReal>();
+            slot->protoReal->SetCellId(cellId);
+            slot->protoReal->SetNrGnbRrcSapProvider(slot->gnbRrc->GetNrGnbRrcSapProvider());
+            slot->gnbRrc->SetNrGnbRrcSapUser(slot->protoReal->GetNrGnbRrcSapUser());
+            slot->gnbRrc->AggregateObject(slot->protoReal);
+        }
+
+        slot->gnbDev->SetRrc(slot->gnbRrc);
+        slot->node->AddDevice(slot->gnbDev);
+
+        GnbSlot* rawSlot = slot.get();
+        slot->gnbRrc->TraceConnectWithoutContext(
+            "ConnectionEstablished",
+            MakeBoundCallback(
+                +[](GnbSlot* s, uint64_t, uint16_t, uint16_t) {
+                    ++s->connEstCount;
+                    s->lastConnEstTime = Simulator::Now();
+                },
+                rawSlot));
+        slot->gnbRrc->TraceConnectWithoutContext(
+            "RxRrcConnectionReconfigurationCompleted",
+            MakeBoundCallback(
+                +[](GnbSlot* s, uint16_t) {
+                    ++s->reconfCompCount;
+                    s->lastReconfCompTime = Simulator::Now();
+                },
+                rawSlot));
+        slot->gnbRrc->TraceConnectWithoutContext(
+            "RecvMeasurementReport",
+            MakeBoundCallback(
+                +[](GnbSlot* s, uint64_t, uint16_t, uint16_t, NrRrcSap::MeasurementReport) {
+                    ++s->measReportCount;
+                    s->lastMeasReportTime = Simulator::Now();
+                },
+                rawSlot));
+        slot->gnbRrc->TraceConnectWithoutContext(
+            "NotifyConnectionRelease",
+            MakeBoundCallback(
+                +[](GnbSlot* s, uint64_t, uint16_t, uint16_t) {
+                    ++s->releaseCount;
+                    s->lastReleaseTime = Simulator::Now();
+                },
+                rawSlot));
+
+        gnbs.push_back(std::move(slot));
+        return *gnbs.back();
+    }
+
+    /**
+     * @brief Create and wire a real NrUeRrc with NrUeRrcProtocolIdeal or UeRrcProtocolReal.
+     *
+     * @param useIdealRrc True for NrUeRrcProtocolIdeal, false for UeRrcProtocolReal.
+     * @param useSpyUeSapProvider If true, route protocol DL callbacks into ueSapSpy instead of
+     *        NrUeRrc's internal SAP provider (avoids NrUeRrc state asserts in UL-focused checks).
+     * @param t300 Value for NrUeRrc::T300.
+     */
+    void InitUe(bool useIdealRrc, bool useSpyUeSapProvider, Time t300 = MilliSeconds(100))
+    {
+        ueRrc = CreateObject<NrUeRrc>();
+        ueRrc->SetUseRlcSm(false);
+        ueRrc->SetAttribute("T300", TimeValue(t300));
+        ueRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(1);
+        ueRrc->InitializeSap();
+        ueRrc->SetNrCcmRrcSapProvider(&ueCcmStub);
+        ueRrc->SetNrMacSapProvider(&ueMacStub);
+        ueRrc->SetNrUeCphySapProvider(&ueCphyStub, 0);
+        ueRrc->SetNrUeCmacSapProvider(&ueCmacStub, 0);
+        ueRrc->SetAsSapUser(&ueAsSpy);
+        ueRrc->SetImsi(1);
+
+        NrUeRrcSapProvider* dlSap = useSpyUeSapProvider
+                                        ? static_cast<NrUeRrcSapProvider*>(&ueSapSpy)
+                                        : ueRrc->GetNrUeRrcSapProvider();
+
+        if (useIdealRrc)
+        {
+            ueProtoIdeal = CreateObject<NrUeRrcProtocolIdeal>();
+            ueProtoIdeal->SetUeRrc(ueRrc);
+            ueProtoIdeal->SetNrUeRrcSapProvider(dlSap);
+            ueRrc->SetNrUeRrcSapUser(ueProtoIdeal->GetNrUeRrcSapUser());
+            ueRrc->AggregateObject(ueProtoIdeal);
+        }
+        else
+        {
+            ueProtoReal = CreateObject<nr::UeRrcProtocolReal>();
+            ueProtoReal->SetUeRrc(ueRrc);
+            ueProtoReal->SetNrUeRrcSapProvider(dlSap);
+            ueRrc->SetNrUeRrcSapUser(ueProtoReal->GetNrUeRrcSapUser());
+            ueRrc->AggregateObject(ueProtoReal);
+        }
+
+        ueRrc->InitializeSrb0();
+        ueRrc->TraceConnectWithoutContext(
+            "ConnectionEstablished",
+            MakeBoundCallback(
+                +[](uint32_t* cnt, Time* tOut, uint64_t, uint16_t, uint16_t) {
+                    ++(*cnt);
+                    *tOut = Simulator::Now();
+                },
+                &ueConnEstCount,
+                &lastUeConnEstTime));
+    }
+
+    /**
+     * @brief Build a valid SIB2 SystemInformation message for cell @p cellId.
+     *
+     * @param cellId Originating cell ID.
+     * @param connEstFailCount T300 expiry retry threshold before RLF_CONNECTION_TIMEOUT.
+     * @return Populated SystemInformation message.
+     */
+    static NrRrcSap::SystemInformation MakeSib2(uint16_t cellId, uint8_t connEstFailCount = 3)
+    {
+        NrRrcSap::SystemInformation si{};
+        si.cellId = cellId;
+        si.haveSib2 = true;
+        si.sib2.freqInfo.ulCarrierFreq = kDefaultArfcn;
+        si.sib2.freqInfo.ulBandwidth = 25;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles = 50;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax = 10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.raResponseWindowSize =
+            10;
+        si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount =
+            connEstFailCount;
+        si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 20;
+        return si;
+    }
+
+    /**
+     * @brief Build a minimal RrcConnectionSetup message configuring SRB1.
+     *
+     * @param tid RRC transaction identifier.
+     * @return Populated RrcConnectionSetup message.
+     */
+    static NrRrcSap::RrcConnectionSetup MakeSrb1Setup(uint8_t tid = 0)
+    {
+        NrRrcSap::RrcConnectionSetup setup{};
+        setup.rrcTransactionIdentifier = tid;
+        NrRrcSap::SrbToAddMod srb1{};
+        srb1.srbIdentity = 1;
+        srb1.logicalChannelConfig.priority = 1;
+        srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+        srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+        srb1.logicalChannelConfig.logicalChannelGroup = 0;
+        setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+        return setup;
+    }
+
+    /**
+     * @brief Camp the UE on @p cellId, assign @p rnti, and optionally trigger RACH completion
+     *        (which transitions to IDLE_CONNECTING and sends RrcConnectionRequest).
+     *
+     * @param cellId Target cell ID to camp on.
+     * @param rnti Temporary C-RNTI assigned to the UE.
+     * @param triggerConnReq If true, call NotifyRandomAccessSuccessful().
+     * @param connEstFailCount SIB2 connEstFailCount value.
+     */
+    void CampAndAssignRnti(uint16_t cellId,
+                           uint16_t rnti,
+                           bool triggerConnReq,
+                           uint8_t connEstFailCount = 3)
+    {
+        if (ueRrc->GetState() != NrUeRrc::IDLE_START &&
+            ueRrc->GetState() != NrUeRrc::IDLE_CELL_SEARCH)
+        {
+            ueRrc->GetAsSapProvider()->StartCellSelection();
+        }
+        ueRrc->GetAsSapProvider()->ForceCampedOnGnb(cellId, kDefaultArfcn);
+        ueRrc->GetAsSapProvider()->Connect();
+
+        NrRrcSap::MasterInformationBlock mib{};
+        mib.dlBandwidth = 25;
+        mib.numerology = 0;
+        ueRrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(cellId, kDefaultArfcn, mib);
+        ueRrc->GetNrUeRrcSapProvider()->RecvSystemInformation(MakeSib2(cellId, connEstFailCount));
+        ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(rnti);
+        if (triggerConnReq)
+        {
+            // RecvSystemInformation schedules DoRecvSystemInformation via ScheduleNow;
+            // queue RACH completion right behind it so m_state is IDLE_RANDOM_ACCESS.
+            Simulator::ScheduleNow([this, rnti]() {
+                ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(rnti);
+                ueRrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+            });
+        }
+    }
+
+    /**
+     * @brief Retry random access on the already-camped cell after T300 expiry with a new RNTI.
+     *
+     * @param cellId Currently camped cell ID.
+     * @param newRnti New temporary C-RNTI allocated for the retry.
+     * @param connEstFailCount SIB2 connEstFailCount value.
+     */
+    void RetryOnCampedCell(uint16_t cellId, uint16_t newRnti, uint8_t connEstFailCount = 3)
+    {
+        ueRrc->GetAsSapProvider()->Connect();
+        ueRrc->GetNrUeRrcSapProvider()->RecvSystemInformation(MakeSib2(cellId, connEstFailCount));
+        Simulator::ScheduleNow([this, newRnti]() {
+            ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(newRnti);
+            ueRrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+        });
+    }
+
+    /**
+     * @brief Dispose all ns-3 objects and destroy Simulator state cleanly before stack spies
+     *        unwind.
+     */
+    ~F1cLifecycleRrcHarness()
+    {
+        for (auto& slot : gnbs)
+        {
+            if (slot->f1Mgr)
+            {
+                slot->f1Mgr->Dispose();
+                slot->f1Mgr = nullptr;
+            }
+            if (slot->secondF1c)
+            {
+                slot->secondF1c->Dispose();
+                slot->secondF1c = nullptr;
+            }
+            if (slot->keptF1c)
+            {
+                slot->keptF1c->Dispose();
+                slot->keptF1c = nullptr;
+            }
+        }
+        if (ueProtoIdeal)
+        {
+            ueProtoIdeal->SetNrUeRrcSapProvider(nullptr);
+            ueProtoIdeal->SetUeRrc(nullptr);
+            ueProtoIdeal = nullptr;
+        }
+        if (ueProtoReal)
+        {
+            ueProtoReal->SetNrUeRrcSapProvider(nullptr);
+            ueProtoReal->SetUeRrc(nullptr);
+            ueProtoReal = nullptr;
+        }
+        if (ueRrc)
+        {
+            ueRrc->SetNrUeRrcSapUser(nullptr);
+            ueRrc->SetAsSapUser(nullptr);
+            ueRrc->SetNrCcmRrcSapProvider(nullptr);
+            ueRrc->SetNrMacSapProvider(nullptr);
+            ueRrc->SetNrUeCphySapProvider(nullptr, 0);
+            ueRrc->SetNrUeCmacSapProvider(nullptr, 0);
+            ueRrc->Dispose();
+            ueRrc = nullptr;
+        }
+        for (auto& slot : gnbs)
+        {
+            if (slot->protoIdeal)
+            {
+                slot->protoIdeal->SetNrGnbRrcSapProvider(nullptr);
+                slot->protoIdeal = nullptr;
+            }
+            if (slot->protoReal)
+            {
+                slot->protoReal->SetNrGnbRrcSapProvider(nullptr);
+                slot->protoReal = nullptr;
+            }
+            if (slot->gnbRrc)
+            {
+                slot->gnbRrc->SetNrGnbRrcSapUser(nullptr);
+                slot->gnbRrc->SetNrMacSapProvider(nullptr);
+                slot->gnbRrc->SetNrCcmRrcSapProvider(nullptr);
+                slot->gnbRrc->SetS1SapProvider(nullptr);
+                slot->gnbRrc->SetEpcX2SapProvider(nullptr);
+                slot->gnbRrc->SetNrGnbCmacSapProvider(nullptr, 0);
+                slot->gnbRrc->SetNrGnbCphySapProvider(nullptr, 0);
+            }
+            if (slot->bwp)
+            {
+                if (auto sched = slot->bwp->GetScheduler())
+                {
+                    sched->Dispose();
+                }
+                if (auto phy = slot->bwp->GetPhy())
+                {
+                    phy->Dispose();
+                }
+                if (auto mac = slot->bwp->GetMac())
+                {
+                    mac->Dispose();
+                }
+                slot->bwp->Dispose();
+                slot->bwp = nullptr;
+            }
+            if (slot->gnbDev)
+            {
+                slot->gnbDev->Dispose();
+                slot->gnbDev = nullptr;
+            }
+            slot->gnbRrc = nullptr;
+            slot->node = nullptr;
+        }
+        gnbs.clear();
+        Simulator::Destroy();
+        Config::Reset();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.473 Sec. 8.4.2 and TS 38.331 Sec. 5.3.3.4 / Sec. 5.3.3.5 lifecycle
+ *        safety across NrUeRrcProtocolIdeal, UeRrcProtocolReal, NrNtnF1CProxy, and
+ *        NrGnbRrcProtocolIdeal:
+ *        - Part 1 (Sub-cases 1A-1D): NrUeRrcProtocolIdeal late-installed F1-C routing,
+ *          post-dispose and proxy-replacement recovery, and same-timestamp Simulator::Schedule(0)
+ *          raw-SAP races across all 8 UL methods in NrUeRrcProtocolIdeal and both Ideal UL
+ *          methods in UeRrcProtocolReal (including ForceRadioLinkFailure).
+ *        - Part 2 (Sub-cases 2A-2D): Null/map guards, send-time and delivery-time
+ *          IsUeAttachedToGnb() guards across NrGnbRrcProtocolIdeal Setup, Reestablishment,
+ *          ReestablishmentReject, and Reject, plus realistic 20 ms F1-C delay T300 expiry and
+ *          retry scenarios on same-cell new RNTI and cross-cell identical RNTI.
+ */
+class NrNtnF1CProxySapUafAndIdealSetupGuardsTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnF1CProxySapUafAndIdealSetupGuardsTestCase()
+        : TestCase("NrNtnF1CProxy UE RRC SAP lifecycle resolution and NrGnbRrcProtocolIdeal "
+                   "Setup, Reject, and Reestablishment stale and null guards")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-case 1A: Late-installed NrNtnF1CProxy must intercept all 4 previously uncached
+     *        UL RRC methods in NrUeRrcProtocolIdeal.
+     */
+    void RunIdealLateInstallF1cTest()
+    {
+        F1cLifecycleRrcHarness h;
+        h.ResetEnv();
+        auto& gnb = h.AddGnb(1, true);
+        h.InitUe(true, true);
+
+        const uint16_t rnti = gnb.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+        h.CampAndAssignRnti(1, rnti, false);
+
+        // t=5 ms: Send RrcConnectionRequest BEFORE F1-C install (caches direct provider on Red).
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            NrRrcSap::RrcConnectionRequest req{};
+            req.ueIdentity = 1;
+            h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionRequest(req);
+        });
+
+        // t=15 ms: Install NrNtnF1CProxy late (15 ms one-way F1-C delay).
+        NrUeManager::State stateBeforeInstall = NrUeManager::INITIAL_RANDOM_ACCESS;
+        Simulator::Schedule(MilliSeconds(15), [&]() {
+            stateBeforeInstall = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+            gnb.keptF1c = CreateObject<NrNtnF1CProxy>();
+            gnb.keptF1c->SetFixedOneWayDelay(MilliSeconds(15));
+            NS_TEST_ASSERT_MSG_EQ(gnb.keptF1c->Install(gnb.gnbDev),
+                                  true,
+                                  "[1A] Late NrNtnF1CProxy::Install must succeed");
+        });
+
+        // t=20 ms: Send RrcConnectionSetupCompleted -> must traverse F1-C (arrives CU at 35 ms).
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            NrRrcSap::RrcConnectionSetupCompleted msg{};
+            msg.rrcTransactionIdentifier = 0;
+            h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionSetupCompleted(msg);
+        });
+
+        uint64_t ulCountAfterSetupComp = 0;
+        NrUeManager::State stateMidSetupComp = NrUeManager::INITIAL_RANDOM_ACCESS;
+        Simulator::Schedule(MilliSeconds(25), [&]() {
+            ulCountAfterSetupComp = gnb.keptF1c->GetUlF1cMessageCount();
+            stateMidSetupComp = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+        });
+
+        // t=50 ms: Send MeasurementReport -> must traverse F1-C (arrives CU at 65 ms).
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            NrRrcSap::MeasurementReport mr{};
+            mr.measResults.measId = 1;
+            mr.measResults.haveMeasResultNeighCells = false;
+            h.ueProtoIdeal->GetNrUeRrcSapUser()->SendMeasurementReport(mr);
+        });
+
+        uint64_t ulCountAfterMeasReport = 0;
+        uint32_t measCountMidFlight = 0;
+        Simulator::Schedule(MilliSeconds(55), [&]() {
+            ulCountAfterMeasReport = gnb.keptF1c->GetUlF1cMessageCount();
+            measCountMidFlight = gnb.measReportCount;
+        });
+
+        // t=80 ms: Send RrcConnectionReestablishmentRequest -> must traverse F1-C (95 ms).
+        Simulator::Schedule(MilliSeconds(80), [&]() {
+            NrRrcSap::RrcConnectionReestablishmentRequest req{};
+            req.ueIdentity.cRnti = rnti;
+            req.ueIdentity.physCellId = 1;
+            h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentRequest(req);
+        });
+
+        uint64_t ulCountAfterReestReq = 0;
+        NrUeManager::State stateMidReestReq = NrUeManager::INITIAL_RANDOM_ACCESS;
+        NrUeManager::State stateAfterReestReq = NrUeManager::INITIAL_RANDOM_ACCESS;
+        Simulator::Schedule(MilliSeconds(85), [&]() {
+            ulCountAfterReestReq = gnb.keptF1c->GetUlF1cMessageCount();
+            stateMidReestReq = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+        });
+        Simulator::Schedule(MilliSeconds(100), [&]() {
+            stateAfterReestReq = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+        });
+
+        // t=120 ms: Send RrcConnectionReestablishmentComplete -> must traverse F1-C (135 ms).
+        Simulator::Schedule(MilliSeconds(120), [&]() {
+            NrRrcSap::RrcConnectionReestablishmentComplete comp{};
+            comp.rrcTransactionIdentifier = 0;
+            h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentComplete(comp);
+        });
+
+        uint64_t ulCountAfterReestComp = 0;
+        NrUeManager::State stateMidReestComp = NrUeManager::INITIAL_RANDOM_ACCESS;
+        NrUeManager::State stateAfterReestComp = NrUeManager::INITIAL_RANDOM_ACCESS;
+        Simulator::Schedule(MilliSeconds(125), [&]() {
+            ulCountAfterReestComp = gnb.keptF1c->GetUlF1cMessageCount();
+            stateMidReestComp = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+        });
+        Simulator::Schedule(MilliSeconds(140), [&]() {
+            stateAfterReestComp = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+        });
+
+        Simulator::Stop(MilliSeconds(160));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(
+            stateBeforeInstall,
+            NrUeManager::CONNECTION_SETUP,
+            "[1A] Precondition: initial RrcConnectionRequest must enter CONNECTION_SETUP");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulCountAfterSetupComp,
+            1U,
+            "[1A] DoSendRrcConnectionSetupCompleted must route through late-installed F1-C");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateMidSetupComp,
+            NrUeManager::CONNECTION_SETUP,
+            "[1A] RrcConnectionSetupCompleted must not bypass F1-C delay at 0 ms");
+        NS_TEST_EXPECT_MSG_EQ(gnb.connEstCount,
+                              1U,
+                              "[1A] RrcConnectionSetupCompleted must reach gNB CU");
+        NS_TEST_EXPECT_MSG_EQ(
+            gnb.lastConnEstTime,
+            MilliSeconds(35),
+            "[1A] RrcConnectionSetupCompleted must incur 15 ms late-installed F1-C delay");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ulCountAfterMeasReport,
+            2U,
+            "[1A] DoSendMeasurementReport must route through late-installed F1-C");
+        NS_TEST_EXPECT_MSG_EQ(measCountMidFlight,
+                              0U,
+                              "[1A] MeasurementReport must not bypass F1-C delay at 0 ms");
+        NS_TEST_EXPECT_MSG_EQ(gnb.measReportCount, 1U, "[1A] MeasurementReport must reach gNB CU");
+        NS_TEST_EXPECT_MSG_EQ(
+            gnb.lastMeasReportTime,
+            MilliSeconds(65),
+            "[1A] MeasurementReport must incur 15 ms late-installed F1-C delay");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ulCountAfterReestReq,
+            3U,
+            "[1A] DoSendRrcConnectionReestablishmentRequest must route through late F1-C");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateMidReestReq,
+            NrUeManager::CONNECTED_NORMALLY,
+            "[1A] RrcConnectionReestablishmentRequest must not bypass F1-C delay at 0 ms");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateAfterReestReq,
+            NrUeManager::CONNECTION_REESTABLISHMENT,
+            "[1A] RrcConnectionReestablishmentRequest must reach gNB CU after 15 ms delay");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ulCountAfterReestComp,
+            4U,
+            "[1A] DoSendRrcConnectionReestablishmentComplete must route through late F1-C");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateMidReestComp,
+            NrUeManager::CONNECTION_REESTABLISHMENT,
+            "[1A] RrcConnectionReestablishmentComplete must not bypass F1-C delay at 0 ms");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateAfterReestComp,
+            NrUeManager::CONNECTED_NORMALLY,
+            "[1A] RrcConnectionReestablishmentComplete must reach gNB CU after 15 ms delay");
+    }
+
+    /**
+     * @brief Sub-case 1B: After NrNtnF1SplitManager / NrNtnF1CProxy disposal (or replacement by
+     *        a second proxy) while simulation continues, NrUeRrcProtocolIdeal must deliver all 4
+     *        UL RRC methods through the restored live provider (or new proxy) instead of dropping
+     *        into the disposed proxy or UAFing a destroyed proxy.
+     */
+    void RunIdealPostDisposeAndReplacementTest()
+    {
+        // Part i: NrNtnF1SplitManager::Dispose() restores direct NrGnbRrc (Red-safe keptF1c).
+        bool postDisposePassed = false;
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, true);
+            h.InitUe(true, true);
+
+            gnb.f1Mgr = CreateObject<NrNtnF1SplitManager>();
+            gnb.f1Mgr->SetFixedOneWayDelay(MilliSeconds(15));
+            NS_TEST_ASSERT_MSG_EQ(gnb.f1Mgr->Install(gnb.gnbDev),
+                                  true,
+                                  "[1B-i] NrNtnF1SplitManager::Install must succeed");
+            gnb.keptF1c = gnb.f1Mgr->GetF1CProxy();
+            NS_TEST_ASSERT_MSG_NE(gnb.keptF1c, nullptr, "[1B-i] F1-C proxy must exist");
+
+            const uint16_t rnti = gnb.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+            h.CampAndAssignRnti(1, rnti, false);
+
+            // t=5 ms: Initial RrcConnectionRequest caches keptF1c on unpatched code.
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 1;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionRequest(req);
+            });
+
+            // t=40 ms: Dispose NrNtnF1SplitManager (restores NrGnbRrcProtocolIdeal to direct RRC).
+            uint64_t ulCountAtDispose = 0;
+            uint32_t refCountAfterDispose = 0;
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                ulCountAtDispose = gnb.keptF1c->GetUlF1cMessageCount();
+                gnb.f1Mgr->Dispose();
+                refCountAfterDispose = gnb.keptF1c->GetReferenceCount();
+            });
+
+            // t=50..80 ms: Send all 4 previously-uncached UL methods after F1 manager disposal.
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                NrRrcSap::RrcConnectionSetupCompleted msg{};
+                msg.rrcTransactionIdentifier = 0;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionSetupCompleted(msg);
+            });
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                NrRrcSap::MeasurementReport mr{};
+                mr.measResults.measId = 2;
+                mr.measResults.haveMeasResultNeighCells = false;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendMeasurementReport(mr);
+            });
+            NrUeManager::State stateAfterReestReq = NrUeManager::INITIAL_RANDOM_ACCESS;
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                NrRrcSap::RrcConnectionReestablishmentRequest req{};
+                req.ueIdentity.cRnti = rnti;
+                req.ueIdentity.physCellId = 1;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentRequest(req);
+            });
+            Simulator::Schedule(MilliSeconds(75), [&]() {
+                if (gnb.gnbRrc->HasUeManager(rnti))
+                {
+                    stateAfterReestReq = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+                }
+            });
+            NrUeManager::State stateAfterReestComp = NrUeManager::INITIAL_RANDOM_ACCESS;
+            Simulator::Schedule(MilliSeconds(80), [&]() {
+                NrRrcSap::RrcConnectionReestablishmentComplete comp{};
+                comp.rrcTransactionIdentifier = 0;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentComplete(comp);
+            });
+            Simulator::Schedule(MilliSeconds(85), [&]() {
+                if (gnb.gnbRrc->HasUeManager(rnti))
+                {
+                    stateAfterReestComp = gnb.gnbRrc->GetUeManager(rnti)->GetState();
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                refCountAfterDispose,
+                1U,
+                "[1B-i] Neither UE protocol nor manager may retain a refcount on disposed F1-C");
+            NS_TEST_EXPECT_MSG_EQ(
+                gnb.keptF1c->GetUlF1cMessageCount(),
+                ulCountAtDispose,
+                "[1B-i] Disposed NrNtnF1CProxy must not receive post-dispose UL calls");
+            NS_TEST_EXPECT_MSG_EQ(
+                gnb.connEstCount,
+                1U,
+                "[1B-i] DoSendRrcConnectionSetupCompleted must reach restored NrGnbRrc instead "
+                "of silently dropping into disposed NrNtnF1CProxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                gnb.measReportCount,
+                1U,
+                "[1B-i] DoSendMeasurementReport must reach restored NrGnbRrc instead of silently "
+                "dropping into disposed NrNtnF1CProxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAfterReestReq,
+                NrUeManager::CONNECTION_REESTABLISHMENT,
+                "[1B-i] DoSendRrcConnectionReestablishmentRequest must reach restored NrGnbRrc");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAfterReestComp,
+                NrUeManager::CONNECTED_NORMALLY,
+                "[1B-i] DoSendRrcConnectionReestablishmentComplete must reach restored NrGnbRrc");
+
+            postDisposePassed = (refCountAfterDispose == 1U) && (gnb.connEstCount == 1U) &&
+                                (gnb.measReportCount == 1U) &&
+                                (stateAfterReestReq == NrUeManager::CONNECTION_REESTABLISHMENT) &&
+                                (stateAfterReestComp == NrUeManager::CONNECTED_NORMALLY);
+        }
+
+        // Part ii: Dispose first F1-C proxy and install a replacement F1-C proxy (20 ms delay).
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, true);
+            h.InitUe(true, true);
+
+            gnb.keptF1c = CreateObject<NrNtnF1CProxy>();
+            gnb.keptF1c->SetFixedOneWayDelay(MilliSeconds(10));
+            NS_TEST_ASSERT_MSG_EQ(gnb.keptF1c->Install(gnb.gnbDev),
+                                  true,
+                                  "[1B-ii] First F1-C proxy install must succeed");
+
+            const uint16_t rnti = gnb.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+            h.CampAndAssignRnti(1, rnti, false);
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 1;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionRequest(req);
+            });
+
+            // t=30 ms: Dispose first proxy and install a replacement F1-C proxy with 20 ms delay.
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                gnb.keptF1c->Dispose();
+                gnb.secondF1c = CreateObject<NrNtnF1CProxy>();
+                gnb.secondF1c->SetFixedOneWayDelay(MilliSeconds(20));
+                NS_TEST_ASSERT_MSG_EQ(gnb.secondF1c->Install(gnb.gnbDev),
+                                      true,
+                                      "[1B-ii] Replacement F1-C proxy install must succeed");
+            });
+
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                NrRrcSap::RrcConnectionSetupCompleted msg{};
+                msg.rrcTransactionIdentifier = 0;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionSetupCompleted(msg);
+            });
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                NrRrcSap::MeasurementReport mr{};
+                mr.measResults.measId = 3;
+                mr.measResults.haveMeasResultNeighCells = false;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendMeasurementReport(mr);
+            });
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                NrRrcSap::RrcConnectionReestablishmentRequest req{};
+                req.ueIdentity.cRnti = rnti;
+                req.ueIdentity.physCellId = 1;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentRequest(req);
+            });
+            Simulator::Schedule(MilliSeconds(130), [&]() {
+                NrRrcSap::RrcConnectionReestablishmentComplete comp{};
+                comp.rrcTransactionIdentifier = 0;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentComplete(comp);
+            });
+
+            Simulator::Stop(MilliSeconds(170));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                gnb.secondF1c->GetUlF1cMessageCount(),
+                4U,
+                "[1B-ii] All 4 UL RRC methods must traverse replacement F1-C proxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                gnb.lastConnEstTime,
+                MilliSeconds(60),
+                "[1B-ii] SetupCompleted must incur replacement proxy 20 ms delay (40 + 20 ms)");
+            NS_TEST_EXPECT_MSG_EQ(
+                gnb.lastMeasReportTime,
+                MilliSeconds(90),
+                "[1B-ii] MeasurementReport must incur replacement proxy 20 ms delay (70 + 20 ms)");
+            const NrUeManager::State finalState =
+                gnb.gnbRrc->HasUeManager(rnti) ? gnb.gnbRrc->GetUeManager(rnti)->GetState()
+                                               : NrUeManager::INITIAL_RANDOM_ACCESS;
+            NS_TEST_EXPECT_MSG_EQ(
+                finalState,
+                NrUeManager::CONNECTED_NORMALLY,
+                "[1B-ii] Reestablishment Request/Complete must complete via replacement proxy");
+        }
+
+        // Part iii: Actual destruction (~NrNtnF1CProxy freeing heap memory with zero retained Ptr).
+        // Executed only after Part i passes so TDD Red exits cleanly without heap-UAF SIGSEGV.
+        if (postDisposePassed)
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, true);
+            h.InitUe(true, true);
+
+            gnb.f1Mgr = CreateObject<NrNtnF1SplitManager>();
+            gnb.f1Mgr->SetFixedOneWayDelay(MilliSeconds(10));
+            NS_TEST_ASSERT_MSG_EQ(gnb.f1Mgr->Install(gnb.gnbDev),
+                                  true,
+                                  "[1B-iii] Manager install must succeed");
+
+            const uint16_t rnti = gnb.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+            h.CampAndAssignRnti(1, rnti, false);
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 1;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionRequest(req);
+            });
+            // Destroy manager and F1-C proxy completely (refcount drops to 0, heap freed).
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                gnb.f1Mgr->Dispose();
+                gnb.f1Mgr = nullptr;
+            });
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                NrRrcSap::RrcConnectionSetupCompleted msg{};
+                msg.rrcTransactionIdentifier = 0;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionSetupCompleted(msg);
+            });
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                NrRrcSap::MeasurementReport mr{};
+                mr.measResults.measId = 4;
+                mr.measResults.haveMeasResultNeighCells = false;
+                h.ueProtoIdeal->GetNrUeRrcSapUser()->SendMeasurementReport(mr);
+            });
+
+            Simulator::Stop(MilliSeconds(70));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(gnb.connEstCount,
+                                  1U,
+                                  "[1B-iii] SetupCompleted after full proxy destruction must reach "
+                                  "restored NrGnbRrc without UAF");
+            NS_TEST_EXPECT_MSG_EQ(gnb.measReportCount,
+                                  1U,
+                                  "[1B-iii] MeasurementReport after full proxy destruction must "
+                                  "reach restored NrGnbRrc without UAF");
+        }
+    }
+
+    /**
+     * @brief Sub-case 1C: Same-timestamp Simulator::Schedule(0, ...) raw-SAP race across all 8
+     *        UL methods of NrUeRrcProtocolIdeal when NrNtnF1CProxy::Dispose() runs immediately
+     *        after Send*() before the 0-delay delivery event executes.
+     */
+    void RunIdealSameTimestampScheduledRawSapRaceTest()
+    {
+        enum class IdealUlOp : uint8_t
+        {
+            CONN_REQ,
+            SETUP_COMP,
+            RECONF_COMP,
+            REEST_REQ,
+            REEST_COMP,
+            MEAS_REPORT,
+            BWP_SWITCH,
+            UE_CTX_REMOVE,
+            FORCE_RLF_REMOVE
+        };
+
+        auto runSingleOp = [this](IdealUlOp op, const std::string& label, bool destroyProxy) -> bool {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, true);
+            const bool useSpyUeSap = (op != IdealUlOp::FORCE_RLF_REMOVE);
+            h.InitUe(true, useSpyUeSap);
+
+            const uint16_t rnti = gnb.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+
+            if (op == IdealUlOp::FORCE_RLF_REMOVE)
+            {
+                // Run normal Ideal RRC handshake at t=0 so both UE and gNB reach CONNECTED_NORMALLY.
+                h.CampAndAssignRnti(1, rnti, true);
+            }
+            else
+            {
+                h.CampAndAssignRnti(1, rnti, false);
+                // Bind UE SAP spy on NrGnbRrcProtocolIdeal so precondition gNB responses
+                // (SendRrcConnectionSetup / SendRrcConnectionReestablishment) never hit null SAP.
+                gnb.protoIdeal->SetUeRrcSapProvider(rnti, &h.ueSapSpy);
+                gnb.protoIdeal->SetUeRrc(rnti, h.ueRrc);
+
+                // Advance gNB state to the precondition required by each UL operation before
+                // installing F1-C so the test isolates the target Send*() + same-timestamp Dispose().
+                if (op != IdealUlOp::CONN_REQ)
+                {
+                    NrRrcSap::RrcConnectionRequest req{};
+                    req.ueIdentity = 1;
+                    gnb.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+                }
+                if (op != IdealUlOp::CONN_REQ && op != IdealUlOp::SETUP_COMP)
+                {
+                    NrRrcSap::RrcConnectionSetupCompleted setupComp{};
+                    setupComp.rrcTransactionIdentifier = 0;
+                    gnb.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(
+                        rnti,
+                        setupComp);
+                }
+                if (op == IdealUlOp::REEST_COMP)
+                {
+                    NrRrcSap::RrcConnectionReestablishmentRequest reestReq{};
+                    reestReq.ueIdentity.cRnti = rnti;
+                    reestReq.ueIdentity.physCellId = 1;
+                    gnb.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReestablishmentRequest(
+                        rnti,
+                        reestReq);
+                }
+            }
+
+            // Flush any precondition 0-delay events before arming the race at t=20 ms.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                // Re-sync gNB counters after precondition setup.
+                gnb.connEstCount = 0;
+                gnb.reconfCompCount = 0;
+                gnb.measReportCount = 0;
+                gnb.releaseCount = 0;
+
+                gnb.keptF1c = CreateObject<NrNtnF1CProxy>();
+                gnb.keptF1c->SetFixedOneWayDelay(MilliSeconds(20));
+                NS_TEST_ASSERT_MSG_EQ(gnb.keptF1c->Install(gnb.gnbDev),
+                                      true,
+                                      label + " F1-C install must succeed");
+                // Prime NrUeRrcProtocolIdeal's cached pointer with keptF1c via SetGnbRrcSapProvider
+                // on operations that do not call it themselves (tests both cache and Schedule(0)).
+                if (op == IdealUlOp::SETUP_COMP || op == IdealUlOp::REEST_REQ ||
+                    op == IdealUlOp::REEST_COMP || op == IdealUlOp::MEAS_REPORT)
+                {
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendIdealBwpSwitchIndication(rnti, 0);
+                }
+            });
+
+            uint64_t ulCountBeforeRace = 0;
+            uint32_t refCountAfterDispose = 0;
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                ulCountBeforeRace = gnb.keptF1c->GetUlF1cMessageCount();
+
+                switch (op)
+                {
+                case IdealUlOp::CONN_REQ: {
+                    NrRrcSap::RrcConnectionRequest req{};
+                    req.ueIdentity = 1;
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionRequest(req);
+                }
+                break;
+                case IdealUlOp::SETUP_COMP: {
+                    NrRrcSap::RrcConnectionSetupCompleted msg{};
+                    msg.rrcTransactionIdentifier = 0;
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionSetupCompleted(msg);
+                }
+                break;
+                case IdealUlOp::RECONF_COMP: {
+                    NrRrcSap::RrcConnectionReconfigurationCompleted msg{};
+                    msg.rrcTransactionIdentifier = 0;
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReconfigurationCompleted(
+                        msg);
+                }
+                break;
+                case IdealUlOp::REEST_REQ: {
+                    NrRrcSap::RrcConnectionReestablishmentRequest msg{};
+                    msg.ueIdentity.cRnti = rnti;
+                    msg.ueIdentity.physCellId = 1;
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentRequest(
+                        msg);
+                }
+                break;
+                case IdealUlOp::REEST_COMP: {
+                    NrRrcSap::RrcConnectionReestablishmentComplete msg{};
+                    msg.rrcTransactionIdentifier = 0;
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendRrcConnectionReestablishmentComplete(
+                        msg);
+                }
+                break;
+                case IdealUlOp::MEAS_REPORT: {
+                    NrRrcSap::MeasurementReport mr{};
+                    mr.measResults.measId = 5;
+                    mr.measResults.haveMeasResultNeighCells = false;
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendMeasurementReport(mr);
+                }
+                break;
+                case IdealUlOp::BWP_SWITCH:
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendIdealBwpSwitchIndication(rnti, 1);
+                    break;
+                case IdealUlOp::UE_CTX_REMOVE:
+                    h.ueProtoIdeal->GetNrUeRrcSapUser()->SendIdealUeContextRemoveRequest(rnti);
+                    break;
+                case IdealUlOp::FORCE_RLF_REMOVE:
+                    h.ueRrc->ForceRadioLinkFailure();
+                    break;
+                }
+
+                // Dispose (and optionally destroy) F1-C proxy BEFORE the 0-delay event fires!
+                gnb.keptF1c->Dispose();
+                if (destroyProxy)
+                {
+                    gnb.keptF1c = nullptr;
+                    refCountAfterDispose = 0U;
+                }
+                else
+                {
+                    refCountAfterDispose = gnb.keptF1c->GetReferenceCount();
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            bool ok = true;
+            if (!destroyProxy)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    refCountAfterDispose,
+                    1U,
+                    label + " Scheduled 0-delay event must not retain refcount on disposed F1-C");
+                NS_TEST_EXPECT_MSG_EQ(
+                    gnb.keptF1c->GetUlF1cMessageCount(),
+                    ulCountBeforeRace,
+                    label + " Scheduled 0-delay event must not invoke disposed NrNtnF1CProxy");
+                ok = ok && (refCountAfterDispose == 1U) &&
+                     (gnb.keptF1c->GetUlF1cMessageCount() == ulCountBeforeRace);
+            }
+
+            switch (op)
+            {
+            case IdealUlOp::CONN_REQ: {
+                const auto st = gnb.gnbRrc->HasUeManager(rnti)
+                                    ? gnb.gnbRrc->GetUeManager(rnti)->GetState()
+                                    : NrUeManager::INITIAL_RANDOM_ACCESS;
+                NS_TEST_EXPECT_MSG_EQ(
+                    st,
+                    NrUeManager::CONNECTION_SETUP,
+                    label + " Scheduled RrcConnectionRequest must deliver to restored NrGnbRrc");
+                ok = ok && (st == NrUeManager::CONNECTION_SETUP);
+            }
+            break;
+            case IdealUlOp::SETUP_COMP:
+                NS_TEST_EXPECT_MSG_EQ(
+                    gnb.connEstCount,
+                    1U,
+                    label + " Scheduled RrcConnectionSetupCompleted must deliver to restored gNB");
+                ok = ok && (gnb.connEstCount == 1U);
+                break;
+            case IdealUlOp::RECONF_COMP:
+                NS_TEST_EXPECT_MSG_EQ(
+                    gnb.reconfCompCount,
+                    1U,
+                    label + " Scheduled ReconfigurationCompleted must deliver to restored gNB");
+                ok = ok && (gnb.reconfCompCount == 1U);
+                break;
+            case IdealUlOp::REEST_REQ: {
+                const auto st = gnb.gnbRrc->HasUeManager(rnti)
+                                    ? gnb.gnbRrc->GetUeManager(rnti)->GetState()
+                                    : NrUeManager::INITIAL_RANDOM_ACCESS;
+                NS_TEST_EXPECT_MSG_EQ(
+                    st,
+                    NrUeManager::CONNECTION_REESTABLISHMENT,
+                    label + " Scheduled ReestablishmentRequest must deliver to restored gNB");
+                ok = ok && (st == NrUeManager::CONNECTION_REESTABLISHMENT);
+            }
+            break;
+            case IdealUlOp::REEST_COMP: {
+                const auto st = gnb.gnbRrc->HasUeManager(rnti)
+                                    ? gnb.gnbRrc->GetUeManager(rnti)->GetState()
+                                    : NrUeManager::INITIAL_RANDOM_ACCESS;
+                NS_TEST_EXPECT_MSG_EQ(
+                    st,
+                    NrUeManager::CONNECTED_NORMALLY,
+                    label + " Scheduled ReestablishmentComplete must deliver to restored gNB");
+                ok = ok && (st == NrUeManager::CONNECTED_NORMALLY);
+            }
+            break;
+            case IdealUlOp::MEAS_REPORT:
+                NS_TEST_EXPECT_MSG_EQ(
+                    gnb.measReportCount,
+                    1U,
+                    label + " Scheduled MeasurementReport must deliver to restored gNB");
+                ok = ok && (gnb.measReportCount == 1U);
+                break;
+            case IdealUlOp::BWP_SWITCH: {
+                const uint8_t bwp = gnb.gnbRrc->HasUeManager(rnti)
+                                        ? gnb.gnbRrc->GetUeManager(rnti)->GetPrimaryBwp()
+                                        : 255U;
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(bwp),
+                    1U,
+                    label + " Scheduled IdealBwpSwitchIndication must deliver to restored gNB");
+                ok = ok && (bwp == 1U);
+            }
+            break;
+            case IdealUlOp::UE_CTX_REMOVE:
+            case IdealUlOp::FORCE_RLF_REMOVE: {
+                const bool hasUe = gnb.gnbRrc->HasUeManager(rnti);
+                NS_TEST_EXPECT_MSG_EQ(
+                    hasUe,
+                    false,
+                    label + " Scheduled IdealUeContextRemoveRequest must deliver to restored gNB");
+                ok = ok && (!hasUe);
+            }
+            break;
+            }
+            return ok;
+        };
+
+        const std::vector<std::pair<IdealUlOp, std::string>> ops = {
+            {IdealUlOp::CONN_REQ, "[1C-ConnReq]"},
+            {IdealUlOp::SETUP_COMP, "[1C-SetupComp]"},
+            {IdealUlOp::RECONF_COMP, "[1C-ReconfComp]"},
+            {IdealUlOp::REEST_REQ, "[1C-ReestReq]"},
+            {IdealUlOp::REEST_COMP, "[1C-ReestComp]"},
+            {IdealUlOp::MEAS_REPORT, "[1C-MeasReport]"},
+            {IdealUlOp::BWP_SWITCH, "[1C-BwpSwitch]"},
+            {IdealUlOp::UE_CTX_REMOVE, "[1C-CtxRemove]"},
+            {IdealUlOp::FORCE_RLF_REMOVE, "[1C-ForceRlfRemove]"},
+        };
+
+        bool allSafePassed = true;
+        for (const auto& [op, label] : ops)
+        {
+            if (!runSingleOp(op, label, false))
+            {
+                allSafePassed = false;
+            }
+        }
+
+        // Only destroy the proxy (refcount 0) after Red-safe disposed tests pass (avoids Red UAF).
+        if (allSafePassed)
+        {
+            runSingleOp(IdealUlOp::MEAS_REPORT, "[1C-Destroy-MeasReport]", true);
+            runSingleOp(IdealUlOp::BWP_SWITCH, "[1C-Destroy-BwpSwitch]", true);
+            runSingleOp(IdealUlOp::FORCE_RLF_REMOVE, "[1C-Destroy-ForceRlfRemove]", true);
+        }
+    }
+
+    /**
+     * @brief Sub-case 1D: Same-timestamp Simulator::Schedule(0, ...) raw-SAP race on both Ideal
+     *        UL methods of UeRrcProtocolReal (DoSendIdealBwpSwitchIndication and
+     *        DoSendIdealUeContextRemoveRequest, plus ForceRadioLinkFailure) when
+     *        NrNtnF1CProxy::Dispose() runs immediately before the 0-delay event fires.
+     */
+    void RunRealUeSameTimestampScheduledRawSapRaceTest()
+    {
+        enum class RealIdealUlOp : uint8_t
+        {
+            BWP_SWITCH,
+            UE_CTX_REMOVE,
+            FORCE_RLF_REMOVE
+        };
+
+        auto runSingleOp =
+            [this](RealIdealUlOp op, const std::string& label, bool destroyProxy) -> bool {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, false);
+            h.InitUe(false, false);
+
+            const uint16_t rnti = gnb.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+            h.CampAndAssignRnti(1, rnti, op == RealIdealUlOp::FORCE_RLF_REMOVE);
+
+            // Establish gNB UE manager in CONNECTED_NORMALLY before testing the Ideal UL race.
+            NrRrcSap::RrcConnectionRequest req{};
+            req.ueIdentity = 1;
+            gnb.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+            NrRrcSap::RrcConnectionSetupCompleted setupComp{};
+            setupComp.rrcTransactionIdentifier = 0;
+            gnb.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti, setupComp);
+
+            if (op == RealIdealUlOp::FORCE_RLF_REMOVE)
+            {
+                Simulator::Schedule(MilliSeconds(2), [&]() {
+                    h.ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(
+                        F1cLifecycleRrcHarness::MakeSrb1Setup(0));
+                });
+            }
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                gnb.keptF1c = CreateObject<NrNtnF1CProxy>();
+                gnb.keptF1c->SetFixedOneWayDelay(MilliSeconds(20));
+                NS_TEST_ASSERT_MSG_EQ(gnb.keptF1c->Install(gnb.gnbDev),
+                                      true,
+                                      label + " F1-C install on Real RRC gNB must succeed");
+            });
+
+            uint64_t ulCountBeforeRace = 0;
+            uint32_t refCountAfterDispose = 0;
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                ulCountBeforeRace = gnb.keptF1c->GetUlF1cMessageCount();
+                switch (op)
+                {
+                case RealIdealUlOp::BWP_SWITCH:
+                    h.ueProtoReal->GetNrUeRrcSapUser()->SendIdealBwpSwitchIndication(rnti, 1);
+                    break;
+                case RealIdealUlOp::UE_CTX_REMOVE:
+                    h.ueProtoReal->GetNrUeRrcSapUser()->SendIdealUeContextRemoveRequest(rnti);
+                    break;
+                case RealIdealUlOp::FORCE_RLF_REMOVE:
+                    h.ueRrc->ForceRadioLinkFailure();
+                    break;
+                }
+
+                gnb.keptF1c->Dispose();
+                if (destroyProxy)
+                {
+                    gnb.keptF1c = nullptr;
+                    refCountAfterDispose = 0U;
+                }
+                else
+                {
+                    refCountAfterDispose = gnb.keptF1c->GetReferenceCount();
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            bool ok = true;
+            if (!destroyProxy)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    refCountAfterDispose,
+                    1U,
+                    label + " Scheduled 0-delay event must not retain refcount on disposed F1-C");
+                NS_TEST_EXPECT_MSG_EQ(
+                    gnb.keptF1c->GetUlF1cMessageCount(),
+                    ulCountBeforeRace,
+                    label + " Scheduled 0-delay event must not invoke disposed NrNtnF1CProxy");
+                ok = ok && (refCountAfterDispose == 1U) &&
+                     (gnb.keptF1c->GetUlF1cMessageCount() == ulCountBeforeRace);
+            }
+
+            if (op == RealIdealUlOp::BWP_SWITCH)
+            {
+                const uint8_t bwp = gnb.gnbRrc->GetUeManager(rnti)->GetPrimaryBwp();
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(bwp),
+                    1U,
+                    label + " UeRrcProtocolReal IdealBwpSwitchIndication must deliver to restored "
+                            "NrGnbRrc instead of dropping into disposed F1-C proxy");
+                ok = ok && (bwp == 1U);
+            }
+            else
+            {
+                const bool hasUe = gnb.gnbRrc->HasUeManager(rnti);
+                NS_TEST_EXPECT_MSG_EQ(
+                    hasUe,
+                    false,
+                    label + " UeRrcProtocolReal IdealUeContextRemoveRequest must deliver to "
+                            "restored NrGnbRrc instead of dropping into disposed F1-C proxy");
+                ok = ok && (!hasUe);
+            }
+            return ok;
+        };
+
+        const bool bwpOk = runSingleOp(RealIdealUlOp::BWP_SWITCH, "[1D-BwpSwitch]", false);
+        const bool rmOk = runSingleOp(RealIdealUlOp::UE_CTX_REMOVE, "[1D-CtxRemove]", false);
+        const bool rlfOk = runSingleOp(RealIdealUlOp::FORCE_RLF_REMOVE, "[1D-ForceRlf]", false);
+
+        if (bwpOk && rmOk && rlfOk)
+        {
+            runSingleOp(RealIdealUlOp::BWP_SWITCH, "[1D-Destroy-BwpSwitch]", true);
+            runSingleOp(RealIdealUlOp::FORCE_RLF_REMOVE, "[1D-Destroy-ForceRlf]", true);
+        }
+    }
+
+    /**
+     * @brief Invoke one of the 4 guarded Ideal DL RRC methods by index (0..3).
+     *
+     * @param sapUser Target NrGnbRrcSapUser (NrGnbRrcProtocolIdeal).
+     * @param kind Method selector: 0=Setup, 1=Reestablishment, 2=ReestablishmentReject, 3=Reject.
+     * @param rnti Target UE C-RNTI.
+     */
+    static void SendGuardedDlMessage(NrGnbRrcSapUser* sapUser, uint8_t kind, uint16_t rnti)
+    {
+        switch (kind)
+        {
+        case 0: {
+            NrRrcSap::RrcConnectionSetup msg{};
+            msg.rrcTransactionIdentifier = 2;
+            sapUser->SendRrcConnectionSetup(rnti, msg);
+        }
+        break;
+        case 1: {
+            NrRrcSap::RrcConnectionReestablishment msg{};
+            msg.rrcTransactionIdentifier = 2;
+            sapUser->SendRrcConnectionReestablishment(rnti, msg);
+        }
+        break;
+        case 2: {
+            NrRrcSap::RrcConnectionReestablishmentReject msg{};
+            sapUser->SendRrcConnectionReestablishmentReject(rnti, msg);
+        }
+        break;
+        case 3: {
+            NrRrcSap::RrcConnectionReject msg{};
+            msg.waitTime = 3;
+            sapUser->SendRrcConnectionReject(rnti, msg);
+        }
+        break;
+        default:
+            break;
+        }
+    }
+
+    /**
+     * @brief Sub-case 2A: Null-SAP guard (Red-safe via Simulator::IsFinished()) and
+     *        unknown/removed-RNTI map guard across all 4 methods.
+     */
+    void RunNullAndUnknownRntiGuardTest()
+    {
+        const char* kNames[4] = {"DoSendRrcConnectionSetup",
+                                 "DoSendRrcConnectionReestablishment",
+                                 "DoSendRrcConnectionReestablishmentReject",
+                                 "DoSendRrcConnectionReject"};
+
+        bool allNullGuarded = true;
+        for (uint8_t kind = 0; kind < 4U; ++kind)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            Ptr<NrGnbRrcProtocolIdeal> protoIdeal = CreateObject<NrGnbRrcProtocolIdeal>();
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (protoIdeal)
+                {
+                    protoIdeal->Dispose();
+                    protoIdeal = nullptr;
+                }
+                Simulator::Destroy();
+                Config::Reset();
+            });
+
+            NrGnbRrcSapUser* sapUser = protoIdeal->GetNrGnbRrcSapUser();
+
+            // SetupUe creates m_gnbRrcSapProviderMap[50] = nullptr without SetUeRrcSapProvider.
+            sapUser->SetupUe(50, NrGnbRrcSapUser::SetupUeParameters{});
+            NS_TEST_ASSERT_MSG_EQ(Simulator::IsFinished(),
+                                  true,
+                                  "[2A] Simulator must be empty before null-SAP probe");
+
+            SendGuardedDlMessage(sapUser, kind, 50);
+            const bool scheduledOnNullSap = !Simulator::IsFinished();
+            NS_TEST_EXPECT_MSG_EQ(
+                scheduledOnNullSap,
+                false,
+                "[2A] " << kNames[kind]
+                        << " must drop null UE SAP provider instead of scheduling nullptr deref");
+            if (scheduledOnNullSap)
+            {
+                allNullGuarded = false;
+            }
+            else
+            {
+                Simulator::Run();
+            }
+        }
+
+        // Only probe unknown and removed RNTIs once null-SAP is guarded so TDD Red exits cleanly
+        // with exit code 1 rather than aborting inside GetUeRrcSapProvider()'s NS_ASSERT_MSG.
+        if (allNullGuarded)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1cLifecycleSpyUeRrcSapProvider ueSapSpy;
+            Ptr<NrGnbRrcProtocolIdeal> protoIdeal = CreateObject<NrGnbRrcProtocolIdeal>();
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                if (protoIdeal)
+                {
+                    protoIdeal->Dispose();
+                    protoIdeal = nullptr;
+                }
+                Simulator::Destroy();
+                Config::Reset();
+            });
+
+            NrGnbRrcSapUser* sapUser = protoIdeal->GetNrGnbRrcSapUser();
+
+            // Unknown RNTI (never added to m_gnbRrcSapProviderMap).
+            for (uint8_t kind = 0; kind < 4U; ++kind)
+            {
+                SendGuardedDlMessage(sapUser, kind, 999);
+                NS_TEST_EXPECT_MSG_EQ(
+                    Simulator::IsFinished(),
+                    true,
+                    "[2A-unknown] " << kNames[kind] << " must drop unknown RNTI cleanly");
+            }
+
+            // Removed RNTI (SetupUe -> SetUeRrcSapProvider -> RemoveUe).
+            sapUser->SetupUe(51, NrGnbRrcSapUser::SetupUeParameters{});
+            protoIdeal->SetUeRrcSapProvider(51, &ueSapSpy);
+            sapUser->RemoveUe(51);
+            for (uint8_t kind = 0; kind < 4U; ++kind)
+            {
+                SendGuardedDlMessage(sapUser, kind, 51);
+                NS_TEST_EXPECT_MSG_EQ(
+                    Simulator::IsFinished(),
+                    true,
+                    "[2A-removed] " << kNames[kind] << " must drop removed RNTI cleanly");
+            }
+
+            Simulator::Run();
+            NS_TEST_EXPECT_MSG_EQ(ueSapSpy.setupCount, 0U, "[2A] Removed RNTI Setup dropped");
+            NS_TEST_EXPECT_MSG_EQ(ueSapSpy.reestCount, 0U, "[2A] Removed RNTI Reest dropped");
+            NS_TEST_EXPECT_MSG_EQ(ueSapSpy.reestRejectCount,
+                                  0U,
+                                  "[2A] Removed RNTI ReestReject dropped");
+            NS_TEST_EXPECT_MSG_EQ(ueSapSpy.rejectCount, 0U, "[2A] Removed RNTI Reject dropped");
+        }
+    }
+
+    /**
+     * @brief Sub-case 2B: Send-time IsUeAttachedToGnb() guard on all 4 methods:
+     *        (i) positive control on attached UE, (ii) same-cell RNTI mismatch, and
+     *        (iii) cross-cell move with identical RNTI.
+     */
+    void RunSendTimeAttachmentGuardTest()
+    {
+        F1cLifecycleRrcHarness h;
+        h.ResetEnv();
+        auto& gnb1 = h.AddGnb(1, true);
+        h.AddGnb(2, true);
+        h.InitUe(true, true);
+
+        NrGnbRrcSapUser* sapUser1 = gnb1.protoIdeal->GetNrGnbRrcSapUser();
+
+        // Register stale RNTI 11 on Cell 1 pointing to ueSapSpy and ueRrc.
+        h.CampAndAssignRnti(1, 11, false);
+        sapUser1->SetupUe(11, NrGnbRrcSapUser::SetupUeParameters{});
+        gnb1.protoIdeal->SetUeRrcSapProvider(11, &h.ueSapSpy);
+        gnb1.protoIdeal->SetUeRrc(11, h.ueRrc);
+
+        uint32_t posSetup = 0;
+        uint32_t posReest = 0;
+        uint32_t posReestRej = 0;
+        uint32_t posReject = 0;
+
+        uint32_t newRntiSetup = 0;
+        uint32_t newRntiReest = 0;
+        uint32_t newRntiReestRej = 0;
+        uint32_t newRntiReject = 0;
+
+        uint32_t newCellSetup = 0;
+        uint32_t newCellReest = 0;
+        uint32_t newCellReestRej = 0;
+        uint32_t newCellReject = 0;
+
+        // Part i (t=5 ms): Positive control - UE is attached to Cell 1 with RNTI 11.
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            for (uint8_t kind = 0; kind < 4U; ++kind)
+            {
+                SendGuardedDlMessage(sapUser1, kind, 11);
+            }
+        });
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            posSetup = h.ueSapSpy.setupCount;
+            posReest = h.ueSapSpy.reestCount;
+            posReestRej = h.ueSapSpy.reestRejectCount;
+            posReject = h.ueSapSpy.rejectCount;
+            h.ueSapSpy.ResetCounts();
+
+            // Part ii: UE stays on Cell 1 but retried with a NEW RNTI 12.
+            h.ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(12);
+            for (uint8_t kind = 0; kind < 4U; ++kind)
+            {
+                SendGuardedDlMessage(sapUser1, kind, 11);
+            }
+        });
+        Simulator::Schedule(MilliSeconds(15), [&]() {
+            newRntiSetup = h.ueSapSpy.setupCount;
+            newRntiReest = h.ueSapSpy.reestCount;
+            newRntiReestRej = h.ueSapSpy.reestRejectCount;
+            newRntiReject = h.ueSapSpy.rejectCount;
+            h.ueSapSpy.ResetCounts();
+
+            // Part iii: UE moved to Cell 2 EVEN WITH THE SAME RNTI 11.
+            h.CampAndAssignRnti(2, 11, false);
+            for (uint8_t kind = 0; kind < 4U; ++kind)
+            {
+                SendGuardedDlMessage(sapUser1, kind, 11);
+            }
+        });
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            newCellSetup = h.ueSapSpy.setupCount;
+            newCellReest = h.ueSapSpy.reestCount;
+            newCellReestRej = h.ueSapSpy.reestRejectCount;
+            newCellReject = h.ueSapSpy.rejectCount;
+        });
+
+        Simulator::Stop(MilliSeconds(25));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(posSetup, 1U, "[2B-pos] Attached UE must receive Setup");
+        NS_TEST_EXPECT_MSG_EQ(posReest, 1U, "[2B-pos] Attached UE must receive Reestablishment");
+        NS_TEST_EXPECT_MSG_EQ(posReestRej,
+                              1U,
+                              "[2B-pos] Attached UE must receive ReestablishmentReject");
+        NS_TEST_EXPECT_MSG_EQ(posReject, 1U, "[2B-pos] Attached UE must receive Reject");
+
+        NS_TEST_EXPECT_MSG_EQ(newRntiSetup,
+                              0U,
+                              "[2B-newRnti] Stale Setup for old RNTI 11 must be dropped when UE "
+                              "has moved to new RNTI 12");
+        NS_TEST_EXPECT_MSG_EQ(newRntiReest,
+                              0U,
+                              "[2B-newRnti] Stale Reestablishment for old RNTI 11 must be dropped");
+        NS_TEST_EXPECT_MSG_EQ(newRntiReestRej,
+                              0U,
+                              "[2B-newRnti] Stale ReestablishmentReject for old RNTI 11 must be "
+                              "dropped");
+        NS_TEST_EXPECT_MSG_EQ(newRntiReject,
+                              0U,
+                              "[2B-newRnti] Stale Reject for old RNTI 11 must be dropped when UE "
+                              "has moved to new RNTI 12");
+
+        NS_TEST_EXPECT_MSG_EQ(newCellSetup,
+                              0U,
+                              "[2B-newCell] Stale Setup from Cell 1 must be dropped when UE moved "
+                              "to Cell 2 (even with identical RNTI 11)");
+        NS_TEST_EXPECT_MSG_EQ(newCellReest,
+                              0U,
+                              "[2B-newCell] Stale Reestablishment from Cell 1 must be dropped");
+        NS_TEST_EXPECT_MSG_EQ(newCellReestRej,
+                              0U,
+                              "[2B-newCell] Stale ReestablishmentReject from Cell 1 must be "
+                              "dropped");
+        NS_TEST_EXPECT_MSG_EQ(newCellReject,
+                              0U,
+                              "[2B-newCell] Stale Reject from Cell 1 must be dropped when UE moved "
+                              "to Cell 2");
+    }
+
+    /**
+     * @brief Sub-case 2C: Same-timestamp delivery-time guards on all 4 methods when RemoveUe(),
+     *        RNTI reassignment to a different UE SAP, or UE RNTI change occurs after Send*()
+     *        schedules the 0-delay event and before delivery runs.
+     */
+    void RunDeliveryTimeSameTimestampGuardTest()
+    {
+        // Part i: RemoveUe(11) right after Send*() at the same timestamp.
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, true);
+            h.InitUe(true, true);
+
+            NrGnbRrcSapUser* sapUser = gnb.protoIdeal->GetNrGnbRrcSapUser();
+            h.CampAndAssignRnti(1, 11, false);
+            sapUser->SetupUe(11, NrGnbRrcSapUser::SetupUeParameters{});
+            gnb.protoIdeal->SetUeRrcSapProvider(11, &h.ueSapSpy);
+            gnb.protoIdeal->SetUeRrc(11, h.ueRrc);
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                for (uint8_t kind = 0; kind < 4U; ++kind)
+                {
+                    SendGuardedDlMessage(sapUser, kind, 11);
+                }
+                sapUser->RemoveUe(11);
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.setupCount,
+                0U,
+                "[2C-i] Scheduled Setup must be dropped at delivery time after RemoveUe");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.reestCount,
+                0U,
+                "[2C-i] Scheduled Reestablishment must be dropped at delivery time after RemoveUe");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.reestRejectCount,
+                0U,
+                "[2C-i] Scheduled ReestReject must be dropped at delivery time after RemoveUe");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.rejectCount,
+                0U,
+                "[2C-i] Scheduled Reject must be dropped at delivery time after RemoveUe");
+        }
+
+        // Part ii: RNTI 11 removed and reassigned to a different UE SAP before 0-delay delivery.
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, true);
+            h.InitUe(true, true);
+
+            NrGnbRrcSapUser* sapUser = gnb.protoIdeal->GetNrGnbRrcSapUser();
+            h.CampAndAssignRnti(1, 11, false);
+            sapUser->SetupUe(11, NrGnbRrcSapUser::SetupUeParameters{});
+            gnb.protoIdeal->SetUeRrcSapProvider(11, &h.ueSapSpy);
+            gnb.protoIdeal->SetUeRrc(11, h.ueRrc);
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                for (uint8_t kind = 0; kind < 4U; ++kind)
+                {
+                    SendGuardedDlMessage(sapUser, kind, 11);
+                }
+                sapUser->RemoveUe(11);
+                sapUser->SetupUe(11, NrGnbRrcSapUser::SetupUeParameters{});
+                gnb.protoIdeal->SetUeRrcSapProvider(11, &h.ueSapSpyAlt);
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(h.ueSapSpy.setupCount + h.ueSapSpy.reestCount +
+                                      h.ueSapSpy.reestRejectCount + h.ueSapSpy.rejectCount,
+                                  0U,
+                                  "[2C-ii] Old UE SAP must not receive messages after RNTI reuse");
+            NS_TEST_EXPECT_MSG_EQ(h.ueSapSpyAlt.setupCount + h.ueSapSpyAlt.reestCount +
+                                      h.ueSapSpyAlt.reestRejectCount + h.ueSapSpyAlt.rejectCount,
+                                  0U,
+                                  "[2C-ii] New UE SAP must not receive stale messages from old UE");
+        }
+
+        // Part iii: UE switches to new RNTI 12 at the same timestamp before 0-delay delivery.
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb = h.AddGnb(1, true);
+            h.InitUe(true, true);
+
+            NrGnbRrcSapUser* sapUser = gnb.protoIdeal->GetNrGnbRrcSapUser();
+            h.CampAndAssignRnti(1, 11, false);
+            sapUser->SetupUe(11, NrGnbRrcSapUser::SetupUeParameters{});
+            gnb.protoIdeal->SetUeRrcSapProvider(11, &h.ueSapSpy);
+            gnb.protoIdeal->SetUeRrc(11, h.ueRrc);
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                for (uint8_t kind = 0; kind < 4U; ++kind)
+                {
+                    SendGuardedDlMessage(sapUser, kind, 11);
+                }
+                h.ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(12);
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.setupCount,
+                0U,
+                "[2C-iii] Scheduled Setup must be dropped at delivery time after UE RNTI change");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.reestCount,
+                0U,
+                "[2C-iii] Scheduled Reestablishment must be dropped after UE RNTI change");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.reestRejectCount,
+                0U,
+                "[2C-iii] Scheduled ReestReject must be dropped after UE RNTI change");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueSapSpy.rejectCount,
+                0U,
+                "[2C-iii] Scheduled Reject must be dropped at delivery time after UE RNTI change");
+        }
+    }
+
+    /**
+     * @brief Sub-case 2D: Realistic 80 ms one-way F1-C delay (160 ms RTT) + real NrUeRrc T300
+     *        (100 ms) expiry and retry in IDLE_CONNECTING (3GPP TS 38.331 Sec. 5.3.3.4 & 5.3.3.5):
+     *        - Part i: Stale delayed RrcConnectionReject(oldRnti) must not abort the UE's new
+     *          IDLE_CONNECTING attach on the same cell with newRnti.
+     *        - Part ii: Stale delayed RrcConnectionSetup(oldRnti=1) from Cell 1 must not
+     *          prematurely complete the UE's IDLE_CONNECTING attach on Cell 2 with the same
+     *          RNTI 1 before Cell 2's own RrcConnectionSetup arrives.
+     */
+    void RunF1cDelayedT300RetryScenarioTest()
+    {
+        // Part i: Stale RrcConnectionReject under 80 ms F1-C delay (same cell, new RNTI).
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb1 = h.AddGnb(1, true);
+            gnb1.gnbRrc->SetAttribute("AdmitRrcConnectionRequest", BooleanValue(false));
+            gnb1.gnbRrc->SetAttribute("ConnectionRejectedTimeoutDuration",
+                                      TimeValue(MilliSeconds(500)));
+            gnb1.keptF1c = CreateObject<NrNtnF1CProxy>();
+            gnb1.keptF1c->SetFixedOneWayDelay(MilliSeconds(80));
+            NS_TEST_ASSERT_MSG_EQ(gnb1.keptF1c->Install(gnb1.gnbDev),
+                                  true,
+                                  "[2D-i] F1-C install on Cell 1 must succeed");
+
+            // Use real NrUeRrc DL SAP provider and minimum 3GPP T300=100 ms (< 160 ms F1-C RTT).
+            h.InitUe(true, false, MilliSeconds(100));
+
+            uint16_t rnti1 = 0;
+            uint16_t rnti2 = 0;
+            uint32_t connFailAfterT300 = 0;
+            NrUeRrc::State stateAt180Ms = NrUeRrc::IDLE_START;
+            uint32_t connFailAt180Ms = 0;
+
+            // t=10 ms: Attempt 1 on (Cell 1, rnti1=1); Reject leaves CU at t=90 ms -> DU at 170 ms.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                rnti1 = gnb1.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                h.CampAndAssignRnti(1, rnti1, true, 3);
+            });
+
+            // t=110 ms: T300 expires (UE -> IDLE_CAMPED_NORMALLY, connFailed == 1).
+            // t=120 ms: Allow admission and retry on Cell 1 with new RNTI rnti2=2 (T300=300 ms).
+            // Attempt 2 Request arrives CU at t=200 ms -> Setup arrives DU/UE at t=280 ms.
+            Simulator::Schedule(MilliSeconds(120), [&]() {
+                connFailAfterT300 = h.ueAsSpy.connectionFailedCount;
+                gnb1.gnbRrc->SetAttribute("AdmitRrcConnectionRequest", BooleanValue(true));
+                h.ueRrc->SetAttribute("T300", TimeValue(MilliSeconds(300)));
+                rnti2 = gnb1.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                h.RetryOnCampedCell(1, rnti2, 3);
+            });
+
+            // t=180 ms: After stale Reject(rnti1) hit DU at t=170 ms, before Setup(rnti2) at 280 ms.
+            Simulator::Schedule(MilliSeconds(180), [&]() {
+                stateAt180Ms = h.ueRrc->GetState();
+                connFailAt180Ms = h.ueAsSpy.connectionFailedCount;
+            });
+
+            Simulator::Stop(MilliSeconds(400));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_NE(rnti1, rnti2, "[2D-i] Retry must allocate a distinct RNTI");
+            NS_TEST_ASSERT_MSG_EQ(connFailAfterT300,
+                                  1U,
+                                  "[2D-i] Precondition: T300 must expire once before retry");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAt180Ms,
+                NrUeRrc::IDLE_CONNECTING,
+                "[2D-i] Stale F1-C RrcConnectionReject(oldRnti) arriving at t=170 ms must be "
+                "dropped and must not abort the UE's new IDLE_CONNECTING attempt on newRnti");
+            NS_TEST_EXPECT_MSG_EQ(
+                connFailAt180Ms,
+                connFailAfterT300,
+                "[2D-i] Stale RrcConnectionReject must not fire NotifyConnectionFailed on retry");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueRrc->GetState(),
+                NrUeRrc::CONNECTED_NORMALLY,
+                "[2D-i] UE retry on newRnti must complete attach to CONNECTED_NORMALLY");
+            NS_TEST_EXPECT_MSG_EQ(h.ueAsSpy.connectionSuccessfulCount,
+                                  1U,
+                                  "[2D-i] UE NAS must observe successful attach on newRnti");
+            NS_TEST_EXPECT_MSG_EQ(gnb1.connEstCount,
+                                  1U,
+                                  "[2D-i] Cell 1 CU must complete attach for newRnti");
+        }
+
+        // Part ii: Stale RrcConnectionSetup under 80 ms F1-C delay (cross-cell retry to Cell 2
+        // with identical RNTI 1).
+        {
+            F1cLifecycleRrcHarness h;
+            h.ResetEnv();
+            auto& gnb1 = h.AddGnb(1, true);
+            auto& gnb2 = h.AddGnb(2, true);
+            gnb1.gnbRrc->SetAttribute("ConnectionSetupTimeoutDuration",
+                                      TimeValue(MilliSeconds(220)));
+
+            gnb1.keptF1c = CreateObject<NrNtnF1CProxy>();
+            gnb1.keptF1c->SetFixedOneWayDelay(MilliSeconds(80));
+            NS_TEST_ASSERT_MSG_EQ(gnb1.keptF1c->Install(gnb1.gnbDev),
+                                  true,
+                                  "[2D-ii] F1-C install on Cell 1 must succeed");
+
+            gnb2.keptF1c = CreateObject<NrNtnF1CProxy>();
+            gnb2.keptF1c->SetFixedOneWayDelay(MilliSeconds(80));
+            NS_TEST_ASSERT_MSG_EQ(gnb2.keptF1c->Install(gnb2.gnbDev),
+                                  true,
+                                  "[2D-ii] F1-C install on Cell 2 must succeed");
+
+            // Use real NrUeRrc DL SAP provider and minimum 3GPP T300=100 ms (< 160 ms F1-C RTT).
+            h.InitUe(true, false, MilliSeconds(100));
+
+            uint16_t rntiCell1 = 0;
+            uint16_t rntiCell2 = 0;
+            uint32_t connRelAfterT300 = 0;
+            NrUeRrc::State stateAt180Ms = NrUeRrc::IDLE_START;
+            uint32_t ueEstAt180Ms = 0;
+            uint64_t cell2UlAt180Ms = 0;
+
+            // t=10 ms: Attempt 1 on (Cell 1, rnti=1) with connEstFailCount=1 so T300 expiry
+            // triggers RLF_CONNECTION_TIMEOUT -> cell reselection to Cell 2.
+            // Cell 1 CU sends RrcConnectionSetup(1) at t=90 ms -> arrives Cell 1 DU at t=170 ms.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                rntiCell1 = gnb1.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                h.CampAndAssignRnti(1, rntiCell1, true, 1);
+            });
+
+            // t=110 ms: T300 expires -> CONNECTED_PHY_PROBLEM + NotifyConnectionReleased.
+            // t=120 ms: Disconnect() -> reselect Cell 2 with identical RNTI 1 (T300=300 ms).
+            // Cell 2 Request reaches CU at t=200 ms -> legitimate Setup arrives UE at t=280 ms.
+            Simulator::Schedule(MilliSeconds(120), [&]() {
+                connRelAfterT300 = h.ueAsSpy.connectionReleasedCount;
+                h.ueRrc->GetAsSapProvider()->Disconnect();
+                h.ueRrc->SetAttribute("T300", TimeValue(MilliSeconds(300)));
+                rntiCell2 = gnb2.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                h.CampAndAssignRnti(2, rntiCell2, true, 3);
+            });
+
+            // t=180 ms: After Cell 1's stale Setup(1) hit Cell 1 DU at t=170 ms, before Cell 2's
+            // legitimate Setup(1) arrives at t=280 ms.
+            Simulator::Schedule(MilliSeconds(180), [&]() {
+                stateAt180Ms = h.ueRrc->GetState();
+                ueEstAt180Ms = h.ueConnEstCount;
+                cell2UlAt180Ms = gnb2.keptF1c->GetUlF1cMessageCount();
+            });
+
+            // Run past t=390 ms so Cell 1's ConnectionSetupTimeout release is also checked safe.
+            Simulator::Stop(MilliSeconds(450));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(
+                rntiCell1,
+                rntiCell2,
+                "[2D-ii] Both cells allocate RNTI 1 to verify cellId check in IsUeAttachedToGnb");
+            NS_TEST_ASSERT_MSG_EQ(connRelAfterT300,
+                                  1U,
+                                  "[2D-ii] Precondition: T300 expiry must trigger connection release");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAt180Ms,
+                NrUeRrc::IDLE_CONNECTING,
+                "[2D-ii] Stale Cell 1 RrcConnectionSetup(1) arriving at t=170 ms must be dropped "
+                "and must not prematurely transition Cell 2 IDLE_CONNECTING UE to CONNECTED");
+            NS_TEST_EXPECT_MSG_EQ(
+                ueEstAt180Ms,
+                0U,
+                "[2D-ii] UE must not fire ConnectionEstablished before Cell 2 Setup at t=280 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                cell2UlAt180Ms,
+                1U,
+                "[2D-ii] UE must not emit premature RrcConnectionSetupCompleted onto Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueConnEstCount,
+                1U,
+                "[2D-ii] UE must establish connection once upon Cell 2 legitimate Setup");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                h.lastUeConnEstTime,
+                MilliSeconds(280),
+                "[2D-ii] UE ConnectionEstablished must occur at/after Cell 2 Setup (t=280 ms)");
+            NS_TEST_EXPECT_MSG_EQ(gnb2.connEstCount,
+                                  1U,
+                                  "[2D-ii] Cell 2 CU must complete connection setup cleanly");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.ueRrc->GetState(),
+                NrUeRrc::CONNECTED_NORMALLY,
+                "[2D-ii] UE must remain CONNECTED_NORMALLY on Cell 2 even after Cell 1 timeout");
+            NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetCellId(),
+                                  2U,
+                                  "[2D-ii] UE must remain served by Cell 2");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunIdealLateInstallF1cTest();
+        RunIdealPostDisposeAndReplacementTest();
+        RunIdealSameTimestampScheduledRawSapRaceTest();
+        RunRealUeSameTimestampScheduledRawSapRaceTest();
+        RunNullAndUnknownRntiGuardTest();
+        RunSendTimeAttachmentGuardTest();
+        RunDeliveryTimeSameTimestampGuardTest();
+        RunF1cDelayedT300RetryScenarioTest();
+    }
+};
+
 class NrNtnF1SplitTestSuite : public TestSuite
 {
   public:
@@ -10539,6 +12823,7 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrNtnF1SplitManagerDisposeAndDestructorTestCase(), Duration::QUICK);
         AddTestCase(new NrPdcpAmReestablishAndF1UAmRecoveryTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperMultiEpcMmeAndPerSatPointingTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1CProxySapUafAndIdealSetupGuardsTestCase(), Duration::QUICK);
     }
 };
 
