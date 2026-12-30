@@ -388,6 +388,13 @@ class NR_EXPORT NrUeMac : public Object
     void SendRaPreamble(bool contention);
 
     /**
+     * @brief Send a C-RNTI MAC Control Element (3GPP TS 38.321 Sec. 6.1.3.2) on the active UL grant
+     * @param dataSfn Target UL data slot
+     * @param symStart Starting OFDM symbol index
+     */
+    void SendCrntiMacCe(const SfnSf& dataSfn, uint8_t symStart);
+
+    /**
      * @brief Send a Buffer Status Report
      * @param dataSfn data slot
      * @param symStart symStart
@@ -581,6 +588,7 @@ class NR_EXPORT NrUeMac : public Object
     bool m_enableMsg4ContentionResolution{false};   ///< Enable TS 38.321 ra-ContentionResolutionTimer
     Time m_raContentionResolutionTimer{MilliSeconds(64)}; ///< ra-ContentionResolutionTimer value
     EventId m_raContentionResolutionEvent;          ///< Contention resolution timer event
+    bool m_raForSrFallback{false}; ///< True while connected-mode sr-TransMax fallback RA is active
 };
 
 } // namespace ns3

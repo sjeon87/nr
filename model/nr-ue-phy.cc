@@ -3779,6 +3779,16 @@ NrUePhy::HasScheduledDlData() const
             return true;
         }
     }
+    for (const auto& slotAlloc : GetSlotAllocInfoList())
+    {
+        for (const auto& alloc : slotAlloc.m_varTtiAllocInfo)
+        {
+            if (isScheduledDlData(alloc.m_dci))
+            {
+                return true;
+            }
+        }
+    }
     return false;
 }
 

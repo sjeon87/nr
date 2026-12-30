@@ -1014,6 +1014,16 @@ NrUeRrc::DoSetTemporaryCellRnti(uint16_t rnti)
 {
     NS_LOG_FUNCTION(this << "RNTI " << rnti << ", primary UL " << GetPrimaryUlIndex()
                          << ", primary DL " << GetPrimaryDlIndex());
+    // 3GPP TS 38.321 Sec. 5.1.4: while already RRC_CONNECTED with a valid active C-RNTI,
+    // a Temporary C-RNTI from a connected-mode fallback RAR must not overwrite the active
+    // C-RNTI across RRC, PHY, or MAC.
+    if (m_state == CONNECTED_NORMALLY && m_rnti != 0 &&
+        m_rnti != std::numeric_limits<uint16_t>::max())
+    {
+        NS_LOG_WARN("Ignoring T-C-RNTI " << rnti << " in CONNECTED_NORMALLY; preserving active "
+                                         << "C-RNTI " << m_rnti);
+        return;
+    }
     m_rnti = rnti;
     m_srb0->m_rlc->SetRnti(m_rnti);
     m_cphySapProvider.at(GetPrimaryUlIndex())->SetRnti(m_rnti);

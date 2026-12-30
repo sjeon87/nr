@@ -591,10 +591,11 @@ class NR_EXPORT NrUePhy : public NrPhy
     bool IsDlCtrlMsgRelevantForHdFdd(const Ptr<const NrControlMessage>& msg) const;
 
     /**
-     * @brief Check whether this UE has a decoded DL DATA allocation in the current slot
-     *        (either queued in m_currSlotAllocInfo or popped and in-flight).
+     * @brief Check whether this UE has a decoded DL DATA allocation scheduled for its active
+     *        C-RNTI (either in-flight, queued in m_currSlotAllocInfo, or queued in m_slotAllocInfo
+     *        for a future K0 > 0 slot).
      *
-     * @return True if this UE has a scheduled DL DATA allocation in the current slot.
+     * @return True if this UE has a scheduled DL DATA allocation.
      */
     bool HasScheduledDlData() const;
 

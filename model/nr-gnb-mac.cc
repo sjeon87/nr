@@ -552,6 +552,7 @@ NrGnbMac::DoDispose()
     m_dlCqiReceived.clear();
     m_ulCqiReceived.clear();
     m_ulCeReceived.clear();
+    m_msg3CrntiAliasMap.clear();
     m_miDlHarqProcessesPackets.clear();
     delete m_macSapProvider;
     delete m_cmacSapProvider;
@@ -1128,6 +1129,51 @@ NrGnbMac::DoReceivePhyPdu(Ptr<Packet> p)
     // Try to peek whatever header; in the first byte there will be the LC ID.
     NrMacHeaderFsUl header;
     p->PeekHeader(header);
+
+    // 3GPP TS 38.321 Sec. 5.1.4 / Sec. 5.1.5 / Sec. 6.1.3.2: a C-RNTI MAC CE (LCID 58) inside
+    // Msg3 identifies the UE's active C-RNTI when Msg3 was scheduled under a Temporary C-RNTI.
+    // Record the mapping so accompanying sub-PDUs (such as SHORT_BSR) are attributed to the
+    // active C-RNTI context rather than the unattached INITIAL_RANDOM_ACCESS context.
+    if (header.GetLcId() == NrMacHeaderFsUl::C_RNTI)
+    {
+        NrMacHeaderFsUl crntiHeader;
+        p->RemoveHeader(crntiHeader);
+        if (p->GetSize() < 2)
+        {
+            NS_LOG_WARN("Discarding truncated C-RNTI MAC CE from RNTI " << rnti);
+            return;
+        }
+        uint8_t crntiBytes[2] = {0, 0};
+        p->CopyData(crntiBytes, sizeof(crntiBytes));
+        const uint16_t activeCrnti = static_cast<uint16_t>(
+            (static_cast<uint16_t>(crntiBytes[0]) << 8) | static_cast<uint16_t>(crntiBytes[1]));
+        if (activeCrnti != 0 && m_rlcAttached.find(activeCrnti) != m_rlcAttached.end())
+        {
+            NS_LOG_INFO("Received C-RNTI MAC CE on T-C-RNTI "
+                        << rnti << " identifying active C-RNTI " << activeCrnti);
+            m_msg3CrntiAliasMap[rnti] = activeCrnti;
+        }
+        else
+        {
+            NS_LOG_WARN("Ignoring C-RNTI MAC CE on T-C-RNTI "
+                        << rnti << " referencing unknown active C-RNTI " << activeCrnti);
+        }
+        return;
+    }
+
+    if (auto aliasIt = m_msg3CrntiAliasMap.find(rnti); aliasIt != m_msg3CrntiAliasMap.end())
+    {
+        auto activeIt = m_rlcAttached.find(aliasIt->second);
+        if (activeIt != m_rlcAttached.end())
+        {
+            rnti = aliasIt->second;
+            rntiIt = activeIt;
+        }
+        else
+        {
+            m_msg3CrntiAliasMap.erase(aliasIt);
+        }
+    }
 
     // Based on LC ID, we know if it is a CE or simply data.
     if (header.GetLcId() == NrMacHeaderFsUl::SHORT_BSR)
@@ -1748,6 +1794,7 @@ NrGnbMac::DoAddUe(uint16_t rnti)
         ret = m_rlcAttached.insert(
             std::pair<uint16_t, std::unordered_map<uint8_t, NrMacSapUser*>>(rnti, empty));
     NS_ASSERT_MSG(ret.second, "element already present, RNTI already existed");
+    m_msg3CrntiAliasMap.erase(rnti);
 
     NrMacCschedSapProvider::CschedUeConfigReqParameters params{};
     params.m_rnti = rnti;
@@ -1778,6 +1825,9 @@ NrGnbMac::DoRemoveUe(uint16_t rnti)
     m_miDlHarqProcessesPackets.erase(rnti);
     m_rlcAttached.erase(rnti);
     m_rapIdRntiMap.erase(rnti);
+    m_msg3CrntiAliasMap.erase(rnti);
+    std::erase_if(m_msg3CrntiAliasMap,
+                  [rnti](const auto& entry) { return entry.second == rnti; });
     if (m_sharedUeTaMap)
     {
         m_sharedUeTaMap->erase(rnti);
