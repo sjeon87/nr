@@ -644,20 +644,31 @@ NrNtnHelper::InstallScenario(NodeContainer satNodes,
         m_useNtnRlcAmOverride.has_value() ? *m_useNtnRlcAmOverride : m_terminalPreset.use18BitNtnRlcAm;
     const bool isTransparent = (m_payloadType == NrNtnPayloadType::TRANSPARENT);
 
-    // 1. Ensure satellite mobility (default to SGP4 circular/Walker orbit if unset)
+    // 1. Ensure satellite mobility (default to SGP4 circular/Walker orbit if unset).
+    // When ISL is enabled, honor m_islSatsPerPlane while clamping nPlanes * satsPerPlane <= nSats
+    // so SGP4 plane assignment and AerospaceIslTopology::BuildWalkerMesh() stay consistent
+    // (3GPP TR 38.821 Sec. 5.2).
     const uint32_t nSats = satNodes.GetN();
     const uint32_t nPlanes = m_enableIsl ? std::min(m_islPlanes, nSats) : 1u;
-    const uint32_t satsPerPlane = std::max(1u, (nSats + nPlanes - 1) / nPlanes);
+    const uint32_t maxSatsPerPlane = std::max(1u, nSats / nPlanes);
+    const uint32_t satsPerPlane =
+        m_enableIsl ? std::min(m_islSatsPerPlane, maxSatsPerPlane) : nSats;
+    if (m_enableIsl && (nPlanes < m_islPlanes || satsPerPlane < m_islSatsPerPlane))
+    {
+        NS_LOG_WARN("Clamping Walker ISL grid from " << m_islPlanes << "x" << m_islSatsPerPlane
+                                                     << " to " << nPlanes << "x" << satsPerPlane
+                                                     << " for " << nSats << " satellite(s)");
+    }
     for (uint32_t i = 0; i < nSats; ++i)
     {
         if (!satNodes.Get(i)->GetObject<MobilityModel>())
         {
             Ptr<AerospaceSgp4MobilityModel> sgp4 = CreateObject<AerospaceSgp4MobilityModel>();
-            const uint32_t planeIdx = i / satsPerPlane;
-            const uint32_t satInPlane = i % satsPerPlane;
+            const uint32_t planeIdx = (nPlanes > 1) ? (i / satsPerPlane) : 0u;
+            const uint32_t satInPlane = (nPlanes > 1) ? (i % satsPerPlane) : i;
             const double planeSpacingDeg = (nPlanes > 1) ? std::min(30.0, 180.0 / nPlanes) : 0.0;
             const double raanDeg = planeIdx * planeSpacingDeg;
-            const double anomDeg = (satsPerPlane > 1) ? (satInPlane * 15.0) : 0.0;
+            const double anomDeg = satInPlane * 15.0;
             sgp4->SetCircularOrbit(m_orbitPreset.altitudeKm,
                                    m_orbitPreset.inclinationDeg,
                                    raanDeg,
