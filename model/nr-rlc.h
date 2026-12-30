@@ -120,6 +120,18 @@ class NR_EXPORT NrRlc : public Object // SimpleRefCount<NrRlc>
     virtual void Reestablish();
 
     /**
+     * @brief Re-establish the receiving side of this RLC entity (3GPP TS 38.322 Sec. 5.1.2).
+     *
+     * Discards all buffered RX RLC PDUs and partial SDUs, stops RX timers (such as
+     * t-Reordering / t-Reassembly and t-StatusProhibit), and resets receiving-side state
+     * variables without issuing MAC SAP transmissions. Invoked when the peer transmitting
+     * entity has been re-created (e.g., at handover) or when an F1-U proxy detaches a DU
+     * RLC entity from its upper-layer PDCP SAP user. The default does nothing for modes
+     * that keep no receiving state.
+     */
+    virtual void ReestablishRxSide();
+
+    /**
      * TracedCallback signature for NotifyTxOpportunity events.
      *
      * @param [in] rnti C-RNTI scheduled.
@@ -197,7 +209,8 @@ class NR_EXPORT NrRlc : public Object // SimpleRefCount<NrRlc>
                         bool heldSegmentIsUsable);
 
     /**
-     * Deliver a reassembled RLC SDU (a PDCP PDU) to the upper layer.
+     * Deliver a reassembled RLC SDU (a PDCP PDU) to the upper layer if an
+     * NrRlcSapUser is currently attached; otherwise discard it safely.
      *
      * @param p the PDCP PDU
      */
@@ -227,15 +240,6 @@ class NR_EXPORT NrRlc : public Object // SimpleRefCount<NrRlc>
      * @param params the NrMacSapUser::ReceivePduParameters
      */
     virtual void DoReceivePdu(NrMacSapUser::ReceivePduParameters params) = 0;
-
-    /**
-     * Re-establish the receiving side (TS 38.322 5.1.2): discard all buffered RLC
-     * PDUs and partial SDUs, stop the timers and reset the receiving-side state
-     * variables. Invoked when the peer transmitting entity has been re-created
-     * (e.g. at handover). The default does nothing, for the modes that keep no
-     * receiving state.
-     */
-    virtual void ReestablishRxSide();
 
     /**
      * @brief Reset the peer entity identity and advance this entity's local epoch.

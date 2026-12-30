@@ -163,7 +163,7 @@ NrRlcTm::DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams)
     // When receiving a new TMD PDU from lower layer, the receiving TM RLC entity shall:
     // - deliver the TMD PDU without any modification to upper layer.
 
-    m_rlcSapUser->ReceivePdcpPdu(rxPduParams.p);
+    DeliverPdcpPdu(rxPduParams.p);
 }
 
 void

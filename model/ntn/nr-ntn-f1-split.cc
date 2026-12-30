@@ -146,7 +146,20 @@ NrNtnF1UProxy::DetachFromBearer()
     }
     if (m_duRlc)
     {
-        m_duRlc->SetNrRlcSapUser((cuPdcpAlive && duRlcAlive) ? m_realCuPdcpUser : nullptr);
+        if (cuPdcpAlive && duRlcAlive)
+        {
+            m_duRlc->SetNrRlcSapUser(m_realCuPdcpUser);
+        }
+        else
+        {
+            m_duRlc->SetNrRlcSapUser(nullptr);
+            if (duRlcAlive)
+            {
+                // Stop active RX reordering/reassembly timers and discard buffered RX PDUs on
+                // the detached DU RLC without emitting a MAC BSR (3GPP TS 38.401 Sec. 8.2.1).
+                m_duRlc->ReestablishRxSide();
+            }
+        }
     }
     m_cuPdcp = nullptr;
     m_duRlc = nullptr;
@@ -186,15 +199,35 @@ NrNtnF1UProxy::AttachToBearer(Ptr<NrPdcp> cuPdcp,
     {
         return;
     }
-    if (m_duRlc && m_duRlc != duRlc)
+    const bool duChanged = (m_duRlc && m_duRlc != duRlc);
+    const bool cuChanged = (m_cuPdcp && m_cuPdcp != cuPdcp);
+    if (duChanged || cuChanged)
     {
-        m_duRlc->SetNrRlcSapUser(nullptr);
+        CancelPendingDuDeliveries();
+        CancelPendingDddsEvents();
+        m_inFlightDlBytes = 0;
     }
-    if (m_cuPdcp && m_cuPdcp != cuPdcp)
+    if (duChanged)
     {
+        const bool oldDuAlive = IsDuRlcAlive();
+        m_duRlc->SetNrRlcSapUser(nullptr);
+        if (oldDuAlive)
+        {
+            m_duRlc->ReestablishRxSide();
+        }
+    }
+    if (cuChanged)
+    {
+        CancelPendingCuDeliveries();
+        CancelPendingTxAckDeliveries();
+        m_cuPacingQueue.clear();
+        m_cuQueuedBytes = 0;
         m_cuPdcp->SetNrRlcSapProvider(nullptr);
     }
-    ++m_duBindingGeneration;
+    if (duChanged || cuChanged || !m_duRlc || !m_cuPdcp)
+    {
+        ++m_duBindingGeneration;
+    }
     m_cuPdcp = cuPdcp;
     m_duRlc = duRlc;
     if (!delayCb.IsNull())
@@ -576,7 +609,15 @@ NrNtnF1UProxy::SwitchDuBearer(Ptr<NrRlc> newDuRlc,
 
     if (m_duRlc && m_duRlc != newDuRlc)
     {
+        const bool oldDuAlive = IsDuRlcAlive();
         m_duRlc->SetNrRlcSapUser(nullptr);
+        if (oldDuAlive)
+        {
+            // Stop active source-DU RX reordering/reassembly timers and clear buffered RX state
+            // on inter-DU switch while avoiding BSR emission on a potentially released DU MAC
+            // (3GPP TS 38.401 Sec. 8.2.1 / TS 38.425 Sec. 5.4).
+            m_duRlc->ReestablishRxSide();
+        }
     }
 
     m_duRlc = newDuRlc;

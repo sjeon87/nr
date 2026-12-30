@@ -28,8 +28,10 @@
 #include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
+#include "ns3/nr-rlc-header.h"
 #include "ns3/nr-rlc-sap.h"
 #include "ns3/nr-rlc-tag.h"
+#include "ns3/nr-rlc-um.h"
 #include "ns3/nr-rlc.h"
 #include "ns3/nr-rrc-header.h"
 #include "ns3/nr-rrc-protocol-ideal.h"
@@ -42,17 +44,26 @@
 #include "ns3/uniform-planar-array.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#define NR_NTN_F1_SPLIT_TEST_HAS_FORK 1
+#endif
 
 using namespace ns3;
 
@@ -12802,6 +12813,2306 @@ class NrNtnF1CProxySapUafAndIdealSetupGuardsTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Build a DATA PDCP PDU encapsulating a deterministic marked SDU for UL RLC tests.
+ *
+ * @param pdcpSn PDCP sequence number.
+ * @param snFieldLength Configured PDCP SN field length in bits (12 or 18).
+ * @param sduBytes Inner SDU payload length in bytes.
+ * @param marker Deterministic fill byte for payload integrity verification.
+ * @return Serialized PDCP DATA PDU with NrPdcpTag attached to the header bytes.
+ */
+Ptr<Packet>
+CreateUlPdcpDataPduForNullSapTest(uint32_t pdcpSn,
+                                  uint8_t snFieldLength,
+                                  uint32_t sduBytes,
+                                  uint8_t marker)
+{
+    Ptr<Packet> p = CreateMarkedSdu(sduBytes, marker);
+    NrPdcpHeader pdcpHdr;
+    pdcpHdr.SetSnFieldLength(snFieldLength);
+    pdcpHdr.SetDcBit(NrPdcpHeader::DATA_PDU);
+    pdcpHdr.SetSequenceNumber(pdcpSn);
+    p->AddHeader(pdcpHdr);
+    NrPdcpTag pdcpTag(Simulator::Now());
+    p->AddByteTag(pdcpTag, 1, pdcpHdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Build a valid 10-bit UL NrRlcUm UMD PDU carrying one or more data fields.
+ *
+ * @param rlcSn 10-bit UM RLC sequence number.
+ * @param framingInfo 2-bit Framing Info field (NrRlcHeader::FramingInfoByte_t).
+ * @param dataFields Ordered list of SDU/segment payloads (must be non-empty).
+ * @param txEntityId Optional peer RLC entity epoch identifier (0 bypasses epoch filtering).
+ * @return Serialized UMD PDU with NrRlcTag attached to the RLC header bytes.
+ */
+Ptr<Packet>
+CreateUlRlcUmPduForNullSapTest(uint16_t rlcSn,
+                               uint8_t framingInfo,
+                               const std::vector<Ptr<Packet>>& dataFields,
+                               uint32_t txEntityId = 0)
+{
+    NrRlcHeader rlcHdr;
+    rlcHdr.SetSequenceNumber(nr::SequenceNumber10(rlcSn));
+    rlcHdr.SetFramingInfo(framingInfo);
+
+    Ptr<Packet> p = Create<Packet>();
+    for (std::size_t i = 0; i < dataFields.size(); ++i)
+    {
+        Ptr<Packet> fieldCopy = dataFields[i]->Copy();
+        if (i + 1 < dataFields.size())
+        {
+            rlcHdr.PushExtensionBit(NrRlcHeader::E_LI_FIELDS_FOLLOWS);
+            rlcHdr.PushLengthIndicator(static_cast<uint16_t>(fieldCopy->GetSize()));
+        }
+        else
+        {
+            rlcHdr.PushExtensionBit(NrRlcHeader::DATA_FIELD_FOLLOWS);
+        }
+        if (p->GetSize() == 0)
+        {
+            p = fieldCopy;
+        }
+        else
+        {
+            p->AddAtEnd(fieldCopy);
+        }
+    }
+
+    p->AddHeader(rlcHdr);
+    NrRlcTag rlcTag(Simulator::Now());
+    rlcTag.SetTxEntityId(txEntityId);
+    p->AddByteTag(rlcTag, 1, rlcHdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Build a valid 10-bit legacy NrRlcAm AMD DATA PDU carrying a single data field.
+ *
+ * @param rlcSn 10-bit AM RLC sequence number.
+ * @param framingInfo 2-bit Framing Info field (NrRlcAmHeader::FramingInfoByte_t).
+ * @param payload SDU or SDU segment payload.
+ * @param txEntityId Optional peer RLC entity epoch identifier (0 bypasses epoch filtering).
+ * @return Serialized AMD DATA PDU with NrRlcTag attached strictly to the RLC header bytes.
+ */
+Ptr<Packet>
+CreateUlRlcAmDataPduForNullSapTest(uint16_t rlcSn,
+                                   uint8_t framingInfo,
+                                   Ptr<Packet> payload,
+                                   uint32_t txEntityId = 0)
+{
+    NrRlcAmHeader rlcHdr;
+    rlcHdr.SetDataPdu();
+    rlcHdr.SetResegmentationFlag(NrRlcAmHeader::PDU);
+    rlcHdr.SetPollingBit(NrRlcAmHeader::STATUS_REPORT_NOT_REQUESTED);
+    rlcHdr.SetLastSegmentFlag(NrRlcAmHeader::LAST_PDU_SEGMENT);
+    rlcHdr.SetSegmentOffset(0);
+    rlcHdr.SetFramingInfo(framingInfo);
+    rlcHdr.SetSequenceNumber(nr::SequenceNumber10(rlcSn));
+    rlcHdr.PushExtensionBit(NrRlcAmHeader::DATA_FIELD_FOLLOWS);
+
+    Ptr<Packet> p = payload->Copy();
+    p->AddHeader(rlcHdr);
+    NrRlcTag rlcTag(Simulator::Now());
+    rlcTag.SetTxEntityId(txEntityId);
+    p->AddByteTag(rlcTag, 1, rlcHdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Build a complete 18-bit NrNtnRlcAm UL DATA PDU carrying a single complete SDU.
+ *
+ * @param rlcSn 18-bit NR NTN RLC AM sequence number.
+ * @param payload Complete SDU payload (typically a serialized PDCP DATA PDU).
+ * @return Serialized NrNtnRlcAm DATA PDU with NrRlcTag attached to the header bytes.
+ */
+Ptr<Packet>
+CreateUlNtnRlcAmDataPduForNullSapTest(uint32_t rlcSn, Ptr<Packet> payload)
+{
+    NrNtnRlcAmHeader hdr;
+    hdr.SetDataPdu(true);
+    hdr.SetSegmentationInfo(NrNtnRlcAmHeader::SI_COMPLETE);
+    hdr.SetSequenceNumber(rlcSn);
+    hdr.SetPollingBit(false);
+
+    Ptr<Packet> p = payload->Copy();
+    p->AddHeader(hdr);
+    NrRlcTag rlcTag(Simulator::Now());
+    p->AddByteTag(rlcTag, 1, hdr.GetSerializedSize());
+    return p;
+}
+
+/**
+ * @ingroup tests
+ * @brief Lightweight NrRlcSapUser sink recording delivered SDUs and AM delivery confirmations.
+ */
+class NullSapGuardRecordingRlcSapUser : public NrRlcSapUser
+{
+  public:
+    void ReceivePdcpPdu(Ptr<Packet> p) override
+    {
+        if (!p)
+        {
+            return;
+        }
+        sizes.push_back(p->GetSize());
+        uint8_t firstByte = 0;
+        if (p->GetSize() > 0)
+        {
+            p->CopyData(&firstByte, 1);
+        }
+        firstBytes.push_back(firstByte);
+    }
+
+    void NotifyTxPduDelivered(Ptr<const Packet> /*pdcpPdu*/) override
+    {
+        ++txAckCount;
+    }
+
+    std::vector<uint32_t> sizes;      ///< Sizes of delivered PDCP PDUs
+    std::vector<uint8_t> firstBytes;  ///< Leading payload byte of each delivered PDCP PDU
+    uint32_t txAckCount{0};           ///< Count of AM TX delivery confirmation callbacks
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.401 Sec. 8.2.1 and TS 38.425 Sec. 5.4 null-m_rlcSapUser guards in
+ *        NrRlc::DeliverPdcpPdu() and NrRlcUm::DeliverOutOfOrder() / DeliverSegmentedSdu()
+ *        whenever NrNtnF1UProxy::SwitchDuBearer(), AttachToBearer(), or DetachFromBearer()
+ *        detaches a live DU RLC by calling SetNrRlcSapUser(nullptr) while MAC/PHY UL arrivals
+ *        (across 5-120 ms NTN UL propagation delay) or active t-Reordering timers fire on DU1.
+ *
+ * Each crash-prone sub-case runs inside an isolated forked child process (on POSIX) so any
+ * unguarded null-pointer SIGSEGV fails cleanly with exit code 1 rather than crashing test-runner.
+ */
+class NrNtnF1UProxyNullRlcSapUserGuardTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnF1UProxyNullRlcSapUserGuardTestCase()
+        : TestCase("NrRlc and NrRlcUm guard null m_rlcSapUser after NrNtnF1UProxy "
+                   "SwitchDuBearer, AttachToBearer re-bind, and DetachFromBearer")
+    {
+    }
+
+  private:
+    /**
+     * @brief Append a formatted diagnostic error message when @p cond is false.
+     *
+     * @param err Output diagnostic stream.
+     * @param cond Condition expected to be true.
+     * @param msg Failure description appended when @p cond is false.
+     */
+    static void CheckCond(std::ostringstream& err, bool cond, const std::string& msg)
+    {
+        if (!cond)
+        {
+            if (err.tellp() > 0)
+            {
+                err << "; ";
+            }
+            err << msg;
+        }
+    }
+
+    /**
+     * @brief Run @p fn in an isolated child process (when POSIX fork is available) so a null
+     *        m_rlcSapUser SIGSEGV in unfixed code is captured as a clean test failure (exit 1).
+     *
+     * @param tag Sub-case label prefix for failure diagnostics.
+     * @param fn Sub-case body appending functional failure descriptions to its stream.
+     */
+    void RunIsolatedSubtest(const std::string& tag,
+                            const std::function<void(std::ostringstream&)>& fn)
+    {
+#ifdef NR_NTN_F1_SPLIT_TEST_HAS_FORK
+        std::cout.flush();
+        std::cerr.flush();
+        std::clog.flush();
+        std::fflush(nullptr);
+
+        int pipeFd[2] = {-1, -1};
+        if (pipe(pipeFd) != 0)
+        {
+            NS_TEST_EXPECT_MSG_EQ(false, true, tag << " pipe() failed before isolated sub-test");
+            return;
+        }
+
+        const pid_t pid = fork();
+        if (pid < 0)
+        {
+            close(pipeFd[0]);
+            close(pipeFd[1]);
+            NS_TEST_EXPECT_MSG_EQ(false, true, tag << " fork() failed for isolated sub-test");
+            return;
+        }
+
+        if (pid == 0)
+        {
+            close(pipeFd[0]);
+            std::ostringstream err;
+            {
+                fn(err);
+            }
+            const std::string msg = err.str();
+            const char* data = msg.data();
+            std::size_t remaining = msg.size();
+            while (remaining > 0)
+            {
+                const ssize_t written = write(pipeFd[1], data, remaining);
+                if (written > 0)
+                {
+                    data += written;
+                    remaining -= static_cast<std::size_t>(written);
+                }
+                else if (written < 0 && errno == EINTR)
+                {
+                    continue;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            close(pipeFd[1]);
+            _exit(msg.empty() ? 0 : 2);
+        }
+
+        close(pipeFd[1]);
+        std::string childMsg;
+        char buf[512];
+        for (;;)
+        {
+            const ssize_t n = read(pipeFd[0], buf, sizeof(buf));
+            if (n > 0)
+            {
+                childMsg.append(buf, static_cast<std::size_t>(n));
+            }
+            else if (n < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            else
+            {
+                break;
+            }
+        }
+        close(pipeFd[0]);
+
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0)
+        {
+            if (errno != EINTR)
+            {
+                NS_TEST_EXPECT_MSG_EQ(false, true, tag << " waitpid() failed");
+                return;
+            }
+        }
+
+        if (WIFSIGNALED(status))
+        {
+            NS_TEST_EXPECT_MSG_EQ(false,
+                                  true,
+                                  tag << " crashed with signal " << WTERMSIG(status)
+                                      << " (null m_rlcSapUser must be guarded in NrRlc/NrRlcUm)");
+            return;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        {
+            NS_TEST_EXPECT_MSG_EQ(false,
+                                  true,
+                                  tag << " "
+                                      << (childMsg.empty() ? "sub-test exited with non-zero status"
+                                                           : childMsg));
+        }
+#else
+        std::ostringstream err;
+        fn(err);
+        NS_TEST_EXPECT_MSG_EQ(err.str().empty(), true, tag << " " << err.str());
+#endif
+    }
+
+    /**
+     * @brief Sub-case 1A: SwitchDuBearer() detaches source NrRlcUm (OutOfOrderDelivery=false);
+     *        in-flight UL UMD PDUs (gap-fill, in-order, out-of-window eviction) arriving across
+     *        NTN UL propagation delay must not SIGSEGV in NrRlc::DeliverPdcpPdu() and must not
+     *        leak stale UL PDUs to ground CU PDCP, while target DU2 continues delivering UL/DL.
+     */
+    void RunSwitchDuUmInOrderInFlightTest()
+    {
+        RunIsolatedSubtest("[1A-SwitchDu-UmInOrder]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> du1Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrRlcUm> du2Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcUm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrRlcUm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(false));
+                rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(40)));
+                rlc->SetAttribute("BufferStatusReportTimer", TimeValue(MilliSeconds(20)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Pre-HO: SN=0 delivers cleanly to CU PDCP; SN=2 buffers and arms t-Reordering.
+            Simulator::Schedule(MilliSeconds(5), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 60, 0x11)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(20), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(2, 18, 61, 0x12)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // Intra-CU Inter-DU handover at t=30 ms detaches du1Rlc (SetNrRlcSapUser(nullptr)).
+            Simulator::Schedule(MilliSeconds(30), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(12)),
+                                    7,
+                                    3);
+            });
+
+            // Post-HO in-flight UL PDUs arrive at detached DU1 across 25-40 ms NTN UL delay:
+            // gap-fill SN=1, in-order SN=3, then buffered SN=5 evicted by out-of-window SN=517.
+            Simulator::Schedule(MilliSeconds(50), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    1,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(1, 18, 62, 0x13)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(55), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    3,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(3, 18, 63, 0x14)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(65), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    5,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(5, 18, 64, 0x15)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(70), [du1Rlc]() {
+                // VR(UH)=6 -> window is [518, 6); SN=517 advances VR(UH)=518, evicting SN=5.
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    517,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(6, 18, 65, 0x16)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // Post-HO active UL and DL traffic on target satellite DU2.
+            Simulator::Schedule(MilliSeconds(80), [du2Rlc, cuPdcp]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(1, 18, 70, 0x21)});
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+
+                NrPdcpSapProvider::TransmitPdcpSduParameters dlP{CreateMarkedSdu(50, 0x22), 7, 3};
+                cuPdcp->GetNrPdcpSapProvider()->TransmitPdcpSdu(dlP);
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 2U,
+                      "Expected exactly 2 UL F1-U packets (pre-HO DU1 + post-HO DU2), got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 2U,
+                      "Expected 2 UL SDUs at CU PDCP, got " +
+                          std::to_string(cuUser.deliveredSizes.size()));
+            if (cuUser.deliveredSizes.size() == 2U)
+            {
+                CheckCond(err,
+                          cuUser.deliveredSizes[0] == 60U && cuUser.deliveredMarkers[0] == 0x11,
+                          "Pre-HO DU1 UL SDU mismatch");
+                CheckCond(err,
+                          cuUser.deliveredSizes[1] == 70U && cuUser.deliveredMarkers[1] == 0x21,
+                          "Post-HO DU2 UL SDU mismatch");
+            }
+            CheckCond(err, du2Mac.bsrCount > 0U, "Target DU2 must accept post-HO DL PDCP PDUs");
+        });
+    }
+
+    /**
+     * @brief Sub-case 1B: Active t-Reordering timer expiry on detached NrRlcUm after
+     *        SwitchDuBearer() (with no further UL PDUs arriving on DU1) must not SIGSEGV in
+     *        ExpireReorderingTimer() -> ReassembleAndDeliver() -> NrRlc::DeliverPdcpPdu().
+     */
+    void RunSwitchDuUmReorderingTimerExpiryTest()
+    {
+        RunIsolatedSubtest("[1B-SwitchDu-UmReorderingTimer]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> du1Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrRlcUm> du2Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcUm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrRlcUm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(false));
+                rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(35)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Pre-HO SN=0 delivers; out-of-order SN=2 arms t-Reordering to fire at t=55 ms.
+            Simulator::Schedule(MilliSeconds(5), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 50, 0x31)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(20), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(2, 18, 51, 0x32)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // Handover at t=30 ms; DU1 t-Reordering fires unattended at t=55 ms.
+            Simulator::Schedule(MilliSeconds(30), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(10)),
+                                    7,
+                                    3);
+            });
+
+            // Active DU2 delivers UL PDU at t=65 ms (after DU1 timer expiry).
+            Simulator::Schedule(MilliSeconds(65), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(1, 18, 52, 0x33)});
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 2U,
+                      "Expected 2 UL F1-U packets (no stale DU1 timer flush), got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 2U,
+                      "Expected 2 UL SDUs at CU PDCP, got " +
+                          std::to_string(cuUser.deliveredSizes.size()));
+            if (cuUser.deliveredSizes.size() == 2U)
+            {
+                CheckCond(err,
+                          cuUser.deliveredSizes[0] == 50U && cuUser.deliveredMarkers[0] == 0x31,
+                          "Pre-HO DU1 SDU mismatch");
+                CheckCond(err,
+                          cuUser.deliveredSizes[1] == 52U && cuUser.deliveredMarkers[1] == 0x33,
+                          "Post-HO DU2 SDU mismatch");
+            }
+        });
+    }
+
+    /**
+     * @brief Sub-case 1C: NrRlcUm (OutOfOrderDelivery=true) hitting DeliverOutOfOrder()
+     *        (nr-rlc-um.cc:897) on detached DU1 after SwitchDuBearer() for both single complete
+     *        SDUs and concatenated multi-SDU PDUs arriving across NTN UL propagation delay.
+     */
+    void RunSwitchDuUmOooCompleteTest()
+    {
+        RunIsolatedSubtest("[1C-SwitchDu-UmOooComplete]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> du1Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrRlcUm> du2Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcUm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrRlcUm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+                rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(40)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(5), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 55, 0x41)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(20), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(10)),
+                                    7,
+                                    3);
+            });
+
+            // Post-HO in-flight out-of-order complete SDU and concatenated 2-SDU PDU on DU1.
+            Simulator::Schedule(MilliSeconds(45), [du1Rlc]() {
+                Ptr<Packet> singlePdu = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(2, 18, 58, 0x42)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({singlePdu, 1, 3});
+
+                Ptr<Packet> concatPdu = CreateUlRlcUmPduForNullSapTest(
+                    3,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(3, 18, 40, 0x43),
+                     CreateUlPdcpDataPduForNullSapTest(4, 18, 42, 0x44)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({concatPdu, 1, 3});
+            });
+
+            // Active DU2 delivers UL PDU at t=60 ms.
+            Simulator::Schedule(MilliSeconds(60), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(1, 18, 56, 0x45)});
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 2U,
+                      "Expected 2 UL F1-U packets (no stale DU1 OOO delivery), got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 2U,
+                      "Expected 2 UL SDUs at CU PDCP, got " +
+                          std::to_string(cuUser.deliveredSizes.size()));
+            if (cuUser.deliveredSizes.size() == 2U)
+            {
+                CheckCond(err,
+                          cuUser.deliveredSizes[0] == 55U && cuUser.deliveredMarkers[0] == 0x41,
+                          "Pre-HO DU1 OOO SDU mismatch");
+                CheckCond(err,
+                          cuUser.deliveredSizes[1] == 56U && cuUser.deliveredMarkers[1] == 0x45,
+                          "Post-HO DU2 OOO SDU mismatch");
+            }
+        });
+    }
+
+    /**
+     * @brief Sub-case 1D: NrRlcUm (OutOfOrderDelivery=true) hitting DeliverSegmentedSdu()
+     *        (nr-rlc-um.cc:986) on detached DU1 after SwitchDuBearer() across cross-switch
+     *        2-segment completion, post-switch reverse-order 2-segment completion, and
+     *        3-segment (FIRST + MIDDLE + LAST) completion.
+     */
+    void RunSwitchDuUmOooSegmentedTest()
+    {
+        RunIsolatedSubtest("[1D-SwitchDu-UmOooSegmented]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> du1Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrRlcUm> du2Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcUm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrRlcUm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+                rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(40)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Pre-HO precondition: segmented UL SDU across SN=0 + SN=1 reaches CU PDCP intact.
+            Simulator::Schedule(MilliSeconds(5), [du1Rlc]() {
+                Ptr<Packet> fullPdcp = CreateUlPdcpDataPduForNullSapTest(0, 18, 64, 0x51);
+                Ptr<Packet> seg0 = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {fullPdcp->CreateFragment(0, 30)});
+                Ptr<Packet> seg1 = CreateUlRlcUmPduForNullSapTest(
+                    1,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {fullPdcp->CreateFragment(30, fullPdcp->GetSize() - 30)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({seg0, 1, 3});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({seg1, 1, 3});
+            });
+
+            // Pre-HO first segment SN=2 buffered on DU1 before handover.
+            Ptr<Packet> crossSwitchPdcp = CreateUlPdcpDataPduForNullSapTest(2, 18, 60, 0x52);
+            Simulator::Schedule(MilliSeconds(15), [du1Rlc, crossSwitchPdcp]() {
+                Ptr<Packet> segFirst = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {crossSwitchPdcp->CreateFragment(0, 28)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segFirst, 1, 3});
+            });
+
+            // Intra-CU Inter-DU handover at t=20 ms.
+            Simulator::Schedule(MilliSeconds(20), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(10)),
+                                    7,
+                                    3);
+            });
+
+            // Post-HO (t=35 ms): completing segment SN=3 arrives on detached DU1.
+            Simulator::Schedule(MilliSeconds(35), [du1Rlc, crossSwitchPdcp]() {
+                Ptr<Packet> segLast = CreateUlRlcUmPduForNullSapTest(
+                    3,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {crossSwitchPdcp->CreateFragment(28, crossSwitchPdcp->GetSize() - 28)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segLast, 1, 3});
+            });
+
+            // Post-HO (t=45..50 ms): reverse-order 2-segment in-flight SDU (SN=5 LAST, SN=4 FIRST)
+            // guarantees DeliverSegmentedSdu() line 986 executes even if DU1 was re-established.
+            Ptr<Packet> revPdcp = CreateUlPdcpDataPduForNullSapTest(3, 18, 62, 0x53);
+            Simulator::Schedule(MilliSeconds(45), [du1Rlc, revPdcp]() {
+                Ptr<Packet> segLast = CreateUlRlcUmPduForNullSapTest(
+                    5,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {revPdcp->CreateFragment(32, revPdcp->GetSize() - 32)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segLast, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(50), [du1Rlc, revPdcp]() {
+                Ptr<Packet> segFirst = CreateUlRlcUmPduForNullSapTest(
+                    4,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {revPdcp->CreateFragment(0, 32)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segFirst, 1, 3});
+            });
+
+            // Post-HO (t=55..59 ms): 3-segment SDU (SN=6 FIRST, SN=8 LAST, SN=7 MIDDLE).
+            Ptr<Packet> triPdcp = CreateUlPdcpDataPduForNullSapTest(4, 18, 64, 0x54);
+            Simulator::Schedule(MilliSeconds(55), [du1Rlc, triPdcp]() {
+                Ptr<Packet> segFirst = CreateUlRlcUmPduForNullSapTest(
+                    6,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {triPdcp->CreateFragment(0, 20)});
+                Ptr<Packet> segLast = CreateUlRlcUmPduForNullSapTest(
+                    8,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {triPdcp->CreateFragment(40, triPdcp->GetSize() - 40)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segFirst, 1, 3});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segLast, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(59), [du1Rlc, triPdcp]() {
+                Ptr<Packet> segMid = CreateUlRlcUmPduForNullSapTest(
+                    7,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {triPdcp->CreateFragment(20, 20)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segMid, 1, 3});
+            });
+
+            // Active target DU2 delivers segmented UL SDU across SN=0 + SN=1 at t=70 ms.
+            Simulator::Schedule(MilliSeconds(70), [du2Rlc]() {
+                Ptr<Packet> targetPdcp = CreateUlPdcpDataPduForNullSapTest(1, 18, 66, 0x55);
+                Ptr<Packet> seg0 = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {targetPdcp->CreateFragment(0, 31)});
+                Ptr<Packet> seg1 = CreateUlRlcUmPduForNullSapTest(
+                    1,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {targetPdcp->CreateFragment(31, targetPdcp->GetSize() - 31)});
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({seg0, 7, 3});
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({seg1, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(130));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 2U,
+                      "Expected 2 UL F1-U packets (no stale DU1 segmented delivery), got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 2U,
+                      "Expected 2 UL SDUs at CU PDCP, got " +
+                          std::to_string(cuUser.deliveredSizes.size()));
+            if (cuUser.deliveredSizes.size() == 2U)
+            {
+                CheckCond(err,
+                          cuUser.deliveredSizes[0] == 64U && cuUser.deliveredMarkers[0] == 0x51,
+                          "Pre-HO DU1 segmented SDU mismatch");
+                CheckCond(err,
+                          cuUser.deliveredSizes[1] == 66U && cuUser.deliveredMarkers[1] == 0x55,
+                          "Post-HO DU2 segmented SDU mismatch");
+            }
+        });
+    }
+
+    /**
+     * @brief Sub-case 1E: Legacy 10-bit NrRlcAm across SwitchDuBearer() verifying both
+     *        (i) active UL bearer with buffered out-of-order AMD PDU + reordering timer expiry +
+     *        in-flight gap-fill / segmented AMD DATA PDUs + late STATUS PDU, and
+     *        (ii) first in-flight UL AMD DATA PDU SN=0 arriving after SwitchDuBearer().
+     */
+    void RunSwitchDuLegacyRlcAmTest()
+    {
+        // Part i: Active UL bearer with out-of-order gap-fill, segmented SDU, timer, and STATUS.
+        RunIsolatedSubtest("[1E-i-SwitchDu-LegacyRlcAm-Active]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcAm> du1Rlc = CreateObject<NrRlcAm>();
+            Ptr<NrRlcAm> du2Rlc = CreateObject<NrRlcAm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcAm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(12));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrRlcAm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(30)));
+                rlc->SetAttribute("PollRetransmitTimer", TimeValue(MilliSeconds(500)));
+                rlc->SetAttribute("StatusProhibitTimer", TimeValue(MilliSeconds(20)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            // Pre-HO: SN=0 delivers; SN=2 buffers and arms NrRlcAm t-Reordering (expires 45 ms).
+            Simulator::Schedule(MilliSeconds(5), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    0,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(0, 12, 48, 0x61));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(15), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    2,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(2, 12, 49, 0x62));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // Handover at t=20 ms.
+            Simulator::Schedule(MilliSeconds(20), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(10)),
+                                    7,
+                                    3);
+            });
+
+            // Post-HO (t=55 ms, after t-Reordering expiry at 45 ms): gap-fill SN=1 completes
+            // SN=1 and buffered SN=2; segmented SN=3+4 and late STATUS PDU also arrive on DU1.
+            Simulator::Schedule(MilliSeconds(55), [du1Rlc]() {
+                Ptr<Packet> gapPdu = CreateUlRlcAmDataPduForNullSapTest(
+                    1,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(1, 12, 47, 0x63));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({gapPdu, 1, 3});
+
+                Ptr<Packet> segPdcp = CreateUlPdcpDataPduForNullSapTest(3, 12, 52, 0x64);
+                Ptr<Packet> segFirst = CreateUlRlcAmDataPduForNullSapTest(
+                    3,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::NO_LAST_BYTE,
+                    segPdcp->CreateFragment(0, 24));
+                Ptr<Packet> segLast = CreateUlRlcAmDataPduForNullSapTest(
+                    4,
+                    NrRlcAmHeader::NO_FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    segPdcp->CreateFragment(24, segPdcp->GetSize() - 24));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segFirst, 1, 3});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({segLast, 1, 3});
+
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({MakeLegacyRlcAmStatusPdu(0, {}), 1, 3});
+            });
+
+            // Active DU2 delivers UL AMD DATA PDU at t=75 ms.
+            Simulator::Schedule(MilliSeconds(75), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    0,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(1, 12, 50, 0x65));
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(130));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 2U,
+                      "Expected 2 UL F1-U packets, got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 2U,
+                      "Expected 2 UL SDUs at CU PDCP, got " +
+                          std::to_string(cuUser.deliveredSizes.size()));
+            if (cuUser.deliveredSizes.size() == 2U)
+            {
+                CheckCond(err,
+                          cuUser.deliveredSizes[0] == 48U && cuUser.deliveredMarkers[0] == 0x61,
+                          "Pre-HO DU1 AM SDU mismatch");
+                CheckCond(err,
+                          cuUser.deliveredSizes[1] == 50U && cuUser.deliveredMarkers[1] == 0x65,
+                          "Post-HO DU2 AM SDU mismatch");
+            }
+        });
+
+        // Part ii: First in-flight UL AMD DATA PDU SN=0 arrives at detached DU1 across 60 ms
+        // NTN UL propagation delay (guaranteed to hit NrRlc::DeliverPdcpPdu even if DU1 was
+        // re-established during SwitchDuBearer).
+        RunIsolatedSubtest("[1E-ii-SwitchDu-LegacyRlcAm-Sn0]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcAm> du1Rlc = CreateObject<NrRlcAm>();
+            Ptr<NrRlcAm> du2Rlc = CreateObject<NrRlcAm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcAm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(12));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            du1Rlc->SetRnti(1);
+            du1Rlc->SetLcId(3);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetRnti(7);
+            du2Rlc->SetLcId(3);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(20), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(10)),
+                                    7,
+                                    3);
+            });
+
+            // In-flight UL AMD DATA PDU SN=0 (transmitted at t=10 ms, 60 ms UL propagation delay).
+            Simulator::Schedule(MilliSeconds(70), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    0,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(0, 12, 46, 0x66));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // Active DU2 delivers UL AMD DATA PDU SN=0 at t=80 ms.
+            Simulator::Schedule(MilliSeconds(80), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    0,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(0, 12, 51, 0x67));
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(130));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 1U,
+                      "Expected 1 UL F1-U packet (only DU2), got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 1U && cuUser.deliveredSizes[0] == 51U &&
+                          cuUser.deliveredMarkers[0] == 0x67,
+                      "Only active DU2 UL SDU must reach CU PDCP");
+        });
+    }
+
+    /**
+     * @brief Sub-case 1F: Parity check confirming NrNtnRlcAm (18-bit) continues to handle
+     *        in-flight UL DATA PDUs and ReassemblyTimer expiry cleanly after SwitchDuBearer().
+     */
+    void RunSwitchDuNtnRlcAmParityTest()
+    {
+        RunIsolatedSubtest("[1F-SwitchDu-NtnRlcAmParity]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrNtnRlcAm> du1Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnRlcAm> du2Rlc = CreateObject<NrNtnRlcAm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrNtnRlcAm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrNtnRlcAm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("SnFieldLength", UintegerValue(18));
+                rlc->SetAttribute("ReassemblyTimer", TimeValue(MilliSeconds(30)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(5), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlNtnRlcAmDataPduForNullSapTest(
+                    0,
+                    CreateUlPdcpDataPduForNullSapTest(0, 18, 44, 0x6A));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            Simulator::Schedule(MilliSeconds(10), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlNtnRlcAmDataPduForNullSapTest(
+                    2,
+                    CreateUlPdcpDataPduForNullSapTest(2, 18, 45, 0x6B));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(20), [f1u, du2Rlc]() {
+                f1u->SwitchDuBearer(du2Rlc,
+                                    MakeBoundCallback(&ConstantF1DelayProvider, MilliSeconds(10)),
+                                    7,
+                                    3);
+            });
+
+            // ReassemblyTimer expires at t=40 ms; in-flight gap-fill SN=1 arrives at t=50 ms.
+            Simulator::Schedule(MilliSeconds(50), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlNtnRlcAmDataPduForNullSapTest(
+                    1,
+                    CreateUlPdcpDataPduForNullSapTest(1, 18, 46, 0x6C));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(65), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlNtnRlcAmDataPduForNullSapTest(
+                    0,
+                    CreateUlPdcpDataPduForNullSapTest(1, 18, 48, 0x6D));
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 2U,
+                      "Expected 2 UL F1-U packets for NrNtnRlcAm parity, got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 2U && cuUser.deliveredSizes[0] == 44U &&
+                          cuUser.deliveredMarkers[0] == 0x6A && cuUser.deliveredSizes[1] == 48U &&
+                          cuUser.deliveredMarkers[1] == 0x6D,
+                      "NrNtnRlcAm parity delivered SDU mismatch");
+        });
+    }
+
+    /**
+     * @brief Group 2 (Sub-cases 2A-2C): NrNtnF1UProxy::AttachToBearer() re-binding to a new DU
+     *        RLC (nr-ntn-f1-split.cc:191-193) calls m_duRlc->SetNrRlcSapUser(nullptr) on old DU1.
+     *        Verify zero SIGSEGV across NrRlcUm (in-order + t-Reordering), NrRlcUm (OOO complete
+     *        + segmented), and legacy NrRlcAm while new DU2 delivers UL cleanly.
+     */
+    void RunAttachToBearerRebindNullSapTests()
+    {
+        // Sub-case 2A: NrRlcUm (OutOfOrderDelivery=false) in-flight UL + t-Reordering expiry.
+        RunIsolatedSubtest("[2A-AttachRebind-UmInOrder]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> du1Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrRlcUm> du2Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcUm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrRlcUm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(false));
+                rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(30)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(8));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(5), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 40, 0x71)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+            // Buffer out-of-order SN=2 to arm t-Reordering before AttachToBearer re-bind.
+            Simulator::Schedule(MilliSeconds(15), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(2, 18, 41, 0x72)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // Re-bind proxy via AttachToBearer(cuPdcp, du2Rlc) -> detaches du1Rlc to nullptr.
+            Simulator::Schedule(MilliSeconds(25), [f1u, cuPdcp, du2Rlc]() {
+                f1u->AttachToBearer(cuPdcp, du2Rlc);
+            });
+
+            // t-Reordering expires at t=45 ms; in-flight SN=3 also arrives at t=55 ms on DU1.
+            Simulator::Schedule(MilliSeconds(55), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    3,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(3, 18, 42, 0x73)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // Active DU2 delivers UL PDU at t=65 ms.
+            Simulator::Schedule(MilliSeconds(65), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(1, 18, 43, 0x74)});
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 2U,
+                      "Expected 2 UL F1-U packets after AttachToBearer re-bind, got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 2U && cuUser.deliveredSizes[0] == 40U &&
+                          cuUser.deliveredMarkers[0] == 0x71 && cuUser.deliveredSizes[1] == 43U &&
+                          cuUser.deliveredMarkers[1] == 0x74,
+                      "AttachToBearer re-bind UM in-order delivered SDU mismatch");
+        });
+
+        // Sub-case 2B: NrRlcUm (OutOfOrderDelivery=true) complete + segmented UL after re-bind.
+        RunIsolatedSubtest("[2B-AttachRebind-UmOoo]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> du1Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrRlcUm> du2Rlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcUm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            for (Ptr<NrRlcUm> rlc : {du1Rlc, du2Rlc})
+            {
+                rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+                rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(40)));
+                rlc->SetLcId(3);
+            }
+            du1Rlc->SetRnti(1);
+            du2Rlc->SetRnti(7);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(8));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(15), [f1u, cuPdcp, du2Rlc]() {
+                f1u->AttachToBearer(cuPdcp, du2Rlc);
+            });
+
+            // Post-rebind on detached DU1: complete SDU (line 897) + 2-segment SDU (line 986).
+            Simulator::Schedule(MilliSeconds(35), [du1Rlc]() {
+                Ptr<Packet> completePdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 44, 0x75)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({completePdu, 1, 3});
+
+                Ptr<Packet> segPdcp = CreateUlPdcpDataPduForNullSapTest(1, 18, 54, 0x76);
+                Ptr<Packet> seg0 = CreateUlRlcUmPduForNullSapTest(
+                    1,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {segPdcp->CreateFragment(0, 26)});
+                Ptr<Packet> seg1 = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {segPdcp->CreateFragment(26, segPdcp->GetSize() - 26)});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({seg0, 1, 3});
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({seg1, 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(50), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 49, 0x77)});
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 1U,
+                      "Expected 1 UL F1-U packet (only DU2), got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 1U && cuUser.deliveredSizes[0] == 49U &&
+                          cuUser.deliveredMarkers[0] == 0x77,
+                      "Only active DU2 UL SDU must reach CU PDCP");
+        });
+
+        // Sub-case 2C: Legacy NrRlcAm detached via AttachToBearer(cuPdcp, du2Rlc).
+        RunIsolatedSubtest("[2C-AttachRebind-LegacyRlcAm]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider du1Mac;
+            F1AmLoopbackMacSapProvider du2Mac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcAm> du1Rlc = CreateObject<NrRlcAm>();
+            Ptr<NrRlcAm> du2Rlc = CreateObject<NrRlcAm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                du1Mac.CancelPending();
+                du2Mac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                for (Ptr<NrRlcAm>* rlcPtr : {&du1Rlc, &du2Rlc})
+                {
+                    if (*rlcPtr)
+                    {
+                        (*rlcPtr)->SetNrMacSapProvider(nullptr);
+                        (*rlcPtr)->SetNrRlcSapUser(nullptr);
+                        (*rlcPtr)->Dispose();
+                        *rlcPtr = nullptr;
+                    }
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(12));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            du1Rlc->SetRnti(1);
+            du1Rlc->SetLcId(3);
+            du1Rlc->SetNrMacSapProvider(&du1Mac);
+            du2Rlc->SetRnti(7);
+            du2Rlc->SetLcId(3);
+            du2Rlc->SetNrMacSapProvider(&du2Mac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(8));
+            f1u->AttachToBearer(cuPdcp, du1Rlc);
+
+            Simulator::Schedule(MilliSeconds(15), [f1u, cuPdcp, du2Rlc]() {
+                f1u->AttachToBearer(cuPdcp, du2Rlc);
+            });
+
+            // In-flight UL AMD DATA PDU SN=0 arrives at detached DU1.
+            Simulator::Schedule(MilliSeconds(40), [du1Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    0,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(0, 12, 45, 0x78));
+                du1Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(55), [du2Rlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    0,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(0, 12, 47, 0x79));
+                du2Rlc->GetNrMacSapUser()->ReceivePdu({pdu, 7, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            CheckCond(err,
+                      f1u->GetStats().ulPackets == 1U,
+                      "Expected 1 UL F1-U packet (only DU2), got " +
+                          std::to_string(f1u->GetStats().ulPackets));
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 1U && cuUser.deliveredSizes[0] == 47U &&
+                          cuUser.deliveredMarkers[0] == 0x79,
+                      "Only active DU2 AM UL SDU must reach CU PDCP");
+        });
+    }
+
+    /**
+     * @brief Group 3 (Sub-cases 3A-3D): NrNtnF1UProxy::DetachFromBearer() (nr-ntn-f1-split.cc:
+     *        147-150) via DoDispose() and ~NrNtnF1UProxy() when CU NrPdcp is already disposed
+     *        (!IsCuPdcpAlive()), setting duRlc->SetNrRlcSapUser(nullptr) on a live DU RLC; plus
+     *        a positive control verifying healthy detach restores m_realCuPdcpUser cleanly.
+     */
+    void RunDetachFromBearerNullSapTests()
+    {
+        // Sub-case 3A: cuPdcp->Dispose() then f1u->Dispose() -> NrRlcUm (in-order + timer).
+        RunIsolatedSubtest("[3A-DetachDispose-UmInOrder]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider duMac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> duRlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                duMac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (duRlc)
+                {
+                    duRlc->SetNrMacSapProvider(nullptr);
+                    duRlc->SetNrRlcSapUser(nullptr);
+                    duRlc->Dispose();
+                    duRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            duRlc->SetAttribute("OutOfOrderDelivery", BooleanValue(false));
+            duRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(30)));
+            duRlc->SetRnti(1);
+            duRlc->SetLcId(3);
+            duRlc->SetNrMacSapProvider(&duMac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, duRlc);
+
+            // Buffer out-of-order SN=1 to arm t-Reordering before teardown.
+            Simulator::Schedule(MilliSeconds(10), [duRlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    1,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(1, 18, 40, 0x81)});
+                duRlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            // CU PDCP disposes before F1-U proxy -> DetachFromBearer sets duRlc sapUser=nullptr.
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                cuPdcp->SetNrPdcpSapUser(nullptr);
+                cuPdcp->Dispose();
+                f1u->Dispose();
+            });
+
+            // t-Reordering expires at t=40 ms; late in-flight SN=2 arrives at t=60 ms.
+            Simulator::Schedule(MilliSeconds(60), [duRlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(2, 18, 42, 0x82)});
+                duRlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(110));
+            Simulator::Run();
+
+            CheckCond(err,
+                      cuUser.deliveredSizes.empty(),
+                      "No UL SDU must be delivered to disposed CU PDCP");
+        });
+
+        // Sub-case 3B: cuPdcp->Dispose() then ~NrNtnF1UProxy() (destructor without DoDispose)
+        // on NrRlcUm (OutOfOrderDelivery=true) hitting both line 897 and line 986.
+        RunIsolatedSubtest("[3B-DetachDestructor-UmOoo]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider duMac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> duRlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                duMac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (duRlc)
+                {
+                    duRlc->SetNrMacSapProvider(nullptr);
+                    duRlc->SetNrRlcSapUser(nullptr);
+                    duRlc->Dispose();
+                    duRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            duRlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+            duRlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(40)));
+            duRlc->SetRnti(1);
+            duRlc->SetLcId(3);
+            duRlc->SetNrMacSapProvider(&duMac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, duRlc);
+
+            // Destroy f1u via refcount drop after cuPdcp->Dispose() -> ~NrNtnF1UProxy() calls
+            // DetachFromBearer() which sets duRlc->SetNrRlcSapUser(nullptr).
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                cuPdcp->SetNrPdcpSapUser(nullptr);
+                cuPdcp->Dispose();
+                f1u = nullptr;
+            });
+
+            // In-flight complete PDU (line 897) and 2-segment PDU (line 986) arrive at t=35 ms.
+            Simulator::Schedule(MilliSeconds(35), [duRlc]() {
+                Ptr<Packet> completePdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 44, 0x83)});
+                duRlc->GetNrMacSapUser()->ReceivePdu({completePdu, 1, 3});
+
+                Ptr<Packet> segPdcp = CreateUlPdcpDataPduForNullSapTest(1, 18, 52, 0x84);
+                Ptr<Packet> seg0 = CreateUlRlcUmPduForNullSapTest(
+                    1,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                    {segPdcp->CreateFragment(0, 25)});
+                Ptr<Packet> seg1 = CreateUlRlcUmPduForNullSapTest(
+                    2,
+                    NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {segPdcp->CreateFragment(25, segPdcp->GetSize() - 25)});
+                duRlc->GetNrMacSapUser()->ReceivePdu({seg0, 1, 3});
+                duRlc->GetNrMacSapUser()->ReceivePdu({seg1, 1, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(90));
+            Simulator::Run();
+
+            CheckCond(err,
+                      cuUser.deliveredSizes.empty(),
+                      "No UL SDU must be delivered after CU PDCP disposal and proxy destruction");
+        });
+
+        // Sub-case 3C: cuPdcp->Dispose() then f1u->Dispose() on legacy NrRlcAm.
+        RunIsolatedSubtest("[3C-DetachDispose-LegacyRlcAm]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider duMac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcAm> duRlc = CreateObject<NrRlcAm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                duMac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (duRlc)
+                {
+                    duRlc->SetNrMacSapProvider(nullptr);
+                    duRlc->SetNrRlcSapUser(nullptr);
+                    duRlc->Dispose();
+                    duRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(12));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            duRlc->SetRnti(1);
+            duRlc->SetLcId(3);
+            duRlc->SetNrMacSapProvider(&duMac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, duRlc);
+
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                cuPdcp->SetNrPdcpSapUser(nullptr);
+                cuPdcp->Dispose();
+                f1u->Dispose();
+            });
+
+            // In-flight UL AMD DATA PDU SN=0 arrives after DetachFromBearer().
+            Simulator::Schedule(MilliSeconds(40), [duRlc]() {
+                Ptr<Packet> pdu = CreateUlRlcAmDataPduForNullSapTest(
+                    0,
+                    NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                    CreateUlPdcpDataPduForNullSapTest(0, 12, 46, 0x85));
+                duRlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(90));
+            Simulator::Run();
+
+            CheckCond(err,
+                      cuUser.deliveredSizes.empty(),
+                      "No UL SDU must be delivered to disposed CU PDCP");
+        });
+
+        // Sub-case 3D (positive control): Healthy DetachFromBearer() when BOTH cuPdcp and duRlc
+        // are alive restores m_realCuPdcpUser so subsequent UL PDUs still reach CU PDCP directly.
+        RunIsolatedSubtest("[3D-HealthyDetach-RestoresSap]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider duMac;
+            RecordingUePdcpSapUser cuUser;
+            Ptr<NrPdcp> cuPdcp = CreateObject<NrPdcp>();
+            Ptr<NrRlcUm> duRlc = CreateObject<NrRlcUm>();
+            Ptr<NrNtnF1UProxy> f1u = CreateObject<NrNtnF1UProxy>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                duMac.CancelPending();
+                if (f1u)
+                {
+                    f1u->Dispose();
+                    f1u = nullptr;
+                }
+                if (cuPdcp)
+                {
+                    cuPdcp->SetNrPdcpSapUser(nullptr);
+                    cuPdcp->SetNrRlcSapProvider(nullptr);
+                    cuPdcp->Dispose();
+                    cuPdcp = nullptr;
+                }
+                if (duRlc)
+                {
+                    duRlc->SetNrMacSapProvider(nullptr);
+                    duRlc->SetNrRlcSapUser(nullptr);
+                    duRlc->Dispose();
+                    duRlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            cuPdcp->SetAttribute("SnFieldLength", UintegerValue(18));
+            cuPdcp->SetRnti(1);
+            cuPdcp->SetLcId(3);
+            cuPdcp->SetNrPdcpSapUser(&cuUser);
+
+            duRlc->SetAttribute("OutOfOrderDelivery", BooleanValue(false));
+            duRlc->SetRnti(1);
+            duRlc->SetLcId(3);
+            duRlc->SetNrMacSapProvider(&duMac);
+
+            f1u->SetAttribute("EnableDddsFlowControl", BooleanValue(false));
+            f1u->SetFixedOneWayDelay(MilliSeconds(10));
+            f1u->AttachToBearer(cuPdcp, duRlc);
+
+            Simulator::Schedule(MilliSeconds(15), [f1u]() { f1u->Dispose(); });
+
+            Simulator::Schedule(MilliSeconds(25), [duRlc]() {
+                Ptr<Packet> pdu = CreateUlRlcUmPduForNullSapTest(
+                    0,
+                    NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                    {CreateUlPdcpDataPduForNullSapTest(0, 18, 53, 0x86)});
+                duRlc->GetNrMacSapUser()->ReceivePdu({pdu, 1, 3});
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            CheckCond(err,
+                      cuUser.deliveredSizes.size() == 1U && cuUser.deliveredSizes[0] == 53U &&
+                          cuUser.deliveredMarkers[0] == 0x86,
+                      "Healthy DetachFromBearer must restore direct DU RLC -> CU PDCP UL delivery");
+        });
+    }
+
+    /**
+     * @brief Group 4 (Sub-cases 4A-4C): Direct unit contract for NrRlcUm (in-order & OOO) and
+     *        NrRlcAm with SetNrRlcSapUser(nullptr), followed by re-attaching a valid NrRlcSapUser
+     *        sink to confirm state-machine consistency and byte-exact subsequent SDU delivery.
+     */
+    void RunDirectNullSapAndReattachContractTests()
+    {
+        // Sub-case 4A: Direct NrRlcUm (OutOfOrderDelivery=false) + re-attachment.
+        RunIsolatedSubtest("[4A-DirectNullSap-UmInOrder]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider mac;
+            NullSapGuardRecordingRlcSapUser sink;
+            Ptr<NrRlcUm> rlc = CreateObject<NrRlcUm>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                mac.CancelPending();
+                if (rlc)
+                {
+                    rlc->SetNrMacSapProvider(nullptr);
+                    rlc->SetNrRlcSapUser(nullptr);
+                    rlc->Dispose();
+                    rlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(false));
+            rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(20)));
+            rlc->SetRnti(1);
+            rlc->SetLcId(3);
+            rlc->SetNrMacSapProvider(&mac);
+            rlc->SetNrRlcSapUser(nullptr);
+
+            // In-order complete (SN=0), segmented (SN=1+2), and timer-flushed out-of-order (SN=4).
+            Simulator::Schedule(MilliSeconds(5), [rlc]() {
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         0,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(30, 0x11)}),
+                     1,
+                     3});
+                Ptr<Packet> segSdu = CreateMarkedSdu(40, 0x12);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         1,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                         {segSdu->CreateFragment(0, 18)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         2,
+                         NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {segSdu->CreateFragment(18, 22)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         4,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(32, 0x13)}),
+                     1,
+                     3});
+            });
+
+            // At t=35 ms (after t-Reordering flushed SN=4 -> VR(UR)=5, VR(UH)=5):
+            // buffer SN=6 then advance window with SN=518 -> ReassembleOutsideWindow evicts SN=6.
+            Simulator::Schedule(MilliSeconds(35), [rlc]() {
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         6,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(34, 0x14)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         518,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(36, 0x15)}),
+                     1,
+                     3});
+            });
+
+            // At t=65 ms (after t-Reordering flushed SN=518 -> VR(UR)=519, VR(UH)=519):
+            // re-attach valid sink and deliver SN=519.
+            Simulator::Schedule(MilliSeconds(65), [rlc, &sink]() {
+                rlc->SetNrRlcSapUser(&sink);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         519,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(44, 0x77)}),
+                     1,
+                     3});
+            });
+
+            Simulator::Stop(MilliSeconds(90));
+            Simulator::Run();
+
+            CheckCond(err,
+                      sink.sizes.size() == 1U && sink.sizes[0] == 44U && sink.firstBytes[0] == 0x77,
+                      "NrRlcUm (in-order) must deliver SN=519 cleanly after re-attaching sapUser");
+        });
+
+        // Sub-case 4B: Direct NrRlcUm (OutOfOrderDelivery=true) + re-attachment.
+        RunIsolatedSubtest("[4B-DirectNullSap-UmOoo]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider mac;
+            NullSapGuardRecordingRlcSapUser sink;
+            Ptr<NrRlcUm> rlc = CreateObject<NrRlcUm>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                mac.CancelPending();
+                if (rlc)
+                {
+                    rlc->SetNrMacSapProvider(nullptr);
+                    rlc->SetNrRlcSapUser(nullptr);
+                    rlc->Dispose();
+                    rlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            rlc->SetAttribute("OutOfOrderDelivery", BooleanValue(true));
+            rlc->SetAttribute("ReorderingTimer", TimeValue(MilliSeconds(40)));
+            rlc->SetRnti(1);
+            rlc->SetLcId(3);
+            rlc->SetNrMacSapProvider(&mac);
+            rlc->SetNrRlcSapUser(nullptr);
+
+            Simulator::Schedule(MilliSeconds(5), [rlc]() {
+                // SN=0 complete (line 897), SN=1 concatenated 2 SDUs (line 897).
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         0,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(28, 0x21)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         1,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(20, 0x22), CreateMarkedSdu(22, 0x23)}),
+                     1,
+                     3});
+
+                // SN=2+3 forward 2-segment (line 986).
+                Ptr<Packet> fwdSdu = CreateMarkedSdu(40, 0x24);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         2,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                         {fwdSdu->CreateFragment(0, 19)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         3,
+                         NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {fwdSdu->CreateFragment(19, 21)}),
+                     1,
+                     3});
+
+                // SN=5 then SN=4 reverse 2-segment (line 986).
+                Ptr<Packet> revSdu = CreateMarkedSdu(42, 0x25);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         5,
+                         NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {revSdu->CreateFragment(20, 22)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         4,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                         {revSdu->CreateFragment(0, 20)}),
+                     1,
+                     3});
+
+                // SN=6 FIRST, SN=8 LAST, SN=7 MIDDLE 3-segment chain (line 986).
+                Ptr<Packet> triSdu = CreateMarkedSdu(48, 0x26);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         6,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                         {triSdu->CreateFragment(0, 16)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         8,
+                         NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {triSdu->CreateFragment(32, 16)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         7,
+                         NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                         {triSdu->CreateFragment(16, 16)}),
+                     1,
+                     3});
+            });
+
+            // Re-attach valid sink and deliver complete SN=9 + segmented SN=10+11.
+            Simulator::Schedule(MilliSeconds(20), [rlc, &sink]() {
+                rlc->SetNrRlcSapUser(&sink);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         9,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {CreateMarkedSdu(40, 0x88)}),
+                     1,
+                     3});
+                Ptr<Packet> postSeg = CreateMarkedSdu(50, 0x89);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         10,
+                         NrRlcHeader::FIRST_BYTE | NrRlcHeader::NO_LAST_BYTE,
+                         {postSeg->CreateFragment(0, 20)}),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcUmPduForNullSapTest(
+                         11,
+                         NrRlcHeader::NO_FIRST_BYTE | NrRlcHeader::LAST_BYTE,
+                         {postSeg->CreateFragment(20, 30)}),
+                     1,
+                     3});
+            });
+
+            Simulator::Stop(MilliSeconds(70));
+            Simulator::Run();
+
+            CheckCond(err,
+                      sink.sizes.size() == 2U && sink.sizes[0] == 40U &&
+                          sink.firstBytes[0] == 0x88 && sink.sizes[1] == 50U &&
+                          sink.firstBytes[1] == 0x89,
+                      "NrRlcUm (OOO) must deliver complete and segmented SDUs after re-attach");
+        });
+
+        // Sub-case 4C: Direct legacy NrRlcAm + re-attachment.
+        RunIsolatedSubtest("[4C-DirectNullSap-LegacyRlcAm]", [](std::ostringstream& err) {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            F1AmLoopbackMacSapProvider mac;
+            NullSapGuardRecordingRlcSapUser sink;
+            Ptr<NrRlcAm> rlc = CreateObject<NrRlcAm>();
+
+            ScopedLambdaCleanupGuard cleanup([&]() {
+                mac.CancelPending();
+                if (rlc)
+                {
+                    rlc->SetNrMacSapProvider(nullptr);
+                    rlc->SetNrRlcSapUser(nullptr);
+                    rlc->Dispose();
+                    rlc = nullptr;
+                }
+                Simulator::Destroy();
+            });
+
+            rlc->SetRnti(1);
+            rlc->SetLcId(3);
+            rlc->SetNrMacSapProvider(&mac);
+            rlc->SetNrRlcSapUser(nullptr);
+
+            Simulator::Schedule(MilliSeconds(5), [rlc]() {
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcAmDataPduForNullSapTest(
+                         0,
+                         NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                         CreateMarkedSdu(30, 0x31)),
+                     1,
+                     3});
+                Ptr<Packet> segSdu = CreateMarkedSdu(38, 0x32);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcAmDataPduForNullSapTest(
+                         1,
+                         NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::NO_LAST_BYTE,
+                         segSdu->CreateFragment(0, 17)),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcAmDataPduForNullSapTest(
+                         2,
+                         NrRlcAmHeader::NO_FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                         segSdu->CreateFragment(17, 21)),
+                     1,
+                     3});
+                // Out-of-order SN=4 then gap-fill SN=3.
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcAmDataPduForNullSapTest(
+                         4,
+                         NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                         CreateMarkedSdu(34, 0x34)),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcAmDataPduForNullSapTest(
+                         3,
+                         NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                         CreateMarkedSdu(33, 0x33)),
+                     1,
+                     3});
+                rlc->GetNrMacSapUser()->ReceivePdu({MakeLegacyRlcAmStatusPdu(0, {}), 1, 3});
+            });
+
+            Simulator::Schedule(MilliSeconds(20), [rlc, &sink]() {
+                rlc->SetNrRlcSapUser(&sink);
+                rlc->GetNrMacSapUser()->ReceivePdu(
+                    {CreateUlRlcAmDataPduForNullSapTest(
+                         5,
+                         NrRlcAmHeader::FIRST_BYTE | NrRlcAmHeader::LAST_BYTE,
+                         CreateMarkedSdu(45, 0x99)),
+                     1,
+                     3});
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            CheckCond(err,
+                      sink.sizes.size() == 1U && sink.sizes[0] == 45U && sink.firstBytes[0] == 0x99,
+                      "NrRlcAm must deliver SN=5 cleanly after re-attaching sapUser");
+        });
+    }
+
+    void DoRun() override
+    {
+        RunSwitchDuUmInOrderInFlightTest();
+        RunSwitchDuUmReorderingTimerExpiryTest();
+        RunSwitchDuUmOooCompleteTest();
+        RunSwitchDuUmOooSegmentedTest();
+        RunSwitchDuLegacyRlcAmTest();
+        RunSwitchDuNtnRlcAmParityTest();
+        RunAttachToBearerRebindNullSapTests();
+        RunDetachFromBearerNullSapTests();
+        RunDirectNullSapAndReattachContractTests();
+    }
+};
+
 class NrNtnF1SplitTestSuite : public TestSuite
 {
   public:
@@ -12824,6 +15135,7 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrPdcpAmReestablishAndF1UAmRecoveryTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperMultiEpcMmeAndPerSatPointingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1CProxySapUafAndIdealSetupGuardsTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1UProxyNullRlcSapUserGuardTestCase(), Duration::QUICK);
     }
 };
 

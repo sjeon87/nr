@@ -49,6 +49,7 @@ class NR_EXPORT NrRlcUm : public NrRlc
     void DoNotifyTxOpportunity(NrMacSapUser::TxOpportunityParameters txOpParams) override;
     void DoNotifyHarqDeliveryFailure() override;
     void DoReceivePdu(NrMacSapUser::ReceivePduParameters rxPduParams) override;
+    void ReestablishRxSide() override;
 
   private:
     /// Expire reordering timer
@@ -72,8 +73,6 @@ class NR_EXPORT NrRlcUm : public NrRlc
      * @returns true if inside the window
      */
     bool IsInsideReorderingWindow(nr::SequenceNumber10 seqNumber);
-
-    void ReestablishRxSide() override;
 
     /// Reassemble outside window
     void ReassembleOutsideWindow();
