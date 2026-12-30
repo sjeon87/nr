@@ -562,11 +562,10 @@ NrUeMac::DoTransmitBufferStatusReport(NrMacSapProvider::BufferStatusReportParame
 
     // Re-arm the SR whenever new buffer status arrives while backlogged, as the UE keeps
     // requesting resources while a BSR is pending and no UL-SCH resources are available
-    // (3GPP TS 38.321, clauses 5.4.4 and 5.4.5). The previous condition keyed the re-arm to
-    // the last received UL DCI (HARQ process 0, or rv 3), which deadlocks the uplink when the
-    // bootstrap BSR TBs are lost: the gNB stops granting without a BSR, the stale m_ulDci
-    // never satisfies the condition, and no SR is ever sent again.
-    if (m_srState == INACTIVE || (m_srState == ACTIVE && GetTotalBufSize() > 0))
+    // (3GPP TS 38.321, clauses 5.4.4 and 5.4.5). Gate both INACTIVE and ACTIVE on
+    // GetTotalBufSize() > 0 so an all-zero BSR (e.g., RETX ACK drain or RLC re-establishment)
+    // updates m_ulBsrReceived without waking an INACTIVE MAC into sending a spurious SR.
+    if (GetTotalBufSize() > 0 && (m_srState == INACTIVE || m_srState == ACTIVE))
     {
         if (m_srState == INACTIVE)
         {
@@ -781,8 +780,16 @@ NrUeMac::DoSlotIndication(const SfnSf& sfn)
     // sr-ProhibitTimer is not running (3GPP TS 38.321, clause 5.4.4). While the timer runs the
     // request stays pending, so a backlogged UE asks again as soon as it is allowed to, without
     // repeating the request on every slot.
-    if (m_srState == TO_SEND &&
-        (m_lastSrSent == Time::Min() || Simulator::Now() - m_lastSrSent >= m_srProhibitTimer))
+    if (m_srState == TO_SEND && GetTotalBufSize() == 0)
+    {
+        // All buffered UL data drained (e.g., positive STATUS ACK cleared UL RETX) before SR
+        // transmission: cancel the pending SR (3GPP TS 38.321, clause 5.4.4).
+        m_srState = INACTIVE;
+        m_srCounter = 0;
+        m_lastSrSent = Time::Min();
+    }
+    else if (m_srState == TO_SEND &&
+             (m_lastSrSent == Time::Min() || Simulator::Now() - m_lastSrSent >= m_srProhibitTimer))
     {
         if (m_srCounter < m_srTransMax)
         {
