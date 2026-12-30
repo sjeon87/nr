@@ -112,6 +112,7 @@ NrMacSchedulerNs3::NrMacSchedulerNs3()
     // If more Srs allocators will be created, then we will add an attribute
     m_schedulerSrs = CreateObject<NrMacSchedulerSrsDefault>();
     m_nrFhSchedSapUser = new MemberNrFhSchedSapUser<NrMacSchedulerNs3>(this);
+    m_hdFddReservationMap = std::make_shared<HdFddSlotMap>();
 }
 
 NrMacSchedulerNs3::~NrMacSchedulerNs3()
@@ -4250,10 +4251,6 @@ NrMacSchedulerNs3::ApplyOllaToMcs(uint8_t baseMcs,
 bool
 NrMacSchedulerNs3::IsUeHalfDuplexFdd(uint16_t rnti) const
 {
-    if (!m_hdFddReservationMap)
-    {
-        return false;
-    }
     if (auto ueIt = m_ueMap.find(rnti); ueIt != m_ueMap.end())
     {
         return ueIt->second->m_isHalfDuplexFdd;
@@ -4358,13 +4355,13 @@ NrMacSchedulerNs3::HasHdFddConflict(uint16_t rnti,
                                     Time symPeriod,
                                     uint8_t mu) const
 {
-    if (!m_hdFddReservationMap)
-    {
-        return false;
-    }
     if (!isCandidateRx && HasBroadcastDlCtrlConflict(candidate, slotPeriod, symPeriod, mu))
     {
         return true;
+    }
+    if (!m_hdFddReservationMap)
+    {
+        return false;
     }
     auto ueIt = m_hdFddReservationMap->perUe.find(rnti);
     if (ueIt == m_hdFddReservationMap->perUe.end())

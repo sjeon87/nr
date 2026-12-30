@@ -370,14 +370,17 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     /**
      * @brief Attach a shared HD-FDD reservation map across paired FDD DL and UL schedulers.
      *
-     * @param map Shared reservation map pointer (nullptr disables cross-BWP HD-FDD exclusion).
+     * Each NrMacSchedulerNs3 starts with a private reservation map and NrGnbNetDevice::SetCcMap()
+     * wires one shared map across all BWPs of a gNB cell by default.
+     *
+     * @param map Shared reservation map pointer (nullptr detaches the reservation map).
      */
     void SetHdFddSlotReservationMap(std::shared_ptr<HdFddSlotMap> map);
 
     /**
      * @brief Retrieve the attached shared HD-FDD reservation map.
      *
-     * @return Shared reservation map pointer, or nullptr if unset.
+     * @return Shared reservation map pointer, or nullptr if explicitly detached.
      */
     std::shared_ptr<HdFddSlotMap> GetHdFddSlotReservationMap() const;
 
@@ -1251,7 +1254,7 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
                            Ptr<const NrAmc> amc,
                            uint8_t maxMcs) const;
     /**
-     * @brief Check whether a UE is configured as Half-Duplex FDD with an active reservation map.
+     * @brief Check whether a UE is configured as Half-Duplex FDD.
      *
      * @param rnti UE RNTI.
      * @return True if HD-FDD exclusion applies to this UE.

@@ -59,6 +59,7 @@
 #include "ns3/uniform-planar-array.h"
 
 #include <algorithm>
+#include <memory>
 
 namespace ns3
 {
@@ -1271,6 +1272,45 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
                 ueNetDev->GetRrc()->SetPrimaryUlIndex(
                     ueNetDev->GetArfcnBwpId(gnbNetDev->GetBwpArfcn(i)));
                 break;
+            }
+        }
+    }
+
+    // Ensure all NrMacSchedulerNs3 BWPs on this gNB share one HD-FDD reservation map
+    // (NrGnbNetDevice::SetCcMap() wires one by default; reconcile if a BWP scheduler was
+    // detached or replaced afterward).
+    std::shared_ptr<NrMacSchedulerNs3::HdFddSlotMap> sharedHdFddMap;
+    bool needsHdFddWiring = false;
+    for (uint32_t i = 0; i < gnbNetDev->GetCcMapSize(); ++i)
+    {
+        if (auto nrSched = DynamicCast<NrMacSchedulerNs3>(gnbNetDev->GetScheduler(i)))
+        {
+            auto map = nrSched->GetHdFddSlotReservationMap();
+            if (!map)
+            {
+                needsHdFddWiring = true;
+            }
+            else if (!sharedHdFddMap)
+            {
+                sharedHdFddMap = map;
+            }
+            else if (map != sharedHdFddMap)
+            {
+                needsHdFddWiring = true;
+            }
+        }
+    }
+    if (needsHdFddWiring)
+    {
+        if (!sharedHdFddMap)
+        {
+            sharedHdFddMap = std::make_shared<NrMacSchedulerNs3::HdFddSlotMap>();
+        }
+        for (uint32_t i = 0; i < gnbNetDev->GetCcMapSize(); ++i)
+        {
+            if (auto nrSched = DynamicCast<NrMacSchedulerNs3>(gnbNetDev->GetScheduler(i)))
+            {
+                nrSched->SetHdFddSlotReservationMap(sharedHdFddMap);
             }
         }
     }
