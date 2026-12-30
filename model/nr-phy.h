@@ -113,6 +113,11 @@ class NR_EXPORT NrPhy : public Object
     virtual void SendRachPreamble(uint32_t PreambleId, uint32_t Rnti);
 
     /**
+     * @brief Clear any active RACH preamble state in PHY (3GPP TS 38.321 Sec. 5.1.4 / Sec. 5.12).
+     */
+    virtual void ClearRachPreamble();
+
+    /**
      * @brief Store the slot allocation info
      * @param slotAllocInfo the allocation to store
      *

@@ -169,6 +169,13 @@ class NR_EXPORT NrUeMac : public Object
     NrUeCmacSapProvider::RachConfig GetRachConfig() const;
 
     /**
+     * @brief Check whether the 3GPP TS 38.321 Sec. 5.1.4 ra-ResponseWindow is currently open.
+     *
+     * @return True if RAR reception is currently permitted.
+     */
+    bool IsRaResponseWindowOpen() const;
+
+    /**
      * @brief Get the Mac SAP provider (AKA the MAC representation for the RLC)
      * @return the Mac SAP provider (AKA the MAC representation for the RLC)
      */

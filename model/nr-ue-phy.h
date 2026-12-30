@@ -1185,6 +1185,21 @@ class NR_EXPORT NrUePhy : public NrPhy
     void SendRachPreamble(uint32_t PreambleId, uint32_t Rnti) override;
 
     /**
+     * @brief Clear active RACH preamble state (reset m_raPreambleId to 255) on
+     *        ra-ResponseWindow expiry or MAC reset (3GPP TS 38.321 Sec. 5.1.4 / Sec. 5.12).
+     */
+    void ClearRachPreamble() override;
+
+    /**
+     * @brief Query whether the attached UE MAC ra-ResponseWindow is currently open
+     *        (3GPP TS 38.321 Sec. 5.1.4).
+     *
+     * @return True if no MAC SAP user is attached or the MAC reports an active
+     *         ra-ResponseWindow.
+     */
+    bool IsRaResponseWindowOpen() const;
+
+    /**
      * @brief Process received RAR UL grants
      *
      * Process RAR UL grants received after sending a RACH preamble

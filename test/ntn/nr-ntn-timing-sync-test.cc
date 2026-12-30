@@ -32467,6 +32467,1299 @@ class NrNtnTransparentGnssErrorTwoHopTaTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify NrUePhy::ProcessRar() gates Msg3 UL DCI scheduling, multi-BWP 12-bit RAR TA
+ *        application, and m_raPreambleId reset on an active ra-ResponseWindow, and that
+ *        RaResponseTimeout() leaves no stale PHY preamble state after RA failure
+ *        (3GPP TS 38.321 Sec. 5.1.4).
+ *
+ * Covers the split-brain regression between NrUeMac RAR window gating and NrUePhy::ProcessRar():
+ *  (1) NTN handover NC-RA retry with constant dedicated preamble: Attempt #1's delayed RAR
+ *      arriving during Attempt #2's NTN pre-window gap (raWindowOpen == false) must not schedule
+ *      Msg3 DCI, apply RAR TA to any BWP, or wipe m_raPreambleId = 255, so Attempt #2's in-window
+ *      RAR remains relevant to HD-FDD and completes RACH/handover cleanly, after which a duplicate
+ *      post-success RAR is ignored.
+ *  (2) CBRA retry reusing the same preamble ID with real LC0 Msg3 MAC-to-PHY delivery: delayed
+ *      Attempt #1 RAR in Attempt #2's pre-window gap causes zero side effects while Attempt #2's
+ *      in-window RAR delivers Msg3 over the air and applies Attempt #2's RAR TA to all BWPs.
+ *  (3) Premature RAR during Attempt #1's initial NTN pre-window gap is ignored without wiping
+ *      m_raPreambleId before Attempt #1's own ra-ResponseWindow opens.
+ *  (4) Late RAR arriving after RaResponseTimeout() exhausts preambleTransMax and gives up causes
+ *      zero Msg3 DCI scheduling, zero RAR TA updates, and IsDlCtrlMsgRelevantForHdFdd() == false.
+ *  (5) Exact ra-ResponseWindow opening boundary: 1 ns before raWindowBegin is rejected, while an
+ *      event at exact raWindowBegin executing before StartWaitingForRaResponse() is accepted.
+ */
+class NrNtnUePhyProcessRarWindowGatingTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnUePhyProcessRarWindowGatingTestCase()
+        : TestCase("NrUePhy::ProcessRar ra-ResponseWindow gating for Msg3 DCI, multi-BWP RAR TA, "
+                   "m_raPreambleId preservation, and HD-FDD relevance (TS 38.321 Sec. 5.1.4)")
+    {
+    }
+
+  private:
+    /**
+     * @brief Minimal no-op NrUeCphySapUser preventing null dereference during slot measurements.
+     */
+    class NoOpUeCphySapUser : public NrUeCphySapUser
+    {
+      public:
+        void RecvMasterInformationBlock(uint16_t,
+                                        uint32_t,
+                                        NrRrcSap::MasterInformationBlock) override
+        {
+        }
+
+        void RecvSystemInformationBlockType1(uint16_t,
+                                             uint32_t,
+                                             NrRrcSap::SystemInformationBlockType1) override
+        {
+        }
+
+        void ReportUeMeasurements(UeMeasurementsParameters) override
+        {
+        }
+
+        void NotifyOutOfSync() override
+        {
+        }
+
+        void NotifyInSync() override
+        {
+        }
+
+        void ResetSyncIndicationCounter() override
+        {
+        }
+    };
+
+    /**
+     * @brief Recorded UL data/Msg3 transmission captured from NrUePhy ReportUplinkTbSize.
+     */
+    struct UlTbTxRecord
+    {
+        uint64_t slotIdx{0};     ///< Normalized UL SfnSf index when UlData executed
+        uint64_t tbSize{0};      ///< Transport block size in bytes
+        Time time{Seconds(0)};   ///< Simulation timestamp of transmission
+    };
+
+    /**
+     * @brief Recorded TxDataTrace event captured from UL NrSpectrumPhy.
+     */
+    struct SpectrumTxRecord
+    {
+        uint64_t slotIdx{0};       ///< Normalized UL SfnSf index at StartTxDataFrames
+        Time duration{Seconds(0)}; ///< Transmitted data burst duration
+        Time time{Seconds(0)};     ///< Simulation timestamp of StartTxDataFrames
+    };
+
+    /**
+     * @brief RAII paired FDD DL/UL UE rig wiring real NrUePhy <-> NrUeMac on both BWPs with
+     *        distinct NrNtnTimingAdvance instances and optional HD-FDD enforcement.
+     */
+    struct PairedFddUePhyMacRig
+    {
+        static constexpr uint16_t CELL_ID = 1;       ///< Serving cell ID
+        static constexpr uint64_t UE_IMSI = 404;     ///< UE IMSI
+        static constexpr uint8_t MU = 0;             ///< Numerology mu = 0 (1 ms slots)
+        static constexpr uint8_t MCS = 10;           ///< Fixed MCS index for Msg3 DCI
+        static constexpr uint16_t BW_100KHZ = 100;   ///< 10 MHz BWP bandwidth in 100 kHz units
+        static constexpr double DL_FREQ_HZ = 2.185e9; ///< S-band n256 DL carrier frequency [Hz]
+        static constexpr double UL_FREQ_HZ = 1.995e9; ///< S-band n256 UL carrier frequency [Hz]
+
+        NoOpUeCphySapUser dlCphySapUser;       ///< DL CPHY SAP user stub
+        NoOpUeCphySapUser ulCphySapUser;       ///< UL CPHY SAP user stub
+        RachLifecycleMockCmacSapUser dlCmacUser; ///< DL CMAC SAP user spy
+        RachLifecycleMockCmacSapUser ulCmacUser; ///< UL CMAC SAP user spy
+        RachLifecycleMockMacSapUser dlLc0User;   ///< DL LC0 MAC SAP user stub
+        RachLifecycleMockMacSapUser ulLc0User;   ///< UL LC0 MAC SAP user stub
+
+        Ptr<Node> node;                                     ///< Owning UE node
+        Ptr<NrUeNetDevice> ueDev;                           ///< Paired FDD UE NetDevice
+        Ptr<BwpManagerUe> bwpMgr;                           ///< UE BWP manager (DL 0 -> UL 1)
+        Ptr<BandwidthPartUe> bwpDl;                         ///< BWP 0 (DL-only)
+        Ptr<BandwidthPartUe> bwpUl;                         ///< BWP 1 (UL-only)
+        Ptr<MultiModelSpectrumChannel> dlChan;              ///< DL spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulChan;              ///< UL spectrum channel
+        Ptr<NrUePhy> dlPhy;                                 ///< Real DL NrUePhy
+        Ptr<NrUePhy> ulPhy;                                 ///< Real UL NrUePhy
+        Ptr<NrUeMac> dlMac;                                 ///< Real DL NrUeMac
+        Ptr<NrUeMac> ulMac;                                 ///< Real UL NrUeMac
+        Ptr<NrSpectrumPhy> dlSpecPhy;                       ///< DL NrSpectrumPhy
+        Ptr<NrSpectrumPhy> ulSpecPhy;                       ///< UL NrSpectrumPhy
+        Ptr<ConstantPositionMobilityModel> ueMob;           ///< Ground UE mobility
+        Ptr<ConstantPositionMobilityModel> satMob;          ///< Stationary NTN satellite mobility
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel; ///< Speed-of-light propagation delay
+        Ptr<NrNtnTimingAdvance> dlTa;                       ///< Peer DL BWP NTN TA instance
+        Ptr<NrNtnTimingAdvance> ulTa;                       ///< Primary UL BWP NTN TA instance
+
+        std::vector<UlTbTxRecord> ulTbTxs;           ///< Recorded ReportUplinkTbSize events
+        std::vector<SpectrumTxRecord> ulSpecTxs;     ///< Recorded UL TxDataTrace events
+        uint32_t raTimeoutCount{0};                  ///< Count of UL MAC RaResponseTimeout traces
+        uint32_t txRachPreambleCount{0};             ///< Count of UL PHY RACH_PREAMBLE TX traces
+
+        /**
+         * Construct and start the paired FDD DL/UL NrUePhy + NrUeMac NTN rig.
+         *
+         * @param oneWayDelay One-way propagation delay Tp (RTT / initial open-loop TA = 2 * Tp).
+         * @param enableHdFdd True to enable UE-side HD-FDD RF exclusion on both BWPs.
+         */
+        PairedFddUePhyMacRig(Time oneWayDelay, bool enableHdFdd)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            node = CreateObject<Node>();
+            ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            node->AggregateObject(ueMob);
+
+            satMob = CreateObject<ConstantPositionMobilityModel>();
+            satMob->SetPosition(
+                Vector(0.0, 0.0, oneWayDelay.GetSeconds() * nr_ntn::SPEED_OF_LIGHT_MPS));
+
+            delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+            delayModel->SetSpeed(nr_ntn::SPEED_OF_LIGHT_MPS);
+
+            auto makeTa = [&]() {
+                Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+                ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(true));
+                ta->SetUeMobility(ueMob);
+                ta->SetSatelliteMobility(satMob);
+                ta->SetPropagationDelayModel(delayModel);
+                return ta;
+            };
+            dlTa = makeTa();
+            ulTa = makeTa();
+
+            bwpMgr = CreateObject<BwpManagerUe>();
+            bwpMgr->SetOutputLink(0, 1);
+
+            ueDev = CreateObject<NrUeNetDevice>();
+            ueDev->SetNode(node);
+            ueDev->SetImsi(UE_IMSI);
+            ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+            ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+            ueDev->SetAttribute("NrUeComponentCarrierManager", PointerValue(bwpMgr));
+
+            dlChan = CreateObject<MultiModelSpectrumChannel>();
+            dlChan->SetPropagationDelayModel(delayModel);
+            ulChan = CreateObject<MultiModelSpectrumChannel>();
+            ulChan->SetPropagationDelayModel(delayModel);
+
+            dlSpecPhy = CreateObject<NrSpectrumPhy>();
+            ulSpecPhy = CreateObject<NrSpectrumPhy>();
+            dlPhy = CreateObject<NrUePhy>();
+            ulPhy = CreateObject<NrUePhy>();
+            dlMac = CreateObject<NrUeMac>();
+            ulMac = CreateObject<NrUeMac>();
+
+            auto configureBwp = [&](Ptr<NrUePhy> phy,
+                                    Ptr<NrUeMac> mac,
+                                    Ptr<NrSpectrumPhy> specPhy,
+                                    Ptr<MultiModelSpectrumChannel> chan,
+                                    Ptr<NrNtnTimingAdvance> ta,
+                                    NoOpUeCphySapUser* cphyUser,
+                                    RachLifecycleMockCmacSapUser* cmacUser,
+                                    RachLifecycleMockMacSapUser* lc0User,
+                                    uint8_t bwpId,
+                                    double freqHz,
+                                    const std::string& pattern) {
+                specPhy->SetIsGnb(false);
+                specPhy->InstallPhy(phy);
+                specPhy->SetDevice(ueDev);
+                specPhy->SetMobility(ueMob);
+                specPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+                specPhy->SetChannel(chan);
+                specPhy->SetDataErrorModelEnabled(true);
+                specPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+                specPhy->AssignStreams(1);
+
+                phy->InstallSpectrumPhy(specPhy);
+                phy->SetDevice(ueDev);
+                phy->SetBwpId(bwpId);
+                phy->InstallCentralFrequency(freqHz);
+                phy->SetNumerology(MU);
+                phy->GetUeCphySapProvider()->SetDlBandwidth(BW_100KHZ);
+                phy->SetNumRbPerRbg(1);
+                phy->SetTxPower(23.0);
+                phy->SetPattern(pattern);
+                phy->SetDlCtrlSyms(1);
+                phy->SetUlCtrlSyms(1);
+                phy->SetDlAmc(CreateObject<NrAmc>());
+                phy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+                phy->SetUeCphySapUser(cphyUser);
+                phy->SetAttribute("NtnTaReportPeriod", TimeValue(Time(0)));
+                phy->SetAttribute("NtnTaReportThreshold", TimeValue(Seconds(100)));
+                phy->SetNtnTimingAdvance(ta);
+                phy->SetHalfDuplexFdd(enableHdFdd);
+                phy->SetHdFddSwitchGuard(MicroSeconds(25));
+                phy->RegisterToGnb(CELL_ID);
+                phy->GetUeCphySapProvider()->SetImsi(UE_IMSI);
+
+                mac->SetNumHarqProcess(16);
+                mac->SetPhySapProvider(phy->GetPhySapProvider());
+                phy->SetPhySapUser(mac->GetPhySapUser());
+                mac->SetUeCmacSapUser(cmacUser);
+                mac->GetUeCmacSapProvider()->SetImsi(UE_IMSI);
+                mac->GetUeCmacSapProvider()->Reset();
+                NrUeCmacSapProvider::LogicalChannelConfig lc0Cfg{};
+                lc0Cfg.priority = 1;
+                lc0Cfg.fiveQi = NrQosFlow::NGBR_LOW_LAT_EMBB;
+                lc0Cfg.logicalChannelGroup = 0;
+                lc0User->macSapProvider = mac->GetUeMacSapProvider();
+                mac->GetUeCmacSapProvider()->AddLc(0, lc0Cfg, lc0User);
+            };
+
+            configureBwp(dlPhy,
+                         dlMac,
+                         dlSpecPhy,
+                         dlChan,
+                         dlTa,
+                         &dlCphySapUser,
+                         &dlCmacUser,
+                         &dlLc0User,
+                         0,
+                         DL_FREQ_HZ,
+                         "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+            configureBwp(ulPhy,
+                         ulMac,
+                         ulSpecPhy,
+                         ulChan,
+                         ulTa,
+                         &ulCphySapUser,
+                         &ulCmacUser,
+                         &ulLc0User,
+                         1,
+                         UL_FREQ_HZ,
+                         "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|");
+
+            bwpDl = CreateObject<BandwidthPartUe>();
+            bwpDl->SetPhy(dlPhy);
+            bwpDl->SetMac(dlMac);
+            bwpDl->SetArfcn(dlPhy->DoGetArfcn());
+
+            bwpUl = CreateObject<BandwidthPartUe>();
+            bwpUl->SetPhy(ulPhy);
+            bwpUl->SetMac(ulMac);
+            bwpUl->SetArfcn(ulPhy->DoGetArfcn());
+
+            ueDev->SetCcMap({{0, bwpDl}, {1, bwpUl}});
+
+            dlSpecPhy->SetPhyRxCtrlEndOkCallback(std::bind(&NrUeNetDevice::RouteIngoingCtrlMsgs,
+                                                           ueDev,
+                                                           std::placeholders::_1,
+                                                           dlPhy->DoGetArfcn()));
+
+            ulPhy->TraceConnectWithoutContext(
+                "ReportUplinkTbSize",
+                MakeBoundCallback(
+                    +[](Ptr<NrUePhy> phy,
+                        std::vector<UlTbTxRecord>* out,
+                        uint64_t,
+                        uint64_t tbSize) {
+                        out->push_back(UlTbTxRecord{phy->GetCurrentSfnSf().Normalize(),
+                                                    tbSize,
+                                                    Simulator::Now()});
+                    },
+                    ulPhy,
+                    &ulTbTxs));
+
+            ulSpecPhy->TraceConnectWithoutContext(
+                "TxDataTrace",
+                MakeBoundCallback(
+                    +[](Ptr<NrUePhy> phy, std::vector<SpectrumTxRecord>* out, Time duration) {
+                        out->push_back(SpectrumTxRecord{phy->GetCurrentSfnSf().Normalize(),
+                                                        duration,
+                                                        Simulator::Now()});
+                    },
+                    ulPhy,
+                    &ulSpecTxs));
+
+            ulPhy->TraceConnectWithoutContext(
+                "UePhyTxedCtrlMsgsTrace",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        SfnSf,
+                        uint16_t,
+                        uint16_t,
+                        uint8_t,
+                        Ptr<const NrControlMessage> msg) {
+                        if (msg && msg->GetMessageType() == NrControlMessage::RACH_PREAMBLE)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &txRachPreambleCount));
+
+            ulMac->TraceConnectWithoutContext(
+                "RaResponseTimeout",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt, uint64_t, bool, uint8_t, uint8_t) { ++(*cnt); },
+                    &raTimeoutCount));
+
+            dlPhy->ScheduleStartEventLoop(node->GetId(), 0, 0, 0);
+            ulPhy->ScheduleStartEventLoop(node->GetId(), 0, 0, 0);
+        }
+
+        /**
+         * RAII teardown: destroy pending simulator events and dispose all ns-3 objects before
+         * stack SAP mocks go out of scope so assertion failures exit cleanly without SIGSEGV.
+         */
+        ~PairedFddUePhyMacRig()
+        {
+            Simulator::Destroy();
+            if (dlSpecPhy)
+            {
+                dlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+                dlSpecPhy->SetDevice(nullptr);
+                dlSpecPhy->Dispose();
+                dlSpecPhy = nullptr;
+            }
+            if (ulSpecPhy)
+            {
+                ulSpecPhy->SetDevice(nullptr);
+                ulSpecPhy->Dispose();
+                ulSpecPhy = nullptr;
+            }
+            if (dlMac)
+            {
+                dlMac->SetPhySapProvider(nullptr);
+                dlMac->SetUeCmacSapUser(nullptr);
+                dlMac->Dispose();
+                dlMac = nullptr;
+            }
+            if (ulMac)
+            {
+                ulMac->SetPhySapProvider(nullptr);
+                ulMac->SetUeCmacSapUser(nullptr);
+                ulMac->Dispose();
+                ulMac = nullptr;
+            }
+            if (dlPhy)
+            {
+                dlPhy->SetPhySapUser(nullptr);
+                dlPhy->SetUeCphySapUser(nullptr);
+                dlPhy->SetDevice(nullptr);
+                dlPhy->Dispose();
+                dlPhy = nullptr;
+            }
+            if (ulPhy)
+            {
+                ulPhy->SetPhySapUser(nullptr);
+                ulPhy->SetUeCphySapUser(nullptr);
+                ulPhy->SetDevice(nullptr);
+                ulPhy->Dispose();
+                ulPhy = nullptr;
+            }
+            if (ueDev)
+            {
+                ueDev->Dispose();
+                ueDev = nullptr;
+            }
+            if (node)
+            {
+                node->Dispose();
+                node = nullptr;
+            }
+            bwpMgr = nullptr;
+            bwpDl = nullptr;
+            bwpUl = nullptr;
+            dlChan = nullptr;
+            ulChan = nullptr;
+            dlTa = nullptr;
+            ulTa = nullptr;
+            delayModel = nullptr;
+            satMob = nullptr;
+            ueMob = nullptr;
+        }
+
+        PairedFddUePhyMacRig(const PairedFddUePhyMacRig&) = delete;
+        PairedFddUePhyMacRig& operator=(const PairedFddUePhyMacRig&) = delete;
+
+        /**
+         * Configure RACH parameters on the UL MAC.
+         *
+         * @param preambleTransMax Maximum preamble retransmissions before RA failure.
+         * @param raResponseWindowSize ra-ResponseWindow duration in slots.
+         * @param numberOfRaPreambles Number of CBRA preambles.
+         */
+        void ConfigureUlRach(uint8_t preambleTransMax,
+                             uint8_t raResponseWindowSize = 10,
+                             uint8_t numberOfRaPreambles = 52)
+        {
+            NrUeCmacSapProvider::RachConfig rc{};
+            rc.numberOfRaPreambles = numberOfRaPreambles;
+            rc.preambleTransMax = preambleTransMax;
+            rc.raResponseWindowSize = raResponseWindowSize;
+            rc.connEstFailCount = 1;
+            ulMac->GetUeCmacSapProvider()->ConfigureRach(rc);
+        }
+
+        /**
+         * Construct a RAR control message routed to the UL BWP with explicit 12-bit RAR TA and
+         * Msg3 UL DCI parameters.
+         *
+         * @param preambleId RA preamble ID carried in the RAR.
+         * @param tcRnti Temporary/assigned C-RNTI carried in the Msg3 UL DCI.
+         * @param k2Delay K2 + K_offset slot delay for the Msg3 UL grant.
+         * @param symStart Starting OFDM symbol index for Msg3.
+         * @param numSym Number of OFDM symbols for Msg3.
+         * @param tbSize Msg3 UL grant TB size in bytes.
+         * @param taCmd12Bit 12-bit unsigned RAR TA command index T_A (TS 38.213 Sec. 4.2).
+         * @return Constructed NrRarMessage routed to ulPhy.
+         */
+        Ptr<NrRarMessage> MakeRar(uint8_t preambleId,
+                                  uint16_t tcRnti,
+                                  uint32_t k2Delay,
+                                  uint8_t symStart,
+                                  uint8_t numSym,
+                                  uint32_t tbSize,
+                                  uint16_t taCmd12Bit) const
+        {
+            auto msg3Dci = std::make_shared<DciInfoElementTdma>(tcRnti,
+                                                                DciInfoElementTdma::UL,
+                                                                symStart,
+                                                                numSym,
+                                                                MCS,
+                                                                1,
+                                                                nullptr,
+                                                                tbSize,
+                                                                1,
+                                                                0,
+                                                                DciInfoElementTdma::MSG3,
+                                                                1,
+                                                                0);
+            msg3Dci->m_harqProcess = 0;
+            msg3Dci->m_rbgBitmask.assign(ulPhy->GetRbNum(), true);
+
+            Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+            rarMsg->SetSourceBwpArfcn(ulPhy->DoGetArfcn());
+            rarMsg->SetRaRnti(1);
+
+            NrRarMessage::Rar entry{};
+            entry.rapId = preambleId;
+            entry.rarPayload.raPreambleId = preambleId;
+            entry.rarPayload.k2Delay = k2Delay;
+            entry.rarPayload.ulMsg3Dci = msg3Dci;
+            entry.rarPayload.hasTimingAdvanceCommand = true;
+            entry.rarPayload.timingAdvanceCommand = taCmd12Bit;
+            rarMsg->AddRar(entry);
+            return rarMsg;
+        }
+
+        /**
+         * Pre-stage a tagged UL probe MAC PDU in ulPhy for a specific (slot, symStart, rnti) so
+         * any scheduled Msg3 UL DCI on that resource executes UlData() and fires Tx traces.
+         *
+         * @param sfn Target UL slot SfnSf.
+         * @param symStart Starting OFDM symbol index.
+         * @param tbSize Payload size in bytes.
+         * @param rnti RNTI matching the Msg3 UL DCI.
+         */
+        void StageProbeUlPdu(const SfnSf& sfn, uint8_t symStart, uint32_t tbSize, uint16_t rnti)
+        {
+            Ptr<Packet> pkt = Create<Packet>(tbSize);
+            pkt->AddPacketTag(NrRadioBearerTag(rnti, 0, tbSize));
+            ulPhy->GetPhySapProvider()->SendMacPdu(pkt, sfn, symStart, rnti);
+        }
+
+        /**
+         * Count recorded ReportUplinkTbSize events matching both slot and TB size.
+         *
+         * @param slotIdx Target normalized UL SfnSf index.
+         * @param tbSize Target TB size in bytes.
+         * @return Number of matching transmissions.
+         */
+        uint32_t CountUlTbTx(uint64_t slotIdx, uint64_t tbSize) const
+        {
+            uint32_t count = 0;
+            for (const auto& rec : ulTbTxs)
+            {
+                if (rec.slotIdx == slotIdx && rec.tbSize == tbSize)
+                {
+                    ++count;
+                }
+            }
+            return count;
+        }
+    };
+
+    /**
+     * Compute absolute difference between two ns-3 Time values.
+     *
+     * @param a First timestamp.
+     * @param b Second timestamp.
+     * @return Non-negative |a - b|.
+     */
+    static Time AbsDiff(Time a, Time b)
+    {
+        return (a >= b) ? (a - b) : (b - a);
+    }
+
+    /**
+     * Convert a 12-bit RAR TA index T_A at mu = 0 into the exact closed-loop TA duration
+     * (T_A * 16 * 64 * Tc per 3GPP TS 38.213 Sec. 4.2).
+     *
+     * @param taCmd12Bit Unsigned 12-bit RAR TA command index.
+     * @return Corresponding TA duration at mu = 0.
+     */
+    static Time ExpectedRarTaMu0(uint16_t taCmd12Bit)
+    {
+        return Seconds(static_cast<double>(taCmd12Bit) * 16.0 * 64.0 *
+                       NrNtnTimingAdvance::NR_TC_SECONDS);
+    }
+
+    /**
+     * Sub-test 1: NTN handover NC-RA retry with constant dedicated preamble + HD-FDD + multi-BWP
+     * TA isolation + post-success duplicate RAR rejection.
+     *
+     * Attempt #1 times out at t = 106 ms; Attempt #2 re-transmits the same dedicated preamble 11
+     * with NTN pre-window gap [106 ms, 147 ms) and active ra-ResponseWindow [147 ms, 162 ms).
+     * Attempt #1's delayed RAR arrives at t = 121.035 ms (raWindowOpen == false) and must NOT
+     * schedule Msg3 DCI, apply RAR TA to either BWP, or wipe m_raPreambleId = 255. Attempt #2's
+     * in-window RAR at t = 151.035 ms must remain relevant to HD-FDD, apply Attempt #2's RAR TA to
+     * both BWPs, transmit Attempt #2's Msg3, and complete handover without RACH failure. A
+     * subsequent duplicate RAR at t = 171.035 ms must be ignored because m_raPreambleId was reset
+     * on legitimate in-window acceptance.
+     */
+    void RunNtnHandoverNcraRetryPreWindowGapCheck()
+    {
+        constexpr uint8_t DEDICATED_PREAMBLE = 11;
+        constexpr uint16_t TARGET_RNTI = 42;
+        constexpr uint16_t STALE_RNTI = 99;
+        constexpr uint16_t DUP_RNTI = 333;
+        constexpr uint32_t K2_DELAY = 42;
+        constexpr uint16_t TA_CMD_ATTEMPT1 = 384; // +200 us at mu = 0
+        constexpr uint16_t TA_CMD_ATTEMPT2 = 96;  // +50 us at mu = 0
+        constexpr uint16_t TA_CMD_DUP = 576;      // +300 us at mu = 0
+
+        PairedFddUePhyMacRig rig(MilliSeconds(20), true /* enableHdFdd */);
+        rig.ConfigureUlRach(1 /* preambleTransMax -> max 2 attempts */, 10, 52);
+
+        const Time baseUlTa = rig.ulTa->GetTotalTa(Seconds(0));
+        const Time baseDlTa = rig.dlTa->GetTotalTa(Seconds(0));
+
+        uint64_t attempt1Msg3Slot = 0;
+        uint64_t attempt2Msg3Slot = 0;
+        uint64_t dupMsg3Slot = 0;
+        Time ulTaAfterAttempt1Rar = Time::Min();
+        Time dlTaAfterAttempt1Rar = Time::Min();
+        std::size_t raSuccessAfterAttempt1Rar = 999;
+        uint32_t ulTxCountAfterAttempt1Slot = 999;
+        bool dlRelevantForAttempt2Rar = false;
+        bool ulRelevantForAttempt2Rar = false;
+        bool hdFddRecordedAttempt2DlRx = false;
+        bool dlRelevantAfterSuccess = true;
+        bool ulRelevantAfterSuccess = true;
+
+        // t = 50 ms: Start handover NC-RA (Attempt #1 window [91 ms, 106 ms), expires at 106 ms ->
+        // Attempt #2 starts at 106 ms with pre-window gap [106 ms, 147 ms) and active window
+        // [147 ms, 162 ms)).
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            rig.ulMac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(
+                TARGET_RNTI,
+                DEDICATED_PREAMBLE,
+                0);
+        });
+
+        // t = 121.035 ms (Attempt #2 pre-window gap, n_DL = 101 subframe 1, no broadcast):
+        // deliver Attempt #1's delayed RAR carrying matching dedicated preamble 11.
+        Simulator::Schedule(MilliSeconds(121) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            attempt1Msg3Slot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 2, 64, STALE_RNTI);
+
+            Ptr<NrRarMessage> rar1 = rig.MakeRar(DEDICATED_PREAMBLE,
+                                                 STALE_RNTI,
+                                                 K2_DELAY,
+                                                 2,
+                                                 4,
+                                                 64,
+                                                 TA_CMD_ATTEMPT1);
+            std::list<Ptr<NrControlMessage>> msgs{rar1};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        // t = 126 ms (after Attempt #1's would-be Msg3 slot 143 at ~123 ms, still before Attempt #2
+        // window opens at 147 ms): snapshot TA, MAC RA state, and UL TX traces.
+        Simulator::Schedule(MilliSeconds(126), [&]() {
+            ulTaAfterAttempt1Rar = rig.ulTa->GetTotalTa(Simulator::Now());
+            dlTaAfterAttempt1Rar = rig.dlTa->GetTotalTa(Simulator::Now());
+            raSuccessAfterAttempt1Rar = rig.ulCmacUser.raSuccessTimes.size();
+            ulTxCountAfterAttempt1Slot = static_cast<uint32_t>(rig.ulTbTxs.size());
+        });
+
+        // t = 151.035 ms (Attempt #2 active ra-ResponseWindow [147 ms, 162 ms), n_DL = 131
+        // subframe 1, non-broadcast): verify HD-FDD relevance and deliver Attempt #2's valid RAR.
+        Simulator::Schedule(MilliSeconds(151) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            attempt2Msg3Slot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 6, 96, TARGET_RNTI);
+
+            Ptr<NrRarMessage> rar2 = rig.MakeRar(DEDICATED_PREAMBLE,
+                                                 TARGET_RNTI,
+                                                 K2_DELAY,
+                                                 6,
+                                                 6,
+                                                 96,
+                                                 TA_CMD_ATTEMPT2);
+            dlRelevantForAttempt2Rar = rig.dlPhy->IsDlCtrlMsgRelevantForHdFdd(rar2);
+            ulRelevantForAttempt2Rar = rig.ulPhy->IsDlCtrlMsgRelevantForHdFdd(rar2);
+
+            std::list<Ptr<NrControlMessage>> msgs{rar2};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+
+            const Time now = Simulator::Now();
+            hdFddRecordedAttempt2DlRx =
+                rig.ulPhy->HasHdFddDlRxConflict(now - MicroSeconds(30), now);
+        });
+
+        // t = 171.035 ms (well after Attempt #2 RAR acceptance and Msg3 TX): a duplicate RAR with
+        // preamble 11 must be ignored because m_raPreambleId was reset upon legitimate acceptance.
+        Simulator::Schedule(MilliSeconds(171) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            dupMsg3Slot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 2, 64, DUP_RNTI);
+
+            Ptr<NrRarMessage> dupRar = rig.MakeRar(DEDICATED_PREAMBLE,
+                                                   DUP_RNTI,
+                                                   K2_DELAY,
+                                                   2,
+                                                   4,
+                                                   64,
+                                                   TA_CMD_DUP);
+            dlRelevantAfterSuccess = rig.dlPhy->IsDlCtrlMsgRelevantForHdFdd(dupRar);
+            ulRelevantAfterSuccess = rig.ulPhy->IsDlCtrlMsgRelevantForHdFdd(dupRar);
+
+            std::list<Ptr<NrControlMessage>> msgs{dupRar};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        Simulator::Stop(MilliSeconds(190));
+        Simulator::Run();
+
+        const Time endUlTa = rig.ulTa->GetTotalTa(MilliSeconds(190));
+        const Time endDlTa = rig.dlTa->GetTotalTa(MilliSeconds(190));
+        const Time expectedAttempt2TaDelta = ExpectedRarTaMu0(TA_CMD_ATTEMPT2);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.raTimeoutCount,
+            1u,
+            "Sub-test 1: Exactly 1 RaResponseTimeout expected (Attempt #1 only; Attempt #2 must "
+            "succeed inside its active ra-ResponseWindow)");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.txRachPreambleCount,
+            2u,
+            "Sub-test 1: Precondition: exactly 2 NC-RA preambles transmitted (Attempt #1 and #2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            raSuccessAfterAttempt1Rar,
+            0u,
+            "Sub-test 1: Attempt #1 delayed RAR in pre-window gap must not trigger RA success");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulTxCountAfterAttempt1Slot,
+            0u,
+            "Sub-test 1: Attempt #1 delayed RAR outside ra-ResponseWindow must NOT schedule Msg3 "
+            "UL DCI");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(attempt1Msg3Slot, 64),
+            0u,
+            "Sub-test 1: Rejected Attempt #1 Msg3 DCI must never transmit on ulPhy");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulTaAfterAttempt1Rar,
+            baseUlTa,
+            "Sub-test 1: Rejected Attempt #1 RAR outside ra-ResponseWindow must NOT apply 12-bit "
+            "RAR TA command to UL BWP");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlTaAfterAttempt1Rar,
+            baseDlTa,
+            "Sub-test 1: Rejected Attempt #1 RAR outside ra-ResponseWindow must NOT apply 12-bit "
+            "RAR TA command to peer DL BWP");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            dlRelevantForAttempt2Rar,
+            true,
+            "Sub-test 1: Attempt #1 delayed RAR must not wipe m_raPreambleId = 255; paired DL PHY "
+            "IsDlCtrlMsgRelevantForHdFdd must still recognize Attempt #2's in-window RAR");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulRelevantForAttempt2Rar,
+            true,
+            "Sub-test 1: UL PHY IsDlCtrlMsgRelevantForHdFdd must recognize Attempt #2's in-window "
+            "RAR");
+        NS_TEST_EXPECT_MSG_EQ(
+            hdFddRecordedAttempt2DlRx,
+            true,
+            "Sub-test 1: HD-FDD must record DL RX protection for Attempt #2's legitimate RAR");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raFailTimes.size(),
+            0u,
+            "Sub-test 1: NTN handover NC-RA must NOT fail deterministically after Attempt #1 "
+            "delayed RAR in pre-window gap");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raSuccessTimes.size(),
+            1u,
+            "Sub-test 1: Attempt #2 legitimate in-window RAR must complete handover RA exactly "
+            "once");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulMac->GetRnti(),
+            TARGET_RNTI,
+            "Sub-test 1: UE MAC must hold Attempt #2 target RNTI (not stale Attempt #1 or "
+            "duplicate RNTI)");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(attempt2Msg3Slot, 96),
+            1u,
+            "Sub-test 1: Attempt #2 legitimate RAR must schedule and execute Msg3 UL DCI");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endUlTa - baseUlTa, expectedAttempt2TaDelta),
+            NanoSeconds(10),
+            "Sub-test 1: UL BWP TA must reflect Attempt #2's 12-bit RAR TA (+50 us), not Attempt "
+            "#1 (+200 us) or duplicate (+300 us)");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endDlTa - baseDlTa, expectedAttempt2TaDelta),
+            NanoSeconds(10),
+            "Sub-test 1: Peer DL BWP TA must reflect Attempt #2's 12-bit RAR TA (+50 us), not "
+            "Attempt #1 (+200 us) or duplicate (+300 us)");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            dlRelevantAfterSuccess,
+            false,
+            "Sub-test 1: After Attempt #2 in-window RAR succeeds, m_raPreambleId must reset to "
+            "255 so duplicate RARs are no longer relevant on DL PHY");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulRelevantAfterSuccess,
+            false,
+            "Sub-test 1: After Attempt #2 in-window RAR succeeds, m_raPreambleId must reset to "
+            "255 so duplicate RARs are no longer relevant on UL PHY");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(dupMsg3Slot, 64),
+            0u,
+            "Sub-test 1: Post-success duplicate RAR must not schedule Msg3 UL DCI");
+    }
+
+    /**
+     * Sub-test 2: CBRA retry reusing the same preamble ID with real LC0 Msg3 MAC-to-PHY flow.
+     *
+     * Uses UseRealisticRachContention = true and numberOfRaPreambles = 1 so both CBRA Attempt #1
+     * and Attempt #2 deterministically select preamble 0. Attempt #1's delayed RAR arriving during
+     * Attempt #2's NTN pre-window gap must not commit Msg3 DCI, apply TA, consume LC0 BSR, or wipe
+     * m_raPreambleId; Attempt #2's in-window RAR must trigger LC0 NotifyTxOpportunity, transmit the
+     * real Msg3 MAC PDU on ulPhy, and apply Attempt #2's RAR TA to both BWPs.
+     */
+    void RunCbraRetryReusedPreambleRealMsg3Check()
+    {
+        constexpr uint8_t CBRA_PREAMBLE = 0;
+        constexpr uint16_t STALE_TCRNTI = 101;
+        constexpr uint16_t VALID_TCRNTI = 202;
+        constexpr uint32_t K2_DELAY = 42;
+        constexpr uint16_t TA_CMD_ATTEMPT1 = 384; // +200 us at mu = 0
+        constexpr uint16_t TA_CMD_ATTEMPT2 = 192; // +100 us at mu = 0
+
+        PairedFddUePhyMacRig rig(MilliSeconds(20), false /* enableHdFdd */);
+        rig.ulMac->SetAttribute("UseRealisticRachContention", BooleanValue(true));
+        rig.ulMac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(false));
+        rig.ConfigureUlRach(1 /* preambleTransMax -> max 2 attempts */,
+                            10,
+                            1 /* numberOfRaPreambles = 1 -> deterministic preamble 0 reuse */);
+        rig.ulLc0User.payloadBytes = 12;
+        rig.ulLc0User.payloadMarker = 0x5A;
+        rig.ulLc0User.autoTransmit = true;
+
+        const Time baseUlTa = rig.ulTa->GetTotalTa(Seconds(0));
+        const Time baseDlTa = rig.dlTa->GetTotalTa(Seconds(0));
+
+        uint64_t attempt1Msg3Slot = 0;
+        uint64_t attempt2Msg3Slot = 0;
+        Time ulTaAfterAttempt1Rar = Time::Min();
+        Time dlTaAfterAttempt1Rar = Time::Min();
+        uint32_t lc0TxOppAfterAttempt1Rar = 999;
+
+        // t = 50 ms: Queue real LC0 Msg3 BSR and start CBRA Attempt #1 (window [91 ms, 106 ms),
+        // timeout at 106 ms -> Attempt #2 reuses preamble 0 with pre-window gap [106 ms, 147 ms)
+        // and active window [147 ms, 162 ms)).
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            NrMacSapProvider::BufferStatusReportParameters bsr{};
+            bsr.rnti = 0;
+            bsr.lcid = 0;
+            bsr.txQueueSize = 12;
+            rig.ulMac->GetUeMacSapProvider()->BufferStatusReport(bsr);
+            rig.ulMac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+        });
+
+        // t = 121.035 ms (Attempt #2 pre-window gap): deliver Attempt #1 delayed RAR for preamble 0
+        // with pre-staged probe PDU to detect illicit PHY Msg3 scheduling.
+        Simulator::Schedule(MilliSeconds(121) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            attempt1Msg3Slot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 2, 64, STALE_TCRNTI);
+
+            Ptr<NrRarMessage> rar1 = rig.MakeRar(CBRA_PREAMBLE,
+                                                 STALE_TCRNTI,
+                                                 K2_DELAY,
+                                                 2,
+                                                 4,
+                                                 64,
+                                                 TA_CMD_ATTEMPT1);
+            std::list<Ptr<NrControlMessage>> msgs{rar1};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        Simulator::Schedule(MilliSeconds(126), [&]() {
+            ulTaAfterAttempt1Rar = rig.ulTa->GetTotalTa(Simulator::Now());
+            dlTaAfterAttempt1Rar = rig.dlTa->GetTotalTa(Simulator::Now());
+            lc0TxOppAfterAttempt1Rar = rig.ulLc0User.txOppCount;
+        });
+
+        // t = 151.035 ms (Attempt #2 active ra-ResponseWindow): deliver Attempt #2 legitimate RAR
+        // WITHOUT pre-staging a PDU -- the real LC0 -> NrUeMac::DoTransmitPdu -> NrUePhy::UlData
+        // pipeline must deliver and transmit Msg3 over the air.
+        Simulator::Schedule(MilliSeconds(151) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            attempt2Msg3Slot = targetSlot.Normalize();
+
+            Ptr<NrRarMessage> rar2 = rig.MakeRar(CBRA_PREAMBLE,
+                                                 VALID_TCRNTI,
+                                                 K2_DELAY,
+                                                 6,
+                                                 6,
+                                                 96,
+                                                 TA_CMD_ATTEMPT2);
+            std::list<Ptr<NrControlMessage>> msgs{rar2};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        Simulator::Stop(MilliSeconds(180));
+        Simulator::Run();
+
+        const Time endUlTa = rig.ulTa->GetTotalTa(MilliSeconds(180));
+        const Time endDlTa = rig.dlTa->GetTotalTa(MilliSeconds(180));
+        const Time expectedAttempt2TaDelta = ExpectedRarTaMu0(TA_CMD_ATTEMPT2);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.raTimeoutCount,
+            1u,
+            "Sub-test 2: Only Attempt #1 must time out; CBRA Attempt #2 must succeed");
+        NS_TEST_EXPECT_MSG_EQ(
+            lc0TxOppAfterAttempt1Rar,
+            0u,
+            "Sub-test 2: Rejected Attempt #1 RAR in pre-window gap must not consume LC0 Msg3 BSR");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(attempt1Msg3Slot, 64),
+            0u,
+            "Sub-test 2: Rejected Attempt #1 RAR must not schedule Msg3 UL DCI on ulPhy");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulTaAfterAttempt1Rar,
+            baseUlTa,
+            "Sub-test 2: Rejected Attempt #1 RAR must not apply TA to UL BWP");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlTaAfterAttempt1Rar,
+            baseDlTa,
+            "Sub-test 2: Rejected Attempt #1 RAR must not apply TA to peer DL BWP");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raFailTimes.size(),
+            0u,
+            "Sub-test 2: CBRA retry with reused preamble must NOT fail after delayed Attempt #1 "
+            "RAR");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raSuccessTimes.size(),
+            1u,
+            "Sub-test 2: CBRA Attempt #2 legitimate in-window RAR must succeed once");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulMac->GetRnti(),
+            VALID_TCRNTI,
+            "Sub-test 2: UE MAC must adopt Attempt #2 T-C-RNTI 202");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulLc0User.txOppCount,
+            1u,
+            "Sub-test 2: Real LC0 Msg3 NotifyTxOpportunity must fire once on Attempt #2 RAR");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(attempt2Msg3Slot, 96),
+            1u,
+            "Sub-test 2: Real LC0 Msg3 PDU must transmit on Attempt #2's exact UL slot");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulSpecTxs.size(),
+            1u,
+            "Sub-test 2: Exactly 1 UL data burst (Attempt #2 real Msg3) must be transmitted");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endUlTa - baseUlTa, expectedAttempt2TaDelta),
+            NanoSeconds(10),
+            "Sub-test 2: UL BWP TA must reflect Attempt #2's RAR TA (+100 us)");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endDlTa - baseDlTa, expectedAttempt2TaDelta),
+            NanoSeconds(10),
+            "Sub-test 2: Peer DL BWP TA must reflect Attempt #2's RAR TA (+100 us)");
+    }
+
+    /**
+     * Sub-test 3: Premature RAR arriving during Attempt #1's own initial NTN pre-window gap
+     * (before any timeout or retry) must cause zero PHY side effects and must not wipe
+     * m_raPreambleId before Attempt #1's real ra-ResponseWindow opens.
+     */
+    void RunInitialPreWindowGapPrematureRarCheck()
+    {
+        constexpr uint8_t PREAMBLE_ID = 7;
+        constexpr uint16_t PREMATURE_RNTI = 88;
+        constexpr uint16_t VALID_RNTI = 55;
+        constexpr uint32_t K2_DELAY = 42;
+        constexpr uint16_t TA_CMD_PREMATURE = 384; // +200 us at mu = 0
+        constexpr uint16_t TA_CMD_VALID = 96;      // +50 us at mu = 0
+
+        PairedFddUePhyMacRig rig(MilliSeconds(20), true /* enableHdFdd */);
+        rig.ConfigureUlRach(0 /* preambleTransMax = 0 -> 1 attempt only */, 10, 52);
+
+        const Time baseUlTa = rig.ulTa->GetTotalTa(Seconds(0));
+        const Time baseDlTa = rig.dlTa->GetTotalTa(Seconds(0));
+
+        uint64_t prematureSlot = 0;
+        uint64_t validSlot = 0;
+        Time ulTaAfterPremature = Time::Min();
+        Time dlTaAfterPremature = Time::Min();
+        bool dlRelevantInWindow = false;
+
+        // t = 50 ms: Start Attempt #1 -> pre-window gap [50 ms, 91 ms), active window [91 ms, 106
+        // ms).
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            rig.ulMac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(
+                VALID_RNTI,
+                PREAMBLE_ID,
+                0);
+        });
+
+        // t = 71.035 ms (inside Attempt #1's own pre-window gap, n_DL = 51 subframe 1):
+        Simulator::Schedule(MilliSeconds(71) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            prematureSlot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 2, 64, PREMATURE_RNTI);
+
+            Ptr<NrRarMessage> earlyRar = rig.MakeRar(PREAMBLE_ID,
+                                                     PREMATURE_RNTI,
+                                                     K2_DELAY,
+                                                     2,
+                                                     4,
+                                                     64,
+                                                     TA_CMD_PREMATURE);
+            std::list<Ptr<NrControlMessage>> msgs{earlyRar};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        Simulator::Schedule(MilliSeconds(76), [&]() {
+            ulTaAfterPremature = rig.ulTa->GetTotalTa(Simulator::Now());
+            dlTaAfterPremature = rig.dlTa->GetTotalTa(Simulator::Now());
+        });
+
+        // t = 96.035 ms (inside Attempt #1's active ra-ResponseWindow [91 ms, 106 ms), n_DL = 76
+        // subframe 6, non-broadcast):
+        Simulator::Schedule(MilliSeconds(96) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            validSlot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 6, 96, VALID_RNTI);
+
+            Ptr<NrRarMessage> validRar = rig.MakeRar(PREAMBLE_ID,
+                                                     VALID_RNTI,
+                                                     K2_DELAY,
+                                                     6,
+                                                     6,
+                                                     96,
+                                                     TA_CMD_VALID);
+            dlRelevantInWindow = rig.dlPhy->IsDlCtrlMsgRelevantForHdFdd(validRar);
+            std::list<Ptr<NrControlMessage>> msgs{validRar};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        Simulator::Stop(MilliSeconds(120));
+        Simulator::Run();
+
+        const Time endUlTa = rig.ulTa->GetTotalTa(MilliSeconds(120));
+        const Time endDlTa = rig.dlTa->GetTotalTa(MilliSeconds(120));
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ulTaAfterPremature,
+            baseUlTa,
+            "Sub-test 3: Premature RAR before initial ra-ResponseWindow must not alter UL TA");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlTaAfterPremature,
+            baseDlTa,
+            "Sub-test 3: Premature RAR before initial ra-ResponseWindow must not alter DL TA");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(prematureSlot, 64),
+            0u,
+            "Sub-test 3: Premature RAR before initial ra-ResponseWindow must not schedule Msg3");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlRelevantInWindow,
+            true,
+            "Sub-test 3: Premature RAR must not wipe m_raPreambleId before Attempt #1 window");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raFailTimes.size(),
+            0u,
+            "Sub-test 3: Legitimate in-window Attempt #1 RAR must succeed without RA failure");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raSuccessTimes.size(),
+            1u,
+            "Sub-test 3: Legitimate in-window Attempt #1 RAR must trigger RA success once");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(validSlot, 96),
+            1u,
+            "Sub-test 3: Legitimate in-window Attempt #1 RAR must transmit Msg3");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endUlTa - baseUlTa, ExpectedRarTaMu0(TA_CMD_VALID)),
+            NanoSeconds(10),
+            "Sub-test 3: UL BWP TA must match legitimate in-window RAR TA (+50 us)");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endDlTa - baseDlTa, ExpectedRarTaMu0(TA_CMD_VALID)),
+            NanoSeconds(10),
+            "Sub-test 3: DL BWP TA must match legitimate in-window RAR TA (+50 us)");
+    }
+
+    /**
+     * Sub-test 4: Late/delayed RAR arriving after RaResponseTimeout() exhausts preambleTransMax
+     * and notifies RA failure must find no active PHY preamble (IsDlCtrlMsgRelevantForHdFdd ==
+     * false) and must NOT schedule Msg3 UL DCI or apply 12-bit RAR TA to any BWP.
+     */
+    void RunLateRarAfterRaTimeoutGiveUpCheck()
+    {
+        constexpr uint8_t PREAMBLE_ID = 17;
+        constexpr uint16_t INIT_RNTI = 66;
+        constexpr uint16_t LATE_RNTI = 777;
+        constexpr uint32_t K2_DELAY = 42;
+        constexpr uint16_t TA_CMD_LATE = 384; // +200 us at mu = 0
+
+        PairedFddUePhyMacRig rig(MilliSeconds(20), true /* enableHdFdd */);
+        rig.ConfigureUlRach(0 /* preambleTransMax = 0 -> 1 attempt then RA failure */, 10, 52);
+
+        const Time baseUlTa = rig.ulTa->GetTotalTa(Seconds(0));
+        const Time baseDlTa = rig.dlTa->GetTotalTa(Seconds(0));
+
+        uint64_t lateMsg3Slot = 0;
+        bool dlRelevantAfterFail = true;
+        bool ulRelevantAfterFail = true;
+
+        // t = 50 ms: Start single-attempt NC-RA -> window [91 ms, 106 ms), RaResponseTimeout fires
+        // at t = 106 ms and calls NotifyRandomAccessFailed().
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            rig.ulMac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(
+                INIT_RNTI,
+                PREAMBLE_ID,
+                0);
+        });
+
+        // t = 121.035 ms (after RA failure, raWindowOpen == false): deliver stale late RAR.
+        Simulator::Schedule(MilliSeconds(121) + MicroSeconds(35), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_DELAY);
+            lateMsg3Slot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 2, 64, LATE_RNTI);
+
+            Ptr<NrRarMessage> lateRar = rig.MakeRar(PREAMBLE_ID,
+                                                    LATE_RNTI,
+                                                    K2_DELAY,
+                                                    2,
+                                                    4,
+                                                    64,
+                                                    TA_CMD_LATE);
+            dlRelevantAfterFail = rig.dlPhy->IsDlCtrlMsgRelevantForHdFdd(lateRar);
+            ulRelevantAfterFail = rig.ulPhy->IsDlCtrlMsgRelevantForHdFdd(lateRar);
+
+            std::list<Ptr<NrControlMessage>> msgs{lateRar};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        Simulator::Stop(MilliSeconds(140));
+        Simulator::Run();
+
+        const Time endUlTa = rig.ulTa->GetTotalTa(MilliSeconds(140));
+        const Time endDlTa = rig.dlTa->GetTotalTa(MilliSeconds(140));
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.raTimeoutCount,
+            1u,
+            "Sub-test 4: Single-attempt RA must time out once");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raFailTimes.size(),
+            1u,
+            "Sub-test 4: Single-attempt RA timeout must notify RA failure");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raSuccessTimes.size(),
+            0u,
+            "Sub-test 4: Late RAR after RA failure must not trigger RA success");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlRelevantAfterFail,
+            false,
+            "Sub-test 4: After RaResponseTimeout gives up, paired DL PHY "
+            "IsDlCtrlMsgRelevantForHdFdd must return false (no stale m_raPreambleId)");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulRelevantAfterFail,
+            false,
+            "Sub-test 4: After RaResponseTimeout gives up, UL PHY IsDlCtrlMsgRelevantForHdFdd "
+            "must return false (no stale m_raPreambleId)");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(lateMsg3Slot, 64),
+            0u,
+            "Sub-test 4: Late RAR after RA failure must NOT schedule Msg3 UL DCI");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulSpecTxs.size(),
+            0u,
+            "Sub-test 4: Zero UL data transmissions must occur after RA failure");
+        NS_TEST_EXPECT_MSG_EQ(
+            endUlTa,
+            baseUlTa,
+            "Sub-test 4: Late RAR after RA failure must NOT apply 12-bit RAR TA to UL BWP");
+        NS_TEST_EXPECT_MSG_EQ(
+            endDlTa,
+            baseDlTa,
+            "Sub-test 4: Late RAR after RA failure must NOT apply 12-bit RAR TA to peer DL BWP");
+    }
+
+    /**
+     * Sub-test 5: Exact raWindowBegin boundary same-timestamp ordering spec-lock.
+     *
+     * Verifies that a RAR arriving 1 ns BEFORE raWindowBegin is rejected with zero PHY side
+     * effects, while a RAR arriving at exact raWindowBegin (scheduled at t = 0 so its event UID
+     * executes strictly before NrUeMac::StartWaitingForRaResponse()) is accepted consistently by
+     * both NrUePhy and NrUeMac.
+     */
+    void RunExactRaWindowBeginBoundaryCheck()
+    {
+        constexpr uint8_t PREAMBLE_ID = 19;
+        constexpr uint16_t EARLY_RNTI = 999;
+        constexpr uint16_t EXACT_RNTI = 73;
+        constexpr uint32_t K2_EARLY = 43;
+        constexpr uint32_t K2_EXACT = 45;
+        constexpr uint16_t TA_CMD_EARLY = 384; // +200 us at mu = 0
+        constexpr uint16_t TA_CMD_EXACT = 96;  // +50 us at mu = 0
+
+        PairedFddUePhyMacRig rig(MilliSeconds(20), false /* enableHdFdd */);
+        rig.ConfigureUlRach(0 /* preambleTransMax = 0 */, 10, 52);
+
+        const Time baseUlTa = rig.ulTa->GetTotalTa(Seconds(0));
+        const Time baseDlTa = rig.dlTa->GetTotalTa(Seconds(0));
+        const Time raOffset = rig.ulPhy->GetNtnRaWindowOffset();
+        const Time raWindowBegin = raOffset + rig.ulPhy->GetSlotPeriod();
+        const Time preambleTime = MilliSeconds(50);
+        const Time exactOpenTime = preambleTime + raWindowBegin;
+
+        uint64_t earlyMsg3Slot = 0;
+        uint64_t exactMsg3Slot = 0;
+        Time ulTaAfterEarly = Time::Min();
+        Time dlTaAfterEarly = Time::Min();
+
+        // Schedule exact-open RAR at t = 0 (BEFORE StartNonContentionBasedRandomAccessProcedure
+        // runs at t = 50 ms) so its ns-3 event UID precedes StartWaitingForRaResponse() at the
+        // identical exactOpenTime timestamp.
+        Simulator::Schedule(exactOpenTime, [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_EXACT);
+            exactMsg3Slot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 6, 96, EXACT_RNTI);
+
+            Ptr<NrRarMessage> exactRar = rig.MakeRar(PREAMBLE_ID,
+                                                     EXACT_RNTI,
+                                                     K2_EXACT,
+                                                     6,
+                                                     6,
+                                                     96,
+                                                     TA_CMD_EXACT);
+            std::list<Ptr<NrControlMessage>> msgs{exactRar};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+        });
+
+        // Schedule 1 ns pre-window RAR at exactOpenTime - 1 ns.
+        Simulator::Schedule(exactOpenTime - NanoSeconds(1), [&]() {
+            SfnSf targetSlot = rig.dlPhy->GetCurrentSfnSf();
+            targetSlot.Add(K2_EARLY);
+            earlyMsg3Slot = targetSlot.Normalize();
+            rig.StageProbeUlPdu(targetSlot, 2, 64, EARLY_RNTI);
+
+            Ptr<NrRarMessage> earlyRar = rig.MakeRar(PREAMBLE_ID,
+                                                     EARLY_RNTI,
+                                                     K2_EARLY,
+                                                     2,
+                                                     4,
+                                                     64,
+                                                     TA_CMD_EARLY);
+            std::list<Ptr<NrControlMessage>> msgs{earlyRar};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlPhy->DoGetArfcn());
+
+            ulTaAfterEarly = rig.ulTa->GetTotalTa(Simulator::Now());
+            dlTaAfterEarly = rig.dlTa->GetTotalTa(Simulator::Now());
+        });
+
+        Simulator::Schedule(preambleTime, [&]() {
+            rig.ulMac->GetUeCmacSapProvider()->StartNonContentionBasedRandomAccessProcedure(
+                EXACT_RNTI,
+                PREAMBLE_ID,
+                0);
+        });
+
+        Simulator::Stop(exactOpenTime + MilliSeconds(20));
+        Simulator::Run();
+
+        const Time endUlTa = rig.ulTa->GetTotalTa(exactOpenTime + MilliSeconds(20));
+        const Time endDlTa = rig.dlTa->GetTotalTa(exactOpenTime + MilliSeconds(20));
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ulTaAfterEarly,
+            baseUlTa,
+            "Sub-test 5: RAR arriving 1 ns before raWindowBegin must NOT apply TA to UL BWP");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlTaAfterEarly,
+            baseDlTa,
+            "Sub-test 5: RAR arriving 1 ns before raWindowBegin must NOT apply TA to peer DL BWP");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(earlyMsg3Slot, 64),
+            0u,
+            "Sub-test 5: RAR arriving 1 ns before raWindowBegin must NOT schedule Msg3 UL DCI");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raFailTimes.size(),
+            0u,
+            "Sub-test 5: RAR arriving at exact raWindowBegin (before StartWaitingForRaResponse "
+            "executes) must succeed without RA failure");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulCmacUser.raSuccessTimes.size(),
+            1u,
+            "Sub-test 5: RAR arriving at exact raWindowBegin must be accepted by both PHY and MAC");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.ulMac->GetRnti(),
+            EXACT_RNTI,
+            "Sub-test 5: UE MAC must adopt exact-open RAR RNTI 73");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.CountUlTbTx(exactMsg3Slot, 96),
+            1u,
+            "Sub-test 5: Exact-open RAR must schedule and execute Msg3 UL DCI");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endUlTa - baseUlTa, ExpectedRarTaMu0(TA_CMD_EXACT)),
+            NanoSeconds(10),
+            "Sub-test 5: UL BWP TA must match exact-open RAR TA (+50 us)");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            AbsDiff(endDlTa - baseDlTa, ExpectedRarTaMu0(TA_CMD_EXACT)),
+            NanoSeconds(10),
+            "Sub-test 5: Peer DL BWP TA must match exact-open RAR TA (+50 us)");
+    }
+
+    void DoRun() override
+    {
+        RunNtnHandoverNcraRetryPreWindowGapCheck();
+        RunCbraRetryReusedPreambleRealMsg3Check();
+        RunInitialPreWindowGapPrematureRarCheck();
+        RunLateRarAfterRaTimeoutGiveUpCheck();
+        RunExactRaWindowBeginBoundaryCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -32561,6 +33854,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnSpectrumPhyHoRlfResyncAbortTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSpectrumPhyUlTbCpAndSrsOverlapTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTransparentGnssErrorTwoHopTaTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUePhyProcessRarWindowGatingTestCase(), Duration::QUICK);
     }
 };
 

@@ -242,6 +242,8 @@ class MacUeMemberPhySapUser : public NrUePhySapUser
 
     uint8_t GetNumHarqProcess() const override;
 
+    bool IsRaResponseWindowOpen() const override;
+
   private:
     NrUeMac* m_mac;
 };
@@ -273,6 +275,12 @@ uint8_t
 MacUeMemberPhySapUser::GetNumHarqProcess() const
 {
     return m_mac->GetNumHarqProcess();
+}
+
+bool
+MacUeMemberPhySapUser::IsRaResponseWindowOpen() const
+{
+    return m_mac->IsRaResponseWindowOpen();
 }
 
 //-----------------------------------------------------------------------
@@ -1640,11 +1648,7 @@ NrUeMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
 
         m_macRxedCtrlMsgsTrace(m_imsi, m_currentSlot, GetCellId(), m_rnti, GetBwpId(), msg);
 
-        const bool raWindowOpen =
-            m_waitingForRaResponse ||
-            (m_startWaitingForRaResponseEvent.IsPending() &&
-             Simulator::Now() >= TimeStep(m_startWaitingForRaResponseEvent.GetTs()));
-        if (raWindowOpen)
+        if (IsRaResponseWindowOpen())
         {
             Ptr<NrRarMessage> rarMsg = DynamicCast<NrRarMessage>(msg);
             NS_LOG_LOGIC("got RAR with RA-RNTI " << +rarMsg->GetRaRnti() << ", expecting "
@@ -1688,6 +1692,10 @@ NrUeMac::RaResponseTimeout(bool contention)
     m_startWaitingForRaResponseEvent.Cancel();
     m_noRaResponseReceivedEvent.Cancel();
     m_raContentionResolutionEvent.Cancel();
+    if (m_phySapProvider)
+    {
+        m_phySapProvider->ClearRachPreamble();
+    }
     // 3GPP TS 38.321 Sec. 5.1.4 / Sec. 5.1.5
     if (m_preambleTransmissionCounter < std::numeric_limits<uint8_t>::max())
     {
@@ -1703,6 +1711,7 @@ NrUeMac::RaResponseTimeout(bool contention)
     {
         NS_LOG_INFO("RAR timeout, preambleTransMax reached => giving up");
         m_preambleTransmissionCounter = 0;
+        m_raPreambleId = 255;
         m_cmacSapUser->NotifyRandomAccessFailed();
     }
     else
@@ -1803,6 +1812,14 @@ NrUeMac::StartWaitingForRaResponse()
     m_waitingForRaResponse = true;
 }
 
+bool
+NrUeMac::IsRaResponseWindowOpen() const
+{
+    return m_waitingForRaResponse ||
+           (m_startWaitingForRaResponseEvent.IsPending() &&
+            Simulator::Now() >= TimeStep(m_startWaitingForRaResponseEvent.GetTs()));
+}
+
 void
 NrUeMac::DoStartNonContentionBasedRandomAccessProcedure(uint16_t rnti,
                                                         [[maybe_unused]] uint8_t preambleId,
@@ -1894,6 +1911,10 @@ NrUeMac::DoReset()
     m_preambleTransmissionCounter = 0;
     m_raPreambleId = 255;
     m_raRnti = 0;
+    if (m_phySapProvider)
+    {
+        m_phySapProvider->ClearRachPreamble();
+    }
     m_rachConfigured = false;
     m_ulBsrReceived.clear();
     m_srState = INACTIVE;

@@ -77,6 +77,14 @@ class NR_EXPORT NrPhySapProvider
     virtual void SendRachPreamble(uint8_t PreambleId, uint8_t Rnti) = 0;
 
     /**
+     * @brief Clear any active RACH preamble state in PHY (e.g., on ra-ResponseWindow expiry
+     *        or MAC reset, 3GPP TS 38.321 Sec. 5.1.4 / Sec. 5.12).
+     */
+    virtual void ClearRachPreamble()
+    {
+    }
+
+    /**
      * @brief Set a SlotAllocInfo inside the PHY allocations
      * @param slotAllocInfo the allocation
      *
@@ -491,6 +499,20 @@ class NR_EXPORT NrUePhySapUser
      * @return the number of the configured HARQ processes.
      */
     virtual uint8_t GetNumHarqProcess() const = 0;
+
+    /**
+     * @brief Check whether the UE MAC ra-ResponseWindow is currently open
+     *        (3GPP TS 38.321 Sec. 5.1.4).
+     *
+     * Defaults to true so standalone PHY unit-test SAP mocks driving SendRachPreamble()
+     * directly without an NrUeMac continue to accept RARs.
+     *
+     * @return True if RAR reception is currently permitted.
+     */
+    virtual bool IsRaResponseWindowOpen() const
+    {
+        return true;
+    }
 };
 
 } // namespace ns3

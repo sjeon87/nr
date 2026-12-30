@@ -43,6 +43,8 @@ class NrMemberPhySapProvider : public NrPhySapProvider
 
     void SendRachPreamble(uint8_t PreambleId, uint8_t Rnti) override;
 
+    void ClearRachPreamble() override;
+
     void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override;
 
     using NrPhySapProvider::GetBeamId;
@@ -116,6 +118,12 @@ void
 NrMemberPhySapProvider::SendRachPreamble(uint8_t PreambleId, uint8_t Rnti)
 {
     m_phy->SendRachPreamble(PreambleId, Rnti);
+}
+
+void
+NrMemberPhySapProvider::ClearRachPreamble()
+{
+    m_phy->ClearRachPreamble();
 }
 
 void
@@ -450,6 +458,12 @@ NrPhy::DoSetCellId(uint16_t cellId)
 
 void
 NrPhy::SendRachPreamble(uint32_t PreambleId, uint32_t Rnti)
+{
+    NS_LOG_FUNCTION(this); // overridden only in nr-ue-phy
+}
+
+void
+NrPhy::ClearRachPreamble()
 {
     NS_LOG_FUNCTION(this); // overridden only in nr-ue-phy
 }
