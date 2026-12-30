@@ -6,6 +6,7 @@
 #include "ns3/bwp-manager-gnb.h"
 #include "ns3/cc-bwp-helper.h"
 #include "ns3/constant-position-mobility-model.h"
+#include "ns3/constant-velocity-mobility-model.h"
 #include "ns3/core-module.h"
 #include "ns3/error-model.h"
 #include "ns3/geocentric-constant-position-mobility-model.h"
@@ -23176,6 +23177,1366 @@ class NrNtnSnStatusTransferContextAndRntiGuardTestCase : public TestCase
 
 /**
  * @ingroup tests
+ * @brief Lightweight three-cell NrUeRrc harness for deterministic CHO execution-event
+ *        invalidation, fulfillment re-verification, and timer/periodic-eval re-arming tests.
+ *
+ * Stack-allocated SAP spies and trace buffers are declared before ns-3 smart pointers, and the
+ * RAII destructor explicitly disconnects traces, disposes devices, and invokes Simulator::Destroy()
+ * before any stack member unwinds.
+ */
+struct ChoExecGuardHarness
+{
+    static constexpr uint16_t kCell1 = 1;          ///< Serving cell ID
+    static constexpr uint16_t kCell2 = 2;          ///< Candidate target cell 2 ID
+    static constexpr uint16_t kCell3 = 3;          ///< Candidate target cell 3 ID
+    static constexpr uint32_t kCell1Arfcn = 100;   ///< Serving cell ARFCN (BWP 0)
+    static constexpr uint32_t kCell2Arfcn = 200;   ///< Target cell 2 ARFCN (BWP 1)
+    static constexpr uint32_t kCell3Arfcn = 300;   ///< Target cell 3 ARFCN (BWP 2)
+    static constexpr uint16_t kServingRnti = 11;   ///< UE C-RNTI on serving Cell 1
+    static constexpr uint16_t kCell2NewRnti = 22;  ///< Target C-RNTI on Cell 2
+    static constexpr uint16_t kCell3NewRnti = 33;  ///< Target C-RNTI on Cell 3
+    static constexpr uint16_t kBandwidthRbs = 25;  ///< Carrier bandwidth [RBs]
+
+    /// Recorded HandoverStart trace event from NrUeRrc.
+    struct HoStartRecord
+    {
+        Time time;            ///< Simulation timestamp when HandoverStart fired
+        uint16_t srcCellId;   ///< Serving cell ID before handover
+        uint16_t rnti;        ///< UE C-RNTI before handover
+        uint16_t targetCellId; ///< Target physical cell ID of executed handover
+    };
+
+    // Stack SAP spies/stubs and trace buffers declared FIRST so they outlive ns-3 objects.
+    std::vector<SpySib2UeCphySapProvider> cphySpies; ///< Per-BWP UE CPHY SAP spies (Cells 1..3)
+    std::vector<SpySib2UeCmacSapProvider> cmacSpies; ///< Per-BWP UE CMAC SAP spies (Cells 1..3)
+    MockPdcpWrapCcmRrcSapProvider ccmStub;           ///< Minimal UE CCM SAP provider
+    MockPdcpWrapMacSapProvider macStub;              ///< Minimal UE MAC SAP provider
+    RrcDispSpyUeRrcSapUser rrcUserSpy;               ///< UE RRC SAP user spy (SRB0/SRB1)
+    RrcDispSpyAsSapUser asSpy;                       ///< UE AS SAP user spy
+    std::vector<HoStartRecord> hoRecords;            ///< Captured HandoverStart trace events
+    uint32_t reconfigAppliedCount{0};                ///< Count of ConnectionReconfiguration traces
+    uint8_t nextTxId{1};                             ///< Monotonic RRC transaction identifier
+
+    std::vector<Ptr<Node>> gnbNodes;                 ///< Lightweight gNB nodes for NrDeviceRegistry
+    std::vector<Ptr<NrGnbNetDevice>> gnbDevs;        ///< Lightweight gNB devices (Cells 1..3)
+    Ptr<Node> ueNode;                                ///< UE node holding mobility and UE device
+    Ptr<ConstantVelocityMobilityModel> ueMob;        ///< Deterministic UE mobility model
+    Ptr<NrUeNetDevice> ueDev;                        ///< UE NetDevice registered in NodeList
+    Ptr<NrUeRrc> ueRrc;                              ///< Real NrUeRrc under test
+
+    /**
+     * @brief Initialize a 3-BWP NrUeRrc instance with initial UE position and velocity.
+     *
+     * @param initialPos Initial UE ECEF/Cartesian position [m].
+     * @param initialVel Constant UE velocity vector [m/s].
+     */
+    void Init(const Vector& initialPos = Vector(0.0, 0.0, 0.0),
+              const Vector& initialVel = Vector(0.0, 0.0, 0.0))
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        cphySpies.clear();
+        cphySpies.reserve(3);
+        cphySpies.emplace_back(kCell1Arfcn);
+        cphySpies.emplace_back(kCell2Arfcn);
+        cphySpies.emplace_back(kCell3Arfcn);
+
+        cmacSpies.clear();
+        cmacSpies.resize(3);
+        hoRecords.clear();
+        reconfigAppliedCount = 0;
+        nextTxId = 1;
+
+        gnbNodes.clear();
+        gnbDevs.clear();
+        for (uint16_t cid : {kCell1, kCell2, kCell3})
+        {
+            Ptr<Node> gnbNode = CreateObject<Node>();
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<StubSib2GnbNetDevice>();
+            gnbDev->SetCellId(cid);
+            gnbDev->SetRrc(CreateObject<NrGnbRrc>());
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<BwpManagerGnb>()));
+            gnbNode->AddDevice(gnbDev);
+            gnbNodes.push_back(gnbNode);
+            gnbDevs.push_back(gnbDev);
+        }
+
+        ueNode = CreateObject<Node>();
+        ueMob = CreateObject<ConstantVelocityMobilityModel>();
+        ueMob->SetPosition(initialPos);
+        ueMob->SetVelocity(initialVel);
+        ueNode->AggregateObject(ueMob);
+
+        ueRrc = CreateObject<NrUeRrc>();
+        ueRrc->SetUseRlcSm(false);
+        ueRrc->SetAttribute("EnableRachLessHandover", BooleanValue(false));
+        ueRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(3);
+        ueRrc->InitializeSap();
+        ueRrc->SetNrCcmRrcSapProvider(&ccmStub);
+        ueRrc->SetNrMacSapProvider(&macStub);
+        for (uint16_t i = 0; i < 3; ++i)
+        {
+            ueRrc->SetNrUeCphySapProvider(&cphySpies[i], i);
+            ueRrc->SetNrUeCmacSapProvider(&cmacSpies[i], i);
+        }
+        rrcUserSpy.ueRrcSapProvider = ueRrc->GetNrUeRrcSapProvider();
+        ueRrc->SetNrUeRrcSapUser(&rrcUserSpy);
+        ueRrc->SetAsSapUser(&asSpy);
+        ueRrc->SetImsi(1);
+        ueRrc->InitializeSrb0();
+
+        ueDev = CreateObject<StubSib2UeNetDevice>();
+        ueDev->SetAttribute("NrUeRrc", PointerValue(ueRrc));
+        ueDev->SetImsi(1);
+        ueNode->AddDevice(ueDev);
+
+        ueRrc->TraceConnectWithoutContext(
+            "HandoverStart",
+            MakeBoundCallback(
+                +[](std::vector<HoStartRecord>* out,
+                    uint64_t,
+                    uint16_t srcCell,
+                    uint16_t rnti,
+                    uint16_t targetCell) {
+                    out->push_back({Simulator::Now(), srcCell, rnti, targetCell});
+                },
+                &hoRecords));
+        ueRrc->TraceConnectWithoutContext(
+            "ConnectionReconfiguration",
+            MakeBoundCallback(
+                +[](uint32_t* count, uint64_t, uint16_t, uint16_t) { ++(*count); },
+                &reconfigAppliedCount));
+    }
+
+    /**
+     * @brief Schedule initial attach of ueRrc to Cell 1 reaching CONNECTED_NORMALLY at t = 3 ms.
+     */
+    void ScheduleInitialAttachToCell1()
+    {
+        Simulator::Schedule(MilliSeconds(1), [this]() {
+            ueRrc->GetAsSapProvider()->ForceCampedOnGnb(kCell1, kCell1Arfcn);
+            ueRrc->GetAsSapProvider()->Connect();
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = kBandwidthRbs;
+            mib.numerology = 0;
+            ueRrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(kCell1, kCell1Arfcn, mib);
+
+            NrRrcSap::SystemInformation si{};
+            si.haveSib2 = true;
+            si.sib2.freqInfo.ulCarrierFreq = kCell1Arfcn;
+            si.sib2.freqInfo.ulBandwidth = kBandwidthRbs;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+                52;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+                10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 2;
+            si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 20;
+            ueRrc->GetNrUeRrcSapProvider()->RecvSystemInformation(si);
+        });
+
+        Simulator::Schedule(MilliSeconds(2), [this]() {
+            ueRrc->GetNrUeCmacSapUser(0)->SetTemporaryCellRnti(kServingRnti);
+            ueRrc->GetNrUeCmacSapUser(0)->NotifyRandomAccessSuccessful();
+        });
+
+        Simulator::Schedule(MilliSeconds(3), [this]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 0;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+    }
+
+    /**
+     * @brief Build a pre-prepared handover RrcConnectionReconfiguration targeting @p targetCellId.
+     *
+     * @param targetCellId Target physical cell ID (kCell2 or kCell3).
+     * @param newRnti Allocated C-RNTI in the target cell.
+     * @return Shared pointer to the populated target handover command.
+     */
+    std::shared_ptr<NrRrcSap::RrcConnectionReconfiguration> MakeTargetHoReconfig(
+        uint16_t targetCellId,
+        uint16_t newRnti) const
+    {
+        const uint32_t arfcn = (targetCellId == kCell2) ? kCell2Arfcn : kCell3Arfcn;
+        auto ho = std::make_shared<NrRrcSap::RrcConnectionReconfiguration>();
+        ho->rrcTransactionIdentifier = 1;
+        ho->haveMobilityControlInfo = true;
+        ho->mobilityControlInfo.targetPhysCellId = targetCellId;
+        ho->mobilityControlInfo.haveCarrierFreq = true;
+        ho->mobilityControlInfo.carrierFreq.dlCarrierFreq = arfcn;
+        ho->mobilityControlInfo.carrierFreq.ulCarrierFreq = arfcn;
+        ho->mobilityControlInfo.haveCarrierBandwidth = true;
+        ho->mobilityControlInfo.carrierBandwidth.dlBandwidth = kBandwidthRbs;
+        ho->mobilityControlInfo.carrierBandwidth.ulBandwidth = kBandwidthRbs;
+        ho->mobilityControlInfo.newUeIdentity = newRnti;
+        ho->mobilityControlInfo.haveRachConfigDedicated = true;
+        ho->mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 5;
+        ho->mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+            .numberOfRaPreambles = 40;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .preambleTransMax = 10;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+            .raResponseWindowSize = 10;
+        ho->mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+            .connEstFailCount = 2;
+        ho->mobilityControlInfo.haveServingCellConfigCommon = true;
+        ho->mobilityControlInfo.servingCellConfigCommon.numerology = 0;
+        ho->mobilityControlInfo.servingCellConfigCommon.ulNumerology = 0;
+        ho->mobilityControlInfo.servingCellConfigCommon.ulCarrierFreq = arfcn;
+        ho->mobilityControlInfo.servingCellConfigCommon.symbolsPerSlot = 14;
+        ho->mobilityControlInfo.servingCellConfigCommon.dlCtrlSymsNum = 1;
+        ho->mobilityControlInfo.servingCellConfigCommon.ulCtrlSymsNum = 1;
+        ho->mobilityControlInfo.servingCellConfigCommon.tddPattern = "F|F|F|F|F|F|F|F|F|F|";
+        ho->mobilityControlInfo.servingCellConfigCommon.rbgSize = 1;
+
+        ho->haveRadioResourceConfigDedicated = true;
+        NrRrcSap::SrbToAddMod srb1{};
+        srb1.srbIdentity = 1;
+        srb1.logicalChannelConfig.priority = 1;
+        srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+        srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+        srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+        srb1.logicalChannelConfig.logicalChannelGroup = 0;
+        ho->radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+        return ho;
+    }
+
+    /**
+     * @brief Deliver a ConditionalReconfiguration IE to ueRrc via RRCReconfiguration.
+     *
+     * @param cfg ConditionalReconfiguration payload to apply.
+     */
+    void SendCondReconfig(const NrRrcSap::ConditionalReconfiguration& cfg)
+    {
+        NrRrcSap::RrcConnectionReconfiguration msg{};
+        msg.rrcTransactionIdentifier = static_cast<uint8_t>((nextTxId++) % 4);
+        msg.haveConditionalReconfiguration = true;
+        msg.conditionalReconfiguration = cfg;
+        ueRrc->GetNrUeRrcSapProvider()->RecvRrcConnectionReconfiguration(msg);
+    }
+
+    /**
+     * @brief Inject an RSRP measurement sample for a cell on its corresponding BWP.
+     *
+     * @param cellId Measured cell ID (kCell1, kCell2, or kCell3).
+     * @param rsrpDbm Measured RSRP value [dBm].
+     */
+    void ReportRsrp(uint16_t cellId, double rsrpDbm)
+    {
+        const uint8_t bwp =
+            (cellId == kCell1) ? 0u : ((cellId == kCell2) ? 1u : 2u);
+        NrUeCphySapUser::UeMeasurementsParameters params{};
+        params.m_componentCarrierId = bwp;
+        NrUeCphySapUser::UeMeasurementsElement elem{};
+        elem.m_cellId = cellId;
+        elem.m_rsrp = rsrpDbm;
+        elem.m_rsrq = -10.0;
+        params.m_ueMeasurementsList.push_back(elem);
+        ueRrc->GetNrUeCphySapUser(bwp)->ReportUeMeasurements(params);
+    }
+
+    /**
+     * @brief Build a CondEventT1 trigger configuration.
+     *
+     * @param t1Threshold Absolute simulation time for t1-Threshold-r17.
+     * @param t1Duration Active duration-r17 window length.
+     * @return Populated CondTriggerConfig.
+     */
+    static NrRrcSap::CondTriggerConfig MakeT1Cond(Time t1Threshold, Time t1Duration)
+    {
+        NrRrcSap::CondTriggerConfig c{};
+        c.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+        c.t1Threshold = t1Threshold;
+        c.t1Duration = t1Duration;
+        return c;
+    }
+
+    /**
+     * @brief Build a CondEventA3 trigger configuration.
+     *
+     * @param offsetDb A3 offset [dB].
+     * @param hysDb A3 hysteresis [dB].
+     * @param ttt TimeToTrigger duration.
+     * @return Populated CondTriggerConfig.
+     */
+    static NrRrcSap::CondTriggerConfig MakeA3Cond(double offsetDb, double hysDb, Time ttt)
+    {
+        NrRrcSap::CondTriggerConfig c{};
+        c.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_A3;
+        c.a3OffsetDb = offsetDb;
+        c.a3HysteresisDb = hysDb;
+        c.timeToTrigger = ttt;
+        return c;
+    }
+
+    /**
+     * @brief Build a CondEventD1 trigger configuration.
+     *
+     * @param ref1 Serving referenceLocation1-r17 [m].
+     * @param ref2 Target referenceLocation2-r17 [m].
+     * @param thresh1 distanceThreshFromReference1-r17 [m].
+     * @param thresh2 distanceThreshFromReference2-r17 [m].
+     * @param hys hysteresisLocation-r17 [m].
+     * @param ttt TimeToTrigger duration.
+     * @return Populated CondTriggerConfig.
+     */
+    static NrRrcSap::CondTriggerConfig MakeD1Cond(const Vector& ref1,
+                                                  const Vector& ref2,
+                                                  double thresh1,
+                                                  double thresh2,
+                                                  double hys,
+                                                  Time ttt)
+    {
+        NrRrcSap::CondTriggerConfig c{};
+        c.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_D1;
+        c.referenceLocation1Ecef = ref1;
+        c.referenceLocation2Ecef = ref2;
+        c.distanceThresh1M = thresh1;
+        c.distanceThresh2M = thresh2;
+        c.hysteresisLocationM = hys;
+        c.timeToTrigger = ttt;
+        return c;
+    }
+
+    /**
+     * @brief Dispose ns-3 objects and destroy the simulator before stack spies unwind.
+     */
+    ~ChoExecGuardHarness()
+    {
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        ueRrc = nullptr;
+        ueMob = nullptr;
+        ueNode = nullptr;
+        for (auto& dev : gnbDevs)
+        {
+            if (dev)
+            {
+                dev->Dispose();
+                dev = nullptr;
+            }
+        }
+        gnbDevs.clear();
+        gnbNodes.clear();
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.331 Sec. 5.3.5.13.3, 5.3.5.13.4, and 5.3.5.13.5 CHO execution
+ *        fulfillment re-verification, pending m_choExecuteEvent invalidation, and evaluation
+ *        re-arming in NrUeRrc:
+ *        - Sub-test 1A: Modifying a pending condReconfigId in-place at the same timestamp as
+ *          ScheduleNow m_choExecuteEvent must cancel premature execution and re-arm the new T1;
+ *        - Sub-test 1B: Removing and re-adding the same condReconfigId with a new target and
+ *          A3 TTT > 0 must not prematurely execute without waiting the full TTT;
+ *        - Sub-test 1C: Positive control -- idempotent refresh of a pending condReconfigId plus
+ *          an unrelated add must preserve fulfillment and execute normally;
+ *        - Sub-test 2A: HYBRID_A3_NTN (A3 + T1) A3 leaving-TTT expiry at the same timestamp as
+ *          OnChoT1Start must cancel pending execution and permit clean subsequent re-entry;
+ *        - Sub-test 2B: HYBRID_A3_NTN (A3 + D1) A3 leaving-TTT expiry at the same timestamp as
+ *          D1 entering-TTT and PeriodicChoEvaluate must cancel pending execution and keep
+ *          m_choPeriodicEvalEvent alive for continuous-velocity D1 evaluation;
+ *        - Sub-test 3A: HYBRID_A3_NTN (A3 + T1) OnChoT1Expiry at the same timestamp as A3 TTT
+ *          expiry must invalidate pending execution so an expired T1 candidate never executes;
+ *        - Sub-test 3B: OnChoT1Expiry invalidating candidate 1 at the same timestamp as valid
+ *          candidate 2 T1 start must execute candidate 2 without deadlock;
+ *        - Sub-test 3C: OnChoT1Expiry invalidating candidate 1 right before PeriodicChoEvaluate
+ *          fires must keep m_choPeriodicEvalEvent armed for continuous-velocity D1 candidate 2;
+ *        - Sub-test 4A: Removing pending condReconfigId and adding a new future T1 candidate
+ *          before ExecutePendingConditionalHandover fires must arm the new t1StartTimer;
+ *        - Sub-test 4B: Removing pending condReconfigId and adding a new D1 candidate (TTT=20ms,
+ *          already inside D1 zone) before ExecutePendingConditionalHandover fires must re-evaluate
+ *          immediately at t = 50 ms so TTT finishes at t = 70 ms (not delayed to t = 80 ms);
+ *        - Sub-test 4C: Removing the pending higher-RSRP winner while an already-fulfilled
+ *          fallback candidate remains must re-evaluate and execute the fallback candidate.
+ */
+class NrNtnUeRrcChoExecuteEventGuardTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnUeRrcChoExecuteEventGuardTestCase()
+        : TestCase("3GPP TS 38.331 5.3.5.13.3-5.3.5.13.5 NrUeRrc CHO execution re-verification "
+                   "and evaluation re-arming when m_choExecuteEvent is invalidated")
+    {
+    }
+
+  private:
+    /**
+     * @brief Sub-test 1A: In-place modification of pending condReconfigId = 1 (Cell 2 T1@50ms ->
+     *        Cell 3 future T1@150ms) at t = 50 ms before ExecutePendingConditionalHandover fires.
+     */
+    void VerifyModifyPendingCondReconfigCancelsExecAndRearmsT1()
+    {
+        const std::string tag = "[Sub-test 1A: In-place modify pending condReconfigId] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        bool attachedAt10 = false;
+        uint16_t cellAt100 = 0;
+        NrUeRrc::State stateAt100 = NrUeRrc::IDLE_START;
+        uint32_t hoCountAt100 = 999;
+
+        // t = 5 ms: Schedule SendCondReconfig (in-place modify of ID 1 -> Cell 3, T1@150ms) for
+        // t = 50 ms (UID_1). Because MemberNrUeRrcSapProvider::RecvRrcConnectionReconfiguration
+        // hops via ScheduleNow, scheduling this BEFORE t = 10 ms ensures exact FIFO order at 50 ms:
+        //   UID_1: SendCondReconfig queues DoRecvRrcConnectionReconfiguration (UID_3)
+        //   UID_2: OnChoT1Start(1, 0) queues ExecutePendingConditionalHandover(1) (UID_4 > UID_3)
+        //   UID_3: ApplyConditionalReconfiguration modifies ID 1 while m_choExecuteEvent is pending
+        //   UID_4: ExecutePendingConditionalHandover(1) runs after ID 1 was modified.
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                NrRrcSap::ConditionalReconfiguration mod{};
+                NrRrcSap::CondReconfigToAddMod item{};
+                item.condReconfigId = 1;
+                item.condExecutionCond.push_back(
+                    ChoExecGuardHarness::MakeT1Cond(MilliSeconds(150), MilliSeconds(100)));
+                item.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                              ChoExecGuardHarness::kCell3NewRnti);
+                mod.condReconfigToAddModList.push_back(item);
+                h.SendCondReconfig(mod);
+            });
+        });
+
+        // t = 10 ms: Configure condReconfigId = 1 targeting Cell 2 with T1 at t = 50 ms (UID_2).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            attachedAt10 = (h.ueRrc->GetCellId() == ChoExecGuardHarness::kCell1 &&
+                            h.ueRrc->GetState() == NrUeRrc::CONNECTED_NORMALLY);
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item{};
+            item.condReconfigId = 1;
+            item.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeT1Cond(MilliSeconds(50), MilliSeconds(100)));
+            item.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                          ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item);
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 100 ms: Mid-window checkpoint before modified T1 threshold (150 ms).
+        Simulator::Schedule(MilliSeconds(100), [&]() {
+            cellAt100 = h.ueRrc->GetCellId();
+            stateAt100 = h.ueRrc->GetState();
+            hoCountAt100 = static_cast<uint32_t>(h.hoRecords.size());
+        });
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(attachedAt10,
+                              true,
+                              tag + "Precondition: UE must be CONNECTED_NORMALLY on Cell 1");
+        NS_TEST_ASSERT_MSG_EQ(h.reconfigAppliedCount,
+                              2u,
+                              tag + "Precondition: modifying RRCReconfiguration must apply in "
+                                    "CONNECTED_NORMALLY before ExecutePendingConditionalHandover");
+        NS_TEST_EXPECT_MSG_EQ(hoCountAt100,
+                              0u,
+                              tag + "Modified condReconfigId with future T1 (150 ms) must NOT "
+                                    "execute prematurely at t = 50 ms");
+        NS_TEST_EXPECT_MSG_EQ(cellAt100,
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on serving Cell 1 before modified T1");
+        NS_TEST_EXPECT_MSG_EQ(stateAt100,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY before modified T1");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "Modified condReconfigId must re-arm t1StartTimer and execute "
+                                    "once at new T1 threshold (150 ms)");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "CHO must execute to modified target Cell 3");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(150),
+                                  tag + "CHO must execute at modified t1Threshold (150 ms)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetCellId(),
+                              ChoExecGuardHarness::kCell3,
+                              tag + "UE must end on modified target Cell 3");
+        NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetState(),
+                              NrUeRrc::CONNECTED_HANDOVER,
+                              tag + "UE must transition to CONNECTED_HANDOVER on Cell 3");
+    }
+
+    /**
+     * @brief Sub-test 1B: Remove + re-add same condReconfigId = 1 targeting Cell 3 with A3
+     *        TTT = 40 ms at t = 50 ms when Cell 2's A3 TTT expires. Even though Cell 3 already
+     *        satisfies A3 inequality, replacing condReconfigId = 1 must wait the full 40 ms TTT.
+     */
+    void VerifyReplacePendingCondReconfigResetsA3Ttt()
+    {
+        const std::string tag = "[Sub-test 1B: Replace pending condReconfigId resets A3 TTT] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        uint16_t cellAt70 = 0;
+        NrUeRrc::State stateAt70 = NrUeRrc::IDLE_START;
+        uint32_t hoCountAt70 = 999;
+
+        // t = 5 ms: Schedule remove + re-add of ID 1 (Cell 3, A3 TTT=40ms) for t = 50 ms (UID_1),
+        // so DoRecvRrcConnectionReconfiguration (UID_3) runs between OnChoConditionTttExpiry
+        // (UID_2) and ExecutePendingConditionalHandover(1) (UID_4).
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                NrRrcSap::ConditionalReconfiguration rep{};
+                rep.condReconfigToRemoveList.push_back(1);
+                NrRrcSap::CondReconfigToAddMod item{};
+                item.condReconfigId = 1;
+                item.condExecutionCond.push_back(
+                    ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(40)));
+                item.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                              ChoExecGuardHarness::kCell3NewRnti);
+                rep.condReconfigToAddModList.push_back(item);
+                h.SendCondReconfig(rep);
+            });
+        });
+
+        // t = 10 ms: Both Cell 2 and Cell 3 satisfy A3; arm ID 1 (Cell 2, A3 TTT=40ms -> UID_2).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -80.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell3, -80.0);
+
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item{};
+            item.condReconfigId = 1;
+            item.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(40)));
+            item.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                          ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item);
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 70 ms: Mid-TTT checkpoint (only 20 ms elapsed of Cell 3's 40 ms TTT).
+        Simulator::Schedule(MilliSeconds(70), [&]() {
+            cellAt70 = h.ueRrc->GetCellId();
+            stateAt70 = h.ueRrc->GetState();
+            hoCountAt70 = static_cast<uint32_t>(h.hoRecords.size());
+        });
+
+        Simulator::Stop(MilliSeconds(150));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(h.reconfigAppliedCount,
+                              2u,
+                              tag + "Precondition: replacement RRCReconfiguration must apply in "
+                                    "CONNECTED_NORMALLY before ExecutePendingConditionalHandover");
+        NS_TEST_EXPECT_MSG_EQ(hoCountAt70,
+                              0u,
+                              tag + "Replaced condReconfigId = 1 must NOT execute at t = 50 ms "
+                                    "before Cell 3 completes its 40 ms A3 TTT");
+        NS_TEST_EXPECT_MSG_EQ(cellAt70,
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on serving Cell 1 during Cell 3 A3 TTT");
+        NS_TEST_EXPECT_MSG_EQ(stateAt70,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY during Cell 3 A3 TTT");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "Replaced condReconfigId = 1 must execute once after 40 ms "
+                                    "A3 TTT completes");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "CHO must target replacement Cell 3");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(90),
+                                  tag + "CHO must execute at t = 90 ms (50 ms + 40 ms TTT)");
+        }
+    }
+
+    /**
+     * @brief Sub-test 1C: Positive control -- idempotent refresh of fulfilled condReconfigId = 1
+     *        alongside adding unrelated condReconfigId = 2 at t = 50 ms must preserve ID 1's
+     *        fulfillment and execute CHO to Cell 2 at t = 50 ms without restarting TTT.
+     */
+    void VerifyIdempotentRefreshPreservesPendingChoExecution()
+    {
+        const std::string tag = "[Sub-test 1C: Idempotent refresh preserves pending CHO] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        auto makeId1Item = [&]() {
+            NrRrcSap::CondReconfigToAddMod item{};
+            item.condReconfigId = 1;
+            item.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(40)));
+            item.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                          ChoExecGuardHarness::kCell2NewRnti);
+            return item;
+        };
+
+        // t = 5 ms: Schedule idempotent refresh for t = 50 ms (UID_1 -> UID_3 before UID_4).
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                NrRrcSap::ConditionalReconfiguration refresh{};
+                refresh.condReconfigToAddModList.push_back(makeId1Item());
+                NrRrcSap::CondReconfigToAddMod id2{};
+                id2.condReconfigId = 2;
+                id2.condExecutionCond.push_back(
+                    ChoExecGuardHarness::MakeT1Cond(MilliSeconds(200), MilliSeconds(100)));
+                id2.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                             ChoExecGuardHarness::kCell3NewRnti);
+                refresh.condReconfigToAddModList.push_back(id2);
+                h.SendCondReconfig(refresh);
+            });
+        });
+
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -80.0);
+
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            cfg.condReconfigToAddModList.push_back(makeId1Item());
+            h.SendCondReconfig(cfg);
+        });
+
+        Simulator::Stop(MilliSeconds(120));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(h.reconfigAppliedCount,
+                              2u,
+                              tag + "Precondition: idempotent refresh must apply in "
+                                    "CONNECTED_NORMALLY before ExecutePendingConditionalHandover");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "Idempotent refresh must allow fulfilled condReconfigId = 1 "
+                                    "to execute");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell2,
+                                  tag + "CHO must execute to Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(50),
+                                  tag + "Idempotent refresh must not reset ID 1's 40 ms A3 TTT");
+        }
+    }
+
+    /**
+     * @brief Sub-test 2A: HYBRID_A3_NTN (A3 + T1) where A3 leaving-TTT expires at t = 100 ms
+     *        (UID_2) after OnChoT1Start fires at t = 100 ms (UID_1) and queues m_choExecuteEvent
+     *        (UID_3). Must NOT execute at t = 100 ms; subsequent A3 re-entry within the active T1
+     *        window must execute validly at t = 140 ms.
+     */
+    void VerifyHybridA3T1LeavingTttCancelsPendingExec()
+    {
+        const std::string tag = "[Sub-test 2A: HYBRID A3+T1 leaving-TTT race at OnChoT1Start] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        uint16_t cellAt110 = 0;
+        NrUeRrc::State stateAt110 = NrUeRrc::IDLE_START;
+        uint32_t hoCountAt110 = 999;
+
+        // t = 10 ms: Configure HYBRID (A3 TTT=20ms + T1 [100ms, 200ms]).
+        // OnChoT1Start(1, 1) is scheduled for t = 100 ms (UID_1).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item{};
+            item.condReconfigId = 1;
+            item.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(20)));
+            item.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeT1Cond(MilliSeconds(100), MilliSeconds(100)));
+            item.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                          ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item);
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 20 ms: A3 entering condition satisfied -> fulfills at t = 40 ms.
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -85.0);
+        });
+
+        // t = 80 ms: A3 leaving condition satisfied -> leaving-TTT (20 ms) scheduled for
+        // t = 100 ms (UID_2 > UID_1). At t = 100 ms:
+        //   UID_1: OnChoT1Start queues m_choExecuteEvent(1) (UID_3)
+        //   UID_2: OnChoConditionLeavingTttExpiry clears A3 fulfilled
+        //   UID_3: ExecutePendingConditionalHandover(1) must NOT execute.
+        Simulator::Schedule(MilliSeconds(80), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -85.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -95.0);
+        });
+
+        // t = 110 ms: Checkpoint verifying no premature execution at t = 100 ms.
+        Simulator::Schedule(MilliSeconds(110), [&]() {
+            cellAt110 = h.ueRrc->GetCellId();
+            stateAt110 = h.ueRrc->GetState();
+            hoCountAt110 = static_cast<uint32_t>(h.hoRecords.size());
+        });
+
+        // t = 120 ms: Positive follow-up -- A3 re-enters while T1 [100ms, 200ms] is still active.
+        // Entering TTT = 20 ms completes at t = 140 ms.
+        Simulator::Schedule(MilliSeconds(120), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -85.0);
+        });
+
+        Simulator::Stop(MilliSeconds(180));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(hoCountAt110,
+                              0u,
+                              tag + "HYBRID A3+T1 must NOT execute at t = 100 ms when A3 leaving "
+                                    "TTT expires at the same timestamp as OnChoT1Start");
+        NS_TEST_EXPECT_MSG_EQ(cellAt110,
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on serving Cell 1 after aborted race");
+        NS_TEST_EXPECT_MSG_EQ(stateAt110,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY after aborted race");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "UE must execute CHO cleanly when A3 re-enters during active "
+                                    "T1 window");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell2,
+                                  tag + "Re-entered HYBRID A3+T1 must target Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(140),
+                                  tag + "Re-entered HYBRID A3+T1 must execute at t = 140 ms "
+                                        "(120 ms + 20 ms TTT)");
+        }
+    }
+
+    /**
+     * @brief Sub-test 2B: HYBRID_A3_NTN (A3 + D1) on candidate 1 alongside continuous-velocity
+     *        D1 candidate 2 (1000 m/s, zero CourseChange). At t = 50 ms:
+     *          UID_1: candidate 1 D1 OnChoConditionTttExpiry queues m_choExecuteEvent(1) (UID_4)
+     *          UID_2: candidate 1 A3 OnChoConditionLeavingTttExpiry clears A3 fulfillment
+     *          UID_3: PeriodicChoEvaluate fires
+     *          UID_4: ExecutePendingConditionalHandover(1)
+     *        Candidate 1 must NOT execute at t = 50 ms, and m_choPeriodicEvalEvent must remain
+     *        alive so candidate 2 triggers when UE crosses x > 100 m (t ~ 110 ms).
+     */
+    void VerifyHybridA3D1LeavingTttCancelsExecAndKeepsPeriodicEval()
+    {
+        const std::string tag = "[Sub-test 2B: HYBRID A3+D1 leaving-TTT + PeriodicChoEvaluate] ";
+        ChoExecGuardHarness h;
+        // Constant velocity 1000 m/s along +X from t = 0: x(t) = t_ms meters, zero CourseChange.
+        h.Init(Vector(0.0, 0.0, 0.0), Vector(1000.0, 0.0, 0.0));
+        h.ScheduleInitialAttachToCell1();
+
+        uint16_t cellAt80 = 0;
+        NrUeRrc::State stateAt80 = NrUeRrc::IDLE_START;
+        uint32_t hoCountAt80 = 999;
+
+        // t = 10 ms: Configure ID 1 (Cell 2, A3 TTT=15ms + D1 thresh1=25m/thresh2=175m TTT=20ms)
+        // and ID 2 (Cell 3, D1 thresh1=100m/thresh2=200m TTT=0).
+        // PeriodicChoEvaluate runs at 20, 30, 40, 50 ms:
+        //   t = 25 ms: ID 1 A3 enters (fulfilled)
+        //   t = 30 ms: x = 30 m -> ID 1 D1 starts TTT=20ms -> expires at t = 50 ms (UID_1)
+        //   t = 35 ms: A3 leaving RSRP -> leaving TTT=15ms -> expires at t = 50 ms (UID_2)
+        //   t = 40 ms: PeriodicChoEvaluate reschedules for t = 50 ms (UID_3).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -85.0);
+
+            NrRrcSap::ConditionalReconfiguration cfg{};
+
+            NrRrcSap::CondReconfigToAddMod item1{};
+            item1.condReconfigId = 1;
+            item1.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(15)));
+            item1.condExecutionCond.push_back(ChoExecGuardHarness::MakeD1Cond(
+                Vector(0.0, 0.0, 0.0),
+                Vector(200.0, 0.0, 0.0),
+                25.0,
+                175.0,
+                0.0,
+                MilliSeconds(20)));
+            item1.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                           ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item1);
+
+            NrRrcSap::CondReconfigToAddMod item2{};
+            item2.condReconfigId = 2;
+            item2.condExecutionCond.push_back(ChoExecGuardHarness::MakeD1Cond(
+                Vector(0.0, 0.0, 0.0),
+                Vector(300.0, 0.0, 0.0),
+                100.0,
+                200.0,
+                0.0,
+                MilliSeconds(0)));
+            item2.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                           ChoExecGuardHarness::kCell3NewRnti);
+            cfg.condReconfigToAddModList.push_back(item2);
+
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 35 ms: A3 enters leaving condition -> leaving-TTT (15 ms) expires at t = 50 ms.
+        Simulator::Schedule(MilliSeconds(35), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -85.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -95.0);
+        });
+
+        // t = 80 ms (x = 80 m < 100 m): Neither ID 1 nor ID 2 may have executed yet.
+        Simulator::Schedule(MilliSeconds(80), [&]() {
+            cellAt80 = h.ueRrc->GetCellId();
+            stateAt80 = h.ueRrc->GetState();
+            hoCountAt80 = static_cast<uint32_t>(h.hoRecords.size());
+        });
+
+        Simulator::Stop(MilliSeconds(180));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(hoCountAt80,
+                              0u,
+                              tag + "HYBRID A3+D1 candidate 1 must NOT execute at t = 50 ms when "
+                                    "A3 leaving-TTT expires at the same timestamp as D1 TTT");
+        NS_TEST_EXPECT_MSG_EQ(cellAt80,
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on serving Cell 1 at t = 80 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt80,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY at t = 80 ms");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "m_choPeriodicEvalEvent must stay armed after aborted ID 1 "
+                                    "so continuous-velocity D1 candidate 2 executes");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "Candidate 2 D1 must execute CHO to Cell 3");
+            NS_TEST_EXPECT_MSG_GT(h.hoRecords[0].time,
+                                  MilliSeconds(100),
+                                  tag + "Candidate 2 D1 must execute only after x > 100 m");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(h.hoRecords[0].time,
+                                        MilliSeconds(130),
+                                        tag + "Candidate 2 D1 must execute promptly via periodic eval");
+        }
+    }
+
+    /**
+     * @brief Sub-test 3A: HYBRID_A3_NTN (A3 + T1) where A3 entering TTT expires at t = 100 ms
+     *        (UID_1) and OnChoT1Expiry fires at t = 100 ms (UID_2, since t1End = 100 ms - 1 ns).
+     *        OnChoT1Expiry must invalidate the expired T1 state and pending m_choExecuteEvent so
+     *        the expired candidate never executes.
+     */
+    void VerifyOnChoT1ExpiryCancelsPendingHybridExec()
+    {
+        const std::string tag = "[Sub-test 3A: OnChoT1Expiry race with A3 TTT expiry] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        // t = 10 ms: A3 inequality already holds before CHO is configured.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -85.0);
+        });
+
+        // t = 20 ms: Configure HYBRID cond[0] = A3 (TTT = 80 ms -> UID_1 at 100 ms) and
+        // cond[1] = T1 ([20 ms, 100 ms - 1 ns] -> OnChoT1Expiry UID_2 at 100 ms).
+        // Matches NrNtnChoAlgorithm HYBRID_A3_NTN condition order (A3 first, NTN second).
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item{};
+            item.condReconfigId = 1;
+            item.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(80)));
+            item.condExecutionCond.push_back(ChoExecGuardHarness::MakeT1Cond(
+                MilliSeconds(20),
+                MilliSeconds(80) - NanoSeconds(1)));
+            item.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                          ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item);
+            h.SendCondReconfig(cfg);
+        });
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              0u,
+                              tag + "HYBRID A3+T1 must NOT execute at t = 100 ms when T1 window "
+                                    "already expired at t = 100 ms - 1 ns (OnChoT1Expiry race)");
+        NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetCellId(),
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on serving Cell 1 after T1 expiry");
+        NS_TEST_EXPECT_MSG_EQ(h.ueRrc->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY after T1 expiry");
+    }
+
+    /**
+     * @brief Sub-test 3B: OnChoT1Expiry invalidates candidate 1 (Cell 2, A3+T1 expiring at
+     *        t = 100 ms) while valid candidate 2 (Cell 3, T1 starting at t = 100 ms, scheduled at
+     *        t = 25 ms -> UID_3 > UID_2) becomes fulfilled at t = 100 ms. Candidate 1 must NOT
+     *        execute, and candidate 2 must execute CHO to Cell 3 at t = 100 ms (no deadlock).
+     */
+    void VerifyOnChoT1ExpiryFallsBackToValidCandidate()
+    {
+        const std::string tag = "[Sub-test 3B: OnChoT1Expiry fallback to valid candidate 2] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -80.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell3, -85.0);
+        });
+
+        // t = 20 ms: Candidate 1 (Cell 2): A3 TTT=80ms (UID_1 @ 100ms) + T1 expiry (UID_2 @ 100ms).
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item1{};
+            item1.condReconfigId = 1;
+            item1.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(80)));
+            item1.condExecutionCond.push_back(ChoExecGuardHarness::MakeT1Cond(
+                MilliSeconds(20),
+                MilliSeconds(80) - NanoSeconds(1)));
+            item1.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                           ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item1);
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 25 ms: Candidate 2 (Cell 3): T1 starting at t = 100 ms (UID_3 > UID_2).
+        Simulator::Schedule(MilliSeconds(25), [&]() {
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item2{};
+            item2.condReconfigId = 2;
+            item2.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeT1Cond(MilliSeconds(100), MilliSeconds(100)));
+            item2.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                           ChoExecGuardHarness::kCell3NewRnti);
+            cfg.condReconfigToAddModList.push_back(item2);
+            h.SendCondReconfig(cfg);
+        });
+
+        Simulator::Stop(MilliSeconds(200));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "Invalidating expired candidate 1 must re-arm evaluation and "
+                                    "execute valid candidate 2 without deadlock");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "Must execute valid candidate 2 (Cell 3), not expired "
+                                        "candidate 1 (Cell 2)");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(100),
+                                  tag + "Candidate 2 must execute at its T1 start (100 ms)");
+        }
+    }
+
+    /**
+     * @brief Sub-test 3C: OnChoT1Expiry invalidates candidate 1 (Cell 2, A3+T1 expiring at
+     *        t = 100 ms) right before PeriodicChoEvaluate fires at t = 100 ms (UID_3 > UID_2),
+     *        while continuous-velocity D1 candidate 2 (Cell 3, x > 150 m) remains configured.
+     *        m_choPeriodicEvalEvent must stay armed so candidate 2 executes after x > 150 m.
+     */
+    void VerifyOnChoT1ExpiryKeepsPeriodicEvalAliveForD1()
+    {
+        const std::string tag =
+            "[Sub-test 3C: OnChoT1Expiry keeps PeriodicChoEvaluate alive for D1] ";
+        ChoExecGuardHarness h;
+        // Constant velocity 1000 m/s along +X from t = 0: x(t) = t_ms meters, zero CourseChange.
+        h.Init(Vector(0.0, 0.0, 0.0), Vector(1000.0, 0.0, 0.0));
+        h.ScheduleInitialAttachToCell1();
+
+        uint16_t cellAt120 = 0;
+        NrUeRrc::State stateAt120 = NrUeRrc::IDLE_START;
+        uint32_t hoCountAt120 = 999;
+
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -85.0);
+        });
+
+        // t = 20 ms: Candidate 1 (Cell 2): A3 TTT=80ms (UID_1 @ 100ms) + T1 expiry (UID_2 @ 100ms).
+        // Candidate 2 (Cell 3): D1 (x > 150 m, TTT=0) -> PeriodicChoEvaluate at 30..100ms (UID_3).
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            NrRrcSap::ConditionalReconfiguration cfg{};
+
+            NrRrcSap::CondReconfigToAddMod item1{};
+            item1.condReconfigId = 1;
+            item1.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeA3Cond(0.0, 1.0, MilliSeconds(80)));
+            item1.condExecutionCond.push_back(ChoExecGuardHarness::MakeT1Cond(
+                MilliSeconds(20),
+                MilliSeconds(80) - NanoSeconds(1)));
+            item1.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                           ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item1);
+
+            NrRrcSap::CondReconfigToAddMod item2{};
+            item2.condReconfigId = 2;
+            item2.condExecutionCond.push_back(ChoExecGuardHarness::MakeD1Cond(
+                Vector(0.0, 0.0, 0.0),
+                Vector(300.0, 0.0, 0.0),
+                150.0,
+                150.0,
+                0.0,
+                MilliSeconds(0)));
+            item2.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                           ChoExecGuardHarness::kCell3NewRnti);
+            cfg.condReconfigToAddModList.push_back(item2);
+
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 120 ms (x = 120 m < 150 m): Expired candidate 1 must NOT have executed.
+        Simulator::Schedule(MilliSeconds(120), [&]() {
+            cellAt120 = h.ueRrc->GetCellId();
+            stateAt120 = h.ueRrc->GetState();
+            hoCountAt120 = static_cast<uint32_t>(h.hoRecords.size());
+        });
+
+        Simulator::Stop(MilliSeconds(220));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(hoCountAt120,
+                              0u,
+                              tag + "Expired candidate 1 must NOT execute at t = 100 ms");
+        NS_TEST_EXPECT_MSG_EQ(cellAt120,
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on Cell 1 at t = 120 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt120,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY at t = 120 ms");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "m_choPeriodicEvalEvent must stay armed after OnChoT1Expiry "
+                                    "so continuous-velocity D1 candidate 2 executes");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "Candidate 2 D1 must execute CHO to Cell 3");
+            NS_TEST_EXPECT_MSG_GT(h.hoRecords[0].time,
+                                  MilliSeconds(150),
+                                  tag + "Candidate 2 D1 must execute only after x > 150 m");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(h.hoRecords[0].time,
+                                        MilliSeconds(180),
+                                        tag + "Candidate 2 D1 must execute promptly via periodic "
+                                              "evaluation");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4A: ApplyConditionalReconfiguration removes pending condReconfigId = 1
+     *        and adds a new future T1 candidate condReconfigId = 2 at t = 50 ms before
+     *        ExecutePendingConditionalHandover(1) fires. Must NOT deadlock; new candidate's
+     *        t1StartTimer must be armed and execute CHO to Cell 3 at t = 150 ms.
+     */
+    void VerifyRemovePendingAndAddT1RearmsStartTimer()
+    {
+        const std::string tag = "[Sub-test 4A: Remove pending + add T1 candidate deadlock guard] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        uint16_t cellAt100 = 0;
+        NrUeRrc::State stateAt100 = NrUeRrc::IDLE_START;
+        uint32_t hoCountAt100 = 999;
+
+        // t = 5 ms: Schedule removal of ID 1 + addition of new ID 2 (Cell 3, T1 @ 150 ms) for
+        // t = 50 ms (UID_1 -> queues DoRecvRrcConnectionReconfiguration UID_3 before UID_4).
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                NrRrcSap::ConditionalReconfiguration upd{};
+                upd.condReconfigToRemoveList.push_back(1);
+                NrRrcSap::CondReconfigToAddMod item2{};
+                item2.condReconfigId = 2;
+                item2.condExecutionCond.push_back(
+                    ChoExecGuardHarness::MakeT1Cond(MilliSeconds(150), MilliSeconds(100)));
+                item2.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                               ChoExecGuardHarness::kCell3NewRnti);
+                upd.condReconfigToAddModList.push_back(item2);
+                h.SendCondReconfig(upd);
+            });
+        });
+
+        // t = 10 ms: Configure candidate 1 (Cell 2, T1 @ 50 ms -> OnChoT1Start UID_2).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item1{};
+            item1.condReconfigId = 1;
+            item1.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeT1Cond(MilliSeconds(50), MilliSeconds(100)));
+            item1.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                           ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item1);
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 100 ms: Checkpoint verifying removed ID 1 did not execute and ID 2 is pending.
+        Simulator::Schedule(MilliSeconds(100), [&]() {
+            cellAt100 = h.ueRrc->GetCellId();
+            stateAt100 = h.ueRrc->GetState();
+            hoCountAt100 = static_cast<uint32_t>(h.hoRecords.size());
+        });
+
+        Simulator::Stop(MilliSeconds(220));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(h.reconfigAppliedCount,
+                              2u,
+                              tag + "Precondition: update RRCReconfiguration must apply in "
+                                    "CONNECTED_NORMALLY before ExecutePendingConditionalHandover");
+        NS_TEST_EXPECT_MSG_EQ(hoCountAt100,
+                              0u,
+                              tag + "Removed candidate 1 must not execute and new candidate 2 "
+                                    "must not execute before 150 ms");
+        NS_TEST_EXPECT_MSG_EQ(cellAt100,
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on Cell 1 at t = 100 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt100,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY at t = 100 ms");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "New T1 candidate 2's t1StartTimer must be armed (no CHO "
+                                    "deadlock after removing pending candidate 1)");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "New T1 candidate 2 must execute CHO to Cell 3");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(150),
+                                  tag + "New T1 candidate 2 must execute at t = 150 ms");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4B: ApplyConditionalReconfiguration removes pending condReconfigId = 1
+     *        and adds a new D1 candidate condReconfigId = 2 (TTT = 20 ms, UE already inside D1
+     *        zone) at t = 50 ms before ExecutePendingConditionalHandover(1) fires. Evaluation
+     *        must be re-armed immediately at t = 50 ms (not skipped until the 10 ms periodic tick)
+     *        so D1's 20 ms TTT completes at t = 70 ms (not delayed to t = 80 ms).
+     */
+    void VerifyRemovePendingAndAddD1RearmsImmediateEval()
+    {
+        const std::string tag =
+            "[Sub-test 4B: Remove pending + add D1 candidate immediate re-evaluation] ";
+        ChoExecGuardHarness h;
+        // Static UE at x = 150 m (already inside candidate 2's D1 zone: ml1=150>100, ml2=150<200).
+        h.Init(Vector(150.0, 0.0, 0.0), Vector(0.0, 0.0, 0.0));
+        h.ScheduleInitialAttachToCell1();
+
+        uint16_t cellAt60 = 0;
+        NrUeRrc::State stateAt60 = NrUeRrc::IDLE_START;
+        uint32_t hoCountAt60 = 999;
+
+        // t = 5 ms: Schedule remove ID 1 + add D1 ID 2 (TTT = 20 ms) for t = 50 ms (UID_1).
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                NrRrcSap::ConditionalReconfiguration upd{};
+                upd.condReconfigToRemoveList.push_back(1);
+                NrRrcSap::CondReconfigToAddMod item2{};
+                item2.condReconfigId = 2;
+                item2.condExecutionCond.push_back(ChoExecGuardHarness::MakeD1Cond(
+                    Vector(0.0, 0.0, 0.0),
+                    Vector(300.0, 0.0, 0.0),
+                    100.0,
+                    200.0,
+                    0.0,
+                    MilliSeconds(20)));
+                item2.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                               ChoExecGuardHarness::kCell3NewRnti);
+                upd.condReconfigToAddModList.push_back(item2);
+                h.SendCondReconfig(upd);
+            });
+        });
+
+        // t = 10 ms: Configure T1 candidate 1 (Cell 2, T1 @ 50 ms -> OnChoT1Start UID_2).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            NrRrcSap::ConditionalReconfiguration cfg{};
+            NrRrcSap::CondReconfigToAddMod item1{};
+            item1.condReconfigId = 1;
+            item1.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeT1Cond(MilliSeconds(50), MilliSeconds(100)));
+            item1.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                           ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item1);
+            h.SendCondReconfig(cfg);
+        });
+
+        // t = 60 ms: Mid-TTT checkpoint (only 10 ms elapsed of ID 2's 20 ms TTT).
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            cellAt60 = h.ueRrc->GetCellId();
+            stateAt60 = h.ueRrc->GetState();
+            hoCountAt60 = static_cast<uint32_t>(h.hoRecords.size());
+        });
+
+        Simulator::Stop(MilliSeconds(120));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(h.reconfigAppliedCount,
+                              2u,
+                              tag + "Precondition: D1 replacement RRCReconfiguration must apply "
+                                    "in CONNECTED_NORMALLY before ExecutePendingConditionalHandover");
+        NS_TEST_EXPECT_MSG_EQ(hoCountAt60,
+                              0u,
+                              tag + "Removed candidate 1 must not execute and new D1 candidate 2 "
+                                    "must wait its 20 ms TTT");
+        NS_TEST_EXPECT_MSG_EQ(cellAt60,
+                              ChoExecGuardHarness::kCell1,
+                              tag + "UE must remain on serving Cell 1 during D1 TTT");
+        NS_TEST_EXPECT_MSG_EQ(stateAt60,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              tag + "UE must remain CONNECTED_NORMALLY during D1 TTT");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "New D1 candidate 2 must execute CHO once");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "New D1 candidate 2 must execute CHO to Cell 3");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(70),
+                                  tag + "New D1 candidate 2 must start its 20 ms TTT immediately "
+                                        "at t = 50 ms and execute at t = 70 ms (not delayed to "
+                                        "80 ms by skipped evaluation)");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4C: Two T1 candidates (ID 1 Cell 2 RSRP=-80 dBm and ID 2 Cell 3
+     *        RSRP=-85 dBm) both become fulfilled at t = 50 ms. When ApplyConditionalReconfiguration
+     *        removes winning ID 1 before ExecutePendingConditionalHandover(1) fires, NrUeRrc must
+     *        re-evaluate and immediately execute already-fulfilled fallback ID 2 (Cell 3).
+     */
+    void VerifyRemovePendingWinnerExecutesFulfilledFallback()
+    {
+        const std::string tag =
+            "[Sub-test 4C: Remove pending winner executes already-fulfilled fallback] ";
+        ChoExecGuardHarness h;
+        h.Init();
+        h.ScheduleInitialAttachToCell1();
+
+        // t = 5 ms: Schedule removal of winning ID 1 at t = 50 ms (UID_1 -> queues
+        // DoRecvRrcConnectionReconfiguration UID_4 before ExecutePendingConditionalHandover UID_5).
+        Simulator::Schedule(MilliSeconds(5), [&]() {
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                NrRrcSap::ConditionalReconfiguration rem{};
+                rem.condReconfigToRemoveList.push_back(1);
+                h.SendCondReconfig(rem);
+            });
+        });
+
+        // t = 10 ms: Report higher RSRP for Cell 2 (-80 dBm) than Cell 3 (-85 dBm), and arm both
+        // ID 1 and ID 2 with T1 at t = 50 ms (OnChoT1Start UID_2 for ID 1, UID_3 for ID 2).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            h.ReportRsrp(ChoExecGuardHarness::kCell1, -95.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell2, -80.0);
+            h.ReportRsrp(ChoExecGuardHarness::kCell3, -85.0);
+
+            NrRrcSap::ConditionalReconfiguration cfg{};
+
+            NrRrcSap::CondReconfigToAddMod item1{};
+            item1.condReconfigId = 1;
+            item1.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeT1Cond(MilliSeconds(50), MilliSeconds(100)));
+            item1.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell2,
+                                                           ChoExecGuardHarness::kCell2NewRnti);
+            cfg.condReconfigToAddModList.push_back(item1);
+
+            NrRrcSap::CondReconfigToAddMod item2{};
+            item2.condReconfigId = 2;
+            item2.condExecutionCond.push_back(
+                ChoExecGuardHarness::MakeT1Cond(MilliSeconds(50), MilliSeconds(100)));
+            item2.condRrcReconfig = h.MakeTargetHoReconfig(ChoExecGuardHarness::kCell3,
+                                                           ChoExecGuardHarness::kCell3NewRnti);
+            cfg.condReconfigToAddModList.push_back(item2);
+
+            h.SendCondReconfig(cfg);
+        });
+
+        Simulator::Stop(MilliSeconds(180));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(h.reconfigAppliedCount,
+                              2u,
+                              tag + "Precondition: removal RRCReconfiguration must apply in "
+                                    "CONNECTED_NORMALLY before ExecutePendingConditionalHandover");
+        NS_TEST_EXPECT_MSG_EQ(h.hoRecords.size(),
+                              1u,
+                              tag + "Removing pending winner ID 1 must re-evaluate and execute "
+                                    "already-fulfilled fallback ID 2 without deadlock");
+        if (h.hoRecords.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].targetCellId,
+                                  ChoExecGuardHarness::kCell3,
+                                  tag + "Fallback CHO must execute to Cell 3");
+            NS_TEST_EXPECT_MSG_EQ(h.hoRecords[0].time,
+                                  MilliSeconds(50),
+                                  tag + "Already-fulfilled fallback ID 2 must execute at t = 50 ms");
+        }
+    }
+
+    void DoRun() override
+    {
+        // Part 1: ApplyConditionalReconfiguration modifying/replacing pending condReconfigId.
+        VerifyModifyPendingCondReconfigCancelsExecAndRearmsT1();
+        VerifyReplacePendingCondReconfigResetsA3Ttt();
+        VerifyIdempotentRefreshPreservesPendingChoExecution();
+
+        // Part 2: OnChoConditionLeavingTttExpiry race with T1/D1 triggers (HYBRID_A3_NTN).
+        VerifyHybridA3T1LeavingTttCancelsPendingExec();
+        VerifyHybridA3D1LeavingTttCancelsExecAndKeepsPeriodicEval();
+
+        // Part 3: OnChoT1Expiry race with A3 TTT expiry (HYBRID_A3_NTN), fallback, and D1 eval.
+        VerifyOnChoT1ExpiryCancelsPendingHybridExec();
+        VerifyOnChoT1ExpiryFallsBackToValidCandidate();
+        VerifyOnChoT1ExpiryKeepsPeriodicEvalAliveForD1();
+
+        // Part 4: Removing pending condReconfigId while adding/retaining T1/D1 candidates
+        // (EvaluateConditionalReconfigurations early return and CHO deadlock).
+        VerifyRemovePendingAndAddT1RearmsStartTimer();
+        VerifyRemovePendingAndAddD1RearmsImmediateEval();
+        VerifyRemovePendingWinnerExecutesFulfilledFallback();
+    }
+};
+
+/**
+ * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
  */
 class NrNtnChoGroupHoTestSuite : public TestSuite
@@ -23207,6 +24568,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnHoNonContiguousQfiDrbTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnChoEmptyOrRestrictedCancelTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSnStatusTransferContextAndRntiGuardTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUeRrcChoExecuteEventGuardTestCase(), Duration::QUICK);
     }
 };
 
