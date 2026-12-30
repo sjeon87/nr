@@ -41,6 +41,8 @@ class NrMemberPhySapProvider : public NrPhySapProvider
 
     void SendControlMessage(Ptr<NrControlMessage> msg) override;
 
+    void SendControlMessageForSlot(Ptr<NrControlMessage> msg, const SfnSf& txSfn) override;
+
     void SendRachPreamble(uint8_t PreambleId, uint8_t Rnti) override;
 
     void ClearRachPreamble() override;
@@ -69,6 +71,14 @@ class NrMemberPhySapProvider : public NrPhySapProvider
     Time GetCellCommonTa() const override;
 
     uint16_t GetNumerology() const override;
+
+    uint16_t GetUlNumerology() const override;
+
+    uint32_t GetL1L2CtrlLatency() const override;
+
+    bool HasDlSlot() const override;
+
+    Time GetNextCtrlMsgTxTime() const override;
 
     bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
 
@@ -112,6 +122,12 @@ void
 NrMemberPhySapProvider::SendControlMessage(Ptr<NrControlMessage> msg)
 {
     m_phy->EnqueueCtrlMessage(msg); // May need to change
+}
+
+void
+NrMemberPhySapProvider::SendControlMessageForSlot(Ptr<NrControlMessage> msg, const SfnSf& txSfn)
+{
+    m_phy->EnqueueCtrlMessageForSlot(msg, txSfn);
 }
 
 void
@@ -210,6 +226,30 @@ uint16_t
 NrMemberPhySapProvider::GetNumerology() const
 {
     return m_phy->GetNumerology();
+}
+
+uint16_t
+NrMemberPhySapProvider::GetUlNumerology() const
+{
+    return m_phy->GetUlNumerology();
+}
+
+uint32_t
+NrMemberPhySapProvider::GetL1L2CtrlLatency() const
+{
+    return m_phy->GetL1L2CtrlLatency();
+}
+
+bool
+NrMemberPhySapProvider::HasDlSlot() const
+{
+    return m_phy->HasDlSlot();
+}
+
+Time
+NrMemberPhySapProvider::GetNextCtrlMsgTxTime() const
+{
+    return m_phy->GetNextCtrlMsgTxTime();
 }
 
 bool
@@ -416,6 +456,18 @@ NrPhy::GetNumerology() const
     return m_numerology;
 }
 
+uint16_t
+NrPhy::GetUlNumerology() const
+{
+    return m_numerology;
+}
+
+Time
+NrPhy::GetNextCtrlMsgTxTime() const
+{
+    return Simulator::Now() + GetSlotPeriod() * GetL1L2CtrlLatency();
+}
+
 void
 NrPhy::SetSymbolsPerSlot(uint16_t symbolsPerSlot)
 {
@@ -609,6 +661,15 @@ NrPhy::EnqueueCtrlMessage(const Ptr<NrControlMessage>& m)
     NS_LOG_FUNCTION(this);
 
     m_controlMessageQueue.at(m_controlMessageQueue.size() - 1).push_back(m);
+}
+
+void
+NrPhy::EnqueueCtrlMessageForSlot(const Ptr<NrControlMessage>& m,
+                                 [[maybe_unused]] const SfnSf& txSfn)
+{
+    NS_LOG_FUNCTION(this);
+
+    EnqueueCtrlMessage(m);
 }
 
 void

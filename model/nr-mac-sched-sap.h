@@ -178,6 +178,35 @@ class NR_EXPORT NrMacSchedSapProvider
 
     virtual bool IsMaxSrsReached() const = 0;
 
+    /**
+     * @brief Check whether Half-Duplex FDD (HD-FDD) exclusion applies to @p rnti.
+     *
+     * @param rnti UE RNTI.
+     * @return True if @p rnti operates in HD-FDD mode (false by default).
+     */
+    virtual bool IsUeHalfDuplexFdd([[maybe_unused]] uint16_t rnti) const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Check whether a candidate DL CTRL slot is HD-FDD conflict-free for @p rnti and, if
+     *        so, reserve its UE-local DL CTRL RX window in the shared HdFddSlotMap
+     *        (3GPP TS 38.213 Sec. 11.1).
+     *
+     * @param rnti Target UE RNTI.
+     * @param dlSfn Candidate on-air DL slot SfnSf.
+     * @param taStepSec Optional signed TA step in seconds applied by a TA command in @p dlSfn
+     *                  (positive values advance subsequent UL TX earlier).
+     * @return True if @p dlSfn is conflict-free (and reserved for HD-FDD UEs), false if blocked.
+     */
+    virtual bool TryReserveHdFddDlCtrlSlot([[maybe_unused]] uint16_t rnti,
+                                           [[maybe_unused]] const SfnSf& dlSfn,
+                                           [[maybe_unused]] double taStepSec = 0.0)
+    {
+        return true;
+    }
+
   private:
 };
 

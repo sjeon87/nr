@@ -94,10 +94,11 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     /**
      * @brief Apply 12-bit unsigned RAR timing advance command (TS 38.213 Sec. 4.2).
      *
-     * Sets N_TA = T_A * 16 * 64 / 2^mu (in Tc units) for unsigned T_A in {0..3846}.
+     * Sets N_TA = T_A * 16 * 64 / 2^mu (in Tc units) for unsigned T_A in {0..3846},
+     * overwriting any previous RAR and MAC CE closed-loop timing advance adjustment.
      *
      * @param taCommand12Bit Unsigned 12-bit RAR TA command T_A in {0..3846}.
-     * @param numerology NR subcarrier spacing numerology mu (SCS = 15 * 2^mu kHz).
+     * @param numerology Active UL BWP NR subcarrier spacing numerology mu (SCS = 15 * 2^mu kHz).
      */
     void ApplyRarTaCommand(uint16_t taCommand12Bit, uint8_t numerology);
 
@@ -105,9 +106,17 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
      * @brief Apply 6-bit MAC CE timing advance command (LCID 61, signed offset around 31).
      *
      * @param taCommand6Bit 6-bit MAC CE TA command T_A in {0..63} (delta = T_A - 31).
-     * @param numerology NR subcarrier spacing numerology mu (SCS = 15 * 2^mu kHz).
+     * @param numerology Active UL BWP NR subcarrier spacing numerology mu (SCS = 15 * 2^mu kHz).
      */
     void ApplyMacCeTaCommand(uint8_t taCommand6Bit, uint8_t numerology);
+
+    /**
+     * @brief Compute the 3GPP TS 38.213 Sec. 4.2 TA command step duration 16 * 64 * Tc / 2^mu.
+     *
+     * @param numerology Active UL BWP subcarrier spacing numerology mu (0..6).
+     * @return Timing advance command step duration in seconds.
+     */
+    static double GetTaCommandStepSec(uint8_t numerology);
 
     /**
      * @brief Configure 1-sigma UE GNSS range estimation error standard deviation.

@@ -153,11 +153,17 @@ NrNtnTimingAdvance::IsUlSyncValid(Time now) const
     return (now - m_ephemeris.epochTime) <= m_ephemeris.validityDuration;
 }
 
+double
+NrNtnTimingAdvance::GetTaCommandStepSec(uint8_t numerology)
+{
+    NS_ABORT_MSG_IF(numerology > 6, "Invalid NR numerology");
+    return 16.0 * 64.0 * NR_TC_SECONDS / static_cast<double>(1U << numerology);
+}
+
 void
 NrNtnTimingAdvance::ApplyRarTaCommand(uint16_t taCommand12Bit, uint8_t numerology)
 {
     NS_LOG_FUNCTION(this << taCommand12Bit << static_cast<uint32_t>(numerology));
-    NS_ABORT_MSG_IF(numerology > 6, "Invalid NR numerology");
     uint16_t taIndex = taCommand12Bit;
     if (taIndex > MAX_RAR_TA_COMMAND)
     {
@@ -166,7 +172,7 @@ NrNtnTimingAdvance::ApplyRarTaCommand(uint16_t taCommand12Bit, uint8_t numerolog
         taIndex = MAX_RAR_TA_COMMAND;
     }
     // TS 38.213 Sec. 4.2: N_TA = T_A * 16 * 64 / 2^mu (in Tc units), unsigned T_A in {0..3846}
-    const double stepSec = 16.0 * 64.0 * NR_TC_SECONDS / static_cast<double>(1U << numerology);
+    const double stepSec = GetTaCommandStepSec(numerology);
     m_closedLoopTaSec = static_cast<double>(taIndex) * stepSec;
 }
 
@@ -175,9 +181,8 @@ NrNtnTimingAdvance::ApplyMacCeTaCommand(uint8_t taCommand6Bit, uint8_t numerolog
 {
     NS_LOG_FUNCTION(this << static_cast<uint32_t>(taCommand6Bit)
                          << static_cast<uint32_t>(numerology));
-    NS_ABORT_MSG_IF(numerology > 6, "Invalid NR numerology");
     // TS 38.213 Sec. 4.2: delta N_TA = (T_A - 31) * 16 * 64 / 2^mu (in Tc units)
-    const double stepSec = 16.0 * 64.0 * NR_TC_SECONDS / static_cast<double>(1U << numerology);
+    const double stepSec = GetTaCommandStepSec(numerology);
     const int32_t signedDelta = static_cast<int32_t>(taCommand6Bit & 0x3F) - 31;
     m_closedLoopTaSec += static_cast<double>(signedDelta) * stepSec;
 }

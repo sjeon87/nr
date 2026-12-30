@@ -12,6 +12,7 @@
 
 #include "ns3/nr-export.h"
 #include "ns3/packet-burst.h"
+#include "ns3/simulator.h"
 
 #include <limits>
 #include <type_traits>
@@ -212,6 +213,62 @@ class NR_EXPORT NrPhySapProvider
     virtual uint16_t GetNumerology() const
     {
         return 0;
+    }
+
+    /**
+     * @brief Retrieve the active UL BWP subcarrier spacing numerology mu_UL for TA command
+     *        scaling (3GPP TS 38.213 Sec. 4.2).
+     *
+     * @return Active UL BWP numerology index mu_UL (defaults to GetNumerology()).
+     */
+    virtual uint16_t GetUlNumerology() const
+    {
+        return GetNumerology();
+    }
+
+    /**
+     * @brief Retrieve the L1-to-L2 control latency in slots.
+     *
+     * @return L1-L2 control latency in slots (default 2).
+     */
+    virtual uint32_t GetL1L2CtrlLatency() const
+    {
+        return 2;
+    }
+
+    /**
+     * @brief Check whether this PHY carries at least one DL-capable slot in its TDD/FDD pattern.
+     *
+     * @return True if DL transmissions are supported on this PHY.
+     */
+    virtual bool HasDlSlot() const
+    {
+        return true;
+    }
+
+    /**
+     * @brief Estimate the earliest on-air transmission timestamp for a control message enqueued
+     *        now via SendControlMessage().
+     *
+     * @return Earliest on-air transmission timestamp.
+     */
+    virtual Time GetNextCtrlMsgTxTime() const
+    {
+        return Simulator::Now() + GetSlotPeriod() * GetL1L2CtrlLatency();
+    }
+
+    /**
+     * @brief Enqueue a control message for transmission in a specific future on-air slot.
+     *
+     * Defaults to SendControlMessage() on PHYs or mocks without exact-slot dispatch.
+     *
+     * @param msg Control message to transmit.
+     * @param txSfn Target on-air slot SfnSf.
+     */
+    virtual void SendControlMessageForSlot(Ptr<NrControlMessage> msg,
+                                           [[maybe_unused]] const SfnSf& txSfn)
+    {
+        SendControlMessage(msg);
     }
 
     /**
