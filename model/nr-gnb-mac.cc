@@ -275,6 +275,8 @@ class NrMacMemberMacSchedSapUser : public NrMacSchedSapUser
     uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
     uint32_t GetDlK1Delay(const SfnSf& dlSfn) const override;
     uint32_t GetUlK2Delay(const SfnSf& ulSfn) const override;
+    std::optional<SfnSf> GetCurrentSfn() const override;
+    uint32_t GetL1L2CtrlLatency() const override;
     bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
     uint32_t GetDlCqiCtrlLatency() const override;
     uint8_t GetRaResponseWindowSize() const override;
@@ -368,6 +370,18 @@ uint32_t
 NrMacMemberMacSchedSapUser::GetUlK2Delay(const SfnSf& ulSfn) const
 {
     return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetUlK2Delay(ulSfn) : 0;
+}
+
+std::optional<SfnSf>
+NrMacMemberMacSchedSapUser::GetCurrentSfn() const
+{
+    return m_mac->m_hasCurrentSlot ? std::optional<SfnSf>(m_mac->m_currentSlot) : std::nullopt;
+}
+
+uint32_t
+NrMacMemberMacSchedSapUser::GetL1L2CtrlLatency() const
+{
+    return m_mac->m_phySapProvider ? m_mac->m_phySapProvider->GetL1L2CtrlLatency() : 2;
 }
 
 bool
@@ -885,6 +899,7 @@ NrGnbMac::SetCurrentSfn(const SfnSf& sfnSf)
 {
     NS_LOG_FUNCTION(this);
     m_currentSlot = sfnSf;
+    m_hasCurrentSlot = true;
 }
 
 void

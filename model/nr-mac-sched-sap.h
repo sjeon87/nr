@@ -10,6 +10,8 @@
 
 #include "ns3/nr-export.h"
 
+#include <optional>
+
 namespace ns3
 {
 
@@ -337,6 +339,26 @@ class NR_EXPORT NrMacSchedSapUser
     virtual uint32_t GetUlK2Delay([[maybe_unused]] const SfnSf& ulSfn) const
     {
         return 0;
+    }
+
+    /**
+     * @brief Retrieve the gNB MAC's current on-air SfnSf, if known.
+     *
+     * @return Current on-air SfnSf, or std::nullopt when not set (e.g., mock SAP users).
+     */
+    virtual std::optional<SfnSf> GetCurrentSfn() const
+    {
+        return std::nullopt;
+    }
+
+    /**
+     * @brief Retrieve the L1-to-L2 control latency in slots.
+     *
+     * @return L1-L2 control latency in slots (defaults to 2 for mock SAP users).
+     */
+    virtual uint32_t GetL1L2CtrlLatency() const
+    {
+        return 2;
     }
 
     /**

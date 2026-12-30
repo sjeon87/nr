@@ -529,7 +529,8 @@ class NR_EXPORT NrGnbMac : public Object
 
     uint16_t m_bandwidthInRbg{0}; //!< BW in RBG. Set by RRC through ConfigureMac
 
-    SfnSf m_currentSlot;
+    SfnSf m_currentSlot;          ///< Current on-air SfnSf reported by PHY
+    bool m_hasCurrentSlot{false}; ///< True once SetCurrentSfn() has initialized m_currentSlot
 
     /**
      * Trace information regarding gNB MAC Received Control Messages

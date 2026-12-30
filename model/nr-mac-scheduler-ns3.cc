@@ -266,9 +266,10 @@ NrMacSchedulerNs3::GetTypeId()
                           MakeUintegerChecker<uint32_t>())
             .AddAttribute("EnableNtnInflightBsrAccounting",
                           "If true, subtract bytes already granted on active in-flight initial-TX "
-                          "UL HARQ processes (NDI = 1, RV = 0) once across UE LCGs after "
-                          "same-TTI UL HARQ feedback processing when applying incoming BSR "
-                          "updates (prevents double-granting under long NTN RTTs).",
+                          "UL HARQ processes (NDI = 1, RV = 0, including Rel-17 feedback-disabled "
+                          "UL grants across K2 RTT) once across UE LCGs after same-TTI UL HARQ "
+                          "feedback processing when applying incoming BSR updates (prevents "
+                          "double-granting under long NTN RTTs).",
                           BooleanValue(false),
                           MakeBooleanAccessor(&NrMacSchedulerNs3::m_enableNtnInflightBsrAccounting),
                           MakeBooleanChecker())
@@ -731,6 +732,7 @@ NrMacSchedulerNs3::DoCschedUeConfigReq(
     GetSecond UeInfoOf;
     if (itUe == m_ueMap.end())
     {
+        m_inflightDisabledUlGrants.erase(params.m_rnti);
         itUe = m_ueMap.insert(std::make_pair(params.m_rnti, CreateUeRepresentation(params))).first;
 
         UeInfoOf(*itUe)->m_dlHarq.SetMaxSize(
@@ -806,6 +808,7 @@ NrMacSchedulerNs3::DoCschedUeReleaseReq(
     std::erase(m_srList, params.m_rnti);
     std::erase_if(m_pendingUlBsr,
                   [rnti = params.m_rnti](const auto& ce) { return ce.m_rnti == rnti; });
+    m_inflightDisabledUlGrants.erase(params.m_rnti);
 
     // Drop any msg3 retransmission state still keyed to this RNTI. Without
     // this, an entry from a TC-RNTI that never completed random access
@@ -1033,7 +1036,10 @@ NrMacSchedulerNs3::BSRReceivedFromUe(const MacCeElement& bsr)
     // Compute the UE-wide in-flight initial-TX UL grant budget once across all LCGs.
     // HARQ retransmissions (NDI = 0 / RV > 0 / m_txAttempts > 1) retransmit an already-assembled
     // HARQ buffer and drain zero new RLC bytes (3GPP TS 38.321 Sec. 5.4.2.1, Sec. 5.4.5).
-    uint32_t remainingInflightBytes = 0;
+    // Feedback-enabled processes are summed from m_ulHarq; feedback-disabled initial-TX grants
+    // are summed from m_inflightDisabledUlGrants so they remain accounted for across K2 RTT
+    // during blind retransmissions and after m_ulHarq erasure without double-counting.
+    uint64_t remainingInflightBytes = 0;
     if (m_enableNtnInflightBsrAccounting)
     {
         for (auto hIt = UeInfoOf(*itUe)->m_ulHarq.Begin(); hIt != UeInfoOf(*itUe)->m_ulHarq.End();
@@ -1041,10 +1047,19 @@ NrMacSchedulerNs3::BSRReceivedFromUe(const MacCeElement& bsr)
         {
             const auto& process = hIt->second;
             if (process.m_active && process.m_status == HarqProcess::WAITING_FEEDBACK &&
-                process.m_dciElement && process.m_dciElement->m_ndi == 1 &&
-                process.m_dciElement->m_rv == 0 && process.m_txAttempts <= 1)
+                process.m_dciElement && !process.m_dciElement->m_harqFeedbackDisabled &&
+                process.m_dciElement->m_ndi == 1 && process.m_dciElement->m_rv == 0 &&
+                process.m_txAttempts <= 1)
             {
                 remainingInflightBytes += process.m_dciElement->m_tbSize;
+            }
+        }
+        if (auto disIt = m_inflightDisabledUlGrants.find(bsr.m_rnti);
+            disIt != m_inflightDisabledUlGrants.end())
+        {
+            for (const auto& grant : disIt->second)
+            {
+                remainingInflightBytes += grant.m_tbSize;
             }
         }
     }
@@ -1067,7 +1082,8 @@ NrMacSchedulerNs3::BSRReceivedFromUe(const MacCeElement& bsr)
 
         if (remainingInflightBytes > 0 && bufSize > 0)
         {
-            const uint32_t deducted = std::min(bufSize, remainingInflightBytes);
+            const uint32_t deducted =
+                static_cast<uint32_t>(std::min<uint64_t>(bufSize, remainingInflightBytes));
             bufSize -= deducted;
             remainingInflightBytes -= deducted;
         }
@@ -1508,6 +1524,49 @@ NrMacSchedulerNs3::ProcessHARQFeedbacks(
  * @see NrMacHarqVector
  * @see HarqProcess
  */
+uint64_t
+NrMacSchedulerNs3::ResolveCurrentUlSlotIdx(const SfnSf& targetUlSfn) const
+{
+    const uint64_t targetSlotIdx = targetUlSfn.Normalize();
+    if (m_macSchedSapUser)
+    {
+        if (const auto curSfn = m_macSchedSapUser->GetCurrentSfn();
+            curSfn.has_value() && curSfn->GetNumerology() == targetUlSfn.GetNumerology() &&
+            curSfn->Normalize() <= targetSlotIdx)
+        {
+            return curSfn->Normalize();
+        }
+    }
+
+    const uint32_t k2 = m_macSchedSapUser ? m_macSchedSapUser->GetUlK2Delay(targetUlSfn) : 0;
+    const uint32_t l1l2 = m_macSchedSapUser ? m_macSchedSapUser->GetL1L2CtrlLatency() : 2;
+    const uint64_t schedAhead = static_cast<uint64_t>(k2) + static_cast<uint64_t>(l1l2);
+    return (targetSlotIdx >= schedAhead) ? (targetSlotIdx - schedAhead) : 0;
+}
+
+void
+NrMacSchedulerNs3::RetireExpiredDisabledUlGrants(uint64_t currentSlotIdx)
+{
+    NS_LOG_FUNCTION(this << currentSlotIdx);
+
+    for (auto ueIt = m_inflightDisabledUlGrants.begin();
+         ueIt != m_inflightDisabledUlGrants.end();)
+    {
+        auto& grants = ueIt->second;
+        std::erase_if(grants, [currentSlotIdx](const InflightDisabledUlGrant& grant) {
+            return grant.m_arrivalSlotIdx < currentSlotIdx;
+        });
+        if (grants.empty())
+        {
+            ueIt = m_inflightDisabledUlGrants.erase(ueIt);
+        }
+        else
+        {
+            ++ueIt;
+        }
+    }
+}
+
 void
 NrMacSchedulerNs3::ResetExpiredHARQ(uint16_t rnti,
                                     NrMacHarqVector* harq,
@@ -2610,6 +2669,22 @@ NrMacSchedulerNs3::ScheduleUl(const NrMacSchedSapProvider::SchedUlTriggerReqPara
 
     RecordHdFddAllocations(params.m_snfSf, ulSlot.m_slotAllocInfo);
 
+    // Record newly scheduled feedback-disabled initial-TX UL grants so NTN in-flight BSR
+    // accounting (3GPP TS 38.321 Sec. 5.4.5, Sec. 5.4.2.1) continues tracking their bytes
+    // across K2 RTT after m_ulHarq erasure (BlindHarqRetxCount == 0 or post-blind-retx).
+    const uint64_t ulArrivalSlotIdx = params.m_snfSf.Normalize();
+    for (const auto& alloc : ulSlot.m_slotAllocInfo.m_varTtiAllocInfo)
+    {
+        if (alloc.m_dci && alloc.m_dci->m_format == DciInfoElementTdma::UL &&
+            alloc.m_dci->m_type == DciInfoElementTdma::DATA &&
+            alloc.m_dci->m_harqFeedbackDisabled && alloc.m_dci->m_ndi == 1 &&
+            alloc.m_dci->m_rv == 0 && alloc.m_dci->m_tbSize > 0)
+        {
+            m_inflightDisabledUlGrants[alloc.m_dci->m_rnti].push_back(
+                InflightDisabledUlGrant{ulArrivalSlotIdx, alloc.m_dci->m_tbSize});
+        }
+    }
+
     if (m_blindHarqRetxCount > 0)
     {
         for (const auto& alloc : ulSlot.m_slotAllocInfo.m_varTtiAllocInfo)
@@ -3388,6 +3463,13 @@ NrMacSchedulerNs3::DoSchedUlTriggerReq(
     for (const auto& itUe : m_ueMap)
     {
         ResetExpiredHARQ(itUe.second->m_rnti, &itUe.second->m_ulHarq, params.m_snfSf, false);
+    }
+
+    // Retire feedback-disabled in-flight UL initial-TX grants whose scheduled reception slot
+    // has elapsed before applying deferred UL BSRs (3GPP TS 38.321 Sec. 5.4.5, Sec. 5.4.2.1).
+    if (!m_inflightDisabledUlGrants.empty())
+    {
+        RetireExpiredDisabledUlGrants(ResolveCurrentUlSlotIdx(params.m_snfSf));
     }
 
     // Merge not-retransmitted and received feedback
