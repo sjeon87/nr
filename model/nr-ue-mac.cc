@@ -40,6 +40,9 @@ namespace
 constexpr uint32_t SHORT_BSR_BYTES = 5;
 /// Minimum TxOpportunity bytes that RLC AM can use
 constexpr uint32_t RLC_AM_MIN_TXOP_BYTES = 7;
+/// Minimum truncated STATUS PDU TxOpportunity bytes (3GPP TS 38.322 Sec. 5.3.4: 6 B fixed
+/// STATUS header + 3 B for one NACK entry; also above legacy 4 B NrRlcAm STATUS)
+constexpr uint32_t RLC_AM_MIN_TRUNCATED_STATUS_BYTES = 9;
 
 /**
  * @param pduBytes Size of a MAC SDU.
@@ -62,12 +65,26 @@ MacSubheaderBytes(uint32_t pduBytes)
 uint32_t
 TxOppFitting(uint32_t wanted, uint32_t room)
 {
-    uint32_t bytes = std::min(wanted, room);
-    while (bytes > 0 && bytes + MacSubheaderBytes(bytes) > room)
+    // Variable-size MAC subheader (3GPP TS 38.321 Sec. 6.2.1): 2 B for payload <= 127 B,
+    // 3 B for payload >= 128 B (130 B room fits at most 127 B + 2 B = 129 B because
+    // 128 B requires a 3 B subheader = 131 B).
+    uint32_t maxFit = 0;
+    if (room > 2)
     {
-        bytes = room > MacSubheaderBytes(bytes) ? room - MacSubheaderBytes(bytes) : 0;
+        if (room <= 129)
+        {
+            maxFit = room - 2;
+        }
+        else if (room == 130)
+        {
+            maxFit = 127;
+        }
+        else
+        {
+            maxFit = room - 3;
+        }
     }
-    return bytes;
+    return std::min(wanted, maxFit);
 }
 
 /**
@@ -1488,60 +1505,114 @@ NrUeMac::SendNewStatusData()
 {
     NS_LOG_FUNCTION(this);
 
-    std::vector<uint8_t> statusLcids;
-    statusLcids.reserve(m_ulBsrReceived.size());
+    if (m_ulDci->m_tbSize <= SHORT_BSR_BYTES)
+    {
+        return;
+    }
+    const uint32_t tbLimit = m_ulDci->m_tbSize - SHORT_BSR_BYTES;
+
+    constexpr uint8_t signalingLcid = 1;
+
+    struct StatusCandidate
+    {
+        uint8_t lcid;
+        bool isSignaling;
+        uint8_t priority;
+        uint16_t statusPduSize;
+    };
+
+    // Snapshot LCIDs before invoking NotifyTxOpportunity() because callbacks may
+    // re-entrantly mutate m_ulBsrReceived or m_lcInfoMap (e.g., RemoveLc() or Reset()),
+    // invalidating std::unordered_map iterators.
+    std::vector<StatusCandidate> statusCandidates;
+    statusCandidates.reserve(m_ulBsrReceived.size());
     for (const auto& [lcid, bsr] : m_ulBsrReceived)
     {
         if (bsr.statusPduSize > 0)
         {
-            statusLcids.push_back(lcid);
+            auto lcIt = m_lcInfoMap.find(lcid);
+            if (lcIt == m_lcInfoMap.end())
+            {
+                continue;
+            }
+            statusCandidates.push_back(StatusCandidate{lcid,
+                                                       lcid == signalingLcid,
+                                                       lcIt->second.lcConfig.priority,
+                                                       bsr.statusPduSize});
         }
     }
 
-    for (uint8_t lcid : statusLcids)
+    // Serve pending STATUS PDUs in LCP priority order (3GPP TS 38.321 Sec. 5.4.3.1.2):
+    // signaling (SRB1) and higher-priority LCs (lower priority value) first, then smaller
+    // pending STATUS first among equal-priority LCs, and LCID ascending for determinism.
+    std::sort(statusCandidates.begin(),
+              statusCandidates.end(),
+              [](const StatusCandidate& a, const StatusCandidate& b) {
+                  if (a.isSignaling != b.isSignaling)
+                  {
+                      return a.isSignaling;
+                  }
+                  if (a.priority != b.priority)
+                  {
+                      return a.priority < b.priority;
+                  }
+                  if (a.statusPduSize != b.statusPduSize)
+                  {
+                      return a.statusPduSize < b.statusPduSize;
+                  }
+                  return a.lcid < b.lcid;
+              });
+
+    for (const auto& cand : statusCandidates)
     {
-        if (m_rnti == 0)
+        if (m_rnti == 0 || m_ulDciTotalUsed >= tbLimit)
         {
             break;
         }
-        auto bsrIt = m_ulBsrReceived.find(lcid);
-        auto lcIt = m_lcInfoMap.find(lcid);
+        auto bsrIt = m_ulBsrReceived.find(cand.lcid);
+        auto lcIt = m_lcInfoMap.find(cand.lcid);
         if (bsrIt == m_ulBsrReceived.end() || lcIt == m_lcInfoMap.end())
         {
             continue;
         }
 
         auto& bsr = bsrIt->second;
-
-        if (bsr.statusPduSize > 0)
+        if (bsr.statusPduSize == 0)
         {
-            if (m_ulDciTotalUsed + bsr.statusPduSize + MacSubheaderBytes(bsr.statusPduSize) +
-                    SHORT_BSR_BYTES <=
-                m_ulDci->m_tbSize)
-            {
-                NrMacSapUser::TxOpportunityParameters txParams;
-                txParams.lcid = lcid;
-                txParams.rnti = m_rnti;
-                txParams.bytes = bsr.statusPduSize;
-                txParams.layer = 0;
-                txParams.harqId = m_ulDci->m_harqProcess;
-                txParams.componentCarrierId = GetBwpId();
+            continue;
+        }
 
-                NS_LOG_INFO("Notifying RLC of LCID " << +lcid
-                                                     << " of a TxOpp "
-                                                        "of "
-                                                     << bsr.statusPduSize << " B for a status PDU");
+        // Per 3GPP TS 38.322 Sec. 5.3.4, offer the full STATUS size when it fits or a
+        // truncated TxOpportunity (>= RLC_AM_MIN_TRUNCATED_STATUS_BYTES) when an oversized
+        // STATUS PDU exceeds the remaining TB room so RLC AM can report a prefix of NACKs
+        // instead of deadlocking.
+        const uint32_t remaining = tbLimit - m_ulDciTotalUsed;
+        const uint32_t txOppBytes = TxOppFitting(bsr.statusPduSize, remaining);
+        const bool fitsFull = (txOppBytes == bsr.statusPduSize);
+        const bool fitsTruncated = (txOppBytes >= RLC_AM_MIN_TRUNCATED_STATUS_BYTES);
+        if (fitsFull || fitsTruncated)
+        {
+            NrMacSapUser::TxOpportunityParameters txParams;
+            txParams.lcid = cand.lcid;
+            txParams.rnti = m_rnti;
+            txParams.bytes = txOppBytes;
+            txParams.layer = 0;
+            txParams.harqId = m_ulDci->m_harqProcess;
+            txParams.componentCarrierId = GetBwpId();
 
-                // Update the cached BSR first: RLC may report its new buffer from within the
-                // TxOpportunity.
-                bsr.statusPduSize = 0;
-                lcIt->second.macSapUser->NotifyTxOpportunity(txParams);
-            }
-            else
-            {
-                NS_LOG_WARN("Cannot send StatusPdu of " << bsr.statusPduSize
-                                                        << " B, we already used all the TBS");
-            }
+            NS_LOG_INFO("Notifying RLC of LCID " << +cand.lcid << " of a TxOpp of " << txOppBytes
+                                                 << "/" << bsr.statusPduSize
+                                                 << " B for a status PDU");
+
+            // Update the cached BSR first: RLC may report its new buffer from within the
+            // TxOpportunity.
+            bsr.statusPduSize = 0;
+            lcIt->second.macSapUser->NotifyTxOpportunity(txParams);
+        }
+        else
+        {
+            NS_LOG_WARN("Cannot send StatusPdu of " << bsr.statusPduSize << " B in " << remaining
+                                                    << " B remaining TB room");
         }
     }
 }
