@@ -32,6 +32,7 @@
 #include "ns3/nr-gnb-rrc.h"
 #include "ns3/nr-helper.h"
 #include "ns3/nr-interference.h"
+#include "ns3/nr-mac-header-fs-ul.h"
 #include "ns3/nr-mac-header-vs.h"
 #include "ns3/nr-mac-scheduler-harq-rr.h"
 #include "ns3/nr-mac-scheduler-ns3.h"
@@ -33760,6 +33761,2965 @@ class NrNtnUePhyProcessRarWindowGatingTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify connected-mode sr-TransMax fallback CBRA preserves the active C-RNTI across
+ *        NrUeMac, NrUeRrc, and paired FDD DL/UL NrUePhy/NrUeMac, preserves non-Msg3 UL HARQ
+ *        buffers and tracked NDI state, transmits C-RNTI MAC CE and SHORT_BSR on Msg3, and
+ *        recovers UL grants on the active C-RNTI without severing DL or UL traffic
+ *        (3GPP TS 38.321 Sec. 5.4.4, Sec. 5.1.4, Sec. 5.1.5, Sec. 6.1.3.2).
+ *
+ * Covers every audit root cause and interaction:
+ *  (1) NrUeMac unit test: connected-mode sr-TransMax fallback CBRA receives a RAR carrying a
+ *      fresh INITIAL_RANDOM_ACCESS T-C-RNTI R2 != R1. Verifies NrUeMac preserves m_rnti = R1,
+ *      never pushes SetTemporaryCellRnti(R2), preserves non-Msg3 UL HARQ process buffers and
+ *      tracked NDI state, transmits C-RNTI MAC CE (LCID 58, 16-bit big-endian R1) and SHORT_BSR
+ *      on the Msg3 grant, and drains buffered DRB data on subsequent UL DCI for R1.
+ *  (2) NrUeMac lifecycle edge cases: (2A) RAR timeout retry #1 -> retry #2 preserves fallback
+ *      state; (2B) default SrProhibitTimer=10 ms / SrTransMax=64 (640 ms) under 2-hop GEO NTN
+ *      offset (540 ms) with in-flight UL grant draining the buffer before GEO RAR arrives and
+ *      18-byte default Msg3 grant; (2C) EnableMsg4ContentionResolution=true contention
+ *      resolution via UL DCI on R1 plus post-DoReset() initial-access CBRA non-regression.
+ *  (3) NrUeRrc + paired FDD DL/UL NrUePhy/NrUeMac test: (3A) direct DoSetTemporaryCellRnti(R2)
+ *      in CONNECTED_NORMALLY refuses to overwrite R1 across RRC, both PHYs, both SpectrumPhys,
+ *      and both MACs; (3B) integrated sr-TransMax fallback RAR through RouteIngoingCtrlMsgs
+ *      preserves R1 everywhere, transmits Msg3 on ulPhy, and keeps dlPhy accepting DL DCIs for
+ *      R1; (3C) Disconnect()/LeaveConnectedMode() -> IDLE_RANDOM_ACCESS still adopts a new
+ *      T-C-RNTI cleanly.
+ *  (4) Real NrUeMac -> real NrGnbMac + NrMacSchedulerTdmaRR Msg3 C-RNTI MAC CE + BSR routing:
+ *      with zero PUCCH SRs delivered to gNB MAC, Msg3 emitted by NrUeMac on T-C-RNTI R2 causes
+ *      gNB MAC/scheduler to grant UL DATA resources on active C-RNTI R1 (not dummy R2) and
+ *      deliver the buffered DRB PDU to R1's gNB RLC SAP user.
+ *  (5) Full end-to-end NrHelper FDD LEO NTN (Real RRC, real EPC, bidirectional DL + UL UDP):
+ *      under sustained PUCCH SR outage (zero SRs reaching gNB MAC during recovery), connected-mode
+ *      sr-TransMax fallback CBRA preserves R1 on NrUeRrc and both FDD PHYs/MACs, keeps 100% of
+ *      DL UDP packets flowing without interruption, recovers 100% of UL UDP packets via Msg3
+ *      C-RNTI MAC CE + BSR on R1, and continues cleanly once PUCCH SR returns.
+ */
+class NrNtnConnectedSrTransMaxFallbackRachTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnConnectedSrTransMaxFallbackRachTestCase()
+        : TestCase("Connected-mode sr-TransMax fallback RACH active C-RNTI preservation, HARQ "
+                   "retention, Msg3 C-RNTI CE + BSR, and DL and UL recovery (TS 38.321 Sec. "
+                   "5.4.4, 5.1.4, 5.1.5, 6.1.3.2)")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured UL MAC PDU handed from NrUeMac to NrPhySapProvider::SendMacPdu().
+     */
+    struct CapturedMacPdu
+    {
+        Ptr<Packet> packet;            ///< Copy of transmitted MAC sub-PDU packet
+        SfnSf sfnSf;                   ///< Target UL slot passed to SendMacPdu
+        uint8_t symStart{0};           ///< Starting OFDM symbol index
+        uint16_t sendRnti{0};          ///< RNTI argument passed to SendMacPdu (for PHY burst key)
+        bool hasBearerTag{false};      ///< Whether NrRadioBearerTag was attached
+        uint16_t tagRnti{0};           ///< RNTI carried in NrRadioBearerTag
+        uint8_t tagLcid{0};            ///< LCID carried in NrRadioBearerTag
+        std::vector<uint8_t> rawBytes; ///< Full serialized bytes of the MAC sub-PDU
+        Time txTime;                   ///< Simulation timestamp when SendMacPdu was invoked
+    };
+
+    /**
+     * @brief Decoded summary of Msg3 MAC CEs captured from NrUeMac::RecvRaResponse().
+     */
+    struct DecodedMsg3Summary
+    {
+        uint32_t totalBytes{0};                 ///< Sum of serialized bytes across all Msg3 PDUs
+        uint32_t crntiCeCount{0};               ///< Count of LCID 58 (C_RNTI) sub-PDUs
+        uint32_t crntiCeSize{0};                ///< Serialized size of last C_RNTI sub-PDU
+        uint16_t decodedCrntiBigEndian{0};      ///< 16-bit big-endian C-RNTI (TS 38.321 6.1.3.2)
+        uint32_t shortBsrCount{0};              ///< Count of LCID 61 (SHORT_BSR) sub-PDUs
+        std::array<uint8_t, 4> bsrLevels{};     ///< Last decoded SHORT_BSR LCG 0..3 levels
+        std::array<uint64_t, 4> bsrBytes{};     ///< Converted buffer sizes for LCG 0..3
+        bool allSendRntiMatchMsg3Dci{true};     ///< True if every PDU used expected SendMacPdu RNTI
+        bool allSlotAndSymMatchMsg3Dci{true};   ///< True if every PDU matched Msg3 slot and symbol
+    };
+
+    /**
+     * @brief Mock NrPhySapProvider for NrUeMac unit tests capturing all MAC PDUs, SRs, and
+     *        RACH preambles without stripping headers or tags.
+     */
+    class SrFallbackMockPhySapProvider : public NrPhySapProvider
+    {
+      public:
+        void SendMacPdu(const Ptr<Packet>& p,
+                        const SfnSf& sfnSf,
+                        uint8_t symStart,
+                        uint16_t rnti) override
+        {
+            CapturedMacPdu rec{};
+            rec.packet = p->Copy();
+            rec.sfnSf = sfnSf;
+            rec.symStart = symStart;
+            rec.sendRnti = rnti;
+            rec.txTime = Simulator::Now();
+
+            NrRadioBearerTag tag;
+            if (p->PeekPacketTag(tag))
+            {
+                rec.hasBearerTag = true;
+                rec.tagRnti = tag.GetRnti();
+                rec.tagLcid = tag.GetLcid();
+            }
+
+            rec.rawBytes.resize(p->GetSize());
+            if (!rec.rawBytes.empty())
+            {
+                p->CopyData(rec.rawBytes.data(), static_cast<uint32_t>(rec.rawBytes.size()));
+            }
+            txPdus.push_back(std::move(rec));
+        }
+
+        void SendControlMessage(Ptr<NrControlMessage> msg) override
+        {
+            if (msg && msg->GetMessageType() == NrControlMessage::SR)
+            {
+                auto sr = DynamicCast<NrSRMessage>(msg);
+                srTxs.emplace_back(Simulator::Now(), sr ? sr->GetRNTI() : 0);
+            }
+        }
+
+        void SendRachPreamble(uint8_t preambleId, uint8_t raRnti) override
+        {
+            preambles.push_back(RachLifecyclePreambleTx{Simulator::Now(), preambleId, raRnti});
+        }
+
+        void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override
+        {
+            (void)slotAllocInfo;
+        }
+
+        void NotifyConnectionSuccessful() override
+        {
+            ++notifyConnectionSuccessfulCount;
+        }
+
+        BeamId GetBeamId(uint8_t rnti) const override
+        {
+            (void)rnti;
+            return BeamId(0, 0);
+        }
+
+        Ptr<const SpectrumModel> GetSpectrumModel() override
+        {
+            return nullptr;
+        }
+
+        uint16_t GetBwpId() const override
+        {
+            return bwpId;
+        }
+
+        uint16_t GetCellId() const override
+        {
+            return cellId;
+        }
+
+        uint32_t GetSymbolsPerSlot() const override
+        {
+            return 14;
+        }
+
+        Time GetSlotPeriod() const override
+        {
+            return slotPeriod;
+        }
+
+        Time GetNtnRaWindowOffset() const override
+        {
+            return ntnRaWindowOffset;
+        }
+
+        uint32_t GetRbNum() const override
+        {
+            return 50;
+        }
+
+        void RegisterToGnb(uint16_t newCellId) override
+        {
+            cellId = newCellId;
+        }
+
+        uint32_t GetArfcn() const override
+        {
+            return 100;
+        }
+
+        Time ntnRaWindowOffset{MilliSeconds(0)};        ///< NTN ra-ResponseWindow offset
+        Time slotPeriod{MilliSeconds(1)};               ///< Slot duration
+        uint16_t cellId{1};                             ///< Serving cell ID
+        uint16_t bwpId{0};                              ///< BWP ID
+        uint32_t notifyConnectionSuccessfulCount{0};    ///< Connection-successful call counter
+        std::vector<std::pair<Time, uint16_t>> srTxs;   ///< Timestamped SR transmissions (RNTI)
+        std::vector<RachLifecyclePreambleTx> preambles; ///< Recorded RACH preambles
+        std::vector<CapturedMacPdu> txPdus;             ///< Recorded MAC sub-PDUs
+    };
+
+    /**
+     * @brief Decode Msg3 sub-PDUs captured during RecvRaResponse() for C-RNTI MAC CE and
+     *        SHORT_BSR verification (3GPP TS 38.321 Sec. 5.1.4, Sec. 5.4.5, Sec. 6.1.3.2).
+     *
+     * @param pdus Captured MAC sub-PDUs emitted during RecvRaResponse().
+     * @param expectedSendRnti Expected RNTI argument passed to SendMacPdu (ulMsg3Dci->m_rnti).
+     * @param expectedSfn Expected Msg3 UL slot (rxSfnSf + k2Delay).
+     * @param expectedSymStart Expected Msg3 starting OFDM symbol.
+     * @return Populated DecodedMsg3Summary.
+     */
+    static DecodedMsg3Summary DecodeMsg3SubPdus(const std::vector<CapturedMacPdu>& pdus,
+                                                uint16_t expectedSendRnti,
+                                                const SfnSf& expectedSfn,
+                                                uint8_t expectedSymStart)
+    {
+        DecodedMsg3Summary out{};
+        for (const auto& rec : pdus)
+        {
+            out.totalBytes += static_cast<uint32_t>(rec.rawBytes.size());
+            if (rec.sendRnti != expectedSendRnti)
+            {
+                out.allSendRntiMatchMsg3Dci = false;
+            }
+            if (!(rec.sfnSf == expectedSfn) || rec.symStart != expectedSymStart)
+            {
+                out.allSlotAndSymMatchMsg3Dci = false;
+            }
+            if (!rec.packet || rec.rawBytes.empty())
+            {
+                continue;
+            }
+            // Peek the leading 1-byte fixed-size UL MAC subheader LCID (bits 0..5).
+            const uint8_t lcid = static_cast<uint8_t>(rec.rawBytes[0] & 0x3Fu);
+            if (lcid == NrMacHeaderFsUl::C_RNTI)
+            {
+                ++out.crntiCeCount;
+                out.crntiCeSize = static_cast<uint32_t>(rec.rawBytes.size());
+                if (rec.rawBytes.size() >= 3)
+                {
+                    out.decodedCrntiBigEndian = static_cast<uint16_t>(
+                        (static_cast<uint16_t>(rec.rawBytes[1]) << 8) |
+                        static_cast<uint16_t>(rec.rawBytes[2]));
+                }
+            }
+            else if (lcid == NrMacHeaderFsUl::SHORT_BSR)
+            {
+                Ptr<Packet> copy = rec.packet->Copy();
+                NrMacShortBsrCe bsrCe;
+                copy->RemoveHeader(bsrCe);
+                ++out.shortBsrCount;
+                out.bsrLevels = {bsrCe.m_bufferSizeLevel_0,
+                                 bsrCe.m_bufferSizeLevel_1,
+                                 bsrCe.m_bufferSizeLevel_2,
+                                 bsrCe.m_bufferSizeLevel_3};
+                for (std::size_t g = 0; g < 4; ++g)
+                {
+                    out.bsrBytes[g] = NrMacShortBsrCe::FromLevelToBytes(out.bsrLevels[g]);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * @brief Build a deterministic RachConfig.
+     *
+     * @param preambleTransMax Maximum preamble retransmissions before RA failure.
+     * @param raResponseWindowSize ra-ResponseWindow duration in slots.
+     * @param numberOfRaPreambles Number of CBRA preambles.
+     * @return Populated RachConfig struct.
+     */
+    static NrUeCmacSapProvider::RachConfig MakeRachConfig(uint8_t preambleTransMax,
+                                                          uint8_t raResponseWindowSize = 10,
+                                                          uint8_t numberOfRaPreambles = 52)
+    {
+        NrUeCmacSapProvider::RachConfig rc{};
+        rc.numberOfRaPreambles = numberOfRaPreambles;
+        rc.preambleTransMax = preambleTransMax;
+        rc.raResponseWindowSize = raResponseWindowSize;
+        rc.connEstFailCount = 1;
+        return rc;
+    }
+
+    /**
+     * @brief Build a logical channel configuration.
+     *
+     * @param priority Logical channel priority (lower value = higher priority).
+     * @param lcg Logical channel group (0..3).
+     * @return Populated LogicalChannelConfig struct.
+     */
+    static NrUeCmacSapProvider::LogicalChannelConfig MakeLcConfig(uint8_t priority, uint8_t lcg)
+    {
+        NrUeCmacSapProvider::LogicalChannelConfig cfg{};
+        cfg.priority = priority;
+        cfg.fiveQi = NrQosFlow::NGBR_LOW_LAT_EMBB;
+        cfg.prioritizedBitRateKbps = 0;
+        cfg.bucketSizeDurationMs = 0;
+        cfg.logicalChannelGroup = lcg;
+        return cfg;
+    }
+
+    /**
+     * @brief Build a BSR parameters struct with pending TX bytes.
+     *
+     * @param rnti UE RNTI.
+     * @param lcid Logical channel ID.
+     * @param txBytes Pending TX queue bytes.
+     * @return Populated BufferStatusReportParameters struct.
+     */
+    static NrMacSapProvider::BufferStatusReportParameters MakeTxBsr(uint16_t rnti,
+                                                                    uint8_t lcid,
+                                                                    uint32_t txBytes)
+    {
+        NrMacSapProvider::BufferStatusReportParameters bsr{};
+        bsr.rnti = rnti;
+        bsr.lcid = lcid;
+        bsr.txQueueSize = txBytes;
+        bsr.txQueueHolDelay = 0;
+        bsr.retxQueueSize = 0;
+        bsr.retxQueueHolDelay = 0;
+        bsr.statusPduSize = 0;
+        bsr.expBsrTimer = false;
+        return bsr;
+    }
+
+    /**
+     * @brief Build a RAR control message with explicit rxSfnSf, k2Delay, symStart, TB size, and
+     *        Msg3 HARQ process ID.
+     *
+     * @param preambleId Matching RA preamble ID.
+     * @param tcRnti Temporary C-RNTI carried in the RAR UL Msg3 grant.
+     * @param rxSfnSf Slot in which the RAR is received.
+     * @param k2Delay K2 slot delay for Msg3.
+     * @param symStart Starting OFDM symbol for Msg3.
+     * @param tbSize Msg3 UL grant TB size in bytes.
+     * @param harqPid Msg3 UL HARQ process ID.
+     * @return Constructed NrRarMessage.
+     */
+    static Ptr<NrRarMessage> MakeRarMsg(uint8_t preambleId,
+                                        uint16_t tcRnti,
+                                        const SfnSf& rxSfnSf,
+                                        uint32_t k2Delay = 4,
+                                        uint8_t symStart = 2,
+                                        uint32_t tbSize = 64,
+                                        uint8_t harqPid = 0)
+    {
+        Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+        rarMsg->SetRaRnti(1);
+        rarMsg->SetRxSfnSf(rxSfnSf);
+        NrRarMessage::Rar rar{};
+        rar.rapId = preambleId;
+        rar.rarPayload.raPreambleId = preambleId;
+        rar.rarPayload.k2Delay = k2Delay;
+        rar.rarPayload.ulMsg3Dci = std::make_shared<DciInfoElementTdma>(tcRnti,
+                                                                        DciInfoElementTdma::UL,
+                                                                        symStart,
+                                                                        10,
+                                                                        10,
+                                                                        1,
+                                                                        nullptr,
+                                                                        tbSize,
+                                                                        1,
+                                                                        0,
+                                                                        DciInfoElementTdma::MSG3,
+                                                                        0,
+                                                                        0);
+        rar.rarPayload.ulMsg3Dci->m_harqProcess = harqPid;
+        rarMsg->AddRar(rar);
+        return rarMsg;
+    }
+
+    /**
+     * @brief Build an UL DATA DCI message using TS 38.321 1-bit NDI toggle semantics.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param harqPid UL HARQ process ID.
+     * @param ndiToggle 1-bit NDI toggle value (0 or 1).
+     * @param legacyNdi Legacy NDI field (1 for new TX, 0 for RETX).
+     * @param tbSize Transport block size in bytes.
+     * @return Constructed NrUlDciMessage.
+     */
+    static Ptr<NrUlDciMessage> MakeToggleUlDci(uint16_t rnti,
+                                               uint8_t harqPid,
+                                               uint8_t ndiToggle,
+                                               uint8_t legacyNdi,
+                                               uint32_t tbSize)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        10,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        legacyNdi,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        0);
+        dci->m_harqProcess = harqPid;
+        dci->m_hasNdiToggle = true;
+        dci->m_ndiToggle = ndiToggle;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(2);
+        return msg;
+    }
+
+    /**
+     * @brief Extract non-BSR, non-C-RNTI data sub-PDU LCID and first payload byte from a
+     *        CapturedMacPdu emitted by NrUeMac::DoTransmitPdu().
+     *
+     * @param rec Captured MAC sub-PDU record.
+     * @param outLcid Output variable-size MAC subheader LCID.
+     * @param outFirstByte Output first payload byte after removing NrMacHeaderVs.
+     * @return True if @p rec is a variable-size data sub-PDU (LCID < 53).
+     */
+    static bool ExtractDataSubPdu(const CapturedMacPdu& rec,
+                                  uint8_t* outLcid,
+                                  uint8_t* outFirstByte)
+    {
+        if (!rec.packet || rec.rawBytes.empty())
+        {
+            return false;
+        }
+        const uint8_t lcid = static_cast<uint8_t>(rec.rawBytes[0] & 0x3Fu);
+        if (lcid == NrMacHeaderFsUl::SHORT_BSR || lcid == NrMacHeaderFsUl::C_RNTI)
+        {
+            return false;
+        }
+        Ptr<Packet> copy = rec.packet->Copy();
+        NrMacHeaderVs vsHdr;
+        copy->RemoveHeader(vsHdr);
+        *outLcid = vsHdr.GetLcId();
+        uint8_t first = 0;
+        if (copy->GetSize() > 0)
+        {
+            copy->CopyData(&first, 1);
+        }
+        *outFirstByte = first;
+        return true;
+    }
+
+    /**
+     * Sub-test 1: Standalone NrUeMac connected-mode sr-TransMax fallback CBRA must preserve active
+     * C-RNTI R1, skip SetTemporaryCellRnti(R2), retain non-Msg3 UL HARQ buffers and tracked NDI
+     * state, transmit C-RNTI MAC CE (LCID 58, 16-bit big-endian R1) + SHORT_BSR on Msg3, and
+     * drain buffered DRB data on a subsequent UL DCI addressed to R1.
+     */
+    void RunUeMacSrFallbackPreservesRntiHarqAndSendsMsg3CeCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        // Use a non-trivial 2-byte active C-RNTI so big-endian encoding (0x01, 0x2A) is distinct
+        // from little-endian (0x2A, 0x01).
+        constexpr uint16_t ACTIVE_CRNTI = 0x012A;
+        constexpr uint16_t FRESH_TCRNTI = 0x024B;
+        constexpr uint32_t MSG3_K2 = 4;
+        constexpr uint8_t MSG3_SYM_START = 2;
+        constexpr uint32_t MSG3_TBS = 64;
+        const SfnSf rarRxSfn(10, 0, 0, 0);
+
+        SrFallbackMockPhySapProvider phySap;
+        phySap.ntnRaWindowOffset = MilliSeconds(0);
+        phySap.slotPeriod = MilliSeconds(1);
+        RachLifecycleMockCmacSapUser cmacUser;
+        RachLifecycleMockMacSapUser lc0User;
+        lc0User.payloadBytes = 12;
+        lc0User.payloadMarker = 0x11;
+        RachLifecycleMockMacSapUser lc3User;
+        lc3User.payloadBytes = 40;
+        lc3User.payloadMarker = 0xAB;
+
+        Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+        RachLifecycleCleanupGuard cleanup{mac};
+
+        mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(false));
+        mac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+        mac->SetAttribute("SrTransMax", UintegerValue(3));
+        mac->SetNumHarqProcess(16);
+        mac->SetPhySapProvider(&phySap);
+        mac->SetUeCmacSapUser(&cmacUser);
+        lc0User.macSapProvider = mac->GetUeMacSapProvider();
+        lc3User.macSapProvider = mac->GetUeMacSapProvider();
+        mac->GetUeCmacSapProvider()->SetImsi(201);
+        mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+        mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+        mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(4, 10, 52));
+        mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+
+        // Step 1: Complete genuine initial CBRA -> active C-RNTI = ACTIVE_CRNTI (0x012A).
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+            mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+        });
+        Simulator::Schedule(MilliSeconds(4), [&]() {
+            NS_ASSERT(!phySap.preambles.empty());
+            mac->GetPhySapUser()->ReceiveControlMessage(
+                MakeRarMsg(phySap.preambles.back().preambleId,
+                           ACTIVE_CRNTI,
+                           SfnSf(0, 4, 0, 0)));
+            mac->GetUeCmacSapProvider()->NotifyConnectionSuccessful();
+        });
+
+        // Step 2: Populate non-Msg3 UL HARQ processes PID 3 (marker 0xAB, ndiToggle=1) and
+        // PID 5 (marker 0xCD, ndiToggle=0) before connected-mode sr-TransMax fallback.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            lc3User.payloadBytes = 40;
+            lc3User.payloadMarker = 0xAB;
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 40));
+            mac->GetPhySapUser()->ReceiveControlMessage(
+                MakeToggleUlDci(ACTIVE_CRNTI, 3, 1, 1, 128));
+        });
+        Simulator::Schedule(MilliSeconds(12), [&]() {
+            lc3User.payloadBytes = 40;
+            lc3User.payloadMarker = 0xCD;
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 40));
+            mac->GetPhySapUser()->ReceiveControlMessage(
+                MakeToggleUlDci(ACTIVE_CRNTI, 5, 0, 1, 128));
+        });
+
+        // Step 3: Backlog LC3 (120 B on LCG 1) and drive SrTransMax = 3 unanswered SRs (at t = 20,
+        // 30, 40 ms), triggering connected-mode sr-TransMax fallback CBRA at t = 50 ms.
+        std::size_t tempRntiCountBeforeFallback = 0;
+        std::size_t raSuccessBeforeFallback = 0;
+        uint32_t lc0TxOppBeforeFallback = 0;
+        std::size_t preamblesBeforeFallback = 0;
+        std::size_t srCountBeforeFallback = 0;
+
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            tempRntiCountBeforeFallback = cmacUser.tempRntis.size();
+            raSuccessBeforeFallback = cmacUser.raSuccessTimes.size();
+            lc0TxOppBeforeFallback = lc0User.txOppCount;
+            preamblesBeforeFallback = phySap.preambles.size();
+            srCountBeforeFallback = phySap.srTxs.size();
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 120));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(2, 0, 0, 0));
+        });
+        Simulator::Schedule(MilliSeconds(30), [&]() {
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 120));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(3, 0, 0, 0));
+        });
+        Simulator::Schedule(MilliSeconds(40), [&]() {
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 120));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(4, 0, 0, 0));
+        });
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 120));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(5, 0, 0, 0));
+        });
+
+        // Step 4: Deliver RAR inside ra-ResponseWindow (t = 53 ms) carrying fresh
+        // INITIAL_RANDOM_ACCESS T-C-RNTI = FRESH_TCRNTI (0x024B) != ACTIVE_CRNTI (0x012A).
+        std::vector<CapturedMacPdu> msg3Pdus;
+        uint16_t rntiAfterFallbackRar = 0;
+        Simulator::Schedule(MilliSeconds(53), [&]() {
+            phySap.txPdus.clear();
+            NS_ASSERT(phySap.preambles.size() > preamblesBeforeFallback);
+            mac->GetPhySapUser()->ReceiveControlMessage(
+                MakeRarMsg(phySap.preambles.back().preambleId,
+                           FRESH_TCRNTI,
+                           rarRxSfn,
+                           MSG3_K2,
+                           MSG3_SYM_START,
+                           MSG3_TBS,
+                           0));
+            msg3Pdus = phySap.txPdus;
+            rntiAfterFallbackRar = mac->GetRnti();
+        });
+
+        // Step 5: Probe non-Msg3 HARQ PID 3 (same NDI toggle 1 -> RETX) and PID 5 (same NDI
+        // toggle 0 -> RETX) using ACTIVE_CRNTI. Switch lc3User.payloadMarker to 0x7E and record
+        // lc3User.txOppCount so a wiped m_ulHarqLastNdi triggering SendNewData() cannot spoof a
+        // retained HARQ retransmission.
+        std::vector<CapturedMacPdu> retxPid3Pdus;
+        std::vector<CapturedMacPdu> retxPid5Pdus;
+        uint32_t lc3TxOppBeforeHarqProbes = 0;
+        uint32_t lc3TxOppAfterHarqProbes = 0;
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            lc3User.payloadBytes = 120;
+            lc3User.payloadMarker = 0x7E;
+            lc3TxOppBeforeHarqProbes = lc3User.txOppCount;
+            phySap.txPdus.clear();
+            mac->GetPhySapUser()->ReceiveControlMessage(
+                MakeToggleUlDci(ACTIVE_CRNTI, 3, 1, 0, 128));
+            retxPid3Pdus = phySap.txPdus;
+        });
+        Simulator::Schedule(MilliSeconds(62), [&]() {
+            phySap.txPdus.clear();
+            mac->GetPhySapUser()->ReceiveControlMessage(
+                MakeToggleUlDci(ACTIVE_CRNTI, 5, 0, 0, 128));
+            retxPid5Pdus = phySap.txPdus;
+            lc3TxOppAfterHarqProbes = lc3User.txOppCount;
+        });
+
+        // Step 6: Deliver recovered new-TX UL DCI on ACTIVE_CRNTI (PID 1) and verify buffered LC3
+        // data transmits with ACTIVE_CRNTI.
+        std::vector<CapturedMacPdu> recoveredDataPdus;
+        uint32_t lc3TxOppBeforeGrant = 0;
+        uint32_t lc3TxOppAfterGrant = 0;
+        Simulator::Schedule(MilliSeconds(65), [&]() {
+            lc3User.payloadBytes = 120;
+            lc3User.payloadMarker = 0x7E;
+            lc3TxOppBeforeGrant = lc3User.txOppCount;
+            phySap.txPdus.clear();
+            mac->GetPhySapUser()->ReceiveControlMessage(
+                MakeToggleUlDci(ACTIVE_CRNTI, 1, 1, 1, 256));
+            recoveredDataPdus = phySap.txPdus;
+            lc3TxOppAfterGrant = lc3User.txOppCount;
+        });
+
+        Simulator::Stop(MilliSeconds(80));
+        Simulator::Run();
+
+        SfnSf expectedMsg3Sfn = rarRxSfn;
+        expectedMsg3Sfn.Add(MSG3_K2);
+        const DecodedMsg3Summary msg3 =
+            DecodeMsg3SubPdus(msg3Pdus, FRESH_TCRNTI, expectedMsg3Sfn, MSG3_SYM_START);
+
+        NS_TEST_EXPECT_MSG_EQ(phySap.srTxs.size() - srCountBeforeFallback,
+                              3u,
+                              "Sub-test 1: Precondition: exactly SrTransMax=3 SRs sent before "
+                              "fallback CBRA");
+        NS_TEST_EXPECT_MSG_EQ(phySap.preambles.size() - preamblesBeforeFallback,
+                              1u,
+                              "Sub-test 1: Precondition: sr-TransMax must trigger 1 fallback CBRA "
+                              "preamble");
+        NS_TEST_EXPECT_MSG_EQ(
+            rntiAfterFallbackRar,
+            ACTIVE_CRNTI,
+            "Sub-test 1: NrUeMac::RecvRaResponse() on connected-mode sr-TransMax fallback must "
+            "preserve active C-RNTI R1 (0x012A), never overwriting m_rnti with T-C-RNTI R2 "
+            "(0x024B) (TS 38.321 Sec. 5.1.4 / 5.1.5)");
+        NS_TEST_EXPECT_MSG_EQ(
+            cmacUser.tempRntis.size(),
+            tempRntiCountBeforeFallback,
+            "Sub-test 1: NrUeMac::RecvRaResponse() on connected-mode sr-TransMax fallback must "
+            "not invoke SetTemporaryCellRnti(R2) to overwrite RRC/PHY/MAC RNTIs");
+        NS_TEST_EXPECT_MSG_EQ(
+            cmacUser.raSuccessTimes.size(),
+            raSuccessBeforeFallback + 1u,
+            "Sub-test 1: Connected-mode sr-TransMax fallback RAR must notify RA completion once");
+        NS_TEST_EXPECT_MSG_EQ(cmacUser.raFailTimes.size(),
+                              0u,
+                              "Sub-test 1: Connected-mode sr-TransMax fallback must not fail RA");
+        NS_TEST_EXPECT_MSG_EQ(lc0User.txOppCount,
+                              lc0TxOppBeforeFallback,
+                              "Sub-test 1: Connected-mode sr-TransMax fallback Msg3 must not "
+                              "trigger CCCH (LC0) transmission");
+
+        // Msg3 C-RNTI MAC CE (TS 38.321 Sec. 5.1.4 / Sec. 6.1.3.2) + SHORT_BSR (Sec. 5.4.5).
+        NS_TEST_EXPECT_MSG_GT(msg3Pdus.size(),
+                              0u,
+                              "Sub-test 1: Connected-mode sr-TransMax fallback RAR must transmit "
+                              "Msg3 MAC CE sub-PDUs instead of leaving Msg3 empty");
+        NS_TEST_EXPECT_MSG_EQ(msg3.allSendRntiMatchMsg3Dci,
+                              true,
+                              "Sub-test 1: Msg3 sub-PDUs must be submitted to SendMacPdu under "
+                              "ulMsg3Dci->m_rnti (T-C-RNTI R2) so NrUePhy::UlData() locates the "
+                              "Msg3 PacketBurst");
+        NS_TEST_EXPECT_MSG_EQ(msg3.allSlotAndSymMatchMsg3Dci,
+                              true,
+                              "Sub-test 1: Msg3 sub-PDUs must target exact (rxSfnSf + k2Delay, "
+                              "symStart)");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(msg3.totalBytes,
+                                    MSG3_TBS,
+                                    "Sub-test 1: Total Msg3 bytes must fit within ulMsg3Dci TBS");
+        NS_TEST_EXPECT_MSG_EQ(
+            msg3.crntiCeCount,
+            1u,
+            "Sub-test 1: Connected-mode sr-TransMax fallback Msg3 must include 1 C-RNTI MAC CE "
+            "(LCID 58, TS 38.321 Sec. 5.1.4 / Sec. 6.1.3.2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            msg3.crntiCeSize,
+            3u,
+            "Sub-test 1: C-RNTI MAC CE sub-PDU must be 3 bytes (1 B NrMacHeaderFsUl LCID 58 + "
+            "2 B 16-bit C-RNTI per TS 38.321 Sec. 6.1.3.2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            msg3.decodedCrntiBigEndian,
+            ACTIVE_CRNTI,
+            "Sub-test 1: C-RNTI MAC CE payload must encode active C-RNTI R1 (0x012A) in network "
+            "byte order (TS 38.321 Sec. 6.1.3.2 Fig. 6.1.3.2-1)");
+        NS_TEST_EXPECT_MSG_EQ(
+            msg3.shortBsrCount,
+            1u,
+            "Sub-test 1: Connected-mode sr-TransMax fallback Msg3 must include SHORT_BSR CE "
+            "(LCID 61) when UL data is backlogged (TS 38.321 Sec. 5.4.5)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            msg3.bsrBytes[1],
+            120u,
+            "Sub-test 1: Msg3 SHORT_BSR must advertise >= 120 B pending on LCG 1 (LC3)");
+
+        // Non-Msg3 UL HARQ buffers and tracked NDI state preserved across fallback RAR.
+        NS_TEST_EXPECT_MSG_EQ(
+            lc3TxOppAfterHarqProbes,
+            lc3TxOppBeforeHarqProbes,
+            "Sub-test 1: Same-NDI probes for PID 3 and PID 5 must trigger HARQ RETX (zero new "
+            "LC3 TxOpportunities), proving m_ulHarqLastNdi was not wiped by FlushUlHarqBuffers()");
+        bool pid3Found = false;
+        uint8_t pid3Lcid = 255;
+        uint8_t pid3Marker = 0;
+        uint16_t pid3TagRnti = 0;
+        for (const auto& rec : retxPid3Pdus)
+        {
+            if (ExtractDataSubPdu(rec, &pid3Lcid, &pid3Marker))
+            {
+                pid3Found = true;
+                pid3TagRnti = rec.tagRnti;
+                break;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            pid3Found,
+            true,
+            "Sub-test 1: Connected-mode sr-TransMax fallback RAR must NOT flush non-Msg3 UL HARQ "
+            "PID 3 buffer or wipe m_ulHarqLastNdi[3]");
+        if (pid3Found)
+        {
+            NS_TEST_EXPECT_MSG_EQ(+pid3Lcid, 3u, "Sub-test 1: Retained PID 3 RETX LCID");
+            NS_TEST_EXPECT_MSG_EQ(pid3TagRnti, ACTIVE_CRNTI, "Sub-test 1: Retained PID 3 RNTI");
+            NS_TEST_EXPECT_MSG_EQ(+pid3Marker, 0xABu, "Sub-test 1: Retained PID 3 payload marker");
+        }
+
+        bool pid5Found = false;
+        uint8_t pid5Lcid = 255;
+        uint8_t pid5Marker = 0;
+        uint16_t pid5TagRnti = 0;
+        for (const auto& rec : retxPid5Pdus)
+        {
+            if (ExtractDataSubPdu(rec, &pid5Lcid, &pid5Marker))
+            {
+                pid5Found = true;
+                pid5TagRnti = rec.tagRnti;
+                break;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            pid5Found,
+            true,
+            "Sub-test 1: Connected-mode sr-TransMax fallback RAR must NOT flush non-Msg3 UL HARQ "
+            "PID 5 buffer or wipe m_ulHarqLastNdi[5]");
+        if (pid5Found)
+        {
+            NS_TEST_EXPECT_MSG_EQ(+pid5Lcid, 3u, "Sub-test 1: Retained PID 5 RETX LCID");
+            NS_TEST_EXPECT_MSG_EQ(pid5TagRnti, ACTIVE_CRNTI, "Sub-test 1: Retained PID 5 RNTI");
+            NS_TEST_EXPECT_MSG_EQ(+pid5Marker, 0xCDu, "Sub-test 1: Retained PID 5 payload marker");
+        }
+
+        // Subsequent UL grant on ACTIVE_CRNTI drains buffered LC3 data on ACTIVE_CRNTI.
+        NS_TEST_EXPECT_MSG_EQ(lc3TxOppAfterGrant - lc3TxOppBeforeGrant,
+                              1u,
+                              "Sub-test 1: Recovered UL DCI on R1 must trigger LC3 TxOpportunity");
+        bool recoveredLc3Found = false;
+        uint8_t recoveredLcid = 255;
+        uint8_t recoveredMarker = 0;
+        uint16_t recoveredTagRnti = 0;
+        for (const auto& rec : recoveredDataPdus)
+        {
+            if (ExtractDataSubPdu(rec, &recoveredLcid, &recoveredMarker))
+            {
+                recoveredLc3Found = true;
+                recoveredTagRnti = rec.tagRnti;
+                break;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(recoveredLc3Found,
+                              true,
+                              "Sub-test 1: Recovered UL grant must transmit buffered LC3 data");
+        if (recoveredLc3Found)
+        {
+            NS_TEST_EXPECT_MSG_EQ(+recoveredLcid, 3u, "Sub-test 1: Recovered UL data LCID");
+            NS_TEST_EXPECT_MSG_EQ(recoveredTagRnti,
+                                  ACTIVE_CRNTI,
+                                  "Sub-test 1: Recovered UL data must carry active C-RNTI R1");
+            NS_TEST_EXPECT_MSG_EQ(+recoveredMarker, 0x7Eu, "Sub-test 1: Recovered UL data marker");
+        }
+    }
+
+    /**
+     * Sub-test 2: NrUeMac connected-mode sr-TransMax fallback edge cases:
+     *  (2A) RAR timeout retry #1 -> retry #2 preserves fallback state and active C-RNTI.
+     *  (2B) Default SrProhibitTimer=10 ms / SrTransMax=64 (640 ms) under 2-hop GEO NTN offset
+     *       (540 ms) when an in-flight UL grant drains the buffer before the GEO RAR arrives
+     *       (18-byte default gNB Msg3 grant).
+     *  (2C) EnableMsg4ContentionResolution=true contention resolution via UL DCI on R1, followed
+     *       by DoReset() + fresh initial-access CBRA adopting new T-C-RNTI R3 cleanly.
+     */
+    void RunSrFallbackRetryDefaultGeoAndResetLifecycleCheck()
+    {
+        // Part 2A: RAR timeout retry preserves connected-mode sr-TransMax fallback state.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            constexpr uint16_t ACTIVE_CRNTI = 0x0033;
+            constexpr uint16_t RETRY_TCRNTI = 0x0099;
+            const SfnSf rar2RxSfn(8, 0, 0, 0);
+
+            SrFallbackMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            RachLifecycleMockMacSapUser lc3User;
+            lc3User.payloadBytes = 40;
+            lc3User.payloadMarker = 0xEE;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+            mac->SetAttribute("SrTransMax", UintegerValue(2));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc3User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(202);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+
+            uint32_t raTimeoutCount = 0;
+            mac->TraceConnectWithoutContext(
+                "RaResponseTimeout",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt, uint64_t, bool, uint8_t, uint8_t) { ++(*cnt); },
+                    &raTimeoutCount));
+
+            // Initial attach -> R1 = 0x0033, then populate HARQ PID 4 (marker 0xEE).
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(4), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMsg(phySap.preambles.back().preambleId,
+                               ACTIVE_CRNTI,
+                               SfnSf(0, 4, 0, 0)));
+                mac->GetUeCmacSapProvider()->NotifyConnectionSuccessful();
+            });
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 40));
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeToggleUlDci(ACTIVE_CRNTI, 4, 1, 1, 128));
+            });
+
+            std::size_t tempRntiBeforeFallback = 0;
+            std::size_t preamblesBeforeFallback = 0;
+            // Drive 2 SRs (t = 20, 30 ms) -> fallback CBRA Attempt #1 at t = 40 ms (window
+            // [41 ms, 56 ms), timeout at t = 56 ms -> Attempt #2 window [57 ms, 72 ms)).
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                tempRntiBeforeFallback = cmacUser.tempRntis.size();
+                preamblesBeforeFallback = phySap.preambles.size();
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 150));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(2, 0, 0, 0));
+            });
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 150));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(3, 0, 0, 0));
+            });
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 150));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(4, 0, 0, 0));
+            });
+
+            // Drop Attempt #1 RAR; deliver Attempt #2 RAR at t = 60 ms.
+            std::vector<CapturedMacPdu> retryMsg3Pdus;
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                phySap.txPdus.clear();
+                NS_ASSERT(phySap.preambles.size() >= preamblesBeforeFallback + 2u);
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMsg(phySap.preambles.back().preambleId,
+                               RETRY_TCRNTI,
+                               rar2RxSfn,
+                               4,
+                               2,
+                               64,
+                               0));
+                retryMsg3Pdus = phySap.txPdus;
+            });
+
+            std::vector<CapturedMacPdu> pid4RetxPdus;
+            uint32_t lc3TxOppBeforePid4Probe = 0;
+            uint32_t lc3TxOppAfterPid4Probe = 0;
+            Simulator::Schedule(MilliSeconds(66), [&]() {
+                lc3User.payloadMarker = 0x77;
+                lc3TxOppBeforePid4Probe = lc3User.txOppCount;
+                phySap.txPdus.clear();
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeToggleUlDci(ACTIVE_CRNTI, 4, 1, 0, 128));
+                pid4RetxPdus = phySap.txPdus;
+                lc3TxOppAfterPid4Probe = lc3User.txOppCount;
+            });
+
+            Simulator::Stop(MilliSeconds(80));
+            Simulator::Run();
+
+            SfnSf expectedSfn = rar2RxSfn;
+            expectedSfn.Add(4);
+            const DecodedMsg3Summary msg3 =
+                DecodeMsg3SubPdus(retryMsg3Pdus, RETRY_TCRNTI, expectedSfn, 2);
+
+            NS_TEST_EXPECT_MSG_EQ(raTimeoutCount,
+                                  1u,
+                                  "Sub-test 2A: Precondition: Attempt #1 must time out once");
+            NS_TEST_EXPECT_MSG_EQ(
+                mac->GetRnti(),
+                ACTIVE_CRNTI,
+                "Sub-test 2A: Active C-RNTI R1 must remain preserved after RAR retry #2");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.tempRntis.size(),
+                tempRntiBeforeFallback,
+                "Sub-test 2A: Retry #2 RAR must not call SetTemporaryCellRnti(R2)");
+            NS_TEST_EXPECT_MSG_EQ(msg3.crntiCeCount,
+                                  1u,
+                                  "Sub-test 2A: Retry #2 Msg3 must include C-RNTI MAC CE");
+            NS_TEST_EXPECT_MSG_EQ(msg3.decodedCrntiBigEndian,
+                                  ACTIVE_CRNTI,
+                                  "Sub-test 2A: Retry #2 C-RNTI MAC CE must carry R1");
+            NS_TEST_EXPECT_MSG_EQ(msg3.shortBsrCount,
+                                  1u,
+                                  "Sub-test 2A: Retry #2 Msg3 must include SHORT_BSR");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(msg3.bsrBytes[1],
+                                        150u,
+                                        "Sub-test 2A: Retry #2 SHORT_BSR must report >= 150 B");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                lc3TxOppAfterPid4Probe,
+                lc3TxOppBeforePid4Probe,
+                "Sub-test 2A: Same-NDI PID 4 probe must execute HARQ RETX without consuming new "
+                "LC3 data");
+            bool pid4Found = false;
+            uint8_t pid4Lcid = 255;
+            uint8_t pid4Marker = 0;
+            for (const auto& rec : pid4RetxPdus)
+            {
+                if (ExtractDataSubPdu(rec, &pid4Lcid, &pid4Marker))
+                {
+                    pid4Found = true;
+                    break;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(pid4Found,
+                                  true,
+                                  "Sub-test 2A: Non-Msg3 HARQ PID 4 must survive RAR retry #2");
+            if (pid4Found)
+            {
+                NS_TEST_EXPECT_MSG_EQ(+pid4Marker, 0xEEu, "Sub-test 2A: PID 4 marker preserved");
+            }
+        }
+
+        // Part 2B: Default SrProhibitTimer (10 ms) & SrTransMax (64) = 640 ms under 2-hop GEO NTN
+        // offset (540 ms), with in-flight UL grant draining LC3 before GEO RAR arrives (18 B Msg3).
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            constexpr uint16_t ACTIVE_CRNTI = 0x0044;
+            constexpr uint16_t GEO_TCRNTI = 0x00AA;
+            constexpr uint32_t DEFAULT_GNB_MSG3_TBS = 18; // 144 bits in NrGnbMac
+            const SfnSf geoRarRxSfn(120, 0, 0, 0);
+
+            SrFallbackMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            RachLifecycleMockMacSapUser lc3User;
+            lc3User.payloadBytes = 40;
+            lc3User.payloadMarker = 0xDD;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            // Intentionally keep default SrProhibitTimer (10 ms) and default SrTransMax (64).
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc3User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(203);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(4, 10, 52));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+
+            // Initial attach on terrestrial offset, then switch to 2-hop GEO NTN offset (540 ms).
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(4), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMsg(phySap.preambles.back().preambleId,
+                               ACTIVE_CRNTI,
+                               SfnSf(0, 4, 0, 0)));
+                mac->GetUeCmacSapProvider()->NotifyConnectionSuccessful();
+                phySap.ntnRaWindowOffset = MilliSeconds(540);
+            });
+
+            // Populate HARQ PID 2 (marker 0xDD) at t = 10 ms.
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 40));
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeToggleUlDci(ACTIVE_CRNTI, 2, 1, 1, 128));
+            });
+
+            std::size_t tempRntiBeforeGeo = 0;
+            std::size_t preamblesBeforeGeo = 0;
+            std::size_t srBeforeGeo = 0;
+            // Drive 64 unanswered SRs from t = 20..650 ms every 10 ms, then trigger sr-TransMax
+            // fallback at t = 660 ms -> GEO ra-ResponseWindow opens at 660 + 540 + 1 = 1201 ms.
+            for (uint32_t step = 0; step <= 64; ++step)
+            {
+                const uint32_t tMs = 20 + step * 10;
+                Simulator::Schedule(MilliSeconds(tMs), [&, step, tMs]() {
+                    if (step == 0)
+                    {
+                        tempRntiBeforeGeo = cmacUser.tempRntis.size();
+                        preamblesBeforeGeo = phySap.preambles.size();
+                        srBeforeGeo = phySap.srTxs.size();
+                    }
+                    mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 80));
+                    mac->GetPhySapUser()->SlotIndication(
+                        SfnSf(tMs / 10, static_cast<uint8_t>(tMs % 10), 0, 0));
+                });
+            }
+
+            // While the GEO fallback preamble is in flight (t = 700 ms), an earlier UL grant for
+            // ACTIVE_CRNTI arrives and drains LC3 to 0 bytes before the GEO RAR returns.
+            Simulator::Schedule(MilliSeconds(700), [&]() {
+                lc3User.payloadBytes = 80;
+                lc3User.payloadMarker = 0x55;
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeToggleUlDci(ACTIVE_CRNTI, 6, 1, 1, 256));
+            });
+
+            // Deliver GEO RAR inside window [1201 ms, 1216 ms) at t = 1205 ms with default 18 B
+            // Msg3 grant.
+            std::vector<CapturedMacPdu> geoMsg3Pdus;
+            Simulator::Schedule(MilliSeconds(1205), [&]() {
+                phySap.txPdus.clear();
+                NS_ASSERT(phySap.preambles.size() > preamblesBeforeGeo);
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMsg(phySap.preambles.back().preambleId,
+                               GEO_TCRNTI,
+                               geoRarRxSfn,
+                               4,
+                               2,
+                               DEFAULT_GNB_MSG3_TBS,
+                               0));
+                geoMsg3Pdus = phySap.txPdus;
+            });
+
+            std::vector<CapturedMacPdu> pid2RetxPdus;
+            uint32_t lc3TxOppBeforePid2Probe = 0;
+            uint32_t lc3TxOppAfterPid2Probe = 0;
+            Simulator::Schedule(MilliSeconds(1210), [&]() {
+                lc3User.payloadMarker = 0x66;
+                lc3TxOppBeforePid2Probe = lc3User.txOppCount;
+                phySap.txPdus.clear();
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeToggleUlDci(ACTIVE_CRNTI, 2, 1, 0, 128));
+                pid2RetxPdus = phySap.txPdus;
+                lc3TxOppAfterPid2Probe = lc3User.txOppCount;
+            });
+
+            Simulator::Stop(MilliSeconds(1230));
+            Simulator::Run();
+
+            SfnSf expectedSfn = geoRarRxSfn;
+            expectedSfn.Add(4);
+            const DecodedMsg3Summary msg3 =
+                DecodeMsg3SubPdus(geoMsg3Pdus, GEO_TCRNTI, expectedSfn, 2);
+
+            NS_TEST_EXPECT_MSG_EQ(phySap.srTxs.size() - srBeforeGeo,
+                                  64u,
+                                  "Sub-test 2B: Precondition: default SrTransMax=64 SRs sent");
+            NS_TEST_EXPECT_MSG_EQ(phySap.preambles.size() - preamblesBeforeGeo,
+                                  1u,
+                                  "Sub-test 2B: Precondition: default 640 ms sr-TransMax triggered "
+                                  "GEO fallback CBRA");
+            NS_TEST_EXPECT_MSG_EQ(
+                mac->GetRnti(),
+                ACTIVE_CRNTI,
+                "Sub-test 2B: GEO fallback RAR arriving after in-flight buffer drain must still "
+                "preserve active C-RNTI R1");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.tempRntis.size(),
+                tempRntiBeforeGeo,
+                "Sub-test 2B: GEO fallback RAR must not call SetTemporaryCellRnti(R2)");
+            NS_TEST_EXPECT_MSG_EQ(
+                msg3.crntiCeCount,
+                1u,
+                "Sub-test 2B: GEO fallback Msg3 must still include C-RNTI MAC CE (LCID 58) even "
+                "when buffer drained in flight (TS 38.321 Sec. 5.1.4)");
+            NS_TEST_EXPECT_MSG_EQ(msg3.decodedCrntiBigEndian,
+                                  ACTIVE_CRNTI,
+                                  "Sub-test 2B: GEO fallback C-RNTI MAC CE must carry R1");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                msg3.totalBytes,
+                DEFAULT_GNB_MSG3_TBS,
+                "Sub-test 2B: GEO fallback Msg3 must fit within 18-byte default gNB Msg3 grant");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                lc3TxOppAfterPid2Probe,
+                lc3TxOppBeforePid2Probe,
+                "Sub-test 2B: Same-NDI PID 2 probe must execute HARQ RETX without new TX");
+            bool pid2Found = false;
+            uint8_t pid2Lcid = 255;
+            uint8_t pid2Marker = 0;
+            for (const auto& rec : pid2RetxPdus)
+            {
+                if (ExtractDataSubPdu(rec, &pid2Lcid, &pid2Marker))
+                {
+                    pid2Found = true;
+                    break;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(pid2Found,
+                                  true,
+                                  "Sub-test 2B: Non-Msg3 HARQ PID 2 must survive GEO fallback RAR");
+            if (pid2Found)
+            {
+                NS_TEST_EXPECT_MSG_EQ(+pid2Marker, 0xDDu, "Sub-test 2B: PID 2 marker preserved");
+            }
+        }
+
+        // Part 2C: EnableMsg4ContentionResolution=true contention resolution via UL DCI on R1
+        // (TS 38.321 Sec. 5.1.5) + post-DoReset() initial-access CBRA non-regression.
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            constexpr uint16_t ACTIVE_CRNTI = 0x0055;
+            constexpr uint16_t FALLBACK_TCRNTI = 0x00BB;
+            constexpr uint16_t REATTACH_TCRNTI = 0x00CC;
+
+            SrFallbackMockPhySapProvider phySap;
+            phySap.ntnRaWindowOffset = MilliSeconds(0);
+            phySap.slotPeriod = MilliSeconds(1);
+            RachLifecycleMockCmacSapUser cmacUser;
+            RachLifecycleMockMacSapUser lc0User;
+            lc0User.payloadBytes = 12;
+            lc0User.payloadMarker = 0x61;
+            RachLifecycleMockMacSapUser lc3User;
+            lc3User.payloadBytes = 60;
+            lc3User.payloadMarker = 0x62;
+
+            Ptr<NrUeMac> mac = CreateObject<NrUeMac>();
+            RachLifecycleCleanupGuard cleanup{mac};
+
+            mac->SetAttribute("EnableMsg4ContentionResolution", BooleanValue(true));
+            mac->SetAttribute("RaContentionResolutionTimer", TimeValue(MilliSeconds(10)));
+            mac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(0)));
+            mac->SetAttribute("SrTransMax", UintegerValue(1));
+            mac->SetNumHarqProcess(16);
+            mac->SetPhySapProvider(&phySap);
+            mac->SetUeCmacSapUser(&cmacUser);
+            lc0User.macSapProvider = mac->GetUeMacSapProvider();
+            lc3User.macSapProvider = mac->GetUeMacSapProvider();
+            mac->GetUeCmacSapProvider()->SetImsi(204);
+            mac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &lc0User);
+            mac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &lc3User);
+            mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+            mac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+
+            uint32_t raTimeoutCount = 0;
+            mac->TraceConnectWithoutContext(
+                "RaResponseTimeout",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt, uint64_t, bool, uint8_t, uint8_t) { ++(*cnt); },
+                    &raTimeoutCount));
+
+            // Initial attach with Msg4 completion -> R1 = 0x0055.
+            Simulator::Schedule(MilliSeconds(1), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(4), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMsg(phySap.preambles.back().preambleId,
+                               ACTIVE_CRNTI,
+                               SfnSf(0, 4, 0, 0)));
+            });
+            Simulator::Schedule(MilliSeconds(6), [&]() {
+                mac->GetUeCmacSapProvider()->NotifyConnectionSuccessful();
+            });
+
+            // Trigger sr-TransMax fallback at t = 21 ms, deliver RAR at t = 24 ms, then deliver
+            // UL DCI for ACTIVE_CRNTI at t = 27 ms (TS 38.321 Sec. 5.1.5 contention resolution).
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 60));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(2, 0, 0, 0));
+            });
+            Simulator::Schedule(MilliSeconds(21), [&]() {
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 60));
+                mac->GetPhySapUser()->SlotIndication(SfnSf(2, 1, 0, 0));
+            });
+            Simulator::Schedule(MilliSeconds(24), [&]() {
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMsg(phySap.preambles.back().preambleId,
+                               FALLBACK_TCRNTI,
+                               SfnSf(2, 4, 0, 0)));
+            });
+            Simulator::Schedule(MilliSeconds(27), [&]() {
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeToggleUlDci(ACTIVE_CRNTI, 1, 1, 1, 256));
+            });
+
+            uint16_t rntiAfterCrWindow = 0;
+            uint32_t timeoutsAfterCrWindow = 0;
+            // After 40 ms (well past RaContentionResolutionTimer=10 ms), verify no spurious
+            // timeout, then DoReset() and run fresh initial-access CBRA -> must adopt R3 = 0x00CC.
+            std::vector<CapturedMacPdu> reattachMsg3Pdus;
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                rntiAfterCrWindow = mac->GetRnti();
+                timeoutsAfterCrWindow = raTimeoutCount;
+
+                mac->GetUeCmacSapProvider()->Reset();
+                mac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(3, 10, 52));
+                mac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(0, 0, 12));
+                mac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+            });
+            Simulator::Schedule(MilliSeconds(74), [&]() {
+                phySap.txPdus.clear();
+                NS_ASSERT(!phySap.preambles.empty());
+                mac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeRarMsg(phySap.preambles.back().preambleId,
+                               REATTACH_TCRNTI,
+                               SfnSf(7, 4, 0, 0)));
+                reattachMsg3Pdus = phySap.txPdus;
+            });
+
+            Simulator::Stop(MilliSeconds(80));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rntiAfterCrWindow,
+                ACTIVE_CRNTI,
+                "Sub-test 2C: Active C-RNTI R1 must remain intact after UL DCI contention "
+                "resolution");
+            NS_TEST_EXPECT_MSG_EQ(
+                timeoutsAfterCrWindow,
+                0u,
+                "Sub-test 2C: With EnableMsg4ContentionResolution=true, receiving UL DCI on R1 "
+                "must resolve contention with zero spurious RaContentionResolutionTimeout "
+                "(TS 38.321 Sec. 5.1.5)");
+            NS_TEST_EXPECT_MSG_EQ(lc3User.txOppCount,
+                                  1u,
+                                  "Sub-test 2C: UL DCI on R1 must serve buffered LC3 data");
+            NS_TEST_EXPECT_MSG_EQ(
+                mac->GetRnti(),
+                REATTACH_TCRNTI,
+                "Sub-test 2C: After DoReset(), fresh RRC-initiated initial CBRA must adopt new "
+                "T-C-RNTI R3 (no sticky connected-fallback flag)");
+            NS_TEST_EXPECT_MSG_EQ(
+                cmacUser.tempRntis.empty() ? 0u : cmacUser.tempRntis.back().second,
+                REATTACH_TCRNTI,
+                "Sub-test 2C: Post-DoReset() initial CBRA must notify SetTemporaryCellRnti(R3)");
+            bool reattachLc0Found = false;
+            uint16_t reattachLc0TagRnti = 0;
+            for (const auto& rec : reattachMsg3Pdus)
+            {
+                uint8_t lcid = 255;
+                uint8_t marker = 0;
+                if (ExtractDataSubPdu(rec, &lcid, &marker) && lcid == 0)
+                {
+                    reattachLc0Found = true;
+                    reattachLc0TagRnti = rec.tagRnti;
+                    break;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                reattachLc0Found,
+                true,
+                "Sub-test 2C: Post-DoReset() initial CBRA must transmit LC0 Msg3 cleanly");
+            if (reattachLc0Found)
+            {
+                NS_TEST_EXPECT_MSG_EQ(reattachLc0TagRnti,
+                                      REATTACH_TCRNTI,
+                                      "Sub-test 2C: Post-DoReset() LC0 Msg3 must carry R3");
+            }
+        }
+    }
+
+    /**
+     * @brief Standalone RAII rig wiring real NrUeRrc + paired FDD DL/UL NrUePhy + DL/UL NrUeMac
+     *        for verifying NrUeRrc::DoSetTemporaryCellRnti() guard and integrated FDD fallback.
+     */
+    struct FddRrcFallbackRig
+    {
+        static constexpr uint16_t CELL_ID = 1;           ///< Serving cell ID
+        static constexpr uint64_t IMSI = 301;            ///< UE IMSI
+        static constexpr double DL_FREQ_HZ = 2.185e9;    ///< S-band FDD DL carrier
+        static constexpr double UL_FREQ_HZ = 1.995e9;    ///< S-band FDD UL carrier
+
+        AbortTestUeRrcSapUser rrcSapUser;   ///< Minimal NrUeRrcSapUser (detached in destructor)
+        RachLifecycleMockMacSapUser lc3User; ///< Mock DRB RLC user for LCID 3
+
+        Ptr<Node> ueNode;                        ///< UE node
+        Ptr<ConstantPositionMobilityModel> mob;  ///< UE mobility model
+        Ptr<MultiModelSpectrumChannel> dlChan;   ///< DL spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulChan;   ///< UL spectrum channel
+        Ptr<NrUeNetDevice> ueDev;                ///< UE NetDevice
+        Ptr<BwpManagerUe> ccm;                   ///< UE BWP manager
+        Ptr<NrUeRrc> rrc;                        ///< Real NrUeRrc under test
+        Ptr<NrEpcUeNas> nas;                     ///< Real NrEpcUeNas
+        Ptr<BandwidthPartUe> bwpDl;              ///< DL BWP 0 container
+        Ptr<BandwidthPartUe> bwpUl;              ///< UL BWP 1 container
+        Ptr<NrUePhy> dlPhy;                      ///< Real DL NrUePhy (BWP 0)
+        Ptr<NrUePhy> ulPhy;                      ///< Real UL NrUePhy (BWP 1)
+        Ptr<NrUeMac> dlMac;                      ///< Real DL NrUeMac (BWP 0)
+        Ptr<NrUeMac> ulMac;                      ///< Real UL NrUeMac (BWP 1)
+        Ptr<NrSpectrumPhy> dlSpecPhy;            ///< Real DL NrSpectrumPhy
+        Ptr<NrSpectrumPhy> ulSpecPhy;            ///< Real UL NrSpectrumPhy
+        Ptr<NrAlwaysOnAccessManager> dlCam;      ///< DL channel access manager
+        Ptr<NrAlwaysOnAccessManager> ulCam;      ///< UL channel access manager
+        uint32_t dlArfcn{0};                     ///< DL carrier ARFCN
+        uint32_t ulArfcn{0};                     ///< UL carrier ARFCN
+        uint32_t ulTxDataCount{0};               ///< Count of UL SpectrumPhy TxDataTrace events
+        uint32_t ulTbReportCount{0};             ///< Count of UL PHY ReportUplinkTbSize events
+        std::vector<uint32_t> txRachRapIds;      ///< Recorded UL PHY RACH preamble IDs
+
+        /**
+         * Construct and wire the paired FDD NrUeRrc + NrUePhy + NrUeMac rig.
+         */
+        FddRrcFallbackRig()
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            ueNode = CreateObject<Node>();
+            mob = CreateObject<ConstantPositionMobilityModel>();
+            mob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ueNode->AggregateObject(mob);
+
+            dlChan = CreateObject<MultiModelSpectrumChannel>();
+            ulChan = CreateObject<MultiModelSpectrumChannel>();
+            ccm = CreateObject<BwpManagerUe>();
+            rrc = CreateObject<NrUeRrc>();
+            nas = CreateObject<NrEpcUeNas>();
+
+            ueDev = CreateObject<NrUeNetDevice>();
+            ueDev->SetNode(ueNode);
+            ueDev->SetImsi(IMSI);
+            ueDev->SetAttribute("NrUeRrc", PointerValue(rrc));
+            ueDev->SetAttribute("NrEpcUeNas", PointerValue(nas));
+            ueDev->SetAttribute("NrUeComponentCarrierManager", PointerValue(ccm));
+            ueNode->AddDevice(ueDev);
+
+            auto makeBwp = [&](uint8_t bwpId,
+                               Ptr<MultiModelSpectrumChannel> chan,
+                               double freqHz,
+                               const std::string& pattern,
+                               Ptr<NrUePhy>& outPhy,
+                               Ptr<NrUeMac>& outMac,
+                               Ptr<NrSpectrumPhy>& outSpec,
+                               Ptr<NrAlwaysOnAccessManager>& outCam,
+                               Ptr<BandwidthPartUe>& outBwp,
+                               uint32_t& outArfcn) {
+                outCam = CreateObject<NrAlwaysOnAccessManager>();
+                outSpec = CreateObject<NrSpectrumPhy>();
+                outPhy = CreateObject<NrUePhy>();
+                outMac = CreateObject<NrUeMac>();
+
+                outSpec->SetIsGnb(false);
+                outSpec->InstallPhy(outPhy);
+                outSpec->SetDevice(ueDev);
+                outSpec->SetMobility(mob);
+                outSpec->SetChannel(chan);
+                outSpec->SetAntenna(CreateObject<UniformPlanarArray>());
+                outSpec->SetDataErrorModelEnabled(true);
+                outSpec->SetErrorModelType(NrEesmIrT1::GetTypeId());
+                outSpec->AssignStreams(1 + bwpId);
+                outCam->SetNrSpectrumPhy(outSpec);
+
+                outPhy->InstallSpectrumPhy(outSpec);
+                outPhy->SetDevice(ueDev);
+                outPhy->SetBwpId(bwpId);
+                outPhy->SetRbOverhead(0.0);
+                outPhy->InstallCentralFrequency(freqHz);
+                outPhy->SetNumerology(0);
+                outPhy->GetUeCphySapProvider()->SetDlBandwidth(50);
+                outPhy->SetNumRbPerRbg(1);
+                outPhy->SetTxPower(23.0);
+                outPhy->SetPattern(pattern);
+                outPhy->SetDlCtrlSyms(1);
+                outPhy->SetUlCtrlSyms(1);
+                outPhy->SetDlAmc(CreateObject<NrAmc>());
+                outPhy->SetCam(outCam);
+                outArfcn = outPhy->DoGetArfcn();
+
+                outMac->SetNumHarqProcess(16);
+                outMac->SetPhySapProvider(outPhy->GetPhySapProvider());
+                outPhy->SetPhySapUser(outMac->GetPhySapUser());
+
+                outBwp = CreateObject<BandwidthPartUe>();
+                outBwp->SetPhy(outPhy);
+                outBwp->SetMac(outMac);
+                outBwp->SetArfcn(outArfcn);
+            };
+
+            makeBwp(0,
+                    dlChan,
+                    DL_FREQ_HZ,
+                    "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|",
+                    dlPhy,
+                    dlMac,
+                    dlSpecPhy,
+                    dlCam,
+                    bwpDl,
+                    dlArfcn);
+            makeBwp(1,
+                    ulChan,
+                    UL_FREQ_HZ,
+                    "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|",
+                    ulPhy,
+                    ulMac,
+                    ulSpecPhy,
+                    ulCam,
+                    bwpUl,
+                    ulArfcn);
+
+            ueDev->SetCcMap({{0, bwpDl}, {1, bwpUl}});
+            dlSpecPhy->SetPhyRxCtrlEndOkCallback(std::bind(&NrUeNetDevice::RouteIngoingCtrlMsgs,
+                                                           ueDev,
+                                                           std::placeholders::_1,
+                                                           dlArfcn));
+
+            ulSpecPhy->TraceConnectWithoutContext(
+                "TxDataTrace",
+                MakeBoundCallback(+[](uint32_t* cnt, Time) { ++(*cnt); }, &ulTxDataCount));
+            ulPhy->TraceConnectWithoutContext(
+                "ReportUplinkTbSize",
+                MakeBoundCallback(+[](uint32_t* cnt, uint64_t, uint64_t) { ++(*cnt); },
+                                  &ulTbReportCount));
+            ulPhy->TraceConnectWithoutContext(
+                "UePhyTxedCtrlMsgsTrace",
+                MakeBoundCallback(
+                    +[](std::vector<uint32_t>* out,
+                        SfnSf,
+                        uint16_t,
+                        uint16_t,
+                        uint8_t,
+                        Ptr<const NrControlMessage> msg) {
+                        if (auto rach = DynamicCast<const NrRachPreambleMessage>(msg))
+                        {
+                            out->push_back(rach->GetRapId());
+                        }
+                    },
+                    &txRachRapIds));
+
+            ccm->SetNrCcmRrcSapUser(rrc->GetNrCcmRrcSapUser());
+            ccm->SetNumberOfComponentCarriers(2);
+            ccm->SetComponentCarrierMacSapProviders(0, dlMac->GetUeMacSapProvider());
+            ccm->SetComponentCarrierMacSapProviders(1, ulMac->GetUeMacSapProvider());
+
+            rrc->SetAttribute("T300", TimeValue(MilliSeconds(200)));
+            rrc->SetUseRlcSm(false);
+            rrc->InitializeSap();
+            rrc->SetNrCcmRrcSapProvider(ccm->GetNrCcmRrcSapProvider());
+            rrc->SetNrMacSapProvider(ccm->GetNrMacSapProvider());
+            rrc->SetNrUeCphySapProvider(dlPhy->GetUeCphySapProvider(), 0);
+            dlPhy->SetUeCphySapUser(rrc->GetNrUeCphySapUser(0));
+            rrc->SetNrUeCmacSapProvider(dlMac->GetUeCmacSapProvider(), 0);
+            dlMac->SetUeCmacSapUser(rrc->GetNrUeCmacSapUser(0));
+            rrc->SetNrUeCphySapProvider(ulPhy->GetUeCphySapProvider(), 1);
+            ulPhy->SetUeCphySapUser(rrc->GetNrUeCphySapUser(1));
+            rrc->SetNrUeCmacSapProvider(ulMac->GetUeCmacSapProvider(), 1);
+            ulMac->SetUeCmacSapUser(rrc->GetNrUeCmacSapUser(1));
+            rrc->SetNrUeRrcSapUser(&rrcSapUser);
+            rrc->SetAsSapUser(nas->GetAsSapUser());
+            rrc->SetImsi(IMSI);
+            rrc->InitializeSrb0();
+
+            nas->SetImsi(IMSI);
+            nas->SetAsSapProvider(rrc->GetAsSapProvider());
+
+            dlPhy->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+            ulPhy->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+        }
+
+        /**
+         * RAII teardown: destroy simulator events and dispose all ns-3 objects cleanly before
+         * stack SAP mocks unwind.
+         */
+        ~FddRrcFallbackRig()
+        {
+            if (rrc)
+            {
+                PointerValue srb1Val;
+                rrc->GetAttribute("Srb1", srb1Val);
+                if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    if (srb1->m_rlc)
+                    {
+                        srb1->m_rlc->Dispose();
+                    }
+                    if (srb1->m_pdcp)
+                    {
+                        srb1->m_pdcp->Dispose();
+                    }
+                }
+                PointerValue srb0Val;
+                rrc->GetAttribute("Srb0", srb0Val);
+                if (auto srb0 = srb0Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    if (srb0->m_rlc)
+                    {
+                        srb0->m_rlc->Dispose();
+                    }
+                }
+            }
+            if (dlSpecPhy)
+            {
+                dlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+                dlSpecPhy->Dispose();
+                dlSpecPhy = nullptr;
+            }
+            if (ulSpecPhy)
+            {
+                ulSpecPhy->Dispose();
+                ulSpecPhy = nullptr;
+            }
+            if (dlPhy)
+            {
+                dlPhy->SetPhySapUser(nullptr);
+                dlPhy->SetUeCphySapUser(nullptr);
+                dlPhy->SetDevice(nullptr);
+                dlPhy->Dispose();
+                dlPhy = nullptr;
+            }
+            if (ulPhy)
+            {
+                ulPhy->SetPhySapUser(nullptr);
+                ulPhy->SetUeCphySapUser(nullptr);
+                ulPhy->SetDevice(nullptr);
+                ulPhy->Dispose();
+                ulPhy = nullptr;
+            }
+            if (nas)
+            {
+                nas->Dispose();
+                nas = nullptr;
+            }
+            if (rrc)
+            {
+                rrc->Dispose();
+                rrc = nullptr;
+            }
+            if (ccm)
+            {
+                ccm->Dispose();
+                ccm = nullptr;
+            }
+            if (dlMac)
+            {
+                dlMac->SetPhySapProvider(nullptr);
+                dlMac->SetUeCmacSapUser(nullptr);
+                dlMac->Dispose();
+                dlMac = nullptr;
+            }
+            if (ulMac)
+            {
+                ulMac->SetPhySapProvider(nullptr);
+                ulMac->SetUeCmacSapUser(nullptr);
+                ulMac->Dispose();
+                ulMac = nullptr;
+            }
+            if (ueDev)
+            {
+                ueDev->Dispose();
+                ueDev = nullptr;
+            }
+            if (dlCam)
+            {
+                dlCam->Dispose();
+                dlCam = nullptr;
+            }
+            if (ulCam)
+            {
+                ulCam->Dispose();
+                ulCam = nullptr;
+            }
+            if (ueNode)
+            {
+                ueNode->Dispose();
+                ueNode = nullptr;
+            }
+            bwpDl = nullptr;
+            bwpUl = nullptr;
+            dlChan = nullptr;
+            ulChan = nullptr;
+            mob = nullptr;
+            Simulator::Destroy();
+            Config::Reset();
+        }
+
+        FddRrcFallbackRig(const FddRrcFallbackRig&) = delete;
+        FddRrcFallbackRig& operator=(const FddRrcFallbackRig&) = delete;
+
+        /**
+         * Build a valid FDD SIB2 payload binding ulCarrierFreq to BWP 1.
+         *
+         * @return Populated SystemInformation structure.
+         */
+        NrRrcSap::SystemInformation MakeFddSib2() const
+        {
+            NrRrcSap::SystemInformation si{};
+            si.cellId = CELL_ID;
+            si.haveSib2 = true;
+            si.sib2.freqInfo.ulCarrierFreq = ulArfcn;
+            si.sib2.freqInfo.ulBandwidth = 50;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.preambleInfo.numberOfRaPreambles =
+                50;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo.preambleTransMax =
+                5;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+                .raResponseWindowSize = 10;
+            si.sib2.radioResourceConfigCommon.rachConfigCommon.txFailParam.connEstFailCount = 3;
+            si.sib2.radioResourceConfigCommon.pdschConfigCommon.referenceSignalPower = 0;
+            return si;
+        }
+
+        /**
+         * Build a RAR routed to ulPhy (BWP 1) matching @p preambleId with @p tcRnti.
+         *
+         * @param preambleId Matching RA preamble ID.
+         * @param tcRnti Temporary C-RNTI carried in ulMsg3Dci.
+         * @param k2Delay Msg3 K2 slot delay.
+         * @return Constructed NrRarMessage routed to ulArfcn.
+         */
+        Ptr<NrRarMessage> MakeRoutedRar(uint8_t preambleId,
+                                        uint16_t tcRnti,
+                                        uint32_t k2Delay = 4) const
+        {
+            auto msg3Dci = std::make_shared<DciInfoElementTdma>(tcRnti,
+                                                                DciInfoElementTdma::UL,
+                                                                2,
+                                                                6,
+                                                                10,
+                                                                1,
+                                                                nullptr,
+                                                                64,
+                                                                1,
+                                                                0,
+                                                                DciInfoElementTdma::MSG3,
+                                                                0,
+                                                                0);
+            msg3Dci->m_harqProcess = 0;
+            msg3Dci->m_rbgBitmask.assign(ulPhy->GetRbNum(), true);
+
+            Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+            rarMsg->SetSourceBwpArfcn(ulArfcn);
+            rarMsg->SetRaRnti(1);
+
+            NrRarMessage::Rar entry{};
+            entry.rapId = preambleId;
+            entry.rarPayload.raPreambleId = preambleId;
+            entry.rarPayload.k2Delay = k2Delay;
+            entry.rarPayload.ulMsg3Dci = msg3Dci;
+            rarMsg->AddRar(entry);
+            return rarMsg;
+        }
+
+        /**
+         * Build a DL DATA DCI addressed to @p rnti routed to dlPhy (BWP 0).
+         *
+         * @param rnti Target UE C-RNTI.
+         * @param k0Delay DL K0 slot delay.
+         * @return Constructed NrDlDciMessage.
+         */
+        Ptr<NrDlDciMessage> MakeRoutedDlDci(uint16_t rnti, uint32_t k0Delay = 2) const
+        {
+            auto dlDci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                              DciInfoElementTdma::DL,
+                                                              2,
+                                                              6,
+                                                              10,
+                                                              1,
+                                                              nullptr,
+                                                              128,
+                                                              1,
+                                                              0,
+                                                              DciInfoElementTdma::DATA,
+                                                              0,
+                                                              0);
+            dlDci->m_harqProcess = 0;
+            dlDci->m_rbgBitmask.assign(dlPhy->GetRbNum(), true);
+
+            Ptr<NrDlDciMessage> msg = Create<NrDlDciMessage>(dlDci);
+            msg->SetSourceBwpArfcn(dlArfcn);
+            msg->SetKDelay(k0Delay);
+            msg->SetK1Delay(4);
+            return msg;
+        }
+    };
+
+    /**
+     * Sub-test 3: Real NrUeRrc + paired FDD DL/UL NrUePhy/NrUeMac:
+     *  (3A) Direct DoSetTemporaryCellRnti(R2) while CONNECTED_NORMALLY preserves active C-RNTI R1
+     *       across NrUeRrc, both NrUePhys, both NrSpectrumPhys, and both NrUeMacs.
+     *  (3B) Integrated sr-TransMax fallback RAR delivered through RouteIngoingCtrlMsgs ->
+     *       ulPhy::ProcessRar() -> ulMac::RecvRaResponse() -> NrUeRrc preserves R1 across all
+     *       entities, transmits Msg3 on ulPhy, and keeps dlPhy accepting DL DCIs addressed to R1.
+     *  (3C) Disconnect()/LeaveConnectedMode() -> IDLE_RANDOM_ACCESS still adopts a new T-C-RNTI
+     *       cleanly across RRC, both PHYs, and both MACs.
+     */
+    void RunUeRrcDoSetTemporaryCellRntiGuardAndFddBwpCheck()
+    {
+        constexpr uint16_t ACTIVE_CRNTI = 11;
+        constexpr uint16_t DIRECT_STALE_TCRNTI = 77;
+        constexpr uint16_t FALLBACK_TCRNTI = 88;
+        constexpr uint16_t REATTACH_TCRNTI = 33;
+
+        FddRrcFallbackRig rig;
+        rig.ulMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+        rig.ulMac->SetAttribute("SrTransMax", UintegerValue(2));
+        rig.lc3User.macSapProvider = rig.ulMac->GetUeMacSapProvider();
+        rig.lc3User.payloadBytes = 100;
+        rig.lc3User.payloadMarker = 0x3C;
+
+        // Captured checkpoints.
+        bool connectedPrecondOk = false;
+        uint16_t rrcRntiAfterDirect = 0;
+        uint16_t dlPhyRntiAfterDirect = 0;
+        uint16_t ulPhyRntiAfterDirect = 0;
+        uint16_t dlSpecRntiAfterDirect = 0;
+        uint16_t ulSpecRntiAfterDirect = 0;
+        uint16_t dlMacRntiAfterDirect = 0;
+        uint16_t ulMacRntiAfterDirect = 0;
+
+        uint16_t rrcRntiAfterFallback = 0;
+        uint16_t dlPhyRntiAfterFallback = 0;
+        uint16_t ulPhyRntiAfterFallback = 0;
+        uint16_t dlSpecRntiAfterFallback = 0;
+        uint16_t ulSpecRntiAfterFallback = 0;
+        uint16_t dlMacRntiAfterFallback = 0;
+        uint16_t ulMacRntiAfterFallback = 0;
+        uint32_t ulTxBeforeFallback = 0;
+        uint32_t ulTxAfterFallbackMsg3 = 0;
+        uint32_t ulTbBeforeFallback = 0;
+        uint32_t ulTbAfterFallbackMsg3 = 0;
+        bool dlPhyAcceptedDciForR1 = false;
+
+        NrUeRrc::State stateInReattachRa = NrUeRrc::IDLE_START;
+        uint16_t rrcRntiAfterReattach = 0;
+        uint16_t dlPhyRntiAfterReattach = 0;
+        uint16_t ulPhyRntiAfterReattach = 0;
+        uint16_t dlMacRntiAfterReattach = 0;
+        uint16_t ulMacRntiAfterReattach = 0;
+
+        // Step 1 (t = 1..10 ms): Normal FDD attach on BWP 0 (DL) / BWP 1 (UL) -> CONNECTED_NORMALLY
+        // with ACTIVE_CRNTI = 11.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            rig.nas->Connect(FddRrcFallbackRig::CELL_ID, rig.dlArfcn);
+            rig.rrc->SetPrimaryDlIndex(0);
+            rig.rrc->SetPrimaryUlIndex(1);
+            rig.ulPhy->RegisterToGnb(FddRrcFallbackRig::CELL_ID);
+            rig.ulPhy->GetUeCphySapProvider()->SynchronizeWithGnb(FddRrcFallbackRig::CELL_ID,
+                                                                  rig.ulArfcn);
+
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = 50;
+            mib.numerology = 0;
+            rig.rrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(FddRrcFallbackRig::CELL_ID,
+                                                                       rig.dlArfcn,
+                                                                       mib);
+            rig.rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(rig.MakeFddSib2());
+        });
+
+        Simulator::Schedule(MilliSeconds(4) + MicroSeconds(50), [&]() {
+            NS_ASSERT(!rig.txRachRapIds.empty());
+            std::list<Ptr<NrControlMessage>> msgs{
+                rig.MakeRoutedRar(static_cast<uint8_t>(rig.txRachRapIds.back()), ACTIVE_CRNTI, 4)};
+            rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlArfcn);
+        });
+
+        Simulator::Schedule(MilliSeconds(7), [&]() {
+            NrRrcSap::RrcConnectionSetup setup{};
+            setup.rrcTransactionIdentifier = 1;
+            NrRrcSap::SrbToAddMod srb1{};
+            srb1.srbIdentity = 1;
+            srb1.logicalChannelConfig.priority = 1;
+            srb1.logicalChannelConfig.fiveQi = NrQosFlow::GBR_CONV_VOICE;
+            srb1.logicalChannelConfig.prioritizedBitRateKbps = 100;
+            srb1.logicalChannelConfig.bucketSizeDurationMs = 100;
+            srb1.logicalChannelConfig.logicalChannelGroup = 0;
+            setup.radioResourceConfigDedicated.srbToAddModList.push_back(srb1);
+            rig.rrc->GetNrUeRrcSapProvider()->RecvRrcConnectionSetup(setup);
+        });
+
+        // Step 2 (Part 3A, t = 15 ms): Verify CONNECTED_NORMALLY precondition, then directly call
+        // SetTemporaryCellRnti(77) on NrUeRrc's CMAC SAP user.
+        Simulator::Schedule(MilliSeconds(15), [&]() {
+            connectedPrecondOk = (rig.rrc->GetState() == NrUeRrc::CONNECTED_NORMALLY) &&
+                                 (rig.rrc->GetPrimaryDlIndex() == 0u) &&
+                                 (rig.rrc->GetPrimaryUlIndex() == 1u) &&
+                                 (rig.rrc->GetRnti() == ACTIVE_CRNTI) &&
+                                 (rig.dlPhy->GetRnti() == ACTIVE_CRNTI) &&
+                                 (rig.ulPhy->GetRnti() == ACTIVE_CRNTI) &&
+                                 (rig.dlMac->GetRnti() == ACTIVE_CRNTI) &&
+                                 (rig.ulMac->GetRnti() == ACTIVE_CRNTI);
+
+            rig.rrc->GetNrUeCmacSapUser(1)->SetTemporaryCellRnti(DIRECT_STALE_TCRNTI);
+
+            rrcRntiAfterDirect = rig.rrc->GetRnti();
+            dlPhyRntiAfterDirect = rig.dlPhy->GetRnti();
+            ulPhyRntiAfterDirect = rig.ulPhy->GetRnti();
+            dlSpecRntiAfterDirect = rig.dlSpecPhy->GetRnti();
+            ulSpecRntiAfterDirect = rig.ulSpecPhy->GetRnti();
+            dlMacRntiAfterDirect = rig.dlMac->GetRnti();
+            ulMacRntiAfterDirect = rig.ulMac->GetRnti();
+        });
+
+        // Step 3 (Part 3B, t = 20..65 ms): Add LC3 on UL MAC, trigger sr-TransMax=2 fallback CBRA,
+        // deliver RAR (T-C-RNTI = 88) via RouteIngoingCtrlMsgs, verify R1 preserved everywhere,
+        // Msg3 actually transmitted on ulPhy, and DL DCI for R1 accepted by dlPhy.
+        std::size_t rachesBeforeFallback = 0;
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            rig.ulMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &rig.lc3User);
+            rachesBeforeFallback = rig.txRachRapIds.size();
+            ulTxBeforeFallback = rig.ulTxDataCount;
+            ulTbBeforeFallback = rig.ulTbReportCount;
+            rig.ulMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 100));
+        });
+        Simulator::Schedule(MilliSeconds(31), [&]() {
+            rig.ulMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 100));
+        });
+        Simulator::Schedule(MilliSeconds(42), [&]() {
+            rig.ulMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 100));
+        });
+
+        // By t = 45 ms, fallback preamble was transmitted by ulPhy; deliver RAR at t = 46.05 ms.
+        Simulator::Schedule(MilliSeconds(46) + MicroSeconds(50), [&]() {
+            if (rig.txRachRapIds.size() > rachesBeforeFallback)
+            {
+                std::list<Ptr<NrControlMessage>> msgs{
+                    rig.MakeRoutedRar(static_cast<uint8_t>(rig.txRachRapIds.back()),
+                                      FALLBACK_TCRNTI,
+                                      4)};
+                rig.ueDev->RouteIngoingCtrlMsgs(msgs, rig.dlArfcn);
+            }
+        });
+
+        // Wait past Msg3 slot (46 + 4 = 50 ms) -> inspect at t = 54 ms and test DL DCI on R1.
+        Simulator::Schedule(MilliSeconds(54) + MicroSeconds(50), [&]() {
+            rrcRntiAfterFallback = rig.rrc->GetRnti();
+            dlPhyRntiAfterFallback = rig.dlPhy->GetRnti();
+            ulPhyRntiAfterFallback = rig.ulPhy->GetRnti();
+            dlSpecRntiAfterFallback = rig.dlSpecPhy->GetRnti();
+            ulSpecRntiAfterFallback = rig.ulSpecPhy->GetRnti();
+            dlMacRntiAfterFallback = rig.dlMac->GetRnti();
+            ulMacRntiAfterFallback = rig.ulMac->GetRnti();
+            ulTxAfterFallbackMsg3 = rig.ulTxDataCount;
+            ulTbAfterFallbackMsg3 = rig.ulTbReportCount;
+
+            std::list<Ptr<NrControlMessage>> dlMsgs{rig.MakeRoutedDlDci(ACTIVE_CRNTI, 2)};
+            rig.ueDev->RouteIngoingCtrlMsgs(dlMsgs, rig.dlArfcn);
+            dlPhyAcceptedDciForR1 = rig.dlPhy->HasScheduledDlData();
+        });
+
+        // Step 4 (Part 3C, t = 60..70 ms): Disconnect -> LeaveConnectedMode -> IDLE_RANDOM_ACCESS
+        // -> SetTemporaryCellRnti(33) must adopt 33 cleanly across RRC, both PHYs, and both MACs.
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            rig.rrc->GetAsSapProvider()->Disconnect();
+            rig.nas->Connect(FddRrcFallbackRig::CELL_ID, rig.dlArfcn);
+            rig.rrc->SetPrimaryDlIndex(0);
+            rig.rrc->SetPrimaryUlIndex(1);
+            rig.ulPhy->RegisterToGnb(FddRrcFallbackRig::CELL_ID);
+            rig.ulPhy->GetUeCphySapProvider()->SynchronizeWithGnb(FddRrcFallbackRig::CELL_ID,
+                                                                  rig.ulArfcn);
+            NrRrcSap::MasterInformationBlock mib{};
+            mib.dlBandwidth = 50;
+            mib.numerology = 0;
+            rig.rrc->GetNrUeCphySapUser(0)->RecvMasterInformationBlock(FddRrcFallbackRig::CELL_ID,
+                                                                       rig.dlArfcn,
+                                                                       mib);
+            rig.rrc->GetNrUeRrcSapProvider()->RecvSystemInformation(rig.MakeFddSib2());
+        });
+        Simulator::Schedule(MilliSeconds(64), [&]() {
+            stateInReattachRa = rig.rrc->GetState();
+            rig.rrc->GetNrUeCmacSapUser(1)->SetTemporaryCellRnti(REATTACH_TCRNTI);
+            rrcRntiAfterReattach = rig.rrc->GetRnti();
+            dlPhyRntiAfterReattach = rig.dlPhy->GetRnti();
+            ulPhyRntiAfterReattach = rig.ulPhy->GetRnti();
+            dlMacRntiAfterReattach = rig.dlMac->GetRnti();
+            ulMacRntiAfterReattach = rig.ulMac->GetRnti();
+        });
+
+        Simulator::Stop(MilliSeconds(72));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(
+            connectedPrecondOk,
+            true,
+            "Sub-test 3: Precondition: UE must reach CONNECTED_NORMALLY on FDD BWP 0/1 with R1=11");
+
+        // Part 3A assertions: direct NrUeRrc::DoSetTemporaryCellRnti(77) guard.
+        NS_TEST_EXPECT_MSG_EQ(
+            rrcRntiAfterDirect,
+            ACTIVE_CRNTI,
+            "Sub-test 3A: NrUeRrc::DoSetTemporaryCellRnti(R2) in CONNECTED_NORMALLY must preserve "
+            "NrUeRrc active C-RNTI R1");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlPhyRntiAfterDirect,
+            ACTIVE_CRNTI,
+            "Sub-test 3A: NrUeRrc::DoSetTemporaryCellRnti(R2) in CONNECTED_NORMALLY must not "
+            "overwrite primary DL NrUePhy RNTI");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulPhyRntiAfterDirect,
+            ACTIVE_CRNTI,
+            "Sub-test 3A: NrUeRrc::DoSetTemporaryCellRnti(R2) in CONNECTED_NORMALLY must not "
+            "overwrite primary UL NrUePhy RNTI");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlSpecRntiAfterDirect,
+            ACTIVE_CRNTI,
+            "Sub-test 3A: NrUeRrc::DoSetTemporaryCellRnti(R2) in CONNECTED_NORMALLY must not "
+            "overwrite primary DL NrSpectrumPhy RNTI");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulSpecRntiAfterDirect,
+            ACTIVE_CRNTI,
+            "Sub-test 3A: NrUeRrc::DoSetTemporaryCellRnti(R2) in CONNECTED_NORMALLY must not "
+            "overwrite primary UL NrSpectrumPhy RNTI");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlMacRntiAfterDirect,
+            ACTIVE_CRNTI,
+            "Sub-test 3A: NrUeRrc::DoSetTemporaryCellRnti(R2) in CONNECTED_NORMALLY must not "
+            "overwrite primary DL NrUeMac RNTI");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulMacRntiAfterDirect,
+            ACTIVE_CRNTI,
+            "Sub-test 3A: NrUeRrc::DoSetTemporaryCellRnti(R2) in CONNECTED_NORMALLY must not "
+            "overwrite primary UL NrUeMac RNTI");
+
+        // Part 3B assertions: integrated FDD sr-TransMax fallback RAR path.
+        NS_TEST_EXPECT_MSG_GT(rig.txRachRapIds.size(),
+                              rachesBeforeFallback,
+                              "Sub-test 3B: Precondition: sr-TransMax must transmit fallback "
+                              "preamble on ulPhy");
+        NS_TEST_EXPECT_MSG_EQ(rrcRntiAfterFallback,
+                              ACTIVE_CRNTI,
+                              "Sub-test 3B: NrUeRrc must preserve R1 after integrated fallback RAR");
+        NS_TEST_EXPECT_MSG_EQ(dlPhyRntiAfterFallback,
+                              ACTIVE_CRNTI,
+                              "Sub-test 3B: Primary DL NrUePhy must preserve R1 after fallback RAR");
+        NS_TEST_EXPECT_MSG_EQ(ulPhyRntiAfterFallback,
+                              ACTIVE_CRNTI,
+                              "Sub-test 3B: Primary UL NrUePhy must preserve R1 after fallback RAR");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlSpecRntiAfterFallback,
+            ACTIVE_CRNTI,
+            "Sub-test 3B: Primary DL NrSpectrumPhy must preserve R1 after fallback RAR");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulSpecRntiAfterFallback,
+            ACTIVE_CRNTI,
+            "Sub-test 3B: Primary UL NrSpectrumPhy must preserve R1 after fallback RAR");
+        NS_TEST_EXPECT_MSG_EQ(dlMacRntiAfterFallback,
+                              ACTIVE_CRNTI,
+                              "Sub-test 3B: Primary DL NrUeMac must preserve R1 after fallback RAR");
+        NS_TEST_EXPECT_MSG_EQ(ulMacRntiAfterFallback,
+                              ACTIVE_CRNTI,
+                              "Sub-test 3B: Primary UL NrUeMac must preserve R1 after fallback RAR");
+        NS_TEST_EXPECT_MSG_GT(
+            ulTxAfterFallbackMsg3,
+            ulTxBeforeFallback,
+            "Sub-test 3B: ulSpecPhy must actually transmit Msg3 PUSCH carrying C-RNTI CE + BSR "
+            "instead of dropping Msg3 as empty");
+        NS_TEST_EXPECT_MSG_GT(
+            ulTbAfterFallbackMsg3,
+            ulTbBeforeFallback,
+            "Sub-test 3B: ulPhy ReportUplinkTbSize must fire for connected-mode fallback Msg3");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlPhyAcceptedDciForR1,
+            true,
+            "Sub-test 3B: Primary DL NrUePhy must still accept DL DCI addressed to active C-RNTI "
+            "R1 after connected-mode sr-TransMax fallback RAR");
+
+        // Part 3C assertions: post-LeaveConnectedMode IDLE_RANDOM_ACCESS non-regression.
+        NS_TEST_EXPECT_MSG_EQ(stateInReattachRa,
+                              NrUeRrc::IDLE_RANDOM_ACCESS,
+                              "Sub-test 3C: Precondition: re-attach must enter IDLE_RANDOM_ACCESS");
+        NS_TEST_EXPECT_MSG_EQ(rrcRntiAfterReattach,
+                              REATTACH_TCRNTI,
+                              "Sub-test 3C: IDLE_RANDOM_ACCESS must adopt new T-C-RNTI R3");
+        NS_TEST_EXPECT_MSG_EQ(dlPhyRntiAfterReattach,
+                              REATTACH_TCRNTI,
+                              "Sub-test 3C: IDLE_RANDOM_ACCESS must set R3 on DL PHY");
+        NS_TEST_EXPECT_MSG_EQ(ulPhyRntiAfterReattach,
+                              REATTACH_TCRNTI,
+                              "Sub-test 3C: IDLE_RANDOM_ACCESS must set R3 on UL PHY");
+        NS_TEST_EXPECT_MSG_EQ(dlMacRntiAfterReattach,
+                              REATTACH_TCRNTI,
+                              "Sub-test 3C: IDLE_RANDOM_ACCESS must set R3 on DL MAC");
+        NS_TEST_EXPECT_MSG_EQ(ulMacRntiAfterReattach,
+                              REATTACH_TCRNTI,
+                              "Sub-test 3C: IDLE_RANDOM_ACCESS must set R3 on UL MAC");
+    }
+
+    /**
+     * @brief Mock NrPhySapProvider for standalone NrGnbMac + NrMacSchedulerTdmaRR Msg3 routing
+     *        tests capturing both built RAR elements and scheduled UL DATA DCIs.
+     */
+    class SrFallbackGnbMockPhySapProvider : public NrPhySapProvider
+    {
+      public:
+        void SendMacPdu(const Ptr<Packet>&, const SfnSf&, uint8_t, uint16_t) override
+        {
+        }
+
+        void SendControlMessage(Ptr<NrControlMessage>) override
+        {
+        }
+
+        void SendRachPreamble(uint8_t, uint8_t) override
+        {
+        }
+
+        void SetSlotAllocInfo(const SlotAllocInfo& slotAllocInfo) override
+        {
+            for (const auto& rar : slotAllocInfo.m_buildRarList)
+            {
+                builtRars.push_back(rar);
+            }
+            for (const auto& varTti : slotAllocInfo.m_varTtiAllocInfo)
+            {
+                if (varTti.m_dci && varTti.m_dci->m_format == DciInfoElementTdma::UL &&
+                    varTti.m_dci->m_type == DciInfoElementTdma::DATA)
+                {
+                    ulDataDcis.push_back(varTti.m_dci);
+                }
+            }
+        }
+
+        void NotifyConnectionSuccessful() override
+        {
+        }
+
+        BeamId GetBeamId(uint8_t) const override
+        {
+            return BeamId(0, 0);
+        }
+
+        Ptr<const SpectrumModel> GetSpectrumModel() override
+        {
+            return nullptr;
+        }
+
+        uint16_t GetBwpId() const override
+        {
+            return 0;
+        }
+
+        uint16_t GetCellId() const override
+        {
+            return 1;
+        }
+
+        uint32_t GetSymbolsPerSlot() const override
+        {
+            return 14;
+        }
+
+        Time GetSlotPeriod() const override
+        {
+            return MilliSeconds(1);
+        }
+
+        uint32_t GetUlK2Delay(const SfnSf&) const override
+        {
+            return 4;
+        }
+
+        uint32_t GetRbNum() const override
+        {
+            return 48;
+        }
+
+        void RegisterToGnb(uint16_t) override
+        {
+        }
+
+        uint32_t GetArfcn() const override
+        {
+            return 100;
+        }
+
+        std::vector<NrBuildRarListElement_s> builtRars;           ///< Built RAR payloads
+        std::vector<std::shared_ptr<DciInfoElementTdma>> ulDataDcis; ///< Scheduled UL DATA DCIs
+    };
+
+    /**
+     * @brief Minimal NrGnbCmacSapUser mirroring NrGnbRrc::DoAllocateTemporaryCellRnti() by
+     *        allocating a fresh INITIAL_RANDOM_ACCESS T-C-RNTI and attaching only SRB0 (LC0).
+     */
+    class SrFallbackGnbCmacSapUser : public NrGnbCmacSapUser
+    {
+      public:
+        uint16_t AllocateTemporaryCellRnti() override
+        {
+            const uint16_t rnti = nextTempRnti++;
+            allocatedTempRntis.push_back(rnti);
+            if (gnbMac)
+            {
+                gnbMac->GetGnbCmacSapProvider()->AddUe(rnti);
+                NrGnbCmacSapProvider::LcInfo lc0{};
+                lc0.rnti = rnti;
+                lc0.lcId = 0;
+                lc0.lcGroup = 0;
+                lc0.fiveQi = 5;
+                gnbMac->GetGnbCmacSapProvider()->AddLc(lc0, &dummyLc0User);
+            }
+            return rnti;
+        }
+
+        void NotifyLcConfigResult(uint16_t, uint8_t, bool) override
+        {
+        }
+
+        void RrcConfigurationUpdateInd(UeConfig) override
+        {
+        }
+
+        bool IsRandomAccessCompleted(uint16_t) override
+        {
+            return true;
+        }
+
+        NrGnbMac* gnbMac{nullptr};                  ///< Target gNB MAC for AddUe/AddLc
+        uint16_t nextTempRnti{77};                  ///< Next INITIAL_RANDOM_ACCESS T-C-RNTI
+        std::vector<uint16_t> allocatedTempRntis;   ///< History of allocated T-C-RNTIs
+        RachLifecycleMockMacSapUser dummyLc0User;   ///< SRB0 stub for dummy T-C-RNTI context
+    };
+
+    /**
+     * Sub-test 4: Real NrUeMac -> real NrGnbMac + NrMacSchedulerTdmaRR Msg3 C-RNTI MAC CE + BSR
+     * UL grant recovery with zero PUCCH SRs ever delivered to gNB MAC.
+     */
+    void RunUeMacToGnbMacMsg3CrntiCeUlGrantRecoveryCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        constexpr uint16_t ACTIVE_CRNTI = 21;
+        constexpr uint16_t EXPECTED_TCRNTI = 77;
+        constexpr uint32_t NUM_RBS = 48;
+        constexpr uint32_t NUM_RB_RBG = 4;
+
+        // UE side mocks.
+        SrFallbackMockPhySapProvider uePhy;
+        uePhy.ntnRaWindowOffset = MilliSeconds(0);
+        uePhy.slotPeriod = MilliSeconds(1);
+        RachLifecycleMockCmacSapUser ueCmacUser;
+        RachLifecycleMockMacSapUser ueLc0User;
+        RachLifecycleMockMacSapUser ueLc3User;
+        ueLc3User.payloadBytes = 120;
+        ueLc3User.payloadMarker = 0x9A;
+
+        // gNB side mocks.
+        SrFallbackGnbMockPhySapProvider gnbPhy;
+        FddUlBeamCcmMacSapUser gnbCcmUser;
+        SrFallbackGnbCmacSapUser gnbCmacUser;
+        gnbCmacUser.nextTempRnti = EXPECTED_TCRNTI;
+        RachLifecycleMockMacSapUser gnbR1Lc0User;
+        RachLifecycleMockMacSapUser gnbR1Lc1User;
+        RachLifecycleMockMacSapUser gnbR1Lc3User;
+
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Ptr<NrGnbMac> gnbMac = CreateObject<NrGnbMac>();
+        Ptr<NrMacSchedulerTdmaRR> sched = CreateObject<NrMacSchedulerTdmaRR>();
+
+        struct DualMacCleanupGuard
+        {
+            Ptr<NrUeMac>& ueMacRef;
+            Ptr<NrGnbMac>& gnbMacRef;
+            Ptr<NrMacSchedulerTdmaRR>& schedRef;
+            FddUlBeamCcmMacSapUser& ccmRef;
+            SrFallbackGnbCmacSapUser& cmacRef;
+
+            ~DualMacCleanupGuard()
+            {
+                Simulator::Destroy();
+                ccmRef.SetProvider(nullptr);
+                cmacRef.gnbMac = nullptr;
+                if (schedRef)
+                {
+                    schedRef->SetMacSchedSapUser(nullptr);
+                    schedRef->SetMacCschedSapUser(nullptr);
+                    schedRef->Dispose();
+                    schedRef = nullptr;
+                }
+                if (gnbMacRef)
+                {
+                    gnbMacRef->SetNrMacSchedSapProvider(nullptr);
+                    gnbMacRef->SetNrMacCschedSapProvider(nullptr);
+                    gnbMacRef->SetPhySapProvider(nullptr);
+                    gnbMacRef->SetNrCcmMacSapUser(nullptr);
+                    gnbMacRef->SetGnbCmacSapUser(nullptr);
+                    gnbMacRef->Dispose();
+                    gnbMacRef = nullptr;
+                }
+                if (ueMacRef)
+                {
+                    ueMacRef->SetPhySapProvider(nullptr);
+                    ueMacRef->SetUeCmacSapUser(nullptr);
+                    ueMacRef->Dispose();
+                    ueMacRef = nullptr;
+                }
+                Config::Reset();
+            }
+        } cleanup{ueMac, gnbMac, sched, gnbCcmUser, gnbCmacUser};
+
+        // Wire real NrGnbMac + real NrMacSchedulerTdmaRR.
+        gnbMac->SetAttribute("NumHarqProcess", UintegerValue(16));
+        gnbMac->SetAttribute("RaResponseWindowSize", UintegerValue(40));
+        gnbMac->SetNumRbPerRbg(NUM_RB_RBG);
+
+        sched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsUl", UintegerValue(10));
+        sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        sched->SetAttribute("StartingMcsDl", UintegerValue(10));
+        sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+        sched->InstallDlAmc(CreateObject<NrAmc>());
+        sched->InstallUlAmc(CreateObject<NrAmc>());
+        sched->SetDlCtrlSyms(1);
+        sched->SetUlCtrlSyms(1);
+
+        gnbMac->SetPhySapProvider(&gnbPhy);
+        gnbMac->SetNrCcmMacSapUser(&gnbCcmUser);
+        gnbMac->SetGnbCmacSapUser(&gnbCmacUser);
+        gnbCcmUser.SetProvider(gnbMac->GetNrCcmMacSapProvider());
+        gnbCmacUser.gnbMac = PeekPointer(gnbMac);
+        gnbMac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        gnbMac->SetNrMacCschedSapProvider(sched->GetMacCschedSapProvider());
+        sched->SetMacSchedSapUser(gnbMac->GetNrMacSchedSapUser());
+        sched->SetMacCschedSapUser(gnbMac->GetNrMacCschedSapUser());
+        gnbMac->GetGnbCmacSapProvider()->ConfigureMac(NUM_RBS, NUM_RBS);
+
+        // Register real connected UE context ACTIVE_CRNTI (21) with LC0, LC1, and DRB LC3 (LCG 1).
+        gnbMac->GetGnbCmacSapProvider()->AddUe(ACTIVE_CRNTI);
+        auto addGnbLc = [&](uint16_t rnti, uint8_t lcid, uint8_t lcg, NrMacSapUser* user) {
+            NrGnbCmacSapProvider::LcInfo lc{};
+            lc.rnti = rnti;
+            lc.lcId = lcid;
+            lc.lcGroup = lcg;
+            lc.fiveQi = NrQosFlow::NGBR_LOW_LAT_EMBB;
+            gnbMac->GetGnbCmacSapProvider()->AddLc(lc, user);
+        };
+        addGnbLc(ACTIVE_CRNTI, 0, 0, &gnbR1Lc0User);
+        addGnbLc(ACTIVE_CRNTI, 1, 0, &gnbR1Lc1User);
+        addGnbLc(ACTIVE_CRNTI, 3, 1, &gnbR1Lc3User);
+
+        // Wire real NrUeMac.
+        ueMac->SetAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+        ueMac->SetAttribute("SrTransMax", UintegerValue(2));
+        ueMac->SetNumHarqProcess(16);
+        ueMac->SetPhySapProvider(&uePhy);
+        ueMac->SetUeCmacSapUser(&ueCmacUser);
+        ueLc3User.macSapProvider = ueMac->GetUeMacSapProvider();
+        ueMac->GetUeCmacSapProvider()->SetImsi(205);
+        ueMac->GetUeCmacSapProvider()->AddLc(0, MakeLcConfig(1, 0), &ueLc0User);
+        ueMac->GetUeCmacSapProvider()->AddLc(3, MakeLcConfig(2, 1), &ueLc3User);
+        ueMac->GetUeCmacSapProvider()->ConfigureRach(MakeRachConfig(4, 10, 52));
+        ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 0, 0));
+
+        // Complete initial attach on ueMac -> ACTIVE_CRNTI = 21.
+        Simulator::Schedule(MilliSeconds(1), [&]() {
+            ueMac->GetUeCmacSapProvider()->StartContentionBasedRandomAccessProcedure();
+        });
+        Simulator::Schedule(MilliSeconds(4), [&]() {
+            NS_ASSERT(!uePhy.preambles.empty());
+            ueMac->GetPhySapUser()->ReceiveControlMessage(
+                MakeRarMsg(uePhy.preambles.back().preambleId, ACTIVE_CRNTI, SfnSf(0, 4, 0, 0)));
+            ueMac->GetUeCmacSapProvider()->NotifyConnectionSuccessful();
+        });
+
+        // Drive SrTransMax = 2 unanswered SRs (never delivered to gnbMac!) -> fallback preamble
+        // emitted at t = 30 ms.
+        std::size_t preamblesBeforeFallback = 0;
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            preamblesBeforeFallback = uePhy.preambles.size();
+            ueMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 120));
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(1, 0, 0, 0));
+        });
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            ueMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 120));
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(2, 0, 0, 0));
+        });
+        Simulator::Schedule(MilliSeconds(30), [&]() {
+            ueMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(ACTIVE_CRNTI, 3, 120));
+            ueMac->GetPhySapUser()->SlotIndication(SfnSf(3, 0, 0, 0));
+        });
+
+        // Deliver fallback preamble to real gnbMac -> ProcessRaPreambles() allocates T-C-RNTI 77
+        // and builds real RAR payload -> feed that real RAR to ueMac -> forward ueMac's exact
+        // Msg3 sub-PDU(s) into gnbMac->GetPhySapUser()->ReceivePhyPdu().
+        uint16_t allocatedGnbTcRnti = 0;
+        uint32_t msg3ForwardedCount = 0;
+        uint32_t ulGrantsForR1 = 0;
+        uint32_t ulGrantsForR2 = 0;
+
+        Simulator::Schedule(MilliSeconds(32), [&]() {
+            NS_ASSERT(uePhy.preambles.size() > preamblesBeforeFallback);
+            const uint8_t preambleId = uePhy.preambles.back().preambleId;
+
+            // Step gNB UL slot to process RA preamble and build real RAR.
+            SfnSf gnbSlot(3, 2, 0, 0);
+            gnbPhy.builtRars.clear();
+            gnbPhy.ulDataDcis.clear();
+            gnbMac->GetPhySapUser()->SetCurrentSfn(gnbSlot);
+            gnbMac->GetPhySapUser()->ReceiveRachPreamble(preambleId);
+            gnbMac->GetPhySapUser()->SlotUlIndication(gnbSlot, LteNrTddSlotType::UL);
+
+            if (gnbPhy.builtRars.empty())
+            {
+                return;
+            }
+            NrBuildRarListElement_s realRar = gnbPhy.builtRars.back();
+            realRar.k2Delay = 4;
+            allocatedGnbTcRnti = realRar.ulMsg3Dci->m_rnti;
+
+            Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+            rarMsg->SetRaRnti(1);
+            rarMsg->SetRxSfnSf(gnbSlot);
+            NrRarMessage::Rar entry{};
+            entry.rapId = realRar.raPreambleId;
+            entry.rarPayload = realRar;
+            rarMsg->AddRar(entry);
+
+            // Feed real gNB RAR into real ueMac.
+            uePhy.txPdus.clear();
+            ueMac->GetPhySapUser()->ReceiveControlMessage(rarMsg);
+
+            // Deliver every Msg3 sub-PDU emitted by ueMac directly to real gnbMac.
+            for (const auto& pduRec : uePhy.txPdus)
+            {
+                ++msg3ForwardedCount;
+                gnbMac->GetPhySapUser()->ReceivePhyPdu(pduRec.packet->Copy());
+            }
+
+            // Closed-loop over 6 UL slots (zero PUCCH SRs ever delivered to gnbMac!):
+            // step gNB UL scheduler, count UL DATA grants for R1 vs dummy R2, and feed any R1
+            // grant back into ueMac -> gnbMac to confirm full LC3 data delivery.
+            for (uint32_t s = 1; s <= 6; ++s)
+            {
+                gnbSlot.Add(1);
+                gnbPhy.ulDataDcis.clear();
+                gnbMac->GetPhySapUser()->SetCurrentSfn(gnbSlot);
+                gnbMac->GetPhySapUser()->SlotUlIndication(gnbSlot, LteNrTddSlotType::UL);
+
+                for (const auto& dci : gnbPhy.ulDataDcis)
+                {
+                    if (dci->m_rnti == ACTIVE_CRNTI)
+                    {
+                        ++ulGrantsForR1;
+                        uePhy.txPdus.clear();
+                        Ptr<NrUlDciMessage> dciMsg = Create<NrUlDciMessage>(dci);
+                        dciMsg->SetKDelay(0);
+                        ueMac->GetPhySapUser()->ReceiveControlMessage(dciMsg);
+                        for (const auto& ulRec : uePhy.txPdus)
+                        {
+                            gnbMac->GetPhySapUser()->ReceivePhyPdu(ulRec.packet->Copy());
+                        }
+                    }
+                    else if (dci->m_rnti == allocatedGnbTcRnti)
+                    {
+                        ++ulGrantsForR2;
+                    }
+                }
+            }
+        });
+
+        Simulator::Stop(MilliSeconds(45));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(
+            allocatedGnbTcRnti,
+            EXPECTED_TCRNTI,
+            "Sub-test 4: Precondition: gNB ProcessRaPreambles() must allocate fresh T-C-RNTI 77 "
+            "!= active C-RNTI 21");
+        NS_TEST_EXPECT_MSG_EQ(ueMac->GetRnti(),
+                              ACTIVE_CRNTI,
+                              "Sub-test 4: NrUeMac must preserve active C-RNTI 21");
+        NS_TEST_EXPECT_MSG_GT(msg3ForwardedCount,
+                              0u,
+                              "Sub-test 4: NrUeMac must emit Msg3 C-RNTI CE / BSR sub-PDU(s)");
+        NS_TEST_EXPECT_MSG_GT(
+            ulGrantsForR1,
+            0u,
+            "Sub-test 4: Real NrGnbMac + NrMacSchedulerTdmaRR must decode Msg3 C-RNTI MAC CE + "
+            "BSR and issue UL DATA grant(s) to active C-RNTI R1 (21) with zero PUCCH SRs");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulGrantsForR2,
+            0u,
+            "Sub-test 4: Real NrGnbMac must NOT route connected-mode fallback Msg3 BSR to dummy "
+            "INITIAL_RANDOM_ACCESS T-C-RNTI R2 (77)");
+        NS_TEST_EXPECT_MSG_GT(
+            gnbR1Lc3User.rxPduCount,
+            0u,
+            "Sub-test 4: Recovered UL grant on R1 must deliver buffered LC3 DRB PDU to R1's real "
+            "gNB RLC SAP user");
+    }
+
+    /**
+     * @brief Forwarding NrGnbPhySapUser proxy for end-to-end tests that selectively drops UL
+     *        PUCCH SR control messages while forwarding RACH preambles, PUSCH PDUs, DL HARQ,
+     *        CQI, and NTN TA reports intact.
+     */
+    class SrDropGnbPhySapUser : public NrGnbPhySapUser
+    {
+      public:
+        /**
+         * Constructor wrapping an existing NrGnbPhySapUser.
+         *
+         * @param inner Underlying NrGnbMac PHY SAP user.
+         */
+        explicit SrDropGnbPhySapUser(NrGnbPhySapUser* inner)
+            : m_inner(inner)
+        {
+        }
+
+        void ReceivePhyPdu(Ptr<Packet> p) override
+        {
+            m_inner->ReceivePhyPdu(p);
+        }
+
+        void ReceiveControlMessage(Ptr<NrControlMessage> msg) override
+        {
+            if (msg && msg->GetMessageType() == NrControlMessage::SR)
+            {
+                if (dropSr)
+                {
+                    ++droppedSrCount;
+                    return;
+                }
+                ++deliveredSrCount;
+            }
+            m_inner->ReceiveControlMessage(msg);
+        }
+
+        void SetCurrentSfn(const SfnSf& sfn) override
+        {
+            m_inner->SetCurrentSfn(sfn);
+        }
+
+        void SlotDlIndication(const SfnSf& sfn, LteNrTddSlotType slotType) override
+        {
+            m_inner->SlotDlIndication(sfn, slotType);
+        }
+
+        void SlotUlIndication(const SfnSf& sfn, LteNrTddSlotType slotType) override
+        {
+            m_inner->SlotUlIndication(sfn, slotType);
+        }
+
+        void UlCqiReport(NrMacSchedSapProvider::SchedUlCqiInfoReqParameters ulcqi) override
+        {
+            m_inner->UlCqiReport(ulcqi);
+        }
+
+        void ReceiveRachPreamble(uint32_t raId) override
+        {
+            ++rxRachPreambleCount;
+            m_inner->ReceiveRachPreamble(raId);
+        }
+
+        void UlHarqFeedback(UlHarqInfo params) override
+        {
+            m_inner->UlHarqFeedback(params);
+        }
+
+        void BeamChangeReport(BeamId beamId, uint8_t rnti) override
+        {
+            m_inner->BeamChangeReport(beamId, rnti);
+        }
+
+        uint32_t GetNumRbPerRbg() const override
+        {
+            return m_inner->GetNumRbPerRbg();
+        }
+
+        std::shared_ptr<DciInfoElementTdma> GetDlCtrlDci() const override
+        {
+            return m_inner->GetDlCtrlDci();
+        }
+
+        std::shared_ptr<DciInfoElementTdma> GetUlCtrlDci() const override
+        {
+            return m_inner->GetUlCtrlDci();
+        }
+
+        uint8_t GetDlCtrlSymbols() const override
+        {
+            return m_inner->GetDlCtrlSymbols();
+        }
+
+        bool dropSr{false};               ///< Drop incoming UL SR messages when true
+        uint32_t droppedSrCount{0};       ///< Total SRs dropped while dropSr == true
+        uint32_t deliveredSrCount{0};     ///< Total SRs forwarded to gNB MAC
+        uint32_t rxRachPreambleCount{0};  ///< Total RACH preambles received by gNB MAC
+
+      protected:
+        void DoBeamChangeReport(BeamId beamId, uint16_t rnti) override
+        {
+            m_inner->BeamChangeReport(beamId, rnti);
+        }
+
+      private:
+        NrGnbPhySapUser* m_inner{nullptr}; ///< Underlying NrGnbMac PHY SAP user
+    };
+
+    /**
+     * Sub-test 5: Full end-to-end NrHelper FDD LEO NTN (Real RRC, real EPC, bidirectional DL + UL
+     * UDP flows). During Phase 2, all UL PUCCH SRs are dropped at the gNB PHY->MAC boundary so
+     * connected-mode sr-TransMax triggers fallback CBRA over the real NTN air interface, gNB
+     * allocates a fresh INITIAL_RANDOM_ACCESS T-C-RNTI R2 != R1, and UE receives the real RAR.
+     * Verifies:
+     *  - Active C-RNTI R1 is preserved across NrUeRrc, both FDD NrUePhys, and both NrUeMacs;
+     *  - 100% of Phase 2 DL UDP packets arrive at the UE without interruption;
+     *  - 100% of Phase 2 UL UDP packets arrive at the remote host EVEN WITH ZERO PUCCH SRs
+     *    delivered during Phase 2 (proving over-the-air Msg3 C-RNTI MAC CE + BSR UL recovery);
+     *  - Phase 3 normal DL + UL traffic continues cleanly once PUCCH SR resumes.
+     */
+    void RunEndToEndFddNtnSrTransMaxFallbackDlUlRecoveryCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        // 1. LEO 600 km satellite + ground UE.
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<LeoCircularOrbitMobilityModel> satMob = CreateObject<LeoCircularOrbitMobilityModel>();
+        satMob->SetAttribute("Altitude", DoubleValue(600.0));
+        satMob->SetAttribute("Inclination", DoubleValue(53.0));
+        satMob->SetAttribute("Resolution", TimeValue(Seconds(0)));
+        satMob->SetAttribute("EarthRotationPeriod", TimeValue(Seconds(nr_ntn::SIDEREAL_DAY_SECONDS)));
+        satNodes.Get(0)->AggregateObject(satMob);
+        satMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Vector satGeo = satMob->GetGeographicPosition();
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        const double distM = satMob->GetDistanceFrom(ueMob);
+        const Time maxOneWay = Seconds(distM / nr_ntn::SPEED_OF_LIGHT_MPS);
+        const Time maxRtt = maxOneWay * 2;
+        const Time slotPeriod = MilliSeconds(1);
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 4);
+        const uint32_t harqTimeoutSlots = kOffsetSlots + 32;
+
+        // 2. Paired S-band FDD (n256) DL + UL bands with real speed-of-light propagation delay.
+        CcBwpCreator ccBwpCreator;
+        CcBwpCreator::SimpleOperationBandConf bandConfDl(2.185e9, 10e6, 1);
+        CcBwpCreator::SimpleOperationBandConf bandConfUl(1.995e9, 10e6, 1);
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(bandConfDl);
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(bandConfUl);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(harqTimeoutSlots));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+        nrHelper->SetUeMacAttribute("SrTransMax", UintegerValue(4));
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(maxRtt * 2 + MilliSeconds(120)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(maxRtt * 3 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(maxRtt * 3 + MilliSeconds(150)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        Ptr<NrGnbMac> gnbUlMac = NrHelper::GetGnbMac(gnbDevs.Get(0), 1);
+        Ptr<NrGnbRrc> gnbRrc = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0))->GetRrc();
+
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(0));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbUlPhy->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                 TimeValue(NanoSeconds(4700)));
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        Ptr<NrUeMac> ueDlMac = NrHelper::GetUeMac(ueDevs.Get(0), 0);
+        Ptr<NrUeMac> ueUlMac = NrHelper::GetUeMac(ueDevs.Get(0), 1);
+        Ptr<NrUeRrc> ueRrc = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc();
+
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        // Install RAII-guarded SR-drop proxy on gnbUlPhy so stack proxy detaches before teardown.
+        NrGnbPhySapUser* origGnbUlPhySapUser = gnbUlMac->GetPhySapUser();
+        SrDropGnbPhySapUser srDropProxy(origGnbUlPhySapUser);
+        gnbUlPhy->SetPhySapUser(&srDropProxy);
+
+        struct E2eCleanupGuard
+        {
+            Ptr<NrGnbPhy> ulPhy;
+            NrGnbPhySapUser* origUser;
+
+            ~E2eCleanupGuard()
+            {
+                if (ulPhy && origUser)
+                {
+                    ulPhy->SetPhySapUser(origUser);
+                }
+                Simulator::Destroy();
+                Config::Reset();
+            }
+        } cleanupGuard{gnbUlPhy, origGnbUlPhySapUser};
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        Ipv4InterfaceContainer ueIpIfaces = epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        // Trace gNB NewUeContext allocations and UE MAC RAR receptions during Phase 2.
+        bool inPhase2 = false;
+        uint32_t newUeContextsInPhase2 = 0;
+        uint32_t rarRxInPhase2 = 0;
+        uint32_t rachesAtPhase2Start = 0;
+        uint32_t deliveredSrAtPhase2Start = 0;
+        uint32_t deliveredSrAtPhase2End = 0;
+        uint32_t droppedSrAtPhase2End = 0;
+        uint32_t rachesAtPhase2End = 0;
+
+        gnbRrc->TraceConnectWithoutContext(
+            "NewUeContext",
+            MakeBoundCallback(
+                +[](bool* phase2Flag, uint32_t* cnt, uint16_t, uint16_t) {
+                    if (*phase2Flag)
+                    {
+                        ++(*cnt);
+                    }
+                },
+                &inPhase2,
+                &newUeContextsInPhase2));
+
+        ueUlMac->TraceConnectWithoutContext(
+            "UeMacRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](bool* phase2Flag,
+                    uint32_t* cnt,
+                    uint64_t,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (*phase2Flag && msg && msg->GetMessageType() == NrControlMessage::RAR)
+                    {
+                        ++(*cnt);
+                    }
+                },
+                &inPhase2,
+                &rarRxInPhase2));
+
+        // Three-phase bidirectional UDP applications (separate ports per phase).
+        constexpr uint32_t PKT_SIZE = 500;
+        constexpr uint32_t PHASE1_PKTS = 2;
+        constexpr uint32_t PHASE2_PKTS = 4;
+        constexpr uint32_t PHASE3_PKTS = 2;
+
+        auto installFlow = [&](Ptr<Node> txNode,
+                               Ptr<Node> rxNode,
+                               Ipv4Address dstAddr,
+                               uint16_t port,
+                               uint32_t maxPkts,
+                               Time interval,
+                               Time startTime,
+                               Time stopTime) -> Ptr<PacketSink> {
+            PacketSinkHelper sinkHelper("ns3::UdpSocketFactory",
+                                        InetSocketAddress(Ipv4Address::GetAny(), port));
+            ApplicationContainer sinkApps = sinkHelper.Install(rxNode);
+            sinkApps.Start(MilliSeconds(50));
+            sinkApps.Stop(stopTime);
+
+            UdpClientHelper clientHelper(dstAddr, port);
+            clientHelper.SetAttribute("MaxPackets", UintegerValue(maxPkts));
+            clientHelper.SetAttribute("PacketSize", UintegerValue(PKT_SIZE));
+            clientHelper.SetAttribute("Interval", TimeValue(interval));
+            ApplicationContainer clientApps = clientHelper.Install(txNode);
+            clientApps.Start(startTime);
+            clientApps.Stop(stopTime);
+            return DynamicCast<PacketSink>(sinkApps.Get(0));
+        };
+
+        const Time simStop = MilliSeconds(1450);
+        // Phase 1 (baseline, dropSr = false): t = 200..350 ms.
+        Ptr<PacketSink> p1DlSink = installFlow(remoteHost,
+                                               ueNodes.Get(0),
+                                               ueIpIfaces.GetAddress(0),
+                                               4001,
+                                               PHASE1_PKTS,
+                                               MilliSeconds(30),
+                                               MilliSeconds(200),
+                                               simStop);
+        Ptr<PacketSink> p1UlSink = installFlow(ueNodes.Get(0),
+                                               remoteHost,
+                                               remoteHostAddr,
+                                               4002,
+                                               PHASE1_PKTS,
+                                               MilliSeconds(30),
+                                               MilliSeconds(200),
+                                               simStop);
+
+        // Phase 2 (sustained PUCCH SR blackout, dropSr = true): t = 420..900 ms.
+        Ptr<PacketSink> p2DlSink = installFlow(remoteHost,
+                                               ueNodes.Get(0),
+                                               ueIpIfaces.GetAddress(0),
+                                               4003,
+                                               PHASE2_PKTS,
+                                               MilliSeconds(50),
+                                               MilliSeconds(420),
+                                               simStop);
+        Ptr<PacketSink> p2UlSink = installFlow(ueNodes.Get(0),
+                                               remoteHost,
+                                               remoteHostAddr,
+                                               4004,
+                                               PHASE2_PKTS,
+                                               MilliSeconds(40),
+                                               MilliSeconds(420),
+                                               simStop);
+
+        // Phase 3 (post-outage normal operation, dropSr = false): t = 980..1350 ms.
+        Ptr<PacketSink> p3DlSink = installFlow(remoteHost,
+                                               ueNodes.Get(0),
+                                               ueIpIfaces.GetAddress(0),
+                                               4005,
+                                               PHASE3_PKTS,
+                                               MilliSeconds(30),
+                                               MilliSeconds(980),
+                                               simStop);
+        Ptr<PacketSink> p3UlSink = installFlow(ueNodes.Get(0),
+                                               remoteHost,
+                                               remoteHostAddr,
+                                               4006,
+                                               PHASE3_PKTS,
+                                               MilliSeconds(30),
+                                               MilliSeconds(980),
+                                               simStop);
+
+        uint16_t initialRnti = 0;
+        NrUeRrc::State stateBeforePhase2 = NrUeRrc::IDLE_START;
+        NrUeRrc::State stateAfterPhase2 = NrUeRrc::IDLE_START;
+        uint16_t rrcRntiAfterPhase2 = 0;
+        uint16_t dlPhyRntiAfterPhase2 = 0;
+        uint16_t ulPhyRntiAfterPhase2 = 0;
+        uint16_t dlMacRntiAfterPhase2 = 0;
+        uint16_t ulMacRntiAfterPhase2 = 0;
+        uint64_t p2DlRxBeforeSrRestored = 0;
+        uint64_t p2UlRxBeforeSrRestored = 0;
+
+        Simulator::Schedule(MilliSeconds(390), [&]() {
+            stateBeforePhase2 = ueRrc->GetState();
+            initialRnti = ueRrc->GetRnti();
+            inPhase2 = true;
+            srDropProxy.dropSr = true;
+            rachesAtPhase2Start = srDropProxy.rxRachPreambleCount;
+            deliveredSrAtPhase2Start = srDropProxy.deliveredSrCount;
+        });
+
+        Simulator::Schedule(MilliSeconds(920), [&]() {
+            stateAfterPhase2 = ueRrc->GetState();
+            rrcRntiAfterPhase2 = ueRrc->GetRnti();
+            dlPhyRntiAfterPhase2 = ueDlPhy->GetRnti();
+            ulPhyRntiAfterPhase2 = ueUlPhy->GetRnti();
+            dlMacRntiAfterPhase2 = ueDlMac->GetRnti();
+            ulMacRntiAfterPhase2 = ueUlMac->GetRnti();
+            deliveredSrAtPhase2End = srDropProxy.deliveredSrCount;
+            droppedSrAtPhase2End = srDropProxy.droppedSrCount;
+            rachesAtPhase2End = srDropProxy.rxRachPreambleCount;
+            p2DlRxBeforeSrRestored = p2DlSink->GetTotalRx();
+            p2UlRxBeforeSrRestored = p2UlSink->GetTotalRx();
+
+            inPhase2 = false;
+            srDropProxy.dropSr = false;
+        });
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        const bool gnbHasR1AtEnd = (initialRnti != 0) && gnbRrc->HasUeManager(initialRnti);
+
+        // Preconditions: baseline attach and Phase 1 traffic succeeded cleanly.
+        NS_TEST_EXPECT_MSG_EQ(stateBeforePhase2,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "Sub-test 5: Precondition: UE must be CONNECTED_NORMALLY before "
+                              "Phase 2 SR blackout");
+        NS_TEST_EXPECT_MSG_GT(initialRnti,
+                              0u,
+                              "Sub-test 5: Precondition: UE must hold valid initial C-RNTI R1");
+        NS_TEST_EXPECT_MSG_EQ(p1DlSink->GetTotalRx(),
+                              PHASE1_PKTS * PKT_SIZE,
+                              "Sub-test 5: Precondition: Phase 1 baseline DL traffic must succeed");
+        NS_TEST_EXPECT_MSG_EQ(p1UlSink->GetTotalRx(),
+                              PHASE1_PKTS * PKT_SIZE,
+                              "Sub-test 5: Precondition: Phase 1 baseline UL traffic must succeed");
+
+        // Preconditions: Phase 2 actually exercised sr-TransMax fallback CBRA with ZERO SRs
+        // reaching gNB MAC and fresh INITIAL_RANDOM_ACCESS T-C-RNTI allocation + RAR reception.
+        NS_TEST_EXPECT_MSG_EQ(
+            deliveredSrAtPhase2End - deliveredSrAtPhase2Start,
+            0u,
+            "Sub-test 5: Precondition: zero PUCCH SRs may reach gNB MAC during Phase 2 blackout");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            droppedSrAtPhase2End,
+            4u,
+            "Sub-test 5: Precondition: at least SrTransMax=4 SRs must be dropped during Phase 2");
+        NS_TEST_EXPECT_MSG_GT(
+            rachesAtPhase2End - rachesAtPhase2Start,
+            0u,
+            "Sub-test 5: Precondition: sr-TransMax must trigger fallback RACH preamble(s) over "
+            "the NTN air interface");
+        NS_TEST_EXPECT_MSG_GT(
+            newUeContextsInPhase2,
+            0u,
+            "Sub-test 5: Precondition: gNB ProcessRaPreambles() must allocate fresh "
+            "INITIAL_RANDOM_ACCESS T-C-RNTI R2 != R1");
+        NS_TEST_EXPECT_MSG_GT(
+            rarRxInPhase2,
+            0u,
+            "Sub-test 5: Precondition: UE UL MAC must receive fallback RAR during Phase 2");
+
+        // Active C-RNTI R1 preservation across the entire UE protocol stack.
+        NS_TEST_EXPECT_MSG_EQ(stateAfterPhase2,
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              "Sub-test 5: UE RRC must stay CONNECTED_NORMALLY across fallback RA");
+        NS_TEST_EXPECT_MSG_EQ(
+            rrcRntiAfterPhase2,
+            initialRnti,
+            "Sub-test 5: NrUeRrc must preserve active C-RNTI R1 across fallback RA");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlPhyRntiAfterPhase2,
+            initialRnti,
+            "Sub-test 5: Primary DL NrUePhy must preserve active C-RNTI R1 across fallback RA");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulPhyRntiAfterPhase2,
+            initialRnti,
+            "Sub-test 5: Primary UL NrUePhy must preserve active C-RNTI R1 across fallback RA");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlMacRntiAfterPhase2,
+            initialRnti,
+            "Sub-test 5: Primary DL NrUeMac must preserve active C-RNTI R1 across fallback RA");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulMacRntiAfterPhase2,
+            initialRnti,
+            "Sub-test 5: Primary UL NrUeMac must preserve active C-RNTI R1 across fallback RA");
+
+        // DL continuity AND UL recovery over real NTN spectrum (measured strictly BEFORE PUCCH
+        // SR is re-enabled at t = 920 ms so Phase 2 UL recovery cannot rely on post-outage SRs).
+        NS_TEST_EXPECT_MSG_EQ(
+            p2DlRxBeforeSrRestored,
+            PHASE2_PKTS * PKT_SIZE,
+            "Sub-test 5: All Phase 2 DL UDP packets addressed to R1 must be received without DL "
+            "severance during/after connected-mode sr-TransMax fallback RACH");
+        NS_TEST_EXPECT_MSG_EQ(
+            p2UlRxBeforeSrRestored,
+            PHASE2_PKTS * PKT_SIZE,
+            "Sub-test 5: All Phase 2 UL UDP packets must be recovered and delivered via RACH Msg3 "
+            "C-RNTI MAC CE + BSR on active C-RNTI R1 strictly before PUCCH SR is restored");
+
+        // Phase 3 post-outage continuity and gNB context preservation.
+        NS_TEST_EXPECT_MSG_EQ(gnbHasR1AtEnd,
+                              true,
+                              "Sub-test 5: gNB RRC must retain real UE context R1 at end of sim");
+        NS_TEST_EXPECT_MSG_EQ(p3DlSink->GetTotalRx(),
+                              PHASE3_PKTS * PKT_SIZE,
+                              "Sub-test 5: Phase 3 post-outage DL traffic must succeed on R1");
+        NS_TEST_EXPECT_MSG_EQ(p3UlSink->GetTotalRx(),
+                              PHASE3_PKTS * PKT_SIZE,
+                              "Sub-test 5: Phase 3 post-outage UL traffic must succeed on R1");
+    }
+
+    void DoRun() override
+    {
+        RunUeMacSrFallbackPreservesRntiHarqAndSendsMsg3CeCheck();
+        RunSrFallbackRetryDefaultGeoAndResetLifecycleCheck();
+        RunUeRrcDoSetTemporaryCellRntiGuardAndFddBwpCheck();
+        RunUeMacToGnbMacMsg3CrntiCeUlGrantRecoveryCheck();
+        RunEndToEndFddNtnSrTransMaxFallbackDlUlRecoveryCheck();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -33855,6 +36815,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnSpectrumPhyUlTbCpAndSrsOverlapTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnTransparentGnssErrorTwoHopTaTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUePhyProcessRarWindowGatingTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnConnectedSrTransMaxFallbackRachTestCase(), Duration::QUICK);
     }
 };
 
