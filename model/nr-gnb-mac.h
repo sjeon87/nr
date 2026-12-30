@@ -197,7 +197,8 @@ class NR_EXPORT NrGnbMac : public Object
      */
     struct NR_EXPORT ClosedLoopTaCommandRecord
     {
-        Time txTime{Seconds(0)};        ///< Earliest gNB DL on-air transmission time
+        Time txTime{Seconds(0)};        ///< Earliest gNB DL on-air transmission start time
+        Time txEndTime{Seconds(0)};     ///< Earliest gNB DL CTRL on-air transmission end time
         double closedLoopAfterSec{0.0}; ///< Authoritative UE N_TA [s] after applying this command
     };
 

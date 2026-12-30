@@ -616,14 +616,17 @@ NrGnbMac::DispatchTimingAdvanceCommand(uint16_t rnti,
                 txTime = std::max(Simulator::Now(), slotPeriod * targetTxSfn->Normalize());
             }
         }
+        const Time dlCtrlDur = m_phySapProvider->GetDlCtrlDuration();
+        Time txEndTime = txTime + dlCtrlDur;
         auto& entry = (*m_sharedUeTaMap)[rnti];
         if (!entry.pendingTaCommands.empty() && txTime < entry.pendingTaCommands.back().txTime)
         {
             txTime = entry.pendingTaCommands.back().txTime;
+            txEndTime = std::max(txEndTime, entry.pendingTaCommands.back().txEndTime);
         }
         entry.closedLoopTotalSec += deltaSec;
         entry.closedLoopDeltaSec = entry.closedLoopTotalSec - entry.closedLoopAtReportSec;
-        entry.pendingTaCommands.push_back({txTime, entry.closedLoopTotalSec});
+        entry.pendingTaCommands.push_back({txTime, txEndTime, entry.closedLoopTotalSec});
     }
     Ptr<NrTaCommandMessage> msg = Create<NrTaCommandMessage>();
     msg->SetRnti(rnti);
@@ -819,13 +822,13 @@ NrGnbMac::GetNumHarqProcess() const
 uint8_t
 NrGnbMac::GetDlCtrlSyms() const
 {
-    return m_macSchedSapProvider->GetDlCtrlSyms();
+    return m_macSchedSapProvider ? m_macSchedSapProvider->GetDlCtrlSyms() : 0;
 }
 
 uint8_t
 NrGnbMac::GetUlCtrlSyms() const
 {
-    return m_macSchedSapProvider->GetUlCtrlSyms();
+    return m_macSchedSapProvider ? m_macSchedSapProvider->GetUlCtrlSyms() : 0;
 }
 
 bool
@@ -1428,19 +1431,46 @@ NrGnbMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
         Ptr<NrNtnTaReportMessage> taReport = DynamicCast<NrNtnTaReportMessage>(msg);
         if (m_sharedUeTaMap)
         {
+            const uint16_t rnti = taReport->GetRnti();
             const Time now = Simulator::Now();
             const Time reportedTa = taReport->GetReportedTa();
-            auto& entry = (*m_sharedUeTaMap)[taReport->GetRnti()];
-            // Causally retire only commands whose DL air TX plus round-trip delay could have
-            // been reflected in this report; retain commands still in flight on DL/UL.
-            const Time rttEst = reportedTa.IsStrictlyPositive()
-                                    ? reportedTa
-                                    : (entry.hasReport ? entry.reportedTa : Time(0));
+            const double curCommonSec =
+                m_phySapProvider ? m_phySapProvider->GetCellCommonTa().GetSeconds() : 0.0;
+            const double cellRefSec =
+                m_phySapProvider ? m_phySapProvider->GetUeTimingAdvance(rnti).GetSeconds() : 0.0;
+            Time ulCtrlDur = Time(0);
+            if (m_phySapProvider && m_macSchedSapProvider)
+            {
+                const uint32_t symsPerSlot = m_phySapProvider->GetSymbolsPerSlot();
+                const uint8_t ulCtrlSyms = GetUlCtrlSyms();
+                if (symsPerSlot > 0 && ulCtrlSyms > 0 &&
+                    !m_phySapProvider->GetSlotPeriod().IsZero())
+                {
+                    ulCtrlDur = (m_phySapProvider->GetSlotPeriod() / symsPerSlot) * ulCtrlSyms;
+                }
+            }
+            auto& entry = (*m_sharedUeTaMap)[rnti];
+            // Causally retire only commands whose DL CTRL end plus open-loop propagation RTT
+            // (2*Tp, stripped of closed-loop N_TA) plus UL CTRL air duration could have been
+            // reflected in this report (3GPP TS 38.213 Sec. 4.2).
+            const bool hadPriorReport = entry.hasReport;
+            const double priorOpenLoopRttSec =
+                hadPriorReport
+                    ? std::max(0.0,
+                               entry.reportedTa.GetSeconds() - entry.closedLoopAtReportSec +
+                                   (curCommonSec - entry.taCommonAtReportSec))
+                    : 0.0;
             while (!entry.pendingTaCommands.empty())
             {
                 const auto& cmd = entry.pendingTaCommands.front();
+                const double openLoopRttSec =
+                    hadPriorReport
+                        ? priorOpenLoopRttSec
+                        : std::max(
+                              {0.0, cellRefSec, reportedTa.GetSeconds() - cmd.closedLoopAfterSec});
+                const Time rawAckTime = cmd.txEndTime + Seconds(openLoopRttSec) + ulCtrlDur;
                 const Time earliestAckTime =
-                    rttEst.IsStrictlyPositive() ? (cmd.txTime + rttEst) : cmd.txTime;
+                    (rawAckTime > NanoSeconds(2)) ? (rawAckTime - NanoSeconds(2)) : Time(0);
                 if (now >= earliestAckTime)
                 {
                     entry.closedLoopAtReportSec = cmd.closedLoopAfterSec;
@@ -1453,8 +1483,7 @@ NrGnbMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
             }
             entry.hasReport = true;
             entry.reportedTa = reportedTa;
-            entry.taCommonAtReportSec =
-                m_phySapProvider ? m_phySapProvider->GetCellCommonTa().GetSeconds() : 0.0;
+            entry.taCommonAtReportSec = curCommonSec;
             entry.closedLoopDeltaSec = entry.closedLoopTotalSec - entry.closedLoopAtReportSec;
         }
         NS_LOG_INFO("Received NTN TA Report from RNTI "
@@ -1622,11 +1651,15 @@ NrGnbMac::DoBuildRarList(SlotAllocInfo& slotAllocInfo)
                     const double rarTaSec = static_cast<double>(taIndex) * stepSec;
                     Time txTime = m_phySapProvider ? m_phySapProvider->GetNextCtrlMsgTxTime()
                                                    : Simulator::Now();
+                    const Time dlCtrlDur =
+                        m_phySapProvider ? m_phySapProvider->GetDlCtrlDuration() : Time(0);
+                    Time txEndTime = txTime + dlCtrlDur;
                     auto& entry = (*m_sharedUeTaMap)[rarElement.ulMsg3Dci->m_rnti];
                     if (!entry.pendingTaCommands.empty() &&
                         txTime < entry.pendingTaCommands.back().txTime)
                     {
                         txTime = entry.pendingTaCommands.back().txTime;
+                        txEndTime = std::max(txEndTime, entry.pendingTaCommands.back().txEndTime);
                     }
                     entry.hasRarTa = true;
                     entry.rarTaSec = rarTaSec;
@@ -1635,7 +1668,8 @@ NrGnbMac::DoBuildRarList(SlotAllocInfo& slotAllocInfo)
                     entry.closedLoopTotalSec = rarTaSec;
                     entry.closedLoopDeltaSec =
                         entry.closedLoopTotalSec - entry.closedLoopAtReportSec;
-                    entry.pendingTaCommands.push_back({txTime, entry.closedLoopTotalSec});
+                    entry.pendingTaCommands.push_back(
+                        {txTime, txEndTime, entry.closedLoopTotalSec});
                 }
             }
             // K2 will be set by phy

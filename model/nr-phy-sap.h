@@ -258,6 +258,16 @@ class NR_EXPORT NrPhySapProvider
     }
 
     /**
+     * @brief Retrieve the DL CTRL air duration of the transmitting DL PHY.
+     *
+     * @return DL CTRL duration (Time(0) by default).
+     */
+    virtual Time GetDlCtrlDuration() const
+    {
+        return Time(0);
+    }
+
+    /**
      * @brief Enqueue a control message for transmission in a specific future on-air slot.
      *
      * Defaults to SendControlMessage() on PHYs or mocks without exact-slot dispatch.

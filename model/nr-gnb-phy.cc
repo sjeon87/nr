@@ -792,17 +792,86 @@ NrGnbPhy::GetUlNumerology() const
     return GetNumerology();
 }
 
+Ptr<const NrGnbPhy>
+NrGnbPhy::GetPairedDlGnbPhy() const
+{
+    if (HasDlSlot())
+    {
+        return this;
+    }
+    if (auto gnbDev = DynamicCast<NrGnbNetDevice>(m_netDevice))
+    {
+        if (auto bwpMgr = gnbDev->GetBwpManager())
+        {
+            const auto& links = bwpMgr->GetOutputLinks();
+            if (auto it = links.find(GetBwpId());
+                it != links.end() && it->second < gnbDev->GetCcMapSize())
+            {
+                Ptr<NrGnbPhy> dlPhy = gnbDev->GetPhy(static_cast<uint8_t>(it->second));
+                if (dlPhy && dlPhy->HasDlSlot())
+                {
+                    return dlPhy;
+                }
+            }
+        }
+        Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+        if (primary && primary->HasDlSlot())
+        {
+            return primary;
+        }
+        for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
+        {
+            Ptr<NrGnbPhy> dlPhy = gnbDev->GetPhy(static_cast<uint8_t>(cc));
+            if (dlPhy && dlPhy->HasDlSlot())
+            {
+                return dlPhy;
+            }
+        }
+    }
+    return this;
+}
+
 Time
 NrGnbPhy::GetNextCtrlMsgTxTime() const
 {
     const Time slotPeriod = GetSlotPeriod();
     const uint32_t l1l2 = GetL1L2CtrlLatency();
+    Time txTime = Simulator::Now() + slotPeriod * l1l2;
     if (m_hasStartedSlot && !slotPeriod.IsZero())
     {
         const uint32_t offsetSlots = m_startSlotFinished ? (l1l2 + 1) : l1l2;
-        return m_lastSlotStart + slotPeriod * offsetSlots;
+        txTime = m_lastSlotStart + slotPeriod * offsetSlots;
     }
-    return Simulator::Now() + slotPeriod * l1l2;
+    if (!HasDlSlot())
+    {
+        // Outgoing control messages (e.g., RAR) generated on a UL-only BWP are routed to the
+        // paired DL PHY, which defers mid-slot arrivals to the next DL slot start boundary.
+        Ptr<const NrGnbPhy> dlPhy = GetPairedDlGnbPhy();
+        if (dlPhy && PeekPointer(dlPhy) != this && !dlPhy->GetSlotPeriod().IsZero())
+        {
+            const Time dlSlotPeriod = dlPhy->GetSlotPeriod();
+            const Time dlAnchor = dlPhy->m_hasStartedSlot ? dlPhy->m_lastSlotStart : Time(0);
+            const int64_t slotSteps = dlSlotPeriod.GetTimeStep();
+            const int64_t relSteps = (txTime - dlAnchor).GetTimeStep();
+            if (relSteps >= 0)
+            {
+                const int64_t k = (relSteps + slotSteps - 1) / slotSteps;
+                txTime = dlAnchor + Time(k * slotSteps);
+            }
+        }
+    }
+    return txTime;
+}
+
+Time
+NrGnbPhy::GetDlCtrlDuration() const
+{
+    Ptr<const NrGnbPhy> dlPhy = GetPairedDlGnbPhy();
+    if (!dlPhy || !dlPhy->m_phySapUser || dlPhy->GetSymbolPeriod().IsZero())
+    {
+        return Time(0);
+    }
+    return dlPhy->GetSymbolPeriod() * dlPhy->m_phySapUser->GetDlCtrlSymbols();
 }
 
 void

@@ -1495,23 +1495,31 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
     if (m_halfDuplexFdd || m_hasDeferredUlCtrlMsgs)
     {
         DeduplicatePendingUlCtrlMsgs();
-        // Refresh any deferred NTN_TA_REPORT with instantaneous TA at transmission time.
-        if (m_ntnTa)
+        m_hasDeferredUlCtrlMsgs = false;
+    }
+
+    // Refresh any queued NTN_TA_REPORT with instantaneous TA at UL CTRL transmission time so
+    // full-duplex and HD-FDD UEs reflect mid-slot TA_CMD/RAR updates instead of stale snapshots.
+    if (m_ntnTa)
+    {
+        const Time now = Simulator::Now();
+        bool refreshedTaReport = false;
+        Time curTa = Time(0);
+        for (auto& msg : m_ctrlMsgs)
         {
-            const Time now = Simulator::Now();
-            const Time curTa = m_ntnTa->GetTotalTa(now);
-            for (auto& msg : m_ctrlMsgs)
+            if (msg && msg->GetMessageType() == NrControlMessage::NTN_TA_REPORT)
             {
-                if (msg && msg->GetMessageType() == NrControlMessage::NTN_TA_REPORT)
+                if (!refreshedTaReport)
                 {
-                    DynamicCast<NrNtnTaReportMessage>(msg)->SetReportedTa(curTa);
-                    m_lastReportedTa = curTa;
-                    m_lastTaReportTime = now;
-                    m_hasReportedTa = true;
+                    curTa = m_ntnTa->GetTotalTa(now);
+                    refreshedTaReport = true;
                 }
+                DynamicCast<NrNtnTaReportMessage>(msg)->SetReportedTa(curTa);
+                m_lastReportedTa = curTa;
+                m_lastTaReportTime = now;
+                m_hasReportedTa = true;
             }
         }
-        m_hasDeferredUlCtrlMsgs = false;
     }
 
     for (const auto& msg : m_ctrlMsgs)

@@ -224,6 +224,7 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     Time GetCellCommonTa() const override;
     uint16_t GetUlNumerology() const override;
     Time GetNextCtrlMsgTxTime() const override;
+    Time GetDlCtrlDuration() const override;
     void EnqueueCtrlMessageForSlot(const Ptr<NrControlMessage>& m, const SfnSf& txSfn) override;
     bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
     uint32_t GetDlCqiCtrlLatency() const override;
@@ -823,6 +824,16 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      * @return Primary gNB PHY pointer.
      */
     Ptr<const NrGnbPhy> GetPrimaryGnbPhy() const;
+
+    /**
+     * @brief Return the DL-capable PHY that transmits outgoing control messages for this BWP.
+     *
+     * Returns this PHY when it has DL slots; otherwise resolves the output-linked DL PHY from
+     * BwpManagerGnb (falling back to the primary or first DL-capable PHY).
+     *
+     * @return Paired DL-capable gNB PHY pointer.
+     */
+    Ptr<const NrGnbPhy> GetPairedDlGnbPhy() const;
 
     /**
      * @brief Effectively start the slot, as we have the channel.

@@ -338,6 +338,13 @@ class NR_EXPORT NrPhy : public Object
     virtual Time GetNextCtrlMsgTxTime() const;
 
     /**
+     * @brief Retrieve the DL CTRL air duration of the transmitting DL PHY.
+     *
+     * @return DL CTRL duration (Time(0) by default).
+     */
+    virtual Time GetDlCtrlDuration() const;
+
+    /**
      * @brief Set the number of symbol per slot
      * @param symbolsPerSlot the value of symbol per slot (12 or 14)
      */

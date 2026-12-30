@@ -80,6 +80,8 @@ class NrMemberPhySapProvider : public NrPhySapProvider
 
     Time GetNextCtrlMsgTxTime() const override;
 
+    Time GetDlCtrlDuration() const override;
+
     bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
 
     uint32_t GetDlCqiCtrlLatency() const override;
@@ -250,6 +252,12 @@ Time
 NrMemberPhySapProvider::GetNextCtrlMsgTxTime() const
 {
     return m_phy->GetNextCtrlMsgTxTime();
+}
+
+Time
+NrMemberPhySapProvider::GetDlCtrlDuration() const
+{
+    return m_phy->GetDlCtrlDuration();
 }
 
 bool
@@ -466,6 +474,12 @@ Time
 NrPhy::GetNextCtrlMsgTxTime() const
 {
     return Simulator::Now() + GetSlotPeriod() * GetL1L2CtrlLatency();
+}
+
+Time
+NrPhy::GetDlCtrlDuration() const
+{
+    return Time(0);
 }
 
 void
