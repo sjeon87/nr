@@ -34193,6 +34193,1934 @@ class NrGnbDefaultHdFddSlotMapWiringTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 29: Closed-loop TA UL BWP numerology scaling, HD-FDD TA_CMD conflict/
+//          reservation, RAR TA overwrite tracking, and in-flight NTN_TA_REPORT
+//          causality (3GPP TS 38.213 Sec. 4.2, Sec. 11.1)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrGnbCmacSapUser stub for deterministic paired FDD gNB MAC/PHY tests.
+ */
+class ClosedLoopTaTestGnbCmacSapUser : public NrGnbCmacSapUser
+{
+  public:
+    uint16_t AllocateTemporaryCellRnti() override
+    {
+        return ++m_nextTempRnti;
+    }
+
+    void NotifyLcConfigResult([[maybe_unused]] uint16_t rnti,
+                              [[maybe_unused]] uint8_t lcid,
+                              [[maybe_unused]] bool success) override
+    {
+    }
+
+    void RrcConfigurationUpdateInd([[maybe_unused]] UeConfig params) override
+    {
+    }
+
+    bool IsRandomAccessCompleted([[maybe_unused]] uint16_t rnti) override
+    {
+        return true;
+    }
+
+  private:
+    uint16_t m_nextTempRnti{100}; ///< Counter for temporary C-RNTI allocation
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrCcmMacSapUser stub preventing null dereference in standalone gNB MAC tests.
+ */
+class ClosedLoopTaTestCcmMacSapUser : public NrCcmMacSapUser
+{
+  public:
+    void UlReceiveMacCe([[maybe_unused]] nr::MacCeListElement_s bsr,
+                        [[maybe_unused]] uint8_t componentCarrierId) override
+    {
+    }
+
+    void UlReceiveSr([[maybe_unused]] uint16_t rnti,
+                     [[maybe_unused]] uint8_t componentCarrierId) override
+    {
+    }
+
+    void NotifyPrbOccupancy([[maybe_unused]] double prbOccupancy,
+                            [[maybe_unused]] uint8_t componentCarrierId) override
+    {
+    }
+
+    void NotifyTxOpportunity([[maybe_unused]] NrMacSapUser::TxOpportunityParameters params) override
+    {
+    }
+
+    void ReceivePdu([[maybe_unused]] NrMacSapUser::ReceivePduParameters params) override
+    {
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII test rig wiring real paired DL/UL FDD (or single-BWP TDD) NrGnbNetDevice and
+ *        NrUeNetDevice over a real MultiModelSpectrumChannel for deterministic closed-loop TA
+ *        numerology, HD-FDD, RAR overwrite, and in-flight NTN_TA_REPORT tests.
+ */
+struct PairedFddClosedLoopTaRig
+{
+    static constexpr uint16_t CELL_ID = 1; ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 1; ///< Primary test UE RNTI
+    static constexpr uint64_t UE_IMSI = 1; ///< Primary test UE IMSI
+
+    /**
+     * Captured gNB PHY TA_CMD transmission record.
+     */
+    struct GnbTxTaCmdRecord
+    {
+        SfnSf sfn;      ///< On-air DL slot of transmission
+        uint16_t rnti;  ///< Target UE RNTI
+        uint8_t ta6Bit; ///< 6-bit MAC CE TA command value
+    };
+
+    /**
+     * Captured UE PHY TA_CMD reception record.
+     */
+    struct UeRxTaCmdRecord
+    {
+        Time rxTime;    ///< Wall-clock reception time at UE DL PHY
+        uint16_t rnti;  ///< Addressed UE RNTI
+        uint8_t ta6Bit; ///< 6-bit MAC CE TA command value
+    };
+
+    /**
+     * Captured gNB UL scheduling record.
+     */
+    struct UlSchedRecord
+    {
+        uint64_t slotIdx; ///< Normalized UL slot index
+        uint16_t rnti;    ///< Scheduled UE RNTI
+    };
+
+    ClosedLoopTaTestGnbCmacSapUser gnbCmacSapUser; ///< gNB CMAC SAP user stub
+    ClosedLoopTaTestCcmMacSapUser gnbCcmSapUser;   ///< gNB CCM MAC SAP user stub
+    UeHdFddTestPhySapUser ueDlPhySapUser;          ///< UE DL PHY SAP user stub
+    UeHdFddTestPhySapUser ueUlPhySapUser;          ///< UE UL PHY SAP user stub
+    UeHdFddTestCphySapUser ueDlCphySapUser;        ///< UE DL CPHY SAP user stub
+    UeHdFddTestCphySapUser ueUlCphySapUser;        ///< UE UL CPHY SAP user stub
+
+    Ptr<Node> gnbNode;                      ///< gNB node
+    Ptr<Node> ueNode;                       ///< UE node
+    Ptr<ConstantPositionMobilityModel> gnbMob; ///< Static gNB/satellite ECEF mobility
+    Ptr<ConstantPositionMobilityModel> ueMob;  ///< Static UE ECEF mobility
+    Ptr<PropagationDelayModel> delayModel;  ///< 1-hop or 2-hop propagation delay model
+    Ptr<MultiModelSpectrumChannel> dlChan;  ///< DL spectrum channel
+    Ptr<MultiModelSpectrumChannel> ulChan;  ///< UL spectrum channel
+
+    Ptr<NrGnbNetDevice> gnbDev;             ///< Real gNB net device
+    Ptr<BwpManagerGnb> gnbBwpMgr;           ///< Real gNB BWP manager
+    Ptr<BandwidthPartGnb> gnbBwpDl;         ///< gNB DL (or TDD) BWP 0
+    Ptr<BandwidthPartGnb> gnbBwpUl;         ///< gNB UL BWP 1 (null in TDD)
+    Ptr<NrGnbPhy> gnbDlPhy;                 ///< gNB DL (or TDD) PHY
+    Ptr<NrGnbPhy> gnbUlPhy;                 ///< gNB UL PHY (same as gnbDlPhy in TDD)
+    Ptr<NrSpectrumPhy> gnbDlSpecPhy;        ///< gNB DL SpectrumPhy
+    Ptr<NrSpectrumPhy> gnbUlSpecPhy;        ///< gNB UL SpectrumPhy (null in TDD)
+    Ptr<NrGnbMac> gnbDlMac;                 ///< gNB DL (or TDD) MAC
+    Ptr<NrGnbMac> gnbUlMac;                 ///< gNB UL MAC (same as gnbDlMac in TDD)
+    Ptr<NrMacSchedulerNs3> gnbDlSched;      ///< gNB DL (or TDD) scheduler
+    Ptr<NrMacSchedulerNs3> gnbUlSched;      ///< gNB UL scheduler (same as gnbDlSched in TDD)
+
+    Ptr<NrUeNetDevice> ueDev;               ///< Real UE net device
+    Ptr<BandwidthPartUe> ueBwpDl;           ///< UE DL (or TDD) BWP 0
+    Ptr<BandwidthPartUe> ueBwpUl;           ///< UE UL BWP 1 (null in TDD)
+    Ptr<NrUePhy> ueDlPhy;                   ///< UE DL (or TDD) PHY
+    Ptr<NrUePhy> ueUlPhy;                   ///< UE UL PHY (same as ueDlPhy in TDD)
+    Ptr<NrSpectrumPhy> ueDlSpecPhy;         ///< UE DL SpectrumPhy
+    Ptr<NrSpectrumPhy> ueUlSpecPhy;         ///< UE UL SpectrumPhy (null in TDD)
+    Ptr<NrNtnTimingAdvance> ueDlTa;         ///< UE DL NrNtnTimingAdvance
+    Ptr<NrNtnTimingAdvance> ueUlTa;         ///< UE UL NrNtnTimingAdvance (may alias ueDlTa)
+
+    std::vector<GnbTxTaCmdRecord> gnbTxTaCmds; ///< Observed gNB PHY TA_CMD transmissions
+    std::vector<UeRxTaCmdRecord> ueRxTaCmds;   ///< Observed UE PHY TA_CMD receptions
+    std::vector<UlSchedRecord> ulSchedRecords; ///< Observed gNB UL DATA scheduling events
+    uint32_t rarBuiltCount{0};                 ///< Count of RAR TA callback invocations
+
+    /**
+     * Construct a paired FDD (or single-BWP TDD) closed-loop TA rig.
+     *
+     * @param muDl DL (or TDD) BWP subcarrier spacing numerology.
+     * @param muUl UL BWP subcarrier spacing numerology (ignored when @p isTdd is true).
+     * @param satAltM Satellite altitude in meters above Earth radius.
+     * @param feederOneWaySec Optional one-way feeder delay in seconds (0 for regenerative).
+     * @param sharedUeTa True to share one NrNtnTimingAdvance across UE DL/UL BWPs; false for
+     *                   distinct DL and UL NrNtnTimingAdvance objects.
+     * @param hdFdd True to enable HD-FDD on gNB schedulers and UE PHYs.
+     * @param switchGuard HD-FDD switching guard duration.
+     * @param kOffsetSlots Cell-specific K_offset in slots configured on gNB PHYs.
+     * @param startGnbDlLoop True to start gNB DL PHY slot event loop automatically.
+     * @param isTdd True for single-BWP TDD ("F|F|...") instead of paired FDD.
+     */
+    PairedFddClosedLoopTaRig(uint8_t muDl,
+                             uint8_t muUl,
+                             double satAltM = 600000.0,
+                             double feederOneWaySec = 0.0,
+                             bool sharedUeTa = true,
+                             bool hdFdd = false,
+                             Time switchGuard = MicroSeconds(25),
+                             uint32_t kOffsetSlots = 0,
+                             bool startGnbDlLoop = true,
+                             bool isTdd = false)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbNode = CreateObject<Node>();
+        ueNode = CreateObject<Node>();
+
+        gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(6371000.0 + satAltM, 0.0, 0.0));
+        gnbNode->AggregateObject(gnbMob);
+
+        ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(6371000.0, 0.0, 0.0));
+        ueNode->AggregateObject(ueMob);
+
+        delayModel = (feederOneWaySec > 0.0)
+                         ? Ptr<PropagationDelayModel>(
+                               CreateObject<FixedFeederTwoHopDelayModel>(feederOneWaySec))
+                         : Ptr<PropagationDelayModel>(
+                               CreateObject<ConstantSpeedPropagationDelayModel>());
+
+        dlChan = CreateObject<MultiModelSpectrumChannel>();
+        dlChan->SetPropagationDelayModel(delayModel);
+        ulChan = CreateObject<MultiModelSpectrumChannel>();
+        ulChan->SetPropagationDelayModel(delayModel);
+
+        // --- gNB net device ---
+        gnbDev = CreateObject<NrGnbNetDevice>();
+        gnbDev->SetNode(gnbNode);
+        gnbDev->SetCellId(CELL_ID);
+        gnbDev->SetRrc(CreateObject<NrGnbRrc>());
+        gnbBwpMgr = CreateObject<BwpManagerGnb>();
+        gnbDev->SetAttribute("NrGnbComponentCarrierManager", PointerValue(gnbBwpMgr));
+
+        auto buildGnbBwp = [&](uint8_t bwpId,
+                               uint8_t mu,
+                               double freqHz,
+                               const std::string& pattern,
+                               Ptr<MultiModelSpectrumChannel> chan,
+                               bool isPrimary,
+                               Ptr<BandwidthPartGnb>& outBwp,
+                               Ptr<NrGnbPhy>& outPhy,
+                               Ptr<NrSpectrumPhy>& outSpecPhy,
+                               Ptr<NrGnbMac>& outMac,
+                               Ptr<NrMacSchedulerNs3>& outSched) {
+            outSpecPhy = CreateObject<NrSpectrumPhy>();
+            outPhy = CreateObject<NrGnbPhy>();
+            outMac = CreateObject<NrGnbMac>();
+            outSched = CreateObject<NrMacSchedulerTdmaRR>();
+
+            outSpecPhy->SetIsGnb(true);
+            outSpecPhy->InstallPhy(outPhy);
+            outSpecPhy->SetDevice(gnbDev);
+            outSpecPhy->SetChannel(chan);
+            outSpecPhy->SetMobility(gnbMob);
+            outSpecPhy->SetAntenna(CreateObject<IsotropicAntennaModel>());
+            outSpecPhy->AssignStreams(1);
+
+            outPhy->InstallSpectrumPhy(outSpecPhy);
+            outPhy->SetDevice(gnbDev);
+            outPhy->SetBwpId(bwpId);
+            outPhy->DoSetCellId(CELL_ID);
+            if (isPrimary)
+            {
+                outPhy->SetPrimary();
+            }
+            outPhy->InstallCentralFrequency(freqHz);
+            outPhy->SetNumerology(mu);
+            outPhy->GetGnbCphySapProvider()->SetBandwidth(100, 100); // 10 MHz
+            outPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+            outPhy->SetPattern(pattern);
+            outPhy->SetTxPower(46.0);
+            outPhy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+            outPhy->SetPhySapUser(outMac->GetPhySapUser());
+
+            outSched->SetAttribute("AllUesHalfDuplexFdd", BooleanValue(hdFdd));
+            outSched->SetAttribute("HdFddSwitchGuard", TimeValue(switchGuard));
+            outSched->SetAttribute("FixedMcsDl", BooleanValue(true));
+            outSched->SetAttribute("StartingMcsDl", UintegerValue(10));
+            outSched->SetAttribute("FixedMcsUl", BooleanValue(true));
+            outSched->SetAttribute("StartingMcsUl", UintegerValue(10));
+            outSched->SetAttribute("HarqTimeoutSlots", UintegerValue(100));
+            outSched->SetAttribute("DisableDlHarqFeedback", BooleanValue(true));
+            outSched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+            outSched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+            outSched->InstallDlAmc(CreateObject<NrAmc>());
+            outSched->InstallUlAmc(CreateObject<NrAmc>());
+            outSched->SetDlCtrlSyms(1);
+            outSched->SetUlCtrlSyms(1);
+            outSched->SetMacSchedSapUser(outMac->GetNrMacSchedSapUser());
+            outSched->SetMacCschedSapUser(outMac->GetNrMacCschedSapUser());
+
+            outMac->SetPhySapProvider(outPhy->GetPhySapProvider());
+            outMac->SetNumRbPerRbg(1);
+            outMac->SetAttribute("RaResponseWindowSize", UintegerValue(64));
+            outMac->SetNrMacSchedSapProvider(outSched->GetMacSchedSapProvider());
+            outMac->SetNrMacCschedSapProvider(outSched->GetMacCschedSapProvider());
+            outMac->SetGnbCmacSapUser(&gnbCmacSapUser);
+            outMac->SetNrCcmMacSapUser(&gnbCcmSapUser);
+            outMac->GetGnbCmacSapProvider()->ConfigureMac(100, 100);
+
+            outBwp = CreateObject<BandwidthPartGnb>();
+            outBwp->SetPhy(outPhy);
+            outBwp->SetMac(outMac);
+            outBwp->SetNrMacScheduler(outSched);
+            outBwp->SetBwpId(bwpId);
+            outBwp->SetCellId(CELL_ID);
+            outBwp->SetArfcn(outPhy->DoGetArfcn());
+            outBwp->SetAsPrimary(isPrimary);
+        };
+
+        const std::string dlPattern =
+            isTdd ? "F|F|F|F|F|F|F|F|F|F|" : "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|";
+        buildGnbBwp(0,
+                    muDl,
+                    2.0e9,
+                    dlPattern,
+                    dlChan,
+                    true,
+                    gnbBwpDl,
+                    gnbDlPhy,
+                    gnbDlSpecPhy,
+                    gnbDlMac,
+                    gnbDlSched);
+        if (!isTdd)
+        {
+            buildGnbBwp(1,
+                        muUl,
+                        1.9e9,
+                        "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|",
+                        ulChan,
+                        false,
+                        gnbBwpUl,
+                        gnbUlPhy,
+                        gnbUlSpecPhy,
+                        gnbUlMac,
+                        gnbUlSched);
+            gnbBwpMgr->SetOutputLink(1, 0);
+            gnbDev->SetCcMap({{0, gnbBwpDl}, {1, gnbBwpUl}});
+        }
+        else
+        {
+            gnbUlPhy = gnbDlPhy;
+            gnbUlMac = gnbDlMac;
+            gnbUlSched = gnbDlSched;
+            gnbDev->SetCcMap({{0, gnbBwpDl}});
+        }
+
+        // --- UE net device ---
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(ueNode);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+        ueDev->SetAttribute("NrUeComponentCarrierManager",
+                            PointerValue(CreateObject<BwpManagerUe>()));
+
+        auto makeTa = [&]() {
+            Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+            ta->SetUeMobility(ueMob);
+            ta->SetSatelliteMobility(gnbMob);
+            ta->SetPropagationDelayModel(delayModel);
+            return ta;
+        };
+        ueDlTa = makeTa();
+        ueUlTa = (sharedUeTa || isTdd) ? ueDlTa : makeTa();
+
+        auto buildUeBwp = [&](uint8_t bwpId,
+                              uint8_t mu,
+                              double freqHz,
+                              const std::string& pattern,
+                              Ptr<MultiModelSpectrumChannel> chan,
+                              UeHdFddTestPhySapUser* phyUser,
+                              UeHdFddTestCphySapUser* cphyUser,
+                              Ptr<NrNtnTimingAdvance> ta,
+                              Ptr<BandwidthPartUe>& outBwp,
+                              Ptr<NrUePhy>& outPhy,
+                              Ptr<NrSpectrumPhy>& outSpecPhy) {
+            outSpecPhy = CreateObject<NrSpectrumPhy>();
+            outPhy = CreateObject<NrUePhy>();
+
+            outSpecPhy->SetIsGnb(false);
+            outSpecPhy->InstallPhy(outPhy);
+            outSpecPhy->SetDevice(ueDev);
+            outSpecPhy->SetChannel(chan);
+            outSpecPhy->SetMobility(ueMob);
+            outSpecPhy->SetAntenna(CreateObject<IsotropicAntennaModel>());
+            outSpecPhy->AssignStreams(1);
+
+            outPhy->InstallSpectrumPhy(outSpecPhy);
+            outPhy->SetDevice(ueDev);
+            outPhy->SetBwpId(bwpId);
+            outPhy->InstallCentralFrequency(freqHz);
+            outPhy->SetNumerology(mu);
+            outPhy->GetUeCphySapProvider()->SetDlBandwidth(100);
+            outPhy->SetNumRbPerRbg(1);
+            outPhy->SetTxPower(23.0);
+            outPhy->SetPattern(pattern);
+            outPhy->SetDlCtrlSyms(1);
+            outPhy->SetUlCtrlSyms(1);
+            outPhy->SetDlAmc(CreateObject<NrAmc>());
+            outPhy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+            outPhy->SetPhySapUser(phyUser);
+            outPhy->SetUeCphySapUser(cphyUser);
+            outPhy->SetAttribute("NtnTaReportPeriod", TimeValue(Seconds(0)));
+            outPhy->SetAttribute("NtnTaReportThreshold", TimeValue(Seconds(100)));
+            outPhy->SetNtnTimingAdvance(ta);
+            outPhy->RegisterToGnb(CELL_ID);
+            outPhy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+            outPhy->SetHalfDuplexFdd(hdFdd);
+            outPhy->SetHdFddSwitchGuard(switchGuard);
+
+            outBwp = CreateObject<BandwidthPartUe>();
+            outBwp->SetPhy(outPhy);
+            outBwp->SetMac(CreateObject<NrUeMac>());
+            outBwp->SetArfcn(outPhy->DoGetArfcn());
+        };
+
+        buildUeBwp(0,
+                   muDl,
+                   2.0e9,
+                   dlPattern,
+                   dlChan,
+                   &ueDlPhySapUser,
+                   &ueDlCphySapUser,
+                   ueDlTa,
+                   ueBwpDl,
+                   ueDlPhy,
+                   ueDlSpecPhy);
+        if (!isTdd)
+        {
+            buildUeBwp(1,
+                       muUl,
+                       1.9e9,
+                       "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|",
+                       ulChan,
+                       &ueUlPhySapUser,
+                       &ueUlCphySapUser,
+                       ueUlTa,
+                       ueBwpUl,
+                       ueUlPhy,
+                       ueUlSpecPhy);
+            ueDev->SetCcMap({{0, ueBwpDl}, {1, ueBwpUl}});
+        }
+        else
+        {
+            ueUlPhy = ueDlPhy;
+            ueDev->SetCcMap({{0, ueBwpDl}});
+        }
+
+        ueDlSpecPhy->SetPhyRxCtrlEndOkCallback(std::bind(&NrUeNetDevice::RouteIngoingCtrlMsgs,
+                                                         ueDev,
+                                                         std::placeholders::_1,
+                                                         ueDlPhy->DoGetArfcn()));
+
+        // Connect observable traces.
+        gnbDlPhy->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](PairedFddClosedLoopTaRig* rig,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::TA_CMD)
+                    {
+                        auto taMsg = DynamicCast<const NrTaCommandMessage>(msg);
+                        rig->gnbTxTaCmds.push_back({sfn, taMsg->GetRnti(), taMsg->GetTaCommand()});
+                    }
+                },
+                this));
+
+        ueDlPhy->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](PairedFddClosedLoopTaRig* rig,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::TA_CMD)
+                    {
+                        auto taMsg = DynamicCast<const NrTaCommandMessage>(msg);
+                        rig->ueRxTaCmds.push_back(
+                            {Simulator::Now(), taMsg->GetRnti(), taMsg->GetTaCommand()});
+                    }
+                },
+                this));
+
+        gnbUlMac->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeBoundCallback(
+                +[](PairedFddClosedLoopTaRig* rig, uint8_t ulMu, NrSchedulingCallbackInfo info) {
+                    SfnSf sfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, ulMu);
+                    rig->ulSchedRecords.push_back({sfn.Normalize(), info.m_rnti});
+                },
+                this,
+                isTdd ? muDl : muUl));
+
+        if (startGnbDlLoop)
+        {
+            gnbDlPhy->ScheduleStartEventLoop(gnbNode->GetId(), 0, 0, 0);
+        }
+    }
+
+    /**
+     * RAII destructor: tears down pending Simulator events, detaches SAP/callback pointers,
+     * disposes all objects cleanly before stack mocks unwind, and resets Config.
+     */
+    ~PairedFddClosedLoopTaRig()
+    {
+        Simulator::Destroy();
+        if (ueDlSpecPhy)
+        {
+            ueDlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            ueDlSpecPhy->SetDevice(nullptr);
+            ueDlSpecPhy->Dispose();
+            ueDlSpecPhy = nullptr;
+        }
+        if (ueUlSpecPhy)
+        {
+            ueUlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            ueUlSpecPhy->SetDevice(nullptr);
+            ueUlSpecPhy->Dispose();
+            ueUlSpecPhy = nullptr;
+        }
+        if (gnbDlSpecPhy)
+        {
+            gnbDlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            gnbDlSpecPhy->SetDevice(nullptr);
+            gnbDlSpecPhy->Dispose();
+            gnbDlSpecPhy = nullptr;
+        }
+        if (gnbUlSpecPhy)
+        {
+            gnbUlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            gnbUlSpecPhy->SetDevice(nullptr);
+            gnbUlSpecPhy->Dispose();
+            gnbUlSpecPhy = nullptr;
+        }
+        if (ueDlPhy)
+        {
+            ueDlPhy->SetPhySapUser(nullptr);
+            ueDlPhy->SetUeCphySapUser(nullptr);
+            ueDlPhy->SetDevice(nullptr);
+            ueDlPhy->Dispose();
+            ueDlPhy = nullptr;
+        }
+        if (ueUlPhy && ueUlPhy != ueDlPhy)
+        {
+            ueUlPhy->SetPhySapUser(nullptr);
+            ueUlPhy->SetUeCphySapUser(nullptr);
+            ueUlPhy->SetDevice(nullptr);
+            ueUlPhy->Dispose();
+        }
+        ueUlPhy = nullptr;
+        if (gnbDlSched)
+        {
+            gnbDlSched->SetMacSchedSapUser(nullptr);
+            gnbDlSched->SetMacCschedSapUser(nullptr);
+            gnbDlSched->Dispose();
+            gnbDlSched = nullptr;
+        }
+        if (gnbUlSched && gnbUlSched != gnbDlSched)
+        {
+            gnbUlSched->SetMacSchedSapUser(nullptr);
+            gnbUlSched->SetMacCschedSapUser(nullptr);
+            gnbUlSched->Dispose();
+        }
+        gnbUlSched = nullptr;
+        if (gnbDlMac)
+        {
+            gnbDlMac->SetGnbCmacSapUser(nullptr);
+            gnbDlMac->SetNrCcmMacSapUser(nullptr);
+        }
+        if (gnbUlMac && gnbUlMac != gnbDlMac)
+        {
+            gnbUlMac->SetGnbCmacSapUser(nullptr);
+            gnbUlMac->SetNrCcmMacSapUser(nullptr);
+        }
+        if (gnbDev)
+        {
+            gnbDev->Dispose();
+            gnbDev = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        gnbBwpDl = nullptr;
+        gnbBwpUl = nullptr;
+        gnbDlPhy = nullptr;
+        gnbUlPhy = nullptr;
+        gnbDlMac = nullptr;
+        gnbUlMac = nullptr;
+        gnbBwpMgr = nullptr;
+        ueBwpDl = nullptr;
+        ueBwpUl = nullptr;
+        ueDlTa = nullptr;
+        ueUlTa = nullptr;
+        dlChan = nullptr;
+        ulChan = nullptr;
+        delayModel = nullptr;
+        gnbMob = nullptr;
+        ueMob = nullptr;
+        gnbNode = nullptr;
+        ueNode = nullptr;
+        Config::Reset();
+    }
+
+    PairedFddClosedLoopTaRig(const PairedFddClosedLoopTaRig&) = delete;
+    PairedFddClosedLoopTaRig& operator=(const PairedFddClosedLoopTaRig&) = delete;
+
+    /**
+     * Register a UE RNTI and bidirectional logical channels on the gNB DL and UL MACs/schedulers.
+     *
+     * @param rnti UE RNTI to register.
+     */
+    void RegisterUe(uint16_t rnti)
+    {
+        auto registerOn = [&](Ptr<NrGnbMac> mac, Ptr<NrMacSchedulerNs3> sched) {
+            mac->GetGnbCmacSapProvider()->AddUe(rnti);
+            NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+            lcCfg.m_rnti = rnti;
+            nr::LogicalChannelConfigListElement_s lc{};
+            lc.m_direction = nr::LogicalChannelConfigListElement_s::Direction_e::DIR_BOTH;
+            lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QosBearerType_e::QBT_NON_GBR;
+            lc.m_fiveQi = 9;
+            for (uint8_t i = 0; i < 4; ++i)
+            {
+                lc.m_logicalChannelGroup = i;
+                lc.m_logicalChannelIdentity = i;
+                lcCfg.m_logicalChannelConfigList.emplace_back(lc);
+            }
+            sched->DoCschedLcConfigReq(lcCfg);
+        };
+        registerOn(gnbDlMac, gnbDlSched);
+        if (gnbUlMac != gnbDlMac)
+        {
+            registerOn(gnbUlMac, gnbUlSched);
+        }
+    }
+
+    /**
+     * Deliver an over-the-air NTN_TA_REPORT control message to the gNB UL MAC.
+     *
+     * @param rnti Reporting UE RNTI.
+     * @param reportedTa UE-reported total timing advance.
+     */
+    void DeliverTaReportToGnb(uint16_t rnti, Time reportedTa)
+    {
+        Ptr<NrNtnTaReportMessage> msg = Create<NrNtnTaReportMessage>();
+        msg->SetRnti(rnti);
+        msg->SetReportedTa(reportedTa);
+        msg->SetSourceBwpArfcn(gnbUlPhy->DoGetArfcn());
+        gnbUlMac->GetPhySapUser()->ReceiveControlMessage(msg);
+    }
+
+    /**
+     * Report UL BSR and run one gNB UL slot scheduling trigger so real UL DATA allocation and
+     * HD-FDD reservation recording execute for @p rnti in @p ulSfn.
+     *
+     * @param rnti Target UE RNTI.
+     * @param ulSfn Target UL slot SfnSf.
+     * @param bsrLevel Short BSR index.
+     */
+    void TriggerUlDataSlot(uint16_t rnti, const SfnSf& ulSfn, uint8_t bsrLevel = 40)
+    {
+        NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters bsrParams{};
+        MacCeElement bsr{};
+        bsr.m_rnti = rnti;
+        bsr.m_macCeType = MacCeElement::BSR;
+        bsr.m_macCeValue.m_bufferStatus = {bsrLevel, 0, 0, 0};
+        bsrParams.m_macCeList.push_back(bsr);
+        gnbUlSched->DoSchedUlMacCtrlInfoReq(bsrParams);
+        gnbUlMac->SetCurrentSfn(ulSfn);
+        gnbUlMac->DoSlotUlIndication(ulSfn, LteNrTddSlotType::UL);
+    }
+
+    /**
+     * Trigger real NrGnbMac::DoBuildRarList() via non-contention RA preamble allocation and
+     * UL slot scheduling for an existing connected UE @p rnti with 12-bit RAR TA @p ta12Bit.
+     *
+     * @param rnti Target UE RNTI.
+     * @param ta12Bit 12-bit unsigned RAR TA command index T_A in {0..3846}.
+     * @param ulSfn Target UL slot SfnSf for the Msg3/RAR allocation.
+     * @return True if DoBuildRarList() ran and consumed @p ta12Bit for @p rnti.
+     */
+    bool TriggerNcRaRarBuild(uint16_t rnti, uint16_t ta12Bit, const SfnSf& ulSfn)
+    {
+        const uint32_t beforeCount = rarBuiltCount;
+        gnbUlMac->SetRarTaCommandCallback(MakeBoundCallback(
+            +[](uint32_t* cnt, uint16_t expectedRnti, uint16_t cmd, uint16_t cbRnti) -> uint16_t {
+                if (cbRnti == expectedRnti)
+                {
+                    ++(*cnt);
+                }
+                return cmd;
+            },
+            &rarBuiltCount,
+            rnti,
+            ta12Bit));
+
+        auto ncRa = gnbUlMac->GetGnbCmacSapProvider()->AllocateNcRaPreamble(rnti);
+        if (!ncRa.valid)
+        {
+            return false;
+        }
+        gnbUlMac->GetPhySapUser()->ReceiveRachPreamble(ncRa.raPreambleId);
+        gnbUlMac->SetCurrentSfn(ulSfn);
+        gnbUlMac->DoSlotUlIndication(ulSfn, LteNrTddSlotType::UL);
+        gnbUlMac->SetRarTaCommandCallback(NrGnbMac::RarTaCommandCallback());
+        return rarBuiltCount > beforeCount;
+    }
+
+    /**
+     * Compute TS 38.213 Sec. 4.2 TA command step duration 16 * 64 * Tc / 2^mu in seconds.
+     *
+     * @param mu Active UL BWP subcarrier spacing numerology.
+     * @return Step size in seconds.
+     */
+    static double TaStepSec(uint8_t mu)
+    {
+        return 16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS / static_cast<double>(1U << mu);
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.213 Sec. 4.2 / Sec. 11.1 closed-loop NTN TA behavior:
+ *        (1) Mixed-numerology FDD (mu_DL != mu_UL) scales MAC CE and RAR TA commands by active
+ *            UL BWP numerology mu_UL on both gNB and UE (shared and separate NrNtnTimingAdvance).
+ *        (2) HD-FDD SendTimingAdvanceCommand() checks and reserves the DL slot before sending
+ *            TA_CMD and mutating closedLoopDeltaSec, avoiding HD-FDD drops and gNB-UE divergence.
+ *        (3) DoBuildRarList() models ApplyRarTaCommand() overwriting prior MAC CE deltas when
+ *            hasReport is true or false, and in-flight NTN_TA_REPORT arriving within < RTT does
+ *            not prematurely wipe unacknowledged closed-loop TA commands (while post-RTT reports
+ *            retire acknowledged commands without double-counting).
+ */
+class NrNtnClosedLoopTaNumerologyHdFddAndRarTrackingTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnClosedLoopTaNumerologyHdFddAndRarTrackingTestCase()
+        : TestCase("Closed-loop NTN TA UL BWP numerology scaling, HD-FDD TA_CMD slot check and "
+                   "reservation, RAR overwrite tracking, and in-flight NTN_TA_REPORT causality "
+                   "(TS 38.213 Sec. 4.2, Sec. 11.1)")
+    {
+    }
+
+  private:
+    /**
+     * Sub-test 1: Mixed-numerology FDD (mu_DL != mu_UL) MAC CE and RAR TA command scaling on both
+     * gNB (NrGnbMac::SendTimingAdvanceCommand on DL BWP 0) and UE (NrUePhy::ApplyMacCeTaToAllBwps
+     * and ApplyRarTaToAllBwps with both shared and separate NrNtnTimingAdvance instances), plus
+     * single-BWP TDD non-regression.
+     */
+    void RunMixedNumerologyFddTaCommandScaling()
+    {
+        constexpr double kTolSec = 5e-9;
+        const std::vector<std::pair<uint8_t, uint8_t>> mixedPairs = {{0, 1}, {0, 2}, {2, 0}};
+
+        // 1A. Shared NrNtnTimingAdvance across UE DL/UL BWPs (standard NrHelper/NrNtnHelper setup)
+        for (const auto& [muDl, muUl] : mixedPairs)
+        {
+            PairedFddClosedLoopTaRig rig(muDl, muUl, 600000.0, 0.0, true /* sharedUeTa */);
+            rig.RegisterUe(1);
+            rig.RegisterUe(2);
+
+            const Time baseTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+            const Time basePreReportRnti2 = rig.gnbDlMac->GetEffectiveUeTimingAdvance(2);
+            const double stepUlSec = PairedFddClosedLoopTaRig::TaStepSec(muUl);
+
+            // Seed initial UE TA report for RNTI 1; keep RNTI 2 unreported (hasReport == false).
+            rig.DeliverTaReportToGnb(1, baseTa);
+            NS_TEST_ASSERT_MSG_EQ(rig.gnbUlMac->HasUeReportedTa(1),
+                                  true,
+                                  "RNTI 1 must have initial TA report");
+
+            Time ueTaAfterPos;
+            Time gnbDlTaAfterPos;
+            Time gnbUlTaAfterPos;
+            Time gnbRepTaAfterPos;
+            Time gnbPreRepAfterPos;
+
+            // t = 5 ms: send +20 step MAC CE (ta6Bit = 51) on DL BWP 0 for RNTI 1 and RNTI 2.
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 51);
+                rig.gnbDlMac->SendTimingAdvanceCommand(2, 51);
+            });
+
+            // t = 20 ms: sample after over-the-air DL delivery to UE DL BWP 0.
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                const Time now = Simulator::Now();
+                ueTaAfterPos = rig.ueUlTa->GetTotalTa(now);
+                gnbDlTaAfterPos = rig.gnbDlMac->GetEffectiveUeTimingAdvance(1);
+                gnbUlTaAfterPos = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+                gnbRepTaAfterPos = rig.gnbUlMac->GetUeReportedTa(1);
+                gnbPreRepAfterPos = rig.gnbDlMac->GetEffectiveUeTimingAdvance(2);
+            });
+
+            // t = 25 ms: send -10 step MAC CE (ta6Bit = 21) on DL BWP 0 for RNTI 1 -> net +10.
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 21);
+            });
+
+            Simulator::Stop(MilliSeconds(45));
+            Simulator::Run();
+
+            const Time endNow = MilliSeconds(45);
+            const Time ueTaEnd = rig.ueUlTa->GetTotalTa(endNow);
+            const Time gnbTaEnd = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.ueRxTaCmds.size(),
+                2u,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): UE must receive both over-the-air MAC CE TA commands");
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ueTaAfterPos - baseTa).GetSeconds(),
+                20.0 * stepUlSec,
+                kTolSec,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): UE shared NrNtnTimingAdvance must scale +20 MAC CE by "
+                                       "active UL BWP numerology mu_UL (TS 38.213 Sec. 4.2)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbDlTaAfterPos - baseTa).GetSeconds(),
+                20.0 * stepUlSec,
+                kTolSec,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): gNB DL MAC effective TA must scale +20 MAC CE by mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbUlTaAfterPos - baseTa).GetSeconds(),
+                20.0 * stepUlSec,
+                kTolSec,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): gNB UL MAC effective TA must scale +20 MAC CE by mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbRepTaAfterPos - baseTa).GetSeconds(),
+                20.0 * stepUlSec,
+                kTolSec,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): gNB GetUeReportedTa must scale +20 MAC CE by mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbPreRepAfterPos - basePreReportRnti2).GetSeconds(),
+                20.0 * stepUlSec,
+                kTolSec,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): pre-report gNB effective TA must scale +20 MAC CE by "
+                                       "mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ueTaEnd - baseTa).GetSeconds(),
+                10.0 * stepUlSec,
+                kTolSec,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): UE net (+20 - 10) MAC CE TA must scale by mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaEnd - baseTa).GetSeconds(),
+                10.0 * stepUlSec,
+                kTolSec,
+                "Mixed FDD (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                    << "): gNB net (+20 - 10) MAC CE TA must scale by mu_UL");
+        }
+
+        // 1B. Separate DL and UL NrNtnTimingAdvance instances: both MAC CE (arriving on DL BWP 0)
+        //     and RAR (arriving on UL BWP 1) must update BOTH DL and UL TA managers using mu_UL.
+        for (const auto& [muDl, muUl] : std::vector<std::pair<uint8_t, uint8_t>>{{0, 2}, {2, 0}})
+        {
+            PairedFddClosedLoopTaRig rig(muDl, muUl, 600000.0, 0.0, false /* separate DL/UL TA */);
+            rig.RegisterUe(1);
+            rig.ueUlPhy->ScheduleStartEventLoop(rig.ueNode->GetId(), 0, 0, 0);
+
+            const Time baseDlTa = rig.ueDlTa->GetTotalTa(Seconds(0));
+            const Time baseUlTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+            const double stepUlSec = PairedFddClosedLoopTaRig::TaStepSec(muUl);
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 51); // +20 steps
+            });
+
+            Time dlTaAfterMacCe;
+            Time ulTaAfterMacCe;
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                const Time now = Simulator::Now();
+                dlTaAfterMacCe = rig.ueDlTa->GetTotalTa(now);
+                ulTaAfterMacCe = rig.ueUlTa->GetTotalTa(now);
+
+                // Deliver a RAR with 12-bit TA = 200 to UE UL PHY (active RA preamble).
+                constexpr uint8_t kPreamble = 15;
+                rig.ueUlPhy->GetPhySapProvider()->SendRachPreamble(kPreamble, 1);
+                Ptr<NrRarMessage> rarMsg = Create<NrRarMessage>();
+                rarMsg->SetRaRnti(1);
+                rarMsg->SetSourceBwpArfcn(rig.ueUlPhy->DoGetArfcn());
+                rarMsg->SetRxSfnSf(SfnSf(2, 0, 0, muUl));
+                NrRarMessage::Rar rar{};
+                rar.rapId = kPreamble;
+                rar.rarPayload.raPreambleId = kPreamble;
+                rar.rarPayload.k2Delay = 4;
+                rar.rarPayload.hasTimingAdvanceCommand = true;
+                rar.rarPayload.timingAdvanceCommand = 200;
+                auto msg3Dci = std::make_shared<DciInfoElementTdma>(1,
+                                                                    DciInfoElementTdma::UL,
+                                                                    0,
+                                                                    12,
+                                                                    5,
+                                                                    1,
+                                                                    nullptr,
+                                                                    64,
+                                                                    1,
+                                                                    0,
+                                                                    DciInfoElementTdma::MSG3,
+                                                                    1,
+                                                                    0);
+                msg3Dci->m_rbgBitmask.assign(rig.ueUlPhy->GetRbNum(), true);
+                rar.rarPayload.ulMsg3Dci = msg3Dci;
+                rarMsg->AddRar(rar);
+                rig.ueUlPhy->PhyCtrlMessagesReceived(rarMsg);
+            });
+
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+
+            const Time dlTaAfterRar = rig.ueDlTa->GetTotalTa(MilliSeconds(25));
+            const Time ulTaAfterRar = rig.ueUlTa->GetTotalTa(MilliSeconds(25));
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (dlTaAfterMacCe - baseDlTa).GetSeconds(),
+                20.0 * stepUlSec,
+                kTolSec,
+                "Separate DL/UL TA (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                            << "): DL TA must scale MAC CE by mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ulTaAfterMacCe - baseUlTa).GetSeconds(),
+                20.0 * stepUlSec,
+                kTolSec,
+                "Separate DL/UL TA (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                            << "): UL TA must scale MAC CE by mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (dlTaAfterRar - baseDlTa).GetSeconds(),
+                200.0 * stepUlSec,
+                kTolSec,
+                "Separate DL/UL TA (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                            << "): peer DL TA must scale RAR TA by mu_UL");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ulTaAfterRar - baseUlTa).GetSeconds(),
+                200.0 * stepUlSec,
+                kTolSec,
+                "Separate DL/UL TA (mu_DL=" << +muDl << ", mu_UL=" << +muUl
+                                            << "): UL TA must scale RAR TA by mu_UL");
+        }
+
+        // 1C. Single-BWP TDD non-regression check (mu = 1 on "F|F|...").
+        {
+            PairedFddClosedLoopTaRig rig(1,
+                                         1,
+                                         600000.0,
+                                         0.0,
+                                         true,
+                                         false,
+                                         MicroSeconds(25),
+                                         0,
+                                         true,
+                                         true /* isTdd */);
+            rig.RegisterUe(1);
+            const Time baseTa = rig.ueDlTa->GetTotalTa(Seconds(0));
+            const double stepMu1Sec = PairedFddClosedLoopTaRig::TaStepSec(1);
+            rig.DeliverTaReportToGnb(1, baseTa);
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 51); // +20 steps at mu = 1
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.ueRxTaCmds.size(),
+                                  1u,
+                                  "TDD single-BWP UE must receive over-the-air MAC CE TA command");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (rig.ueDlTa->GetTotalTa(MilliSeconds(20)) - baseTa).GetSeconds(),
+                20.0 * stepMu1Sec,
+                kTolSec,
+                "TDD single-BWP UE TA must scale by mu = 1");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (rig.gnbDlMac->GetEffectiveUeTimingAdvance(1) - baseTa).GetSeconds(),
+                20.0 * stepMu1Sec,
+                kTolSec,
+                "TDD single-BWP gNB effective TA must scale by mu = 1");
+        }
+    }
+
+    /**
+     * Sub-test 2: Deterministic HD-FDD SendTimingAdvanceCommand() checks:
+     * (2a) When all candidate DL slots conflict with scheduled UL TX reservations, TA_CMD must
+     *      NOT be sent into a colliding slot and closedLoopDeltaSec must NOT be mutated.
+     * (2b) When immediate DL slots conflict with UL TX but a subsequent DL slot is free, TA_CMD
+     *      must skip colliding slots, transmit in a conflict-free DL slot, reach the HD-FDD UE
+     *      without RF collision, and keep gNB and UE TA synchronized.
+     * (2c) When TA_CMD is transmitted in a free DL slot, its DL CTRL RX interval must be reserved
+     *      in the shared HdFddSlotMap so subsequent UL scheduling blocks conflicting UL slots.
+     */
+    void RunHdFddTaCommandConflictCheckAndReservation()
+    {
+        constexpr double kTolSec = 5e-9;
+        const double stepMu0Sec = PairedFddClosedLoopTaRig::TaStepSec(0);
+
+        // 2a. All candidate DL slots 21..24 blocked by UL slots 25..28 (TA = 4.55 ms, 682 km LEO,
+        //     K_offset = 12 -> K2 = 14 so UL_DCI RX lands on non-broadcast slots 11..14).
+        {
+            PairedFddClosedLoopTaRig rig(0,
+                                         0,
+                                         682000.0,
+                                         0.0,
+                                         true,
+                                         true /* hdFdd */,
+                                         MicroSeconds(25),
+                                         12 /* kOffsetSlots */);
+            rig.RegisterUe(1);
+            const Time baseTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+            const Time tp = rig.ueUlTa->GetTrueOneWayDelay();
+            rig.DeliverTaReportToGnb(1, baseTa);
+
+            // Schedule UL DATA on non-broadcast UL slots 25..28 (UE TX spans [20.45..24.38] ms,
+            // blocking DL slots 21, 22, 23, 24).
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                for (uint32_t ulSlot : {25u, 26u, 27u, 28u})
+                {
+                    SfnSf sfn(0, 0, 0, 0);
+                    sfn.Add(ulSlot);
+                    rig.TriggerUlDataSlot(1, sfn);
+                }
+                // Mirror those scheduled UL TX windows in UE HD-FDD RF state (wall-clock time =
+                // UE-local + Tp) so UE PHY enforces real HasHdFddUlTxConflict() if gNB collides.
+                const Time symPeriod = rig.ueUlPhy->GetSymbolPeriod();
+                for (uint32_t ulSlot : {25u, 26u, 27u, 28u})
+                {
+                    const Time txStart = MilliSeconds(ulSlot) - baseTa + tp;
+                    const Time txEnd = txStart + symPeriod * 13 - NanoSeconds(1);
+                    rig.ueUlPhy->RecordHdFddUlTx(txStart, txEnd);
+                }
+            });
+
+            // At t = 18.5 ms, unguarded EnqueueCtrlMessage pops in colliding DL slot 21.
+            Simulator::Schedule(MilliSeconds(18) + MicroSeconds(500), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 63); // +32 steps (+16.67 us)
+            });
+
+            // Stop at t = 22.5 ms: candidate DL slots 21..24 are all blocked by UL slots 25..28.
+            Simulator::Stop(MilliSeconds(22) + MicroSeconds(500));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.ulSchedRecords.size(),
+                4u,
+                "Sub-test 2a precondition: all 4 blocking UL slots (25..28) must be scheduled");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.gnbTxTaCmds.size(),
+                0u,
+                "Sub-test 2a: HD-FDD gNB must not transmit TA_CMD into colliding DL slots 21..24 "
+                "(TS 38.213 Sec. 11.1)");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ueRxTaCmds.size(),
+                0u,
+                "Sub-test 2a: UE must not receive TA_CMD while all candidate DL slots are blocked");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (rig.gnbDlMac->GetEffectiveUeTimingAdvance(1) - baseTa).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 2a: gNB must not mutate closedLoopDeltaSec when HD-FDD blocks TA_CMD");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (rig.gnbUlMac->GetEffectiveUeTimingAdvance(1) -
+                 rig.ueUlTa->GetTotalTa(MilliSeconds(22) + MicroSeconds(500)))
+                    .GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 2a: gNB and UE TA must remain synchronized when TA_CMD is blocked");
+        }
+
+        // 2b. DL slots 21..23 blocked by UL slots 25..27, DL slot 24+ free -> deferred delivery
+        //     in conflict-free DL slot with zero HD-FDD collision and exact gNB-UE TA sync.
+        {
+            PairedFddClosedLoopTaRig rig(0,
+                                         0,
+                                         682000.0,
+                                         0.0,
+                                         true,
+                                         true /* hdFdd */,
+                                         MicroSeconds(25),
+                                         11 /* kOffsetSlots */);
+            rig.RegisterUe(1);
+            const Time baseTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+            const Time tp = rig.ueUlTa->GetTrueOneWayDelay();
+            rig.DeliverTaReportToGnb(1, baseTa);
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                for (uint32_t ulSlot : {25u, 26u, 27u})
+                {
+                    SfnSf sfn(0, 0, 0, 0);
+                    sfn.Add(ulSlot);
+                    rig.TriggerUlDataSlot(1, sfn);
+                }
+                const Time symPeriod = rig.ueUlPhy->GetSymbolPeriod();
+                for (uint32_t ulSlot : {25u, 26u, 27u})
+                {
+                    const Time txStart = MilliSeconds(ulSlot) - baseTa + tp;
+                    const Time txEnd = txStart + symPeriod * 13 - NanoSeconds(1);
+                    rig.ueUlPhy->RecordHdFddUlTx(txStart, txEnd);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(18) + MicroSeconds(500), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 63); // +32 steps (+16.67 us)
+            });
+
+            Simulator::Stop(MilliSeconds(34));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.ulSchedRecords.size(),
+                3u,
+                "Sub-test 2b precondition: all 3 blocking UL slots (25..27) must be scheduled");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.gnbTxTaCmds.size(),
+                1u,
+                "Sub-test 2b: deferred HD-FDD TA_CMD must transmit once a conflict-free DL slot "
+                "opens");
+            const uint64_t txSlot = rig.gnbTxTaCmds.front().sfn.Normalize();
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                txSlot,
+                24u,
+                "Sub-test 2b: TA_CMD must skip blocked DL slots 21..23 and transmit at slot >= 24 "
+                "(observed slot "
+                    << txSlot << ")");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ueRxTaCmds.size(),
+                1u,
+                "Sub-test 2b: HD-FDD UE must receive deferred TA_CMD without UL TX collision");
+
+            const Time endNow = MilliSeconds(34);
+            const Time ueTaEnd = rig.ueUlTa->GetTotalTa(endNow);
+            const Time gnbTaEnd = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ueTaEnd - baseTa).GetSeconds(),
+                32.0 * stepMu0Sec,
+                kTolSec,
+                "Sub-test 2b: UE TA must shift by +32 steps after conflict-free TA_CMD delivery");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaEnd - baseTa).GetSeconds(),
+                32.0 * stepMu0Sec,
+                kTolSec,
+                "Sub-test 2b: gNB effective TA must shift by +32 steps matching UE");
+            NS_TEST_EXPECT_MSG_EQ_TOL((gnbTaEnd - ueTaEnd).GetSeconds(),
+                                      0.0,
+                                      kTolSec,
+                                      "Sub-test 2b: gNB and UE TA must not diverge");
+        }
+
+        // 2c. Free DL slot reservation: transmitting TA_CMD in a free DL slot d_tx must reserve
+        //     its DL CTRL RX window in the shared HdFddSlotMap so subsequent UL scheduling blocks
+        //     the TA-shifted colliding UL slot (d_tx + 4) while permitting clear slot (d_tx + 6).
+        {
+            PairedFddClosedLoopTaRig rig(0,
+                                         0,
+                                         682000.0,
+                                         0.0,
+                                         true,
+                                         true /* hdFdd */,
+                                         MicroSeconds(25),
+                                         11 /* kOffsetSlots */);
+            rig.RegisterUe(1);
+            const Time baseTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+            rig.DeliverTaReportToGnb(1, baseTa);
+
+            // Call at t = 18.5 ms so d_tx falls in non-broadcast slots 21 or 22.
+            Simulator::Schedule(MilliSeconds(18) + MicroSeconds(500), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 51); // +20 steps
+            });
+
+            Simulator::Stop(MilliSeconds(24));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.gnbTxTaCmds.size(),
+                1u,
+                "Sub-test 2c precondition: free DL slot must transmit exactly 1 TA_CMD");
+            const uint64_t dTx = rig.gnbTxTaCmds.front().sfn.Normalize();
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(dTx, 21u, "Sub-test 2c: TA_CMD slot must be >= 21");
+            NS_TEST_ASSERT_MSG_LT_OR_EQ(dTx, 23u, "Sub-test 2c: TA_CMD slot must be <= 23");
+
+            // At TA = 4.55 ms, UL slot m_conflict = dTx + 4 has UE TX [dTx - 0.55, dTx + 0.38] ms,
+            // overlapping dTx's DL CTRL [dTx, dTx + 0.071] ms (and not touching broadcast slots
+            // 20 or 25). UL scheduler must block RNTI 1 on m_conflict.
+            const std::size_t beforeConflict = rig.ulSchedRecords.size();
+            SfnSf conflictUlSfn(0, 0, 0, 0);
+            conflictUlSfn.Add(static_cast<uint32_t>(dTx + 4));
+            rig.TriggerUlDataSlot(1, conflictUlSfn);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ulSchedRecords.size(),
+                beforeConflict,
+                "Sub-test 2c: TA_CMD DL slot "
+                    << dTx << " must be reserved in shared HdFddSlotMap so conflicting UL slot "
+                    << (dTx + 4) << " is blocked (TS 38.213 Sec. 11.1)");
+
+            // Clear UL slot m_clear = dTx + 6 has UE TX [dTx + 1.45, dTx + 2.38] ms (clear of
+            // dTx and clear of broadcast slot 25) and must still be scheduled.
+            const std::size_t beforeClear = rig.ulSchedRecords.size();
+            SfnSf clearUlSfn(0, 0, 0, 0);
+            clearUlSfn.Add(static_cast<uint32_t>(dTx + 6));
+            rig.TriggerUlDataSlot(1, clearUlSfn);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ulSchedRecords.size(),
+                beforeClear + 1,
+                "Sub-test 2c: non-conflicting UL slot "
+                    << (dTx + 6) << " must remain schedulable after TA_CMD reservation");
+        }
+    }
+
+    /**
+     * Sub-test 3: Full-stack E2E HD-FDD LEO 600 km simulation with active UL UDP traffic.
+     * Targets SendTimingAdvanceCommand() directly at an already-scheduled colliding UL DATA slot
+     * (with post-attach automatic NTN_TA_REPORT disabled so divergence is never masked). Verifies
+     * gNB avoids the colliding DL slot, delivers TA_CMD cleanly to the HD-FDD UE, maintains zero
+     * gNB-UE TA divergence, and produces zero HD-FDD RX/TX overlaps or switching-guard violations.
+     */
+    void RunHdFddTaCommandE2eActiveUlTraffic()
+    {
+        HdFddTraceCollector collector;
+        collector.auditStart = Seconds(0.22);
+        std::vector<HdFddUeInterval> allUlCtrlTxIntervals;
+        std::vector<HdFddUeInterval> taCmdRxIntervals;
+        std::vector<uint64_t> gnbTxTaCmdSlots;
+        uint32_t ueRxTaCmdCount = 0;
+        bool triggered = false;
+        uint64_t collidingDlSlot = 0;
+        Time ueTaBeforeCmd = Time(0);
+        Time gnbTaBeforeCmd = Time(0);
+        Time ueOpenLoopBeforeCmd = Time(0);
+        HdFddSimDestroyGuard simGuard;
+
+        // 600 km LEO (~4.003 ms RTT), AllUesHalfDuplexFdd = true, mu = 0 (1 ms slot).
+        auto s = BuildFddNtnLink(600000.0, false, false, false, true);
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+
+        // Disable automatic NTN_TA_REPORT post-attach (t = 200 ms) so any gNB-UE TA divergence
+        // caused by an HD-FDD TA_CMD collision is exposed rather than masked by a later report.
+        Simulator::Schedule(MilliSeconds(200), [ueDev]() {
+            ueDev->GetPhy(1)->SetAttribute("NtnTaReportPeriod", TimeValue(Seconds(0)));
+            ueDev->GetPhy(1)->SetAttribute("NtnTaReportThreshold", TimeValue(Seconds(10)));
+        });
+
+        collector.Connect(gnbDev, ueDev, s.ueTa);
+
+        const Time dlCtrlDur = ueDev->GetPhy(0)->GetSymbolPeriod() - NanoSeconds(1);
+        ueDev->GetPhy(1)->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "TxCtrlTrace",
+            MakeBoundCallback(
+                +[](std::vector<HdFddUeInterval>* out, Time startT, Time duration) {
+                    const Time now = Simulator::Now();
+                    if (now >= startT)
+                    {
+                        out->push_back({now, now + duration, "UL_CTRL_ALL"});
+                    }
+                },
+                &allUlCtrlTxIntervals,
+                collector.auditStart));
+
+        gnbDev->GetPhy(0)->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](std::vector<uint64_t>* slots,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::TA_CMD)
+                    {
+                        slots->push_back(sfn.Normalize());
+                    }
+                },
+                &gnbTxTaCmdSlots));
+
+        ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    std::vector<HdFddUeInterval>* rxIvs,
+                    Time ctrlDur,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t rnti,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::TA_CMD)
+                    {
+                        auto taMsg = DynamicCast<const NrTaCommandMessage>(msg);
+                        if (taMsg && rnti > 0 && taMsg->GetRnti() == rnti)
+                        {
+                            ++(*cnt);
+                            const Time now = Simulator::Now();
+                            const Time start = (now > ctrlDur) ? (now - ctrlDur) : Time(0);
+                            rxIvs->push_back({start, now, "DL_TA_CMD"});
+                        }
+                    }
+                },
+                &ueRxTaCmdCount,
+                &taCmdRxIntervals,
+                dlCtrlDur));
+
+        // Hook UL scheduling: on the first scheduled UL slot m after t = 240 ms, compute its
+        // TA-shifted colliding DL slot d = m - 4 (at TA = 4.003 ms, UL TX of slot m starts ~3 us
+        // before DL slot d and covers all of d's DL CTRL), and schedule SendTimingAdvanceCommand
+        // at (d - 3) ms + 500 us where unguarded EnqueueCtrlMessage pops into colliding slot d.
+        gnbDev->GetMac(1)->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeBoundCallback(
+                +[](Ptr<NrGnbNetDevice> gnb,
+                    Ptr<NrUeNetDevice> ue,
+                    Ptr<NrNtnTimingAdvance> ueTa,
+                    bool* fired,
+                    uint64_t* targetCollidingDl,
+                    Time* ueTaBefore,
+                    Time* gnbTaBefore,
+                    Time* ueOlBefore,
+                    NrSchedulingCallbackInfo info) {
+                    if (*fired || Simulator::Now() < MilliSeconds(240))
+                    {
+                        return;
+                    }
+                    const uint16_t rnti = ue->GetRrc()->GetRnti();
+                    if (rnti == 0 || info.m_rnti != rnti)
+                    {
+                        return;
+                    }
+                    SfnSf ulSfn(info.m_frameNum, info.m_subframeNum, info.m_slotNum, 0);
+                    const uint64_t m = ulSfn.Normalize();
+                    if (m < 8)
+                    {
+                        return;
+                    }
+                    const uint64_t d = m - 4;
+                    const Time triggerTime = MilliSeconds(d - 3) + MicroSeconds(500);
+                    if (triggerTime <= Simulator::Now())
+                    {
+                        return;
+                    }
+                    *fired = true;
+                    *targetCollidingDl = d;
+                    Simulator::Schedule(
+                        triggerTime - Simulator::Now(),
+                        [gnb, ueTa, rnti, ueTaBefore, gnbTaBefore, ueOlBefore]() {
+                            const Time now = Simulator::Now();
+                            *ueTaBefore = ueTa->GetTotalTa(now);
+                            *ueOlBefore = ueTa->GetUeSpecificTa(now) + ueTa->GetCommonTa(now);
+                            *gnbTaBefore = gnb->GetMac(1)->GetEffectiveUeTimingAdvance(rnti);
+                            gnb->GetMac(0)->SendTimingAdvanceCommand(rnti, 63); // +32 steps
+                        });
+                },
+                gnbDev,
+                ueDev,
+                s.ueTa,
+                &triggered,
+                &collidingDlSlot,
+                &ueTaBeforeCmd,
+                &gnbTaBeforeCmd,
+                &ueOpenLoopBeforeCmd));
+
+        // Active UL UDP burst from t = 220..310 ms followed by idle recovery window to 450 ms.
+        const uint16_t ulPort = 8810;
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+        auto ulSinkApps = ulSink.Install(s.remoteHost);
+        ulSinkApps.Start(Seconds(0.1));
+        ulSinkApps.Stop(Seconds(0.45));
+
+        UdpClientHelper ulClient(s.remoteHostAddr, ulPort);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(60));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(400));
+        auto ulClientApps = ulClient.Install(s.ueNodes.Get(0));
+        ulClientApps.Start(Seconds(0.22));
+        ulClientApps.Stop(Seconds(0.31));
+
+        Simulator::Stop(Seconds(0.45));
+        Simulator::Run();
+
+        const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+        NS_TEST_ASSERT_MSG_GT(rnti, 0u, "E2E HD-FDD UE must attach to LEO cell");
+        NS_TEST_ASSERT_MSG_EQ(triggered,
+                              true,
+                              "E2E HD-FDD test must trigger TA_CMD against a scheduled UL slot");
+        NS_TEST_ASSERT_MSG_EQ(gnbTxTaCmdSlots.size(),
+                              1u,
+                              "E2E HD-FDD gNB must transmit exactly 1 TA_CMD");
+        NS_TEST_EXPECT_MSG_NE(
+            gnbTxTaCmdSlots.front(),
+            collidingDlSlot,
+            "E2E HD-FDD gNB must not transmit TA_CMD in colliding DL slot " << collidingDlSlot);
+        NS_TEST_EXPECT_MSG_EQ(
+            ueRxTaCmdCount,
+            1u,
+            "E2E HD-FDD UE must receive TA_CMD rather than dropping it on UL TX collision");
+
+        const Time endNow = Seconds(0.45);
+        const Time ueTaEnd = s.ueTa->GetTotalTa(endNow);
+        const Time ueOpenLoopEnd = s.ueTa->GetUeSpecificTa(endNow) + s.ueTa->GetCommonTa(endNow);
+        const Time gnbTaEnd = gnbDev->GetMac(1)->GetEffectiveUeTimingAdvance(rnti);
+        const double expectedDeltaSec = 32.0 * PairedFddClosedLoopTaRig::TaStepSec(0);
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ((ueTaEnd - ueOpenLoopEnd) - (ueTaBeforeCmd - ueOpenLoopBeforeCmd)).GetSeconds(),
+            expectedDeltaSec,
+            5e-8,
+            "E2E HD-FDD UE closed-loop TA must increase by exact +32 steps");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            (gnbTaEnd - gnbTaBeforeCmd).GetSeconds(),
+            expectedDeltaSec,
+            5e-8,
+            "E2E HD-FDD gNB effective TA must increase by exact +32 steps");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            (gnbTaEnd - ueTaEnd).GetSeconds(),
+            0.0,
+            5e-7,
+            "E2E HD-FDD gNB and UE TA must stay synchronized with zero TA_CMD drop divergence");
+
+        std::vector<HdFddUeInterval> allRx = collector.GetAllRxIntervals();
+        allRx.insert(allRx.end(), taCmdRxIntervals.begin(), taCmdRxIntervals.end());
+        std::vector<HdFddUeInterval> allTx = collector.GetAllTxIntervals();
+        allTx.insert(allTx.end(), allUlCtrlTxIntervals.begin(), allUlCtrlTxIntervals.end());
+
+        const auto audit = AuditHdFddUeIntervals(allRx, allTx, MicroSeconds(10));
+        NS_TEST_EXPECT_MSG_EQ(audit.overlapCount,
+                              0u,
+                              "E2E HD-FDD TA_CMD delivery must cause zero UE RX/TX overlaps");
+        NS_TEST_EXPECT_MSG_EQ(audit.guardViolationCount,
+                              0u,
+                              "E2E HD-FDD TA_CMD delivery must preserve >= 10 us switching guard "
+                              "(min gap="
+                                  << audit.minGap.As(Time::US) << ")");
+    }
+
+    /**
+     * Sub-test 4: Verify NrGnbMac::DoBuildRarList() tracks NrNtnTimingAdvance::ApplyRarTaCommand()
+     * overwriting m_closedLoopTaSec = rarTaSec (wiping prior MAC CE deltas) when hasReport is true
+     * or false, across both uniform and mixed numerologies (TS 38.213 Sec. 4.2).
+     */
+    void RunRarTaOverwriteAfterMacCeAndReport()
+    {
+        constexpr double kTolSec = 5e-9;
+
+        // 4A. mu_DL = mu_UL = 0 covering:
+        //     RNTI 1: RAR1(10) -> MAC_CE(+20) -> post-RTT report -> MAC_CE(+10) -> RAR2(5)
+        //             -> MAC_CE(+15) -> post-RTT report -> RAR3(12)
+        //     RNTI 2: no prior RAR -> MAC_CE(+20) -> post-RTT report -> RAR(0)
+        //     RNTI 3: pre-report (hasReport == false) RAR1(10) -> MAC_CE(+20) -> RAR2(5)
+        {
+            PairedFddClosedLoopTaRig rig(0, 0, 600000.0, 0.0, true, false);
+            rig.RegisterUe(1);
+            rig.RegisterUe(2);
+            rig.RegisterUe(3);
+
+            const double stepSec = PairedFddClosedLoopTaRig::TaStepSec(0);
+            const Time baseTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+            const Time baseCellRefRnti3 = rig.gnbUlMac->GetEffectiveUeTimingAdvance(3);
+
+            // Second NrNtnTimingAdvance mirroring RNTI 2's UE-side TA state.
+            Ptr<NrNtnTimingAdvance> ue2Ta = CreateObject<NrNtnTimingAdvance>();
+            ue2Ta->SetUeMobility(rig.ueMob);
+            ue2Ta->SetSatelliteMobility(rig.gnbMob);
+            ue2Ta->SetPropagationDelayModel(rig.delayModel);
+
+            bool rar1Built = false;
+            bool rar2Built = false;
+            bool rar3Built = false;
+            bool rnti2RarBuilt = false;
+            bool rnti3Rar1Built = false;
+            bool rnti3Rar2Built = false;
+
+            Time r1GnbDlAfterRar2;
+            Time r1GnbUlAfterRar2;
+            Time r1GnbRepAfterRar2;
+            Time r1UeAfterRar2;
+            Time r1GnbAfterCe3;
+            Time r1UeAfterCe3;
+            Time r1GnbAfterRep2;
+            Time r1GnbAfterRar3;
+            Time r1UeAfterRar3;
+            Time r2GnbAfterRar0;
+            Time r2UeAfterRar0;
+            Time r3GnbAfterRar2;
+
+            // t = 5 ms: RNTI 1 RAR1(10), RNTI 3 RAR1(10).
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rar1Built = rig.TriggerNcRaRarBuild(1, 10, SfnSf(1, 0, 0, 0));
+                rig.ueUlTa->ApplyRarTaCommand(10, 0);
+                rnti3Rar1Built = rig.TriggerNcRaRarBuild(3, 10, SfnSf(1, 1, 0, 0));
+            });
+
+            // t = 15 ms: MAC CE +20 steps (ta6Bit = 51) for RNTI 1, 2, 3.
+            // Note: RNTI 1 receives TA_CMD over the air on rig.ueUlTa; apply on ue2Ta directly.
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 51);
+                rig.gnbDlMac->SendTimingAdvanceCommand(2, 51);
+                ue2Ta->ApplyMacCeTaCommand(51, 0);
+                rig.gnbDlMac->SendTimingAdvanceCommand(3, 51);
+            });
+
+            // t = 50 ms (>> RTT ~4 ms): post-RTT NTN_TA_REPORT for RNTI 1 (+30) and RNTI 2 (+20).
+            // RNTI 3 stays unreported and receives RAR2(5) wiping its prior RAR1(10) + MAC_CE(+20).
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                const Time now = Simulator::Now();
+                rig.DeliverTaReportToGnb(1, rig.ueUlTa->GetTotalTa(now));
+                rig.DeliverTaReportToGnb(2, ue2Ta->GetTotalTa(now));
+                rnti3Rar2Built = rig.TriggerNcRaRarBuild(3, 5, SfnSf(5, 5, 0, 0));
+                r3GnbAfterRar2 = rig.gnbUlMac->GetEffectiveUeTimingAdvance(3);
+            });
+
+            // t = 60 ms: RNTI 1 receives post-report MAC CE +10 steps (ta6Bit = 41 -> total +40).
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 41);
+            });
+
+            // t = 75 ms: RNTI 1 receives RAR2(5) overwriting N_TA from +40 -> +5;
+            //            RNTI 2 receives RAR(0) overwriting N_TA from +20 -> 0.
+            Simulator::Schedule(MilliSeconds(75), [&]() {
+                const Time now = Simulator::Now();
+                rar2Built = rig.TriggerNcRaRarBuild(1, 5, SfnSf(8, 0, 0, 0));
+                rig.ueUlTa->ApplyRarTaCommand(5, 0);
+                r1GnbDlAfterRar2 = rig.gnbDlMac->GetEffectiveUeTimingAdvance(1);
+                r1GnbUlAfterRar2 = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+                r1GnbRepAfterRar2 = rig.gnbUlMac->GetUeReportedTa(1);
+                r1UeAfterRar2 = rig.ueUlTa->GetTotalTa(now);
+
+                rnti2RarBuilt = rig.TriggerNcRaRarBuild(2, 0, SfnSf(8, 1, 0, 0));
+                ue2Ta->ApplyRarTaCommand(0, 0);
+                r2GnbAfterRar0 = rig.gnbUlMac->GetEffectiveUeTimingAdvance(2);
+                r2UeAfterRar0 = ue2Ta->GetTotalTa(now);
+            });
+
+            // t = 85 ms: RNTI 1 receives MAC CE +15 steps (ta6Bit = 46 -> total +20).
+            Simulator::Schedule(MilliSeconds(85), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 46);
+            });
+
+            // t = 100 ms: check MAC CE after RAR2.
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                const Time now = Simulator::Now();
+                r1GnbAfterCe3 = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+                r1UeAfterCe3 = rig.ueUlTa->GetTotalTa(now);
+            });
+
+            // t = 120 ms (>> RTT): post-RTT NTN_TA_REPORT for RNTI 1 (+20), then RAR3(12).
+            Simulator::Schedule(MilliSeconds(120), [&]() {
+                const Time now = Simulator::Now();
+                rig.DeliverTaReportToGnb(1, rig.ueUlTa->GetTotalTa(now));
+                r1GnbAfterRep2 = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+
+                rar3Built = rig.TriggerNcRaRarBuild(1, 12, SfnSf(12, 5, 0, 0));
+                rig.ueUlTa->ApplyRarTaCommand(12, 0);
+                r1GnbAfterRar3 = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+                r1UeAfterRar3 = rig.ueUlTa->GetTotalTa(now);
+            });
+
+            Simulator::Stop(MilliSeconds(130));
+            Simulator::Run();
+            ue2Ta = nullptr;
+
+            NS_TEST_ASSERT_MSG_EQ(rar1Built, true, "RNTI 1 RAR1 must be built");
+            NS_TEST_ASSERT_MSG_EQ(rar2Built, true, "RNTI 1 RAR2 must be built");
+            NS_TEST_ASSERT_MSG_EQ(rar3Built, true, "RNTI 1 RAR3 must be built");
+            NS_TEST_ASSERT_MSG_EQ(rnti2RarBuilt, true, "RNTI 2 RAR(0) must be built");
+            NS_TEST_ASSERT_MSG_EQ(rnti3Rar1Built, true, "RNTI 3 RAR1 must be built");
+            NS_TEST_ASSERT_MSG_EQ(rnti3Rar2Built, true, "RNTI 3 RAR2 must be built");
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r1UeAfterRar2 - baseTa).GetSeconds(),
+                5.0 * stepSec,
+                kTolSec,
+                "Sub-test 4A: UE ApplyRarTaCommand(5) must overwrite prior closed-loop TA to +5");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r1GnbDlAfterRar2 - r1UeAfterRar2).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4A: gNB DL MAC effective TA after RAR2(5) must match UE (wiping prior "
+                "pre-report and post-report MAC CE deltas)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r1GnbUlAfterRar2 - r1UeAfterRar2).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4A: gNB UL MAC effective TA after RAR2(5) must match UE");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r1GnbRepAfterRar2 - r1UeAfterRar2).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4A: gNB GetUeReportedTa after RAR2(5) must match UE");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r1GnbAfterCe3 - r1UeAfterCe3).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4A: MAC CE (+15) after RAR2(5) must track total +20 matching UE");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r1GnbAfterRep2 - (baseTa + Seconds(20.0 * stepSec))).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4A: post-RTT report after RAR2 + MAC CE must not double-count");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r1GnbAfterRar3 - r1UeAfterRar3).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4A: subsequent RAR3(12) after second report must match UE (+12)");
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r2GnbAfterRar0 - r2UeAfterRar0).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4A: RAR(0) with no prior RAR must wipe pre-report MAC CE (+20) so gNB "
+                "matches UE baseTa");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (r3GnbAfterRar2 - baseCellRefRnti3).GetSeconds(),
+                5.0 * stepSec,
+                kTolSec,
+                "Sub-test 4A: pre-report (hasReport == false) RAR2(5) must wipe prior MAC CE "
+                "(+20) rather than summing rarTaSec + stale closedLoopDeltaSec");
+        }
+
+        // 4B. Mixed-numerology RAR overwrite (mu_DL = 0, mu_UL = 2): MAC_CE(+20) -> post-RTT
+        //     report -> RAR(8), verifying consistent mu_UL scaling across MAC CE and RAR.
+        {
+            PairedFddClosedLoopTaRig rig(0, 2, 600000.0, 0.0, true, false);
+            rig.RegisterUe(1);
+            const double stepMu2Sec = PairedFddClosedLoopTaRig::TaStepSec(2);
+            const Time baseTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+
+            bool rarBuilt = false;
+            Time gnbTaAfterRar;
+            Time ueTaAfterRar;
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 51); // +20 steps at mu_UL = 2
+            });
+            Simulator::Schedule(MilliSeconds(35), [&]() {
+                rig.DeliverTaReportToGnb(1, rig.ueUlTa->GetTotalTa(Simulator::Now()));
+            });
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                rarBuilt = rig.TriggerNcRaRarBuild(1, 8, SfnSf(5, 0, 0, 2));
+                rig.ueUlTa->ApplyRarTaCommand(8, 2);
+                gnbTaAfterRar = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+                ueTaAfterRar = rig.ueUlTa->GetTotalTa(Simulator::Now());
+            });
+
+            Simulator::Stop(MilliSeconds(55));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rarBuilt, true, "Sub-test 4B: mixed-mu RAR(8) must be built");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ueTaAfterRar - baseTa).GetSeconds(),
+                8.0 * stepMu2Sec,
+                kTolSec,
+                "Sub-test 4B: UE TA after RAR(8) must equal baseTa + 8 * step(mu_UL=2)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterRar - ueTaAfterRar).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 4B: gNB effective TA after mixed-mu RAR(8) must match UE");
+        }
+    }
+
+    /**
+     * Sub-test 5: Verify in-flight NTN_TA_REPORT causality over real NTN propagation delay:
+     * (5a) Deterministic 2-hop static link (Tp = 10 ms, RTT = 20 ms): an in-flight NTN_TA_REPORT
+     *      generated before UE receives TA_CMD (or RAR) and arriving at gNB within < RTT must NOT
+     *      wipe out the unacknowledged TA_CMD (or RAR) delta; a subsequent post-RTT report must
+     *      retire the acknowledged commands cleanly without double-counting.
+     * (5b) Full-stack E2E LEO + 8 ms feeder link (Tp = 10 ms, RTT = 20 ms): simultaneous
+     *      SendTimingAdvanceCommand() + uePhy->SendNtnTaReport() over real UL/DL air links must
+     *      keep gNB and UE synchronized both immediately after the in-flight report and after a
+     *      subsequent post-RTT report.
+     */
+    void RunInFlightNtnTaReportCausality()
+    {
+        constexpr double kTolSec = 5e-9;
+        const double stepMu0Sec = PairedFddClosedLoopTaRig::TaStepSec(0);
+
+        // 5a. Deterministic static geometry (600 km + 8 ms one-way feeder -> Tp = 10.001 ms,
+        //     RTT = 20.003 ms, zero orbital drift).
+        {
+            PairedFddClosedLoopTaRig rig(0, 0, 600000.0, 0.008, true, false);
+            rig.RegisterUe(1);
+            const Time baseTa = rig.ueUlTa->GetTotalTa(Seconds(0));
+            const Time tp = rig.ueUlTa->GetTrueOneWayDelay();
+            rig.DeliverTaReportToGnb(1, baseTa);
+
+            Time ueTaAfterInFlightCe;
+            Time gnbTaAfterInFlightCe;
+            Time ueTaAfterPostRttCe;
+            Time gnbTaAfterPostRttCe;
+            bool rarBuilt = false;
+            Time ueTaAfterInFlightRar;
+            Time gnbTaAfterInFlightRar;
+            Time ueTaAfterPostRttRar;
+            Time gnbTaAfterPostRttRar;
+
+            // t = 40 ms: UE launches NTN_TA_REPORT carrying baseTa (arrives at gNB at t = 40 + Tp
+            //            ~= 50 ms), while gNB issues two TA_CMDs (+20 at 40 ms, +12 at 42 ms ->
+            //            total +32 steps; reach UE at ~52 ms and ~54 ms, well after UE sent the
+            //            report at 40 ms).
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                const Time ueSnapshot = rig.ueUlTa->GetTotalTa(Simulator::Now());
+                Simulator::Schedule(tp, [&rig, ueSnapshot]() {
+                    rig.DeliverTaReportToGnb(1, ueSnapshot);
+                });
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 51); // +20 steps
+            });
+            Simulator::Schedule(MilliSeconds(42), [&]() {
+                rig.gnbDlMac->SendTimingAdvanceCommand(1, 43); // +12 steps -> total +32
+            });
+
+            // t = 60 ms: both TA_CMDs have arrived at UE (~52..54 ms) and in-flight report has
+            //            arrived at gNB (~50 ms < 40 ms + 20 ms RTT).
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                const Time now = Simulator::Now();
+                ueTaAfterInFlightCe = rig.ueUlTa->GetTotalTa(now);
+                gnbTaAfterInFlightCe = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+            });
+
+            // t = 70 ms (post-RTT > 44 + 20 ms): UE sends fresh NTN_TA_REPORT reflecting +32 steps
+            //            (arrives at gNB at ~80 ms).
+            Simulator::Schedule(MilliSeconds(70), [&]() {
+                const Time ueSnapshot = rig.ueUlTa->GetTotalTa(Simulator::Now());
+                Simulator::Schedule(tp, [&rig, ueSnapshot]() {
+                    rig.DeliverTaReportToGnb(1, ueSnapshot);
+                });
+            });
+            Simulator::Schedule(MilliSeconds(85), [&]() {
+                const Time now = Simulator::Now();
+                ueTaAfterPostRttCe = rig.ueUlTa->GetTotalTa(now);
+                gnbTaAfterPostRttCe = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+            });
+
+            // t = 90 ms: in-flight NTN_TA_REPORT (+32 steps, arrives at ~100 ms) crosses RAR(5)
+            //            (overwrites UE N_TA from +32 -> +5 at ~102 ms).
+            Simulator::Schedule(MilliSeconds(90), [&]() {
+                const Time ueSnapshot = rig.ueUlTa->GetTotalTa(Simulator::Now());
+                Simulator::Schedule(tp, [&rig, ueSnapshot]() {
+                    rig.DeliverTaReportToGnb(1, ueSnapshot);
+                });
+                rarBuilt = rig.TriggerNcRaRarBuild(1, 5, SfnSf(10, 0, 0, 0));
+                Simulator::Schedule(MilliSeconds(2) + tp, [&rig]() {
+                    rig.ueUlTa->ApplyRarTaCommand(5, 0);
+                });
+            });
+            Simulator::Schedule(MilliSeconds(106), [&]() {
+                const Time now = Simulator::Now();
+                ueTaAfterInFlightRar = rig.ueUlTa->GetTotalTa(now);
+                gnbTaAfterInFlightRar = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+            });
+
+            // t = 125 ms (post-RTT > 92 + 20 ms): fresh NTN_TA_REPORT (+5 steps, arrives ~135 ms).
+            Simulator::Schedule(MilliSeconds(125), [&]() {
+                const Time ueSnapshot = rig.ueUlTa->GetTotalTa(Simulator::Now());
+                Simulator::Schedule(tp, [&rig, ueSnapshot]() {
+                    rig.DeliverTaReportToGnb(1, ueSnapshot);
+                });
+            });
+            Simulator::Schedule(MilliSeconds(140), [&]() {
+                const Time now = Simulator::Now();
+                ueTaAfterPostRttRar = rig.ueUlTa->GetTotalTa(now);
+                gnbTaAfterPostRttRar = rig.gnbUlMac->GetEffectiveUeTimingAdvance(1);
+            });
+
+            Simulator::Stop(MilliSeconds(145));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.ueRxTaCmds.size(),
+                2u,
+                "Sub-test 5a precondition: UE must receive both TA_CMDs over the air");
+            NS_TEST_ASSERT_MSG_EQ(rarBuilt, true, "Sub-test 5a precondition: RAR(5) must be built");
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ueTaAfterInFlightCe - baseTa).GetSeconds(),
+                32.0 * stepMu0Sec,
+                kTolSec,
+                "Sub-test 5a: UE TA must reflect +32 steps from both TA_CMDs");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterInFlightCe - ueTaAfterInFlightCe).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 5a: in-flight NTN_TA_REPORT arriving within < RTT must NOT wipe "
+                "unacknowledged TA_CMD deltas (+32 steps)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterPostRttCe - ueTaAfterPostRttCe).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 5a: post-RTT NTN_TA_REPORT must retire acknowledged TA_CMDs without "
+                "double-counting (+32 steps)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ueTaAfterInFlightRar - baseTa).GetSeconds(),
+                5.0 * stepMu0Sec,
+                kTolSec,
+                "Sub-test 5a: UE TA after RAR(5) must equal baseTa + 5 steps");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterInFlightRar - ueTaAfterInFlightRar).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 5a: in-flight NTN_TA_REPORT arriving within < RTT must NOT wipe "
+                "unacknowledged RAR(5) overwrite");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterPostRttRar - ueTaAfterPostRttRar).GetSeconds(),
+                0.0,
+                kTolSec,
+                "Sub-test 5a: post-RTT NTN_TA_REPORT after RAR(5) must remain synchronized at +5");
+        }
+
+        // 5b. Full-stack E2E LEO + 8 ms feeder (Tp ~= 10 ms, RTT ~= 20 ms) over real air links.
+        {
+            HdFddSimDestroyGuard simGuard;
+            auto s = BuildFddNtnLink(600000.0, false, false, false, false, nullptr, 0.0, 16, 0.008);
+            Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0));
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(s.ueDevs.Get(0));
+
+            uint32_t gnbRxTaReportCount = 0;
+            gnbDev->GetPhy(1)->TraceConnectWithoutContext(
+                "GnbPhyRxedCtrlMsgsTrace",
+                MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        SfnSf,
+                        uint16_t,
+                        uint16_t,
+                        uint8_t,
+                        Ptr<const NrControlMessage> msg) {
+                        if (msg && msg->GetMessageType() == NrControlMessage::NTN_TA_REPORT)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &gnbRxTaReportCount));
+
+            Time ueTaBefore = Time(0);
+            Time gnbTaBefore = Time(0);
+            Time ueTaAfterInFlight = Time(0);
+            Time gnbTaAfterInFlight = Time(0);
+            Time ueTaAfterPostRtt = Time(0);
+            Time gnbTaAfterPostRtt = Time(0);
+            uint32_t reportsBeforeRace = 0;
+            uint32_t reportsAfterInFlight = 0;
+            uint32_t reportsAfterPostRtt = 0;
+
+            // Disable automatic NTN_TA_REPORT after initial attach.
+            Simulator::Schedule(MilliSeconds(200), [ueDev]() {
+                ueDev->GetPhy(1)->SetAttribute("NtnTaReportPeriod", TimeValue(Seconds(0)));
+                ueDev->GetPhy(1)->SetAttribute("NtnTaReportThreshold", TimeValue(Seconds(10)));
+            });
+
+            // t = 240 ms: snapshot pre-race synced TA.
+            Simulator::Schedule(MilliSeconds(240), [&]() {
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                ueTaBefore = s.ueTa->GetTotalTa(Simulator::Now());
+                gnbTaBefore = gnbDev->GetMac(1)->GetEffectiveUeTimingAdvance(rnti);
+                reportsBeforeRace = gnbRxTaReportCount;
+            });
+
+            // t = 250 ms: simultaneously send TA_CMD (+32 steps = +16.67 us) from gNB and trigger
+            //             UE NTN_TA_REPORT over the real UL channel (crossing in flight!).
+            Simulator::Schedule(MilliSeconds(250), [&]() {
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                if (rnti > 0)
+                {
+                    gnbDev->GetMac(0)->SendTimingAdvanceCommand(rnti, 63);
+                    ueDev->GetPhy(0)->SendNtnTaReport();
+                }
+            });
+
+            // t = 278 ms: in-flight report arrived at gNB (~260 ms) and TA_CMD reached UE (~262 ms).
+            Simulator::Schedule(MilliSeconds(278), [&]() {
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                ueTaAfterInFlight = s.ueTa->GetTotalTa(Simulator::Now());
+                gnbTaAfterInFlight = gnbDev->GetMac(1)->GetEffectiveUeTimingAdvance(rnti);
+                reportsAfterInFlight = gnbRxTaReportCount;
+            });
+
+            // t = 300 ms (post-RTT > 252 + 20 ms): send fresh NTN_TA_REPORT reflecting +32 steps.
+            Simulator::Schedule(MilliSeconds(300), [&]() { ueDev->GetPhy(0)->SendNtnTaReport(); });
+
+            // t = 330 ms: verify fresh post-RTT report was received and caused zero double-counting.
+            Simulator::Schedule(MilliSeconds(330), [&]() {
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                ueTaAfterPostRtt = s.ueTa->GetTotalTa(Simulator::Now());
+                gnbTaAfterPostRtt = gnbDev->GetMac(1)->GetEffectiveUeTimingAdvance(rnti);
+                reportsAfterPostRtt = gnbRxTaReportCount;
+            });
+
+            Simulator::Stop(MilliSeconds(340));
+            Simulator::Run();
+
+            const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+            NS_TEST_ASSERT_MSG_GT(rnti, 0u, "Sub-test 5b: UE must attach over 20 ms RTT NTN link");
+            NS_TEST_ASSERT_MSG_GT(reportsAfterInFlight,
+                                  reportsBeforeRace,
+                                  "Sub-test 5b: in-flight NTN_TA_REPORT must arrive at gNB");
+            NS_TEST_ASSERT_MSG_GT(reportsAfterPostRtt,
+                                  reportsAfterInFlight,
+                                  "Sub-test 5b: post-RTT NTN_TA_REPORT must arrive at gNB");
+
+            const double expectedDeltaSec = 32.0 * stepMu0Sec;
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (ueTaAfterInFlight - ueTaBefore).GetSeconds(),
+                expectedDeltaSec,
+                5e-7,
+                "Sub-test 5b: UE TA must increase by +32 steps after TA_CMD");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterInFlight - gnbTaBefore).GetSeconds(),
+                expectedDeltaSec,
+                5e-7,
+                "Sub-test 5b: gNB TA must retain +32 steps across crossing in-flight "
+                "NTN_TA_REPORT");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterInFlight - ueTaAfterInFlight).GetSeconds(),
+                0.0,
+                5e-7,
+                "Sub-test 5b: gNB and UE TA must stay synchronized after in-flight NTN_TA_REPORT");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                (gnbTaAfterPostRtt - ueTaAfterPostRtt).GetSeconds(),
+                0.0,
+                5e-7,
+                "Sub-test 5b: post-RTT NTN_TA_REPORT must not double-count +32 steps");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunMixedNumerologyFddTaCommandScaling();
+        RunHdFddTaCommandConflictCheckAndReservation();
+        RunHdFddTaCommandE2eActiveUlTraffic();
+        RunRarTaOverwriteAfterMacCeAndReport();
+        RunInFlightNtnTaReportCausality();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -34227,6 +36155,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnPartialHarqFeedbackEnabledStarvationTestCase(), Duration::QUICK);
         AddTestCase(new NrUeMacSmallGrantMultiLcDeadlockTestCase(), Duration::QUICK);
         AddTestCase(new NrMacSchedulerOllaDeferredHarqTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnClosedLoopTaNumerologyHdFddAndRarTrackingTestCase(), Duration::QUICK);
     }
 };
 
