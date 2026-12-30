@@ -17,6 +17,7 @@
 #include "ns3/nr-export.h"
 #include "ns3/traced-callback.h"
 
+#include <deque>
 #include <memory>
 
 namespace ns3
@@ -191,6 +192,17 @@ class NR_EXPORT NrGnbMac : public Object
     void SetFixedRarTaCommand(uint16_t ta12Bit, bool enable = true);
 
     /**
+     * @brief Chronological record of a gNB-issued closed-loop TA command (RAR or MAC CE)
+     *        for causal matching against arriving NTN_TA_REPORT messages.
+     */
+    struct NR_EXPORT ClosedLoopTaCommandRecord
+    {
+        Time txTime{Seconds(0)};        ///< Earliest gNB DL on-air transmission start time
+        Time txEndTime{Seconds(0)};     ///< Earliest gNB DL CTRL on-air transmission end time
+        double closedLoopAfterSec{0.0}; ///< Authoritative UE N_TA [s] after applying this command
+    };
+
+    /**
      * @brief Per-UE timing advance state maintained across paired BWPs of a gNB cell.
      */
     struct NR_EXPORT UeTaEntry
@@ -198,9 +210,14 @@ class NR_EXPORT NrGnbMac : public Object
         bool hasReport{false};           ///< True once an over-the-air NTN_TA_REPORT arrived
         Time reportedTa{Seconds(0)};     ///< Latest UE-reported total timing advance
         double taCommonAtReportSec{0.0}; ///< SIB19 common TA [s] when report was recorded
-        double closedLoopDeltaSec{0.0};  ///< Cumulative gNB-issued closed-loop TA delta [s]
+        double closedLoopDeltaSec{0.0};  ///< Unacknowledged closed-loop TA delta since report [s]
         bool hasRarTa{false};            ///< True if gNB issued a 12-bit RAR TA command
-        double rarTaSec{0.0};            ///< 12-bit RAR TA command value [s]
+        double rarTaSec{0.0};            ///< Latest 12-bit RAR TA command value [s]
+        double closedLoopTotalSec{0.0};  ///< Authoritative gNB-commanded UE N_TA [s]
+        double closedLoopAtReportSec{
+            0.0}; ///< Commanded UE N_TA [s] causally reflected in latest report
+        std::deque<ClosedLoopTaCommandRecord>
+            pendingTaCommands; ///< Commands not yet causally retired by an NTN_TA_REPORT
     };
 
     /**
@@ -541,10 +558,39 @@ class NR_EXPORT NrGnbMac : public Object
     void SetRaResponseWindowSize(uint8_t raResponseWindowSize);
     void SetConnEstFailCount(uint8_t connEstFailCount);
 
+    /**
+     * @brief Commit closed-loop TA tracking and dispatch a 6-bit MAC CE TA_CMD to PHY.
+     *
+     * @param rnti Target UE RNTI.
+     * @param taCommand6Bit 6-bit MAC CE TA command index (0..63).
+     * @param targetTxSfn Optional exact on-air DL slot for HD-FDD slot-pinned transmission.
+     */
+    void DispatchTimingAdvanceCommand(uint16_t rnti,
+                                      uint8_t taCommand6Bit,
+                                      const SfnSf* targetTxSfn);
+
+    /**
+     * @brief Attempt to schedule and reserve pending HD-FDD TA_CMD messages on @p dlCtrlSfn.
+     *
+     * @param dlCtrlSfn Candidate on-air DL CTRL slot SfnSf.
+     */
+    void FlushPendingHdFddTaCommands(const SfnSf& dlCtrlSfn);
+
+    /**
+     * @brief Deferred HD-FDD 6-bit MAC CE TA command awaiting a conflict-free DL CTRL slot.
+     */
+    struct PendingTaCommand
+    {
+        uint16_t rnti{0};          ///< Target UE RNTI
+        uint8_t taCommand6Bit{31}; ///< 6-bit MAC CE TA command index (0..63)
+    };
+
     RarTaCommandCallback m_rarTaCommandCallback;
     uint16_t m_fixedRarTaCommand{0};
     bool m_hasFixedRarTaCommand{false};
     std::shared_ptr<UeTaMap> m_sharedUeTaMap; ///< Per-cell shared UE TA table across paired BWPs
+    std::deque<PendingTaCommand>
+        m_pendingHdFddTaCmds; ///< HD-FDD TA_CMDs awaiting conflict-free DL CTRL slots
 };
 
 } // namespace ns3

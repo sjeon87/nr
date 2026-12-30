@@ -28,6 +28,7 @@
 #include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace ns3
 {
@@ -554,6 +555,7 @@ NrGnbMac::DoDispose()
     m_ulCeReceived.clear();
     m_msg3CrntiAliasMap.clear();
     m_miDlHarqProcessesPackets.clear();
+    m_pendingHdFddTaCmds.clear();
     delete m_macSapProvider;
     delete m_cmacSapProvider;
     delete m_macSchedSapUser;
@@ -593,24 +595,108 @@ NrGnbMac::SetConnEstFailCount(uint8_t connEstFailCount)
 }
 
 void
-NrGnbMac::SendTimingAdvanceCommand(uint16_t rnti, uint8_t taCommand6Bit)
+NrGnbMac::DispatchTimingAdvanceCommand(uint16_t rnti,
+                                       uint8_t taCommand6Bit,
+                                       const SfnSf* targetTxSfn)
 {
     NS_LOG_FUNCTION(this << rnti << +taCommand6Bit);
     NS_ABORT_MSG_IF(!m_phySapProvider, "PHY SAP provider not set on NrGnbMac");
-    const uint16_t mu = m_phySapProvider->GetNumerology();
-    if (mu <= 6 && m_sharedUeTaMap)
+    const uint16_t muUl = m_phySapProvider->GetUlNumerology();
+    if (muUl <= 6 && m_sharedUeTaMap)
     {
-        const double stepSec =
-            16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS / static_cast<double>(1U << mu);
+        const double stepSec = NrNtnTimingAdvance::GetTaCommandStepSec(static_cast<uint8_t>(muUl));
         const int32_t signedDelta = static_cast<int32_t>(taCommand6Bit & 0x3Fu) - 31;
-        (*m_sharedUeTaMap)[rnti].closedLoopDeltaSec += static_cast<double>(signedDelta) * stepSec;
+        const double deltaSec = static_cast<double>(signedDelta) * stepSec;
+        Time txTime = m_phySapProvider->GetNextCtrlMsgTxTime();
+        if (targetTxSfn)
+        {
+            const Time slotPeriod = m_phySapProvider->GetSlotPeriod();
+            if (!slotPeriod.IsZero())
+            {
+                txTime = std::max(Simulator::Now(), slotPeriod * targetTxSfn->Normalize());
+            }
+        }
+        const Time dlCtrlDur = m_phySapProvider->GetDlCtrlDuration();
+        Time txEndTime = txTime + dlCtrlDur;
+        auto& entry = (*m_sharedUeTaMap)[rnti];
+        if (!entry.pendingTaCommands.empty() && txTime < entry.pendingTaCommands.back().txTime)
+        {
+            txTime = entry.pendingTaCommands.back().txTime;
+            txEndTime = std::max(txEndTime, entry.pendingTaCommands.back().txEndTime);
+        }
+        entry.closedLoopTotalSec += deltaSec;
+        entry.closedLoopDeltaSec = entry.closedLoopTotalSec - entry.closedLoopAtReportSec;
+        entry.pendingTaCommands.push_back({txTime, txEndTime, entry.closedLoopTotalSec});
     }
     Ptr<NrTaCommandMessage> msg = Create<NrTaCommandMessage>();
     msg->SetRnti(rnti);
     msg->SetTaCommand(taCommand6Bit);
     msg->SetSourceBwpArfcn(m_phySapProvider->GetArfcn());
     m_macTxedCtrlMsgsTrace(0, m_currentSlot, GetCellId(), rnti, GetBwpId(), msg);
-    m_phySapProvider->SendControlMessage(msg);
+    if (targetTxSfn)
+    {
+        m_phySapProvider->SendControlMessageForSlot(msg, *targetTxSfn);
+    }
+    else
+    {
+        m_phySapProvider->SendControlMessage(msg);
+    }
+}
+
+void
+NrGnbMac::FlushPendingHdFddTaCommands(const SfnSf& dlCtrlSfn)
+{
+    NS_LOG_FUNCTION(this << dlCtrlSfn);
+    if (m_pendingHdFddTaCmds.empty() || !m_phySapProvider)
+    {
+        return;
+    }
+    const uint16_t muUl = m_phySapProvider->GetUlNumerology();
+    const double stepSec =
+        (muUl <= 6) ? NrNtnTimingAdvance::GetTaCommandStepSec(static_cast<uint8_t>(muUl)) : 0.0;
+    std::unordered_set<uint16_t> blockedRntis;
+    std::unordered_map<uint16_t, double> cumulativePosDeltaSec;
+    std::deque<PendingTaCommand> remaining;
+    while (!m_pendingHdFddTaCmds.empty())
+    {
+        const PendingTaCommand cmd = m_pendingHdFddTaCmds.front();
+        m_pendingHdFddTaCmds.pop_front();
+        if (blockedRntis.contains(cmd.rnti))
+        {
+            remaining.push_back(cmd);
+            continue;
+        }
+        const int32_t signedDelta = static_cast<int32_t>(cmd.taCommand6Bit & 0x3Fu) - 31;
+        const double deltaSec = static_cast<double>(signedDelta) * stepSec;
+        const double candidatePosShiftSec =
+            cumulativePosDeltaSec[cmd.rnti] + std::max(0.0, deltaSec);
+        if (m_macSchedSapProvider &&
+            !m_macSchedSapProvider->TryReserveHdFddDlCtrlSlot(cmd.rnti,
+                                                              dlCtrlSfn,
+                                                              candidatePosShiftSec))
+        {
+            blockedRntis.insert(cmd.rnti);
+            remaining.push_back(cmd);
+            continue;
+        }
+        cumulativePosDeltaSec[cmd.rnti] = candidatePosShiftSec;
+        DispatchTimingAdvanceCommand(cmd.rnti, cmd.taCommand6Bit, &dlCtrlSfn);
+    }
+    m_pendingHdFddTaCmds = std::move(remaining);
+}
+
+void
+NrGnbMac::SendTimingAdvanceCommand(uint16_t rnti, uint8_t taCommand6Bit)
+{
+    NS_LOG_FUNCTION(this << rnti << +taCommand6Bit);
+    NS_ABORT_MSG_IF(!m_phySapProvider, "PHY SAP provider not set on NrGnbMac");
+    if (m_macSchedSapProvider && m_macSchedSapProvider->IsUeHalfDuplexFdd(rnti) &&
+        m_phySapProvider->HasDlSlot())
+    {
+        m_pendingHdFddTaCmds.push_back({rnti, taCommand6Bit});
+        return;
+    }
+    DispatchTimingAdvanceCommand(rnti, taCommand6Bit, nullptr);
 }
 
 void
@@ -692,18 +778,14 @@ NrGnbMac::GetEffectiveUeTimingAdvance(uint16_t rnti) const
     }
 
     // Prior to the UE's first NTN_TA_REPORT (initial RACH / Msg3), use gNB-local cell
-    // reference TA plus any gNB-issued RAR/MAC-CE TA command for this RNTI.
+    // reference TA plus authoritative gNB-commanded closed-loop N_TA (RAR overwrite / MAC CE).
     double totalSec =
         m_phySapProvider ? m_phySapProvider->GetUeTimingAdvance(rnti).GetSeconds() : 0.0;
     if (m_sharedUeTaMap)
     {
         if (auto it = m_sharedUeTaMap->find(rnti); it != m_sharedUeTaMap->end())
         {
-            if (it->second.hasRarTa)
-            {
-                totalSec += it->second.rarTaSec;
-            }
-            totalSec += it->second.closedLoopDeltaSec;
+            totalSec += it->second.closedLoopTotalSec;
         }
     }
     return Seconds(std::max(0.0, totalSec));
@@ -740,13 +822,13 @@ NrGnbMac::GetNumHarqProcess() const
 uint8_t
 NrGnbMac::GetDlCtrlSyms() const
 {
-    return m_macSchedSapProvider->GetDlCtrlSyms();
+    return m_macSchedSapProvider ? m_macSchedSapProvider->GetDlCtrlSyms() : 0;
 }
 
 uint8_t
 NrGnbMac::GetUlCtrlSyms() const
 {
-    return m_macSchedSapProvider->GetUlCtrlSyms();
+    return m_macSchedSapProvider ? m_macSchedSapProvider->GetUlCtrlSyms() : 0;
 }
 
 bool
@@ -810,6 +892,28 @@ NrGnbMac::DoSlotDlIndication(const SfnSf& sfnSf, LteNrTddSlotType type)
 {
     NS_LOG_FUNCTION(this);
     NS_LOG_LOGIC("Perform things on DL, slot on the air: " << sfnSf);
+
+    if (!m_pendingHdFddTaCmds.empty())
+    {
+        SfnSf dlCtrlSfn = sfnSf;
+        if (m_phySapProvider)
+        {
+            const uint32_t k0 = m_phySapProvider->GetDlK0Delay(sfnSf);
+            if (k0 > 0 && sfnSf.Normalize() >= k0)
+            {
+                const uint64_t ctrlIdx = sfnSf.Normalize() - k0;
+                const uint8_t mu = sfnSf.GetNumerology();
+                const uint64_t slotsPerSubframe = 1ULL << mu;
+                const uint64_t slotsPerFrame = SfnSf::GetSubframesPerFrame() * slotsPerSubframe;
+                dlCtrlSfn =
+                    SfnSf(static_cast<uint32_t>(ctrlIdx / slotsPerFrame),
+                          static_cast<uint8_t>((ctrlIdx % slotsPerFrame) / slotsPerSubframe),
+                          static_cast<uint16_t>(ctrlIdx % slotsPerSubframe),
+                          mu);
+            }
+        }
+        FlushPendingHdFddTaCommands(dlCtrlSfn);
+    }
 
     // --- DOWNLINK ---
     // Send Dl-CQI info to the scheduler    if(m_dlCqiReceived.size () > 0)
@@ -1327,12 +1431,60 @@ NrGnbMac::DoReceiveControlMessage(Ptr<NrControlMessage> msg)
         Ptr<NrNtnTaReportMessage> taReport = DynamicCast<NrNtnTaReportMessage>(msg);
         if (m_sharedUeTaMap)
         {
-            auto& entry = (*m_sharedUeTaMap)[taReport->GetRnti()];
-            entry.hasReport = true;
-            entry.reportedTa = taReport->GetReportedTa();
-            entry.taCommonAtReportSec =
+            const uint16_t rnti = taReport->GetRnti();
+            const Time now = Simulator::Now();
+            const Time reportedTa = taReport->GetReportedTa();
+            const double curCommonSec =
                 m_phySapProvider ? m_phySapProvider->GetCellCommonTa().GetSeconds() : 0.0;
-            entry.closedLoopDeltaSec = 0.0;
+            const double cellRefSec =
+                m_phySapProvider ? m_phySapProvider->GetUeTimingAdvance(rnti).GetSeconds() : 0.0;
+            Time ulCtrlDur = Time(0);
+            if (m_phySapProvider && m_macSchedSapProvider)
+            {
+                const uint32_t symsPerSlot = m_phySapProvider->GetSymbolsPerSlot();
+                const uint8_t ulCtrlSyms = GetUlCtrlSyms();
+                if (symsPerSlot > 0 && ulCtrlSyms > 0 &&
+                    !m_phySapProvider->GetSlotPeriod().IsZero())
+                {
+                    ulCtrlDur = (m_phySapProvider->GetSlotPeriod() / symsPerSlot) * ulCtrlSyms;
+                }
+            }
+            auto& entry = (*m_sharedUeTaMap)[rnti];
+            // Causally retire only commands whose DL CTRL end plus open-loop propagation RTT
+            // (2*Tp, stripped of closed-loop N_TA) plus UL CTRL air duration could have been
+            // reflected in this report (3GPP TS 38.213 Sec. 4.2).
+            const bool hadPriorReport = entry.hasReport;
+            const double priorOpenLoopRttSec =
+                hadPriorReport
+                    ? std::max(0.0,
+                               entry.reportedTa.GetSeconds() - entry.closedLoopAtReportSec +
+                                   (curCommonSec - entry.taCommonAtReportSec))
+                    : 0.0;
+            while (!entry.pendingTaCommands.empty())
+            {
+                const auto& cmd = entry.pendingTaCommands.front();
+                const double openLoopRttSec =
+                    hadPriorReport
+                        ? priorOpenLoopRttSec
+                        : std::max(
+                              {0.0, cellRefSec, reportedTa.GetSeconds() - cmd.closedLoopAfterSec});
+                const Time rawAckTime = cmd.txEndTime + Seconds(openLoopRttSec) + ulCtrlDur;
+                const Time earliestAckTime =
+                    (rawAckTime > NanoSeconds(2)) ? (rawAckTime - NanoSeconds(2)) : Time(0);
+                if (now >= earliestAckTime)
+                {
+                    entry.closedLoopAtReportSec = cmd.closedLoopAfterSec;
+                    entry.pendingTaCommands.pop_front();
+                }
+                else
+                {
+                    break;
+                }
+            }
+            entry.hasReport = true;
+            entry.reportedTa = reportedTa;
+            entry.taCommonAtReportSec = curCommonSec;
+            entry.closedLoopDeltaSec = entry.closedLoopTotalSec - entry.closedLoopAtReportSec;
         }
         NS_LOG_INFO("Received NTN TA Report from RNTI "
                     << taReport->GetRnti() << " TA=" << taReport->GetReportedTa().As(Time::MS));
@@ -1488,23 +1640,36 @@ NrGnbMac::DoBuildRarList(SlotAllocInfo& slotAllocInfo)
             }
             if (rarElement.hasTimingAdvanceCommand && m_sharedUeTaMap)
             {
-                const uint16_t mu = m_phySapProvider ? m_phySapProvider->GetNumerology() : 0;
-                if (mu <= 6)
+                const uint16_t muUl = m_phySapProvider ? m_phySapProvider->GetUlNumerology() : 0;
+                if (muUl <= 6)
                 {
                     const uint16_t taIndex = std::min<uint16_t>(
                         rarElement.timingAdvanceCommand,
                         NrNtnTimingAdvance::MAX_RAR_TA_COMMAND);
-                    const double stepSec = 16.0 * 64.0 * NrNtnTimingAdvance::NR_TC_SECONDS /
-                                           static_cast<double>(1U << mu);
+                    const double stepSec =
+                        NrNtnTimingAdvance::GetTaCommandStepSec(static_cast<uint8_t>(muUl));
                     const double rarTaSec = static_cast<double>(taIndex) * stepSec;
+                    Time txTime = m_phySapProvider ? m_phySapProvider->GetNextCtrlMsgTxTime()
+                                                   : Simulator::Now();
+                    const Time dlCtrlDur =
+                        m_phySapProvider ? m_phySapProvider->GetDlCtrlDuration() : Time(0);
+                    Time txEndTime = txTime + dlCtrlDur;
                     auto& entry = (*m_sharedUeTaMap)[rarElement.ulMsg3Dci->m_rnti];
-                    const double prevRarTaSec = entry.hasRarTa ? entry.rarTaSec : 0.0;
+                    if (!entry.pendingTaCommands.empty() &&
+                        txTime < entry.pendingTaCommands.back().txTime)
+                    {
+                        txTime = entry.pendingTaCommands.back().txTime;
+                        txEndTime = std::max(txEndTime, entry.pendingTaCommands.back().txEndTime);
+                    }
                     entry.hasRarTa = true;
                     entry.rarTaSec = rarTaSec;
-                    if (entry.hasReport)
-                    {
-                        entry.closedLoopDeltaSec = rarTaSec - prevRarTaSec;
-                    }
+                    // Per TS 38.213 Sec. 4.2, ApplyRarTaCommand() overwrites N_TA = rarTaSec,
+                    // wiping any prior RAR and MAC CE closed-loop TA deltas.
+                    entry.closedLoopTotalSec = rarTaSec;
+                    entry.closedLoopDeltaSec =
+                        entry.closedLoopTotalSec - entry.closedLoopAtReportSec;
+                    entry.pendingTaCommands.push_back(
+                        {txTime, txEndTime, entry.closedLoopTotalSec});
                 }
             }
             // K2 will be set by phy
@@ -1856,6 +2021,8 @@ NrGnbMac::DoRemoveUe(uint16_t rnti)
     {
         m_sharedUeTaMap->erase(rnti);
     }
+    std::erase_if(m_pendingHdFddTaCmds,
+                  [rnti](const PendingTaCommand& cmd) { return cmd.rnti == rnti; });
     std::erase(m_srRntiList, rnti);
     std::erase_if(m_ulCeReceived,
                   [rnti](auto& macCeElement) { return macCeElement.m_rnti == rnti; });

@@ -440,6 +440,10 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     uint8_t GetDlCtrlSyms() const final;
     uint8_t GetUlCtrlSyms() const final;
     bool IsMaxSrsReached() const final;
+    bool DoIsUeHalfDuplexFdd(uint16_t rnti) const final;
+    bool DoTryReserveHdFddDlCtrlSlot(uint16_t rnti,
+                                     const SfnSf& dlSfn,
+                                     double taStepSec = 0.0) final;
 
     /**
      * @brief Assign a fixed random variable stream number to the random variables

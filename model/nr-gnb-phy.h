@@ -222,6 +222,10 @@ class NR_EXPORT NrGnbPhy : public NrPhy
 
     Time GetUeTimingAdvance(uint16_t rnti) const override;
     Time GetCellCommonTa() const override;
+    uint16_t GetUlNumerology() const override;
+    Time GetNextCtrlMsgTxTime() const override;
+    Time GetDlCtrlDuration() const override;
+    void EnqueueCtrlMessageForSlot(const Ptr<NrControlMessage>& m, const SfnSf& txSfn) override;
     bool IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const override;
     uint32_t GetDlCqiCtrlLatency() const override;
     uint32_t GetDlK0Delay(const SfnSf& dlSfn) const override;
@@ -807,11 +811,29 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void EmitDataCqiReport(const SpectrumValue& sinr, const SfnSf& sfn, uint8_t symStart);
 
     /**
+     * @brief Check whether any slot-pinned control messages are queued for @p sfn.
+     *
+     * @param sfn Candidate on-air slot SfnSf.
+     * @return True if at least one control message is scheduled for @p sfn.
+     */
+    bool HasScheduledCtrlMsgs(const SfnSf& sfn) const;
+
+    /**
      * @brief Return the primary DL PHY belonging to this gNB device (or this PHY if standalone).
      *
      * @return Primary gNB PHY pointer.
      */
     Ptr<const NrGnbPhy> GetPrimaryGnbPhy() const;
+
+    /**
+     * @brief Return the DL-capable PHY that transmits outgoing control messages for this BWP.
+     *
+     * Returns this PHY when it has DL slots; otherwise resolves the output-linked DL PHY from
+     * BwpManagerGnb (falling back to the primary or first DL-capable PHY).
+     *
+     * @return Paired DL-capable gNB PHY pointer.
+     */
+    Ptr<const NrGnbPhy> GetPairedDlGnbPhy() const;
 
     /**
      * @brief Effectively start the slot, as we have the channel.
@@ -1056,6 +1078,9 @@ class NR_EXPORT NrGnbPhy : public NrPhy
         m_generateUl; //!< Map that indicates, for each slot, what UL DCI we have to generate
     std::map<uint32_t, std::vector<uint32_t>>
         m_generateDl; //!< Map that indicates, for each slot, what DL DCI we have to generate
+
+    std::map<uint64_t, std::list<Ptr<NrControlMessage>>>
+        m_scheduledCtrlMsgs; ///< Slot-pinned control messages keyed by normalized SfnSf index
 
     std::map<uint32_t, uint32_t> m_dlHarqfbPosition; //!< Map that indicates, for each DL slot,
                                                      //!< where the UE has to send the Harq Feedback

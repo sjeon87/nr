@@ -11,6 +11,7 @@
 #include "nr-gnb-phy.h"
 
 #include "beam-manager.h"
+#include "bwp-manager-gnb.h"
 #include "nr-ch-access-manager.h"
 #include "nr-gnb-net-device.h"
 #include "nr-net-device.h"
@@ -65,6 +66,7 @@ void
 NrGnbPhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    m_scheduledCtrlMsgs.clear();
     delete m_gnbCphySapProvider;
     delete m_nrFhPhySapUser;
     m_nrFhPhySapUser = nullptr;
@@ -737,6 +739,166 @@ NrGnbPhy::GetUeTimingAdvance([[maybe_unused]] uint16_t rnti) const
     return Seconds(std::max(0.0, taSec));
 }
 
+uint16_t
+NrGnbPhy::GetUlNumerology() const
+{
+    if (HasUlSlot())
+    {
+        return GetNumerology();
+    }
+    if (auto gnbDev = DynamicCast<NrGnbNetDevice>(m_netDevice))
+    {
+        bool foundPaired = false;
+        uint16_t maxPairedMu = 0;
+        if (auto bwpMgr = gnbDev->GetBwpManager())
+        {
+            for (const auto& [sourceBwp, outputBwp] : bwpMgr->GetOutputLinks())
+            {
+                if (outputBwp != GetBwpId() || sourceBwp >= gnbDev->GetCcMapSize())
+                {
+                    continue;
+                }
+                Ptr<NrGnbPhy> ulPhy = gnbDev->GetPhy(static_cast<uint8_t>(sourceBwp));
+                if (ulPhy && ulPhy->HasUlSlot())
+                {
+                    const uint16_t ulMu = ulPhy->GetNumerology();
+                    maxPairedMu = foundPaired ? std::max(maxPairedMu, ulMu) : ulMu;
+                    foundPaired = true;
+                }
+            }
+        }
+        if (foundPaired)
+        {
+            return maxPairedMu;
+        }
+
+        bool foundAnyUl = false;
+        uint16_t maxUlMu = 0;
+        for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
+        {
+            Ptr<NrGnbPhy> ulPhy = gnbDev->GetPhy(static_cast<uint8_t>(cc));
+            if (ulPhy && ulPhy->HasUlSlot())
+            {
+                const uint16_t ulMu = ulPhy->GetNumerology();
+                maxUlMu = foundAnyUl ? std::max(maxUlMu, ulMu) : ulMu;
+                foundAnyUl = true;
+            }
+        }
+        if (foundAnyUl)
+        {
+            return maxUlMu;
+        }
+    }
+    return GetNumerology();
+}
+
+Ptr<const NrGnbPhy>
+NrGnbPhy::GetPairedDlGnbPhy() const
+{
+    if (HasDlSlot())
+    {
+        return this;
+    }
+    if (auto gnbDev = DynamicCast<NrGnbNetDevice>(m_netDevice))
+    {
+        if (auto bwpMgr = gnbDev->GetBwpManager())
+        {
+            const auto& links = bwpMgr->GetOutputLinks();
+            if (auto it = links.find(GetBwpId());
+                it != links.end() && it->second < gnbDev->GetCcMapSize())
+            {
+                Ptr<NrGnbPhy> dlPhy = gnbDev->GetPhy(static_cast<uint8_t>(it->second));
+                if (dlPhy && dlPhy->HasDlSlot())
+                {
+                    return dlPhy;
+                }
+            }
+        }
+        Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+        if (primary && primary->HasDlSlot())
+        {
+            return primary;
+        }
+        for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
+        {
+            Ptr<NrGnbPhy> dlPhy = gnbDev->GetPhy(static_cast<uint8_t>(cc));
+            if (dlPhy && dlPhy->HasDlSlot())
+            {
+                return dlPhy;
+            }
+        }
+    }
+    return this;
+}
+
+Time
+NrGnbPhy::GetNextCtrlMsgTxTime() const
+{
+    const Time slotPeriod = GetSlotPeriod();
+    const uint32_t l1l2 = GetL1L2CtrlLatency();
+    Time txTime = Simulator::Now() + slotPeriod * l1l2;
+    if (m_hasStartedSlot && !slotPeriod.IsZero())
+    {
+        const uint32_t offsetSlots = m_startSlotFinished ? (l1l2 + 1) : l1l2;
+        txTime = m_lastSlotStart + slotPeriod * offsetSlots;
+    }
+    if (!HasDlSlot())
+    {
+        // Outgoing control messages (e.g., RAR) generated on a UL-only BWP are routed to the
+        // paired DL PHY, which defers mid-slot arrivals to the next DL slot start boundary.
+        Ptr<const NrGnbPhy> dlPhy = GetPairedDlGnbPhy();
+        if (dlPhy && PeekPointer(dlPhy) != this && !dlPhy->GetSlotPeriod().IsZero())
+        {
+            const Time dlSlotPeriod = dlPhy->GetSlotPeriod();
+            const Time dlAnchor = dlPhy->m_hasStartedSlot ? dlPhy->m_lastSlotStart : Time(0);
+            const int64_t slotSteps = dlSlotPeriod.GetTimeStep();
+            const int64_t relSteps = (txTime - dlAnchor).GetTimeStep();
+            if (relSteps >= 0)
+            {
+                const int64_t k = (relSteps + slotSteps - 1) / slotSteps;
+                txTime = dlAnchor + Time(k * slotSteps);
+            }
+        }
+    }
+    return txTime;
+}
+
+Time
+NrGnbPhy::GetDlCtrlDuration() const
+{
+    Ptr<const NrGnbPhy> dlPhy = GetPairedDlGnbPhy();
+    if (!dlPhy || !dlPhy->m_phySapUser || dlPhy->GetSymbolPeriod().IsZero())
+    {
+        return Time(0);
+    }
+    return dlPhy->GetSymbolPeriod() * dlPhy->m_phySapUser->GetDlCtrlSymbols();
+}
+
+void
+NrGnbPhy::EnqueueCtrlMessageForSlot(const Ptr<NrControlMessage>& m, const SfnSf& txSfn)
+{
+    NS_LOG_FUNCTION(this << txSfn);
+    if (!m)
+    {
+        return;
+    }
+    if (m_hasStartedSlot && m_currentSlot.GetNumerology() == txSfn.GetNumerology() &&
+        txSfn.Normalize() < m_currentSlot.Normalize())
+    {
+        NS_LOG_WARN("Dropping slot-pinned control message targeting past slot "
+                    << txSfn << " (current slot " << m_currentSlot << ")");
+        return;
+    }
+    m_scheduledCtrlMsgs[txSfn.Normalize()].push_back(m);
+}
+
+bool
+NrGnbPhy::HasScheduledCtrlMsgs(const SfnSf& sfn) const
+{
+    auto it = m_scheduledCtrlMsgs.find(sfn.Normalize());
+    return it != m_scheduledCtrlMsgs.end() && !it->second.empty();
+}
+
 bool
 NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
 {
@@ -1267,7 +1429,8 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
         // will come from another BWP.
         if (m_currSlotAllocInfo.ContainsDataAllocation() ||
             m_currSlotAllocInfo.ContainsDlCtrlAllocation() ||
-            m_currSlotAllocInfo.ContainsUlMsg3Allocation() || hasFutureDci || !IsCtrlMsgListEmpty())
+            m_currSlotAllocInfo.ContainsUlMsg3Allocation() || hasFutureDci ||
+            !IsCtrlMsgListEmpty() || HasScheduledCtrlMsgs(m_currentSlot))
         {
             // Request the channel access
             if (m_channelStatus == NONE)
@@ -1473,6 +1636,16 @@ NrGnbPhy::RetrievePrepareEncodeCtrlMsgs()
     // such as MIB and SIB1 first, then DL and UL DCIs); sorting Ptr lists
     // orders them by heap address, which differs from run to run
     auto ctrlMsgs = PopCurrentSlotCtrlMsgs();
+    const uint64_t curSlotIdx = m_currentSlot.Normalize();
+    while (!m_scheduledCtrlMsgs.empty() && m_scheduledCtrlMsgs.begin()->first < curSlotIdx)
+    {
+        m_scheduledCtrlMsgs.erase(m_scheduledCtrlMsgs.begin());
+    }
+    if (auto schedIt = m_scheduledCtrlMsgs.find(curSlotIdx); schedIt != m_scheduledCtrlMsgs.end())
+    {
+        ctrlMsgs.splice(ctrlMsgs.end(), schedIt->second);
+        m_scheduledCtrlMsgs.erase(schedIt);
+    }
     ctrlMsgs.splice(ctrlMsgs.end(), RetrieveMsgsFromDCIs(m_currentSlot));
 
     if (m_netDevice != nullptr)

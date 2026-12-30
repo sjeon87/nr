@@ -249,6 +249,33 @@ class NR_EXPORT NrMacScheduler : public Object
     virtual bool IsHarqReTxEnable() const = 0;
 
     virtual bool IsMaxSrsReached() const = 0;
+
+    /**
+     * @brief Check whether Half-Duplex FDD (HD-FDD) exclusion applies to @p rnti.
+     *
+     * @param rnti UE RNTI.
+     * @return True if @p rnti operates in HD-FDD mode (false by default).
+     */
+    virtual bool DoIsUeHalfDuplexFdd([[maybe_unused]] uint16_t rnti) const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Check and reserve a conflict-free HD-FDD DL CTRL slot for @p rnti
+     *        (3GPP TS 38.213 Sec. 11.1).
+     *
+     * @param rnti Target UE RNTI.
+     * @param dlSfn Candidate on-air DL slot SfnSf.
+     * @param taStepSec Optional signed TA step in seconds applied by a TA command in @p dlSfn.
+     * @return True if @p dlSfn is conflict-free (and reserved for HD-FDD UEs), false if blocked.
+     */
+    virtual bool DoTryReserveHdFddDlCtrlSlot([[maybe_unused]] uint16_t rnti,
+                                             [[maybe_unused]] const SfnSf& dlSfn,
+                                             [[maybe_unused]] double taStepSec = 0.0)
+    {
+        return true;
+    }
     /**
      * Assign a fixed random variable stream number to the random variables
      * used by this model.  Return the number of streams (possibly zero) that

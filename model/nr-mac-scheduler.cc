@@ -142,6 +142,18 @@ class NrMacGeneralSchedSapProvider : public NrMacSchedSapProvider
         return m_scheduler->IsMaxSrsReached();
     };
 
+    bool IsUeHalfDuplexFdd(uint16_t rnti) const override
+    {
+        return m_scheduler->DoIsUeHalfDuplexFdd(rnti);
+    }
+
+    bool TryReserveHdFddDlCtrlSlot(uint16_t rnti,
+                                   const SfnSf& dlSfn,
+                                   double taStepSec = 0.0) override
+    {
+        return m_scheduler->DoTryReserveHdFddDlCtrlSlot(rnti, dlSfn, taStepSec);
+    }
+
   private:
     NrMacScheduler* m_scheduler{nullptr};
 };

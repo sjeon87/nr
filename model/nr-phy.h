@@ -91,6 +91,14 @@ class NR_EXPORT NrPhy : public Object
     void EnqueueCtrlMessage(const Ptr<NrControlMessage>& m);
 
     /**
+     * @brief Enqueue a control message for transmission in a specific future on-air slot.
+     *
+     * @param m Control message to transmit.
+     * @param txSfn Target on-air slot SfnSf.
+     */
+    virtual void EnqueueCtrlMessageForSlot(const Ptr<NrControlMessage>& m, const SfnSf& txSfn);
+
+    /**
      * @brief Store a MAC PDU
      * @param p the MAC PDU
      * @param sfn The SfnSf at which store the PDU
@@ -313,6 +321,28 @@ class NR_EXPORT NrPhy : public Object
      * @return the configured numerology
      */
     uint16_t GetNumerology() const;
+
+    /**
+     * @brief Get the active UL BWP subcarrier spacing numerology mu_UL (TS 38.213 Sec. 4.2).
+     *
+     * @return Active UL BWP numerology index mu_UL (defaults to GetNumerology()).
+     */
+    virtual uint16_t GetUlNumerology() const;
+
+    /**
+     * @brief Estimate the earliest on-air transmission timestamp for a control message enqueued
+     *        now via EnqueueCtrlMessage().
+     *
+     * @return Earliest on-air transmission timestamp.
+     */
+    virtual Time GetNextCtrlMsgTxTime() const;
+
+    /**
+     * @brief Retrieve the DL CTRL air duration of the transmitting DL PHY.
+     *
+     * @return DL CTRL duration (Time(0) by default).
+     */
+    virtual Time GetDlCtrlDuration() const;
 
     /**
      * @brief Set the number of symbol per slot

@@ -4263,6 +4263,43 @@ NrMacSchedulerNs3::IsUeHalfDuplexFdd(uint16_t rnti) const
 }
 
 bool
+NrMacSchedulerNs3::DoIsUeHalfDuplexFdd(uint16_t rnti) const
+{
+    return IsUeHalfDuplexFdd(rnti);
+}
+
+bool
+NrMacSchedulerNs3::DoTryReserveHdFddDlCtrlSlot(uint16_t rnti,
+                                               const SfnSf& dlSfn,
+                                               double taStepSec)
+{
+    if (!IsUeHalfDuplexFdd(rnti) || !m_macSchedSapUser)
+    {
+        return true;
+    }
+    const Time slotPeriod = m_macSchedSapUser->GetSlotPeriod();
+    const uint32_t symPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+    if (slotPeriod.IsZero() || symPerSlot == 0 || m_dlCtrlSymbols == 0)
+    {
+        return true;
+    }
+    const Time symPeriod = slotPeriod / symPerSlot;
+    const uint8_t mu = dlSfn.GetNumerology();
+    const uint64_t dlIdx = dlSfn.Normalize();
+    const Time dlStart = slotPeriod * dlIdx;
+    const HdFddInterval rxCtrl{dlStart, dlStart + symPeriod * m_dlCtrlSymbols};
+    const Time extraRightMargin = (taStepSec > 0.0) ? Seconds(taStepSec) : Time(0);
+    const HdFddInterval rxCheck{rxCtrl.start, rxCtrl.end + extraRightMargin};
+    if (HasHdFddConflict(rnti, rxCheck, true, slotPeriod, symPeriod, mu))
+    {
+        return false;
+    }
+    const Time ta = m_macSchedSapUser->GetUeTimingAdvance(rnti);
+    AddHdFddReservation(rnti, rxCtrl, true, dlStart, slotPeriod, ta);
+    return true;
+}
+
+bool
 NrMacSchedulerNs3::IntervalsConflictWithGuard(const HdFddInterval& a, const HdFddInterval& b) const
 {
     return a.start - m_hdFddSwitchGuard < b.end && b.start - m_hdFddSwitchGuard < a.end;

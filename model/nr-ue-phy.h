@@ -1275,6 +1275,13 @@ class NR_EXPORT NrUePhy : public NrPhy
     std::shared_ptr<DciInfoElementTdma>
         m_inFlightVarTti; ///< Popped VarTti DCI awaiting or executing StartVarTti..EndVarTti
     void ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19);
+    /**
+     * @brief Resolve active UL BWP subcarrier spacing numerology mu_UL for TA command scaling
+     *        (3GPP TS 38.213 Sec. 4.2).
+     *
+     * @return Active UL BWP numerology index mu_UL.
+     */
+    uint16_t GetActiveUlNumerology() const;
     void ApplyRarTaToAllBwps(uint16_t taCommand12Bit);
     void ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit);
     /**

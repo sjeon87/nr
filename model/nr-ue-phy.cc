@@ -13,6 +13,7 @@
 #include "nr-ue-phy.h"
 
 #include "beam-manager.h"
+#include "bwp-manager-ue.h"
 #include "nr-ch-access-manager.h"
 #include "nr-radio-bearer-tag.h"
 #include "nr-ue-net-device.h"
@@ -1494,23 +1495,31 @@ NrUePhy::UlCtrl(const std::shared_ptr<DciInfoElementTdma>& dci)
     if (m_halfDuplexFdd || m_hasDeferredUlCtrlMsgs)
     {
         DeduplicatePendingUlCtrlMsgs();
-        // Refresh any deferred NTN_TA_REPORT with instantaneous TA at transmission time.
-        if (m_ntnTa)
+        m_hasDeferredUlCtrlMsgs = false;
+    }
+
+    // Refresh any queued NTN_TA_REPORT with instantaneous TA at UL CTRL transmission time so
+    // full-duplex and HD-FDD UEs reflect mid-slot TA_CMD/RAR updates instead of stale snapshots.
+    if (m_ntnTa)
+    {
+        const Time now = Simulator::Now();
+        bool refreshedTaReport = false;
+        Time curTa = Time(0);
+        for (auto& msg : m_ctrlMsgs)
         {
-            const Time now = Simulator::Now();
-            const Time curTa = m_ntnTa->GetTotalTa(now);
-            for (auto& msg : m_ctrlMsgs)
+            if (msg && msg->GetMessageType() == NrControlMessage::NTN_TA_REPORT)
             {
-                if (msg && msg->GetMessageType() == NrControlMessage::NTN_TA_REPORT)
+                if (!refreshedTaReport)
                 {
-                    DynamicCast<NrNtnTaReportMessage>(msg)->SetReportedTa(curTa);
-                    m_lastReportedTa = curTa;
-                    m_lastTaReportTime = now;
-                    m_hasReportedTa = true;
+                    curTa = m_ntnTa->GetTotalTa(now);
+                    refreshedTaReport = true;
                 }
+                DynamicCast<NrNtnTaReportMessage>(msg)->SetReportedTa(curTa);
+                m_lastReportedTa = curTa;
+                m_lastTaReportTime = now;
+                m_hasReportedTa = true;
             }
         }
-        m_hasDeferredUlCtrlMsgs = false;
     }
 
     for (const auto& msg : m_ctrlMsgs)
@@ -3081,13 +3090,59 @@ NrUePhy::ApplySib19ToAllBwps(const NrRrcSap::SystemInformationBlockType19& sib19
     }
 }
 
+uint16_t
+NrUePhy::GetActiveUlNumerology() const
+{
+    if (HasUlSlot())
+    {
+        return GetNumerology();
+    }
+    if (Ptr<const NrUeNetDevice> ueDev = DynamicCast<const NrUeNetDevice>(m_netDevice))
+    {
+        if (Ptr<BwpManagerUe> bwpMgr = ueDev->GetBwpManager())
+        {
+            const uint32_t pairedBwp = bwpMgr->GetOutputLink(GetBwpId());
+            if (pairedBwp != GetBwpId() && pairedBwp < ueDev->GetCcMapSize())
+            {
+                Ptr<NrUePhy> outPhy = ueDev->GetPhy(static_cast<uint8_t>(pairedBwp));
+                if (outPhy && outPhy->HasUlSlot())
+                {
+                    return outPhy->GetNumerology();
+                }
+            }
+        }
+        bool foundUl = false;
+        uint16_t maxUlMu = 0;
+        for (uint32_t i = 0; i < ueDev->GetCcMapSize(); ++i)
+        {
+            Ptr<NrUePhy> peerPhy = ueDev->GetPhy(static_cast<uint8_t>(i));
+            if (peerPhy && peerPhy->HasUlSlot())
+            {
+                const uint16_t ulMu = peerPhy->GetNumerology();
+                maxUlMu = foundUl ? std::max(maxUlMu, ulMu) : ulMu;
+                foundUl = true;
+            }
+        }
+        if (foundUl)
+        {
+            return maxUlMu;
+        }
+    }
+    if (Ptr<const NrUePhy> ulPhy = GetPairedUlPhy())
+    {
+        return ulPhy->GetNumerology();
+    }
+    return GetNumerology();
+}
+
 void
 NrUePhy::ApplyRarTaToAllBwps(uint16_t taCommand12Bit)
 {
+    const uint8_t ulMu = static_cast<uint8_t>(GetActiveUlNumerology());
     std::set<NrNtnTimingAdvance*> updated;
     if (m_ntnTa)
     {
-        m_ntnTa->ApplyRarTaCommand(taCommand12Bit, GetNumerology());
+        m_ntnTa->ApplyRarTaCommand(taCommand12Bit, ulMu);
         updated.insert(PeekPointer(m_ntnTa));
     }
     if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
@@ -3102,7 +3157,7 @@ NrUePhy::ApplyRarTaToAllBwps(uint16_t taCommand12Bit)
             Ptr<NrNtnTimingAdvance> peerTa = peerPhy->GetNtnTimingAdvance();
             if (peerTa && updated.insert(PeekPointer(peerTa)).second)
             {
-                peerTa->ApplyRarTaCommand(taCommand12Bit, peerPhy->GetNumerology());
+                peerTa->ApplyRarTaCommand(taCommand12Bit, ulMu);
             }
         }
     }
@@ -3111,10 +3166,11 @@ NrUePhy::ApplyRarTaToAllBwps(uint16_t taCommand12Bit)
 void
 NrUePhy::ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit)
 {
+    const uint8_t ulMu = static_cast<uint8_t>(GetActiveUlNumerology());
     std::set<NrNtnTimingAdvance*> updated;
     if (m_ntnTa)
     {
-        m_ntnTa->ApplyMacCeTaCommand(taCommand6Bit, GetNumerology());
+        m_ntnTa->ApplyMacCeTaCommand(taCommand6Bit, ulMu);
         updated.insert(PeekPointer(m_ntnTa));
     }
     if (Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(m_netDevice))
@@ -3129,7 +3185,7 @@ NrUePhy::ApplyMacCeTaToAllBwps(uint8_t taCommand6Bit)
             Ptr<NrNtnTimingAdvance> peerTa = peerPhy->GetNtnTimingAdvance();
             if (peerTa && updated.insert(PeekPointer(peerTa)).second)
             {
-                peerTa->ApplyMacCeTaCommand(taCommand6Bit, peerPhy->GetNumerology());
+                peerTa->ApplyMacCeTaCommand(taCommand6Bit, ulMu);
             }
         }
     }
