@@ -25,6 +25,7 @@
 #include "ns3/nr-pdcp-header.h"
 #include "ns3/nr-pdcp-tag.h"
 #include "ns3/nr-pdcp.h"
+#include "ns3/nr-qos-flow-tag.h"
 #include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-rlc-am-header.h"
 #include "ns3/nr-rlc-am.h"
@@ -15113,6 +15114,1876 @@ class NrNtnF1UProxyNullRlcSapUserGuardTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Per-(RNTI, LCID) MAC SAP spy recording non-zero BufferStatusReport timestamps across
+ *        SRB0, SRB1, and DRB logical channels without aborting on removed UEs.
+ */
+class SyncDrbPerLcidMacSpy : public NrMacSapProvider
+{
+  public:
+    void TransmitPdu(TransmitPduParameters /*params*/) override
+    {
+    }
+
+    void BufferStatusReport(BufferStatusReportParameters params) override
+    {
+        if (params.txQueueSize == 0 && params.retxQueueSize == 0 && params.statusPduSize == 0)
+        {
+            return;
+        }
+        if (activeRntis.find(params.rnti) == activeRntis.end())
+        {
+            ++bsrForRemovedUeCount;
+            return;
+        }
+        bsrTimesByKey[{params.rnti, params.lcid}].push_back(Simulator::Now());
+    }
+
+    std::set<uint16_t> activeRntis; ///< Active UE RNTIs synced from CCM
+    std::map<std::pair<uint16_t, uint8_t>, std::vector<Time>>
+        bsrTimesByKey;              ///< Non-zero BSR arrival timestamps keyed by (rnti, lcid)
+    uint32_t bsrForRemovedUeCount{0}; ///< Stale BSRs targeting removed RNTIs
+};
+
+/**
+ * @ingroup tests
+ * @brief Per-(RNTI, LCID) PDCP SAP user spy recording UL PDCP SDU delivery timestamps.
+ */
+class SyncDrbPerLcidPdcpSpy : public NrPdcpSapUser
+{
+  public:
+    void ReceivePdcpSdu(ReceivePdcpSduParameters params) override
+    {
+        ulTimesByKey[{params.rnti, params.lcid}].push_back(Simulator::Now());
+    }
+
+    std::map<std::pair<uint16_t, uint8_t>, std::vector<Time>>
+        ulTimesByKey; ///< UL SDU arrival timestamps keyed by (rnti, lcid)
+};
+
+/**
+ * @ingroup tests
+ * @brief CMAC SAP stub returning ASN.1-valid RACH parameters for Real RRC header encoding.
+ */
+class SyncDrbCmacStub : public NrGnbCmacSapProvider
+{
+  public:
+    void ConfigureMac(uint16_t /*ulBandwidth*/, uint16_t /*dlBandwidth*/) override
+    {
+    }
+
+    void AddUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void RemoveUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void AddLc(LcInfo /*lcinfo*/, NrMacSapUser* /*msu*/) override
+    {
+    }
+
+    void ReconfigureLc(LcInfo /*lcinfo*/) override
+    {
+    }
+
+    void ReleaseLc(uint16_t /*rnti*/, uint8_t /*lcid*/) override
+    {
+    }
+
+    void UeUpdateConfigurationReq(UeConfig /*params*/) override
+    {
+    }
+
+    RachConfig GetRachConfig() override
+    {
+        RachConfig cfg{};
+        cfg.numberOfRaPreambles = 52;
+        cfg.preambleTransMax = 50;
+        cfg.raResponseWindowSize = 3;
+        cfg.connEstFailCount = 1;
+        return cfg;
+    }
+
+    AllocateNcRaPreambleReturnValue AllocateNcRaPreamble(uint16_t /*rnti*/) override
+    {
+        AllocateNcRaPreambleReturnValue ret{};
+        ret.valid = true;
+        ret.raPreambleId = 55;
+        ret.raPrachMaskIndex = 0;
+        return ret;
+    }
+
+    bool IsMaxSrsReached() const override
+    {
+        return false;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief CCM SAP spy syncing UE lifecycle membership to SyncDrbPerLcidMacSpy.
+ */
+class SyncDrbCcmSpy : public NrCcmRrcSapProvider
+{
+  public:
+    /**
+     * Constructor.
+     *
+     * @param macSpy Companion MAC spy tracking active RNTIs.
+     */
+    explicit SyncDrbCcmSpy(SyncDrbPerLcidMacSpy* macSpy)
+        : m_macSpy(macSpy)
+    {
+    }
+
+    void ReportUeMeas(uint16_t /*rnti*/, NrRrcSap::MeasResults /*measResults*/) override
+    {
+    }
+
+    void AddUe(uint16_t rnti, uint8_t /*state*/) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeRntis.insert(rnti);
+        }
+    }
+
+    void AddLc(NrGnbCmacSapProvider::LcInfo /*lcInfo*/, NrMacSapUser* /*msu*/) override
+    {
+    }
+
+    void RemoveUe(uint16_t rnti) override
+    {
+        if (m_macSpy)
+        {
+            m_macSpy->activeRntis.erase(rnti);
+        }
+    }
+
+    std::vector<LcsConfig> SetupDataRadioBearer(NrQosFlow flow,
+                                                uint8_t /*qfi*/,
+                                                uint16_t rnti,
+                                                uint8_t lcid,
+                                                uint8_t lcGroup,
+                                                NrMacSapUser* msu) override
+    {
+        LcsConfig cfg{};
+        cfg.componentCarrierId = 0;
+        cfg.lc.rnti = rnti;
+        cfg.lc.lcId = lcid;
+        cfg.lc.lcGroup = lcGroup;
+        cfg.lc.fiveQi = flow.fiveQi;
+        cfg.lc.resourceType = flow.GetResourceType();
+        cfg.msu = msu;
+        return {cfg};
+    }
+
+    std::vector<uint8_t> ReleaseDataRadioBearer(uint16_t /*rnti*/, uint8_t /*lcid*/) override
+    {
+        return {0};
+    }
+
+    NrMacSapUser* ConfigureSignalBearer(NrGnbCmacSapProvider::LcInfo /*lcInfo*/,
+                                        NrMacSapUser* rlcMacSapUser) override
+    {
+        return rlcMacSapUser;
+    }
+
+    void RegisterSignalBearer(uint16_t /*rnti*/,
+                              uint8_t /*lcid*/,
+                              NrMacSapUser* /*rlcMacSapUser*/) override
+    {
+    }
+
+  private:
+    SyncDrbPerLcidMacSpy* m_macSpy{nullptr}; ///< Companion MAC spy tracking active RNTIs
+};
+
+/**
+ * @ingroup tests
+ * @brief X2 SAP spy recording HandoverRequest, HandoverRequestAck, and HandoverCancel counts.
+ */
+class SyncDrbX2Spy : public NrEpcX2SapProvider
+{
+  public:
+    void SendHandoverRequest(HandoverRequestParams /*params*/) override
+    {
+        ++hoReqCount;
+    }
+
+    void SendHandoverRequestAck(HandoverRequestAckParams params) override
+    {
+        ++hoReqAckCount;
+        lastNewGnbUeX2apId = params.newGnbUeX2apId;
+    }
+
+    void SendHandoverPreparationFailure(HandoverPreparationFailureParams /*params*/) override
+    {
+    }
+
+    void SendSnStatusTransfer(SnStatusTransferParams /*params*/) override
+    {
+        ++snStatusCount;
+    }
+
+    void SendUeContextRelease(UeContextReleaseParams /*params*/) override
+    {
+    }
+
+    void SendLoadInformation(LoadInformationParams /*params*/) override
+    {
+    }
+
+    void SendResourceStatusUpdate(ResourceStatusUpdateParams /*params*/) override
+    {
+    }
+
+    void SendUeData(UeDataParams /*params*/) override
+    {
+    }
+
+    void SendHandoverCancel(HandoverCancelParams /*params*/) override
+    {
+        ++hoCancelCount;
+    }
+
+    uint32_t hoReqCount{0};          ///< HandoverRequest count
+    uint32_t hoReqAckCount{0};       ///< HandoverRequestAck count
+    uint32_t snStatusCount{0};       ///< SnStatusTransfer count
+    uint32_t hoCancelCount{0};       ///< HandoverCancel count
+    uint16_t lastNewGnbUeX2apId{0};  ///< Latest allocated target RNTI
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII unit harness hosting real NrGnbNetDevice, NrGnbRrc, NrGnbRrcProtocolReal, and
+ *        NrNtnF1SplitManager for synchronous DrbCreated and F1-C RRCSetup cancellation tests.
+ */
+struct SyncDrbF1UnitHarness
+{
+    SyncDrbPerLcidMacSpy macSpy;           ///< Per-(RNTI, LCID) MAC BSR spy
+    SyncDrbPerLcidPdcpSpy pdcpSpy;         ///< Per-(RNTI, LCID) UL PDCP SDU spy
+    SyncDrbCmacStub cmacStub;              ///< ASN.1-valid CMAC stub
+    F1MgrStubCphySapProvider cphyStub;     ///< CPHY stub
+    SyncDrbCcmSpy ccmSpy{&macSpy};         ///< CCM spy
+    F1MgrSpyS1SapProvider s1Spy;           ///< S1 SAP spy
+    SyncDrbX2Spy x2Spy;                    ///< X2 SAP spy
+    RecordingGnbRrcSapUser rrcUserSpy;     ///< Optional spy RRC SAP user when not using real RRC
+
+    Ptr<NrGnbNetDevice> gnbDev;            ///< gNB device under test
+    Ptr<NrGnbRrc> gnbRrc;                  ///< Real gNB RRC under test
+    Ptr<nr::NrGnbRrcProtocolReal> proto;   ///< Aggregated real gNB RRC protocol
+    Ptr<BandwidthPartGnb> bwp;             ///< Configured single BWP (cellId=1, FR1 10 MHz)
+    Ptr<NrNtnF1SplitManager> f1Mgr;        ///< F1 split manager under test
+
+    uint32_t nextTeid{500};                ///< Monotonic S1-U TEID allocator
+
+    /**
+     * @brief Initialize standalone real NrGnbRrc and optionally install NrNtnF1SplitManager.
+     *
+     * @param f1Delay Configured F1-C and F1-U one-way feeder delay.
+     * @param duDesiredBufferBytes DDDS DU desired buffer budget [bytes] for created F1-U proxies.
+     * @param dddsInterval DDDS feedback report interval for created F1-U proxies.
+     * @param useRealRrcProtocol If true, bind real NrGnbRrcProtocolReal (SRB0/SRB1 PDCP+RLC-AM);
+     *        otherwise bind RecordingGnbRrcSapUser.
+     * @param installF1Mgr If true, install NrNtnF1SplitManager immediately during Init().
+     */
+    void Init(Time f1Delay,
+              uint32_t duDesiredBufferBytes = 262144,
+              Time dddsInterval = MilliSeconds(10),
+              bool useRealRrcProtocol = false,
+              bool installF1Mgr = true)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbDev = CreateObject<NrGnbNetDevice>();
+        gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                             PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+
+        gnbRrc = CreateObject<NrGnbRrc>();
+        gnbRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(1);
+        gnbRrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+        gnbRrc->SetAttribute("EnableRachLessHandover", BooleanValue(true));
+
+        proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+        gnbRrc->AggregateObject(proto);
+
+        gnbRrc->SetNrGnbCmacSapProvider(&cmacStub, 0);
+        gnbRrc->SetNrGnbCphySapProvider(&cphyStub, 0);
+        gnbRrc->SetNrCcmRrcSapProvider(&ccmSpy);
+        gnbRrc->SetNrMacSapProvider(&macSpy);
+        gnbRrc->SetS1SapProvider(&s1Spy);
+        gnbRrc->SetEpcX2SapProvider(&x2Spy);
+        if (useRealRrcProtocol)
+        {
+            gnbRrc->SetNrGnbRrcSapUser(proto->GetNrGnbRrcSapUser());
+            proto->SetNrGnbRrcSapProvider(gnbRrc->GetNrGnbRrcSapProvider());
+        }
+        else
+        {
+            gnbRrc->SetNrGnbRrcSapUser(&rrcUserSpy);
+        }
+
+        bwp = CreateObject<BandwidthPartGnb>();
+        bwp->SetCellId(1);
+        bwp->SetBwpId(0);
+        bwp->SetDlBandwidth(100);
+        bwp->SetUlBandwidth(100);
+        bwp->SetArfcn(422000);
+        Ptr<NrGnbPhy> phy = CreateObject<NrGnbPhy>();
+        Ptr<NrGnbMac> mac = CreateObject<NrGnbMac>();
+        Ptr<NrMacSchedulerTdmaRR> sched = CreateObject<NrMacSchedulerTdmaRR>();
+        phy->SetPhySapUser(mac->GetPhySapUser());
+        mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+        bwp->SetPhy(phy);
+        bwp->SetMac(mac);
+        bwp->SetNrMacScheduler(sched);
+        std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap;
+        ccMap[0] = bwp;
+        gnbRrc->ConfigureCarriers(ccMap);
+        gnbRrc->ConfigureCell(ccMap);
+
+        gnbDev->SetRrc(gnbRrc);
+
+        if (installF1Mgr)
+        {
+            InstallManager(f1Delay, duDesiredBufferBytes, dddsInterval);
+        }
+    }
+
+    /**
+     * @brief Create and install NrNtnF1SplitManager on @ref gnbDev with the requested parameters.
+     *
+     * @param f1Delay Configured F1-C and F1-U one-way feeder delay.
+     * @param duDesiredBufferBytes DDDS DU desired buffer budget [bytes].
+     * @param dddsInterval DDDS feedback report interval.
+     * @return True if Install() succeeded.
+     */
+    bool InstallManager(Time f1Delay,
+                        uint32_t duDesiredBufferBytes = 262144,
+                        Time dddsInterval = MilliSeconds(10))
+    {
+        f1Mgr = CreateObject<NrNtnF1SplitManager>();
+        f1Mgr->SetAttribute("DuDesiredBufferBytes", UintegerValue(duDesiredBufferBytes));
+        f1Mgr->SetAttribute("DddsReportInterval", TimeValue(dddsInterval));
+        f1Mgr->SetFixedOneWayDelay(f1Delay);
+        return f1Mgr->Install(gnbDev);
+    }
+
+    /**
+     * @brief Issue DataRadioBearerSetupRequest for (@p rnti, @p qfi).
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param qfi 5G QoS Flow Identifier (1 or 3..30).
+     */
+    void SetupDrb(uint16_t rnti, uint8_t qfi)
+    {
+        NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters drbReq{};
+        drbReq.rnti = rnti;
+        drbReq.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+        drbReq.qfi = qfi;
+        drbReq.gtpTeid = nextTeid++;
+        drbReq.transportLayerAddress = Ipv4Address("10.0.0.1");
+        gnbRrc->GetS1SapUser()->DataRadioBearerSetupRequest(drbReq);
+    }
+
+    /**
+     * @brief Send a DL data packet through NrGnbRrc::SendData() tagged with (@p rnti, @p qfi).
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param qfi Target QoS Flow Identifier.
+     * @param sizeBytes Payload size in bytes.
+     * @param marker Deterministic fill byte.
+     */
+    void SendDlPacket(uint16_t rnti, uint8_t qfi, uint32_t sizeBytes, uint8_t marker)
+    {
+        Ptr<Packet> pkt = CreateMarkedSdu(sizeBytes, marker);
+        NrQosFlowTag tag(rnti, qfi);
+        pkt->AddPacketTag(tag);
+        gnbRrc->SendData(pkt);
+    }
+
+    /**
+     * @brief Bind @ref pdcpSpy as NrPdcpSapUser on a specific DRB so UL arrival times are recorded.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param drbId Target DRB identity.
+     */
+    void BindUlSpyOnDrb(uint16_t rnti, uint8_t drbId)
+    {
+        Ptr<NrUeManager> ueMgr = gnbRrc->GetUeManager(rnti);
+        if (!ueMgr)
+        {
+            return;
+        }
+        const auto& drbMap = ueMgr->GetDrbMap();
+        auto it = drbMap.find(drbId);
+        if (it != drbMap.end() && it->second && it->second->m_pdcp)
+        {
+            it->second->m_pdcp->SetNrPdcpSapUser(&pdcpSpy);
+        }
+    }
+
+    /**
+     * @brief Find the F1-U proxy matching a specific (@p rnti, @p drbId) bearer pair.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param drbId Target DRB identity.
+     * @return Matching NrNtnF1UProxy, or nullptr if no proxy is attached to that DRB.
+     */
+    Ptr<NrNtnF1UProxy> FindProxyForDrb(uint16_t rnti, uint8_t drbId) const
+    {
+        if (!f1Mgr || !gnbRrc || !gnbRrc->HasUeManager(rnti))
+        {
+            return nullptr;
+        }
+        Ptr<NrUeManager> ueMgr = gnbRrc->GetUeManager(rnti);
+        const auto& drbMap = ueMgr->GetDrbMap();
+        auto it = drbMap.find(drbId);
+        if (it == drbMap.end() || !it->second)
+        {
+            return nullptr;
+        }
+        for (const auto& proxy : f1Mgr->GetF1UProxies())
+        {
+            if (proxy && proxy->MatchesBearer(it->second->m_pdcp, it->second->m_rlc))
+            {
+                return proxy;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief Attach a UE through RRC Connection Setup, default DRB 3 (QFI 1), Initial Context
+     *        Setup, and RRC Reconfiguration Complete using ScheduleNow sequencing to match
+     *        MemberNrGnbRrcSapProvider's asynchronous dispatch.
+     *
+     * @param imsi UE International Mobile Subscriber Identity.
+     * @return Assigned UE C-RNTI.
+     */
+    uint16_t AttachUeConnectedWithDefaultDrb(uint64_t imsi)
+    {
+        const uint16_t rnti = gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+
+        NrRrcSap::RrcConnectionRequest req{};
+        req.ueIdentity = imsi;
+        gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+
+        NrRrcSap::RrcConnectionSetupCompleted sc{};
+        sc.rrcTransactionIdentifier = 0;
+        gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti, sc);
+
+        Simulator::ScheduleNow([this, rnti]() {
+            SetupDrb(rnti, 1);
+            NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ctx{};
+            ctx.rnti = rnti;
+            gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ctx);
+
+            NrRrcSap::RrcConnectionReconfigurationCompleted rc{};
+            rc.rrcTransactionIdentifier = 0;
+            gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(rnti, rc);
+        });
+        return rnti;
+    }
+
+    /**
+     * @brief Dispose all ns-3 objects and destroy Simulator before stack spies unwind.
+     */
+    ~SyncDrbF1UnitHarness()
+    {
+        if (f1Mgr)
+        {
+            for (auto& p : f1Mgr->GetF1UProxies())
+            {
+                if (p)
+                {
+                    p->Dispose();
+                }
+            }
+            if (auto f1c = f1Mgr->GetF1CProxy())
+            {
+                f1c->Dispose();
+            }
+            f1Mgr->Dispose();
+            f1Mgr = nullptr;
+        }
+        if (gnbRrc)
+        {
+            for (const auto& [rnti, ueMgr] : gnbRrc->GetUeMap())
+            {
+                if (!ueMgr)
+                {
+                    continue;
+                }
+                for (const auto& [drbId, drbInfo] : ueMgr->GetDrbMap())
+                {
+                    if (drbInfo && drbInfo->m_pdcp)
+                    {
+                        drbInfo->m_pdcp->SetNrPdcpSapUser(nullptr);
+                    }
+                    if (drbInfo && drbInfo->m_rlc)
+                    {
+                        drbInfo->m_rlc->SetNrMacSapProvider(nullptr);
+                    }
+                }
+                PointerValue srb1Val;
+                ueMgr->GetAttribute("Srb1", srb1Val);
+                if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    if (srb1->m_rlc)
+                    {
+                        srb1->m_rlc->SetNrMacSapProvider(nullptr);
+                    }
+                }
+                if (auto srb0 = ueMgr->GetSrb0())
+                {
+                    if (srb0->m_rlc)
+                    {
+                        srb0->m_rlc->SetNrMacSapProvider(nullptr);
+                    }
+                }
+            }
+            gnbRrc->SetNrGnbRrcSapUser(nullptr);
+            gnbRrc->SetNrMacSapProvider(nullptr);
+            gnbRrc->SetNrCcmRrcSapProvider(nullptr);
+            gnbRrc->SetS1SapProvider(nullptr);
+            gnbRrc->SetEpcX2SapProvider(nullptr);
+        }
+        if (proto)
+        {
+            proto->SetNrGnbRrcSapProvider(nullptr);
+            proto = nullptr;
+        }
+        if (bwp)
+        {
+            if (auto sched = bwp->GetScheduler())
+            {
+                sched->Dispose();
+            }
+            if (auto phy = bwp->GetPhy())
+            {
+                phy->Dispose();
+            }
+            if (auto mac = bwp->GetMac())
+            {
+                mac->Dispose();
+            }
+            bwp->Dispose();
+            bwp = nullptr;
+        }
+        if (gnbDev)
+        {
+            gnbDev->Dispose();
+            gnbDev = nullptr;
+        }
+        gnbRrc = nullptr;
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Detailed ordered DL RRC spy capturing message type, RNTI, transaction ID, handover flag,
+ *        and delivery timestamp for NrNtnF1CProxy::SendRrcConnectionSetup cancellation tests.
+ */
+class OrderTrackingGnbRrcSapUser : public NrGnbRrcSapUser
+{
+  public:
+    enum class MsgKind
+    {
+        SETUP,
+        RECONFIGURATION,
+        REESTABLISHMENT,
+        REESTABLISHMENT_REJECT,
+        RELEASE,
+        REJECT
+    };
+
+    struct Record
+    {
+        MsgKind kind;
+        uint16_t rnti{0};
+        Time time{Seconds(0)};
+        uint8_t txId{0};
+        bool hasMobilityControlInfo{false};
+    };
+
+    void SetupUe(uint16_t /*rnti*/, SetupUeParameters /*params*/) override
+    {
+    }
+
+    void RemoveUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void SendSystemInformation(uint16_t /*cellId*/, SystemInformation /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionSetup(uint16_t rnti, RrcConnectionSetup msg) override
+    {
+        records.push_back(
+            {MsgKind::SETUP, rnti, Simulator::Now(), msg.rrcTransactionIdentifier, false});
+    }
+
+    void SendRrcConnectionReconfiguration(uint16_t rnti, RrcConnectionReconfiguration msg) override
+    {
+        records.push_back({MsgKind::RECONFIGURATION,
+                           rnti,
+                           Simulator::Now(),
+                           msg.rrcTransactionIdentifier,
+                           msg.haveMobilityControlInfo});
+    }
+
+    void SendRrcConnectionReestablishment(uint16_t rnti, RrcConnectionReestablishment msg) override
+    {
+        records.push_back({MsgKind::REESTABLISHMENT,
+                           rnti,
+                           Simulator::Now(),
+                           msg.rrcTransactionIdentifier,
+                           false});
+    }
+
+    void SendRrcConnectionReestablishmentReject(uint16_t rnti,
+                                                RrcConnectionReestablishmentReject /*msg*/) override
+    {
+        records.push_back({MsgKind::REESTABLISHMENT_REJECT, rnti, Simulator::Now(), 0, false});
+    }
+
+    void SendRrcConnectionRelease(uint16_t rnti, RrcConnectionRelease msg) override
+    {
+        records.push_back(
+            {MsgKind::RELEASE, rnti, Simulator::Now(), msg.rrcTransactionIdentifier, false});
+    }
+
+    void SendRrcConnectionReject(uint16_t rnti, RrcConnectionReject /*msg*/) override
+    {
+        records.push_back({MsgKind::REJECT, rnti, Simulator::Now(), 0, false});
+    }
+
+    Ptr<Packet> EncodeHandoverPreparationInformation(HandoverPreparationInfo /*msg*/) override
+    {
+        return Create<Packet>(16);
+    }
+
+    HandoverPreparationInfo DecodeHandoverPreparationInformation(Ptr<Packet> /*p*/) override
+    {
+        return HandoverPreparationInfo{};
+    }
+
+    Ptr<Packet> EncodeHandoverCommand(RrcConnectionReconfiguration /*msg*/) override
+    {
+        return Create<Packet>(16);
+    }
+
+    RrcConnectionReconfiguration DecodeHandoverCommand(Ptr<Packet> /*p*/) override
+    {
+        return RrcConnectionReconfiguration{};
+    }
+
+    std::vector<Record> records; ///< Chronological log of all DL RRC messages delivered to DU
+};
+
+/**
+ * @ingroup tests
+ * @brief Build a valid ASN.1-serializable Handover Command RrcConnectionReconfiguration message
+ *        for Real RRC (NrGnbRrcProtocolReal) handover tests.
+ *
+ * @param targetCellId Target physical cell ID.
+ * @param newRnti Target UE C-RNTI assigned in MobilityControlInfo.
+ * @return Populated RrcConnectionReconfiguration with haveMobilityControlInfo=true.
+ */
+NrRrcSap::RrcConnectionReconfiguration
+BuildRealRrcHandoverCommand(uint16_t targetCellId, uint16_t newRnti)
+{
+    NrRrcSap::RrcConnectionReconfiguration hoCmd{};
+    hoCmd.rrcTransactionIdentifier = 1;
+    hoCmd.haveMeasConfig = false;
+    hoCmd.haveRadioResourceConfigDedicated = false;
+    hoCmd.haveNonCriticalExtension = false;
+    hoCmd.haveMobilityControlInfo = true;
+    hoCmd.mobilityControlInfo.targetPhysCellId = targetCellId;
+    hoCmd.mobilityControlInfo.haveCarrierFreq = false;
+    hoCmd.mobilityControlInfo.haveCarrierBandwidth = false;
+    hoCmd.mobilityControlInfo.newUeIdentity = newRnti;
+    hoCmd.mobilityControlInfo.haveRachConfigDedicated = true;
+    hoCmd.mobilityControlInfo.rachConfigDedicated.raPreambleIndex = 55;
+    hoCmd.mobilityControlInfo.rachConfigDedicated.raPrachMaskIndex = 0;
+    hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.preambleInfo
+        .numberOfRaPreambles = 52;
+    hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+        .preambleTransMax = 50;
+    hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.raSupervisionInfo
+        .raResponseWindowSize = 3;
+    hoCmd.mobilityControlInfo.radioResourceConfigCommon.rachConfigCommon.txFailParam
+        .connEstFailCount = 1;
+    return hoCmd;
+}
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.401 Sec. 8.1, TS 38.473 Sec. 8.3.1 / 8.4.1, and TS 38.331 Sec. 5.3.3.4
+ *        CU-DU bearer and signaling lifecycle invariants:
+ *        - Part 1 (1A-1D): NrNtnF1SplitManager hooks NrUeManager::DrbCreated synchronously across
+ *          sub-5 ms S11-S5 CreateSessionResponse ([2 us, 5 ms]), slow S11+S5 RTT > 5 ms with GEO
+ *          delay, dynamic dedicated DRB setup on connected UEs, late Install() on pre-existing
+ *          UEs, synchronous HO-in preparation, post-ResetContextForFreshConnection() DRB
+ *          recreation, and clean disconnection on UE release, DoDispose(), and destructor.
+ *        - Part 2 (2A-2D): NrNtnF1CProxy::SendRrcConnectionSetup() cancels all stale pending
+ *          non-release DL RRC events in m_ueDlState[rnti] (e.g., aborted Handover Command or
+ *          DRB-release reconfiguration during ResetContextForFreshConnection()) without poisoning
+ *          freshly reset SRB1 PDCP/RLC-AM at SN=0 or disturbing sibling UEs.
+ */
+class NrNtnF1SplitSyncDrbAndSetupCancelTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnF1SplitSyncDrbAndSetupCancelTestCase()
+        : TestCase("NrNtnF1SplitManager synchronous DrbCreated hook and NrNtnF1CProxy "
+                   "SendRrcConnectionSetup stale DL RRC cancellation")
+    {
+    }
+
+  private:
+    /**
+     * @brief Part 1: Verify synchronous DRB F1-U attachment via NrUeManager::DrbCreated.
+     */
+    void RunSyncDrbCreatedTests()
+    {
+        // --- Sub-case 1A: Async S11/S5 CreateSessionResponse in [2 us, 5 ms] window ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(20), 2048, MilliSeconds(10), false, true);
+
+            uint16_t rnti = 0;
+            uint32_t proxiesAtConnEst = 99;
+            uint32_t proxiesAtDrbCreate = 0;
+            uint32_t dlBsrImmediate = 99;
+            uint32_t ulSduImmediate = 99;
+            uint32_t dlBsrMidWindow = 99;
+            uint32_t ulSduMidWindow = 99;
+            uint64_t dddsStallsMidWindow = 0;
+            uint32_t cuQueueBytesMidWindow = 0;
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rnti = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 10001;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+
+                NrRrcSap::RrcConnectionSetupCompleted setupComp{};
+                setupComp.rrcTransactionIdentifier = 0;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti,
+                                                                                    setupComp);
+                Simulator::ScheduleNow([&]() {
+                    proxiesAtConnEst = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+                });
+            });
+
+            // 10 us after ConnectionEstablished (strictly inside [2 us, 5 ms], before any legacy
+            // 5 ms timer and with no RRCReconfigurationComplete): S11/S5 creates DRB 3.
+            const Time drbCreateTime = MilliSeconds(5) + MicroSeconds(10);
+            Simulator::Schedule(drbCreateTime, [&]() {
+                h.SetupDrb(rnti, 1);
+                NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ctxReq{};
+                ctxReq.rnti = rnti;
+                h.gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ctxReq);
+
+                proxiesAtDrbCreate = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+                h.BindUlSpyOnDrb(rnti, 3);
+
+                // Send 4 x 1000 B DL burst (exceeds 2048 B DuDesiredBufferBytes -> triggers DDDS)
+                // and 1 UL RLC-AM PDU immediately at DRB creation time.
+                for (uint8_t i = 0; i < 4; ++i)
+                {
+                    h.SendDlPacket(rnti, 1, 1000, static_cast<uint8_t>(0x10 + i));
+                }
+                Ptr<NrDataRadioBearerInfo> drb3 = h.gnbRrc->GetUeManager(rnti)->GetDrbMap().at(3);
+                NrMacSapUser::ReceivePduParameters rx{};
+                rx.p = CreateUlRlcAmPduWithPdcp(0, 0, 120);
+                rx.rnti = rnti;
+                rx.lcid = drb3->m_logicalChannelIdentity;
+                drb3->m_rlc->GetNrMacSapUser()->ReceivePdu(rx);
+
+                dlBsrImmediate =
+                    static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 3}].size());
+                ulSduImmediate =
+                    static_cast<uint32_t>(h.pdcpSpy.ulTimesByKey[{rnti, 3}].size());
+            });
+
+            // 500 us after ConnectionEstablished (still < 5 ms, before 25.010 ms F1-U arrival).
+            Simulator::Schedule(MilliSeconds(5) + MicroSeconds(500), [&]() {
+                dlBsrMidWindow =
+                    static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 3}].size());
+                ulSduMidWindow =
+                    static_cast<uint32_t>(h.pdcpSpy.ulTimesByKey[{rnti, 3}].size());
+                if (Ptr<NrNtnF1UProxy> proxy = h.FindProxyForDrb(rnti, 3))
+                {
+                    dddsStallsMidWindow = proxy->GetStats().dddsStallEvents;
+                    cuQueueBytesMidWindow = proxy->GetCuPacingQueueBytes();
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            Ptr<NrNtnF1UProxy> proxy = h.FindProxyForDrb(rnti, 3);
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesAtConnEst,
+                0U,
+                "[1A] Precondition: no DRBs exist yet when OnConnectionEstablished runs");
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesAtDrbCreate,
+                1U,
+                "[1A] NrNtnF1SplitManager must synchronously attach F1-U proxy when "
+                "NrUeManager::DrbCreated fires in [2 us, 5 ms] S11/S5 window");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlBsrImmediate,
+                0U,
+                "[1A] DL packets arriving immediately after DRB creation must not bypass F1-U "
+                "at 0 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlBsrMidWindow,
+                0U,
+                "[1A] DL packets in [2 us, 5 ms] window must remain in flight over 20 ms F1-U");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulSduImmediate,
+                0U,
+                "[1A] UL packet arriving immediately after DRB creation must not bypass F1-U");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulSduMidWindow,
+                0U,
+                "[1A] UL packet in [2 us, 5 ms] window must remain in flight over 20 ms F1-U");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dddsStallsMidWindow,
+                2U,
+                "[1A] 4 x 1000 B burst > 2048 B DU budget must trigger TS 38.425 DDDS stalling "
+                "immediately in [2 us, 5 ms] window");
+            NS_TEST_EXPECT_MSG_GT(
+                cuQueueBytesMidWindow,
+                0U,
+                "[1A] Excess DL PDUs in [2 us, 5 ms] window must queue in CU DDDS pacing buffer");
+            const auto& dlTimes = h.macSpy.bsrTimesByKey[{rnti, 3}];
+            NS_TEST_EXPECT_MSG_EQ(dlTimes.empty(),
+                                  false,
+                                  "[1A] DL burst must reach DU RLC after F1-U delay");
+            if (!dlTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlTimes.front(),
+                    drbCreateTime + MilliSeconds(20),
+                    "[1A] First DL PDU must incur exact 20 ms F1-U delay (not 0 ms bypass)");
+            }
+            const auto& ulTimes = h.pdcpSpy.ulTimesByKey[{rnti, 3}];
+            NS_TEST_EXPECT_MSG_EQ(ulTimes.empty(),
+                                  false,
+                                  "[1A] UL packet must reach CU PDCP after F1-U delay");
+            if (!ulTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    ulTimes.front(),
+                    drbCreateTime + MilliSeconds(20),
+                    "[1A] UL PDU must incur exact 20 ms F1-U delay (not 0 ms bypass)");
+            }
+            NS_TEST_EXPECT_MSG_NE(proxy, nullptr, "[1A] F1-U proxy must be bound to DRB 3");
+            if (proxy)
+            {
+                const auto stats = proxy->GetStats();
+                NS_TEST_EXPECT_MSG_EQ(stats.dlPackets,
+                                      4U,
+                                      "[1A] All 4 DL packets must traverse the F1-U proxy");
+                NS_TEST_EXPECT_MSG_EQ(stats.ulPackets,
+                                      1U,
+                                      "[1A] UL packet must traverse the F1-U proxy");
+                NS_TEST_EXPECT_MSG_GT(stats.dddsReportsSent,
+                                      0U,
+                                      "[1A] DU must emit DDDS reports to drain paced DL burst");
+                NS_TEST_EXPECT_MSG_EQ(proxy->GetCuPacingQueueBytes(),
+                                      0U,
+                                      "[1A] CU DDDS pacing queue must drain cleanly");
+            }
+        }
+
+        // --- Sub-case 1B: S11+S5 RTT > 5 ms (20 ms) with GEO 125 ms delay, no ReconfComplete ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(125), 2048, MilliSeconds(20), false, true);
+
+            uint16_t rnti = 0;
+            uint32_t proxiesAtDrbCreate = 0;
+            uint32_t dlBsrAt100Ms = 99;
+            uint32_t ulSduAt100Ms = 99;
+            uint64_t dddsStallsAt100Ms = 0;
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rnti = h.gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 10002;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+
+                NrRrcSap::RrcConnectionSetupCompleted setupComp{};
+                setupComp.rrcTransactionIdentifier = 0;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti,
+                                                                                    setupComp);
+            });
+
+            // t = 25 ms (S11+S5 RTT = 20 ms > 5 ms): legacy 5 ms timer already expired at 10 ms.
+            // RRCReconfigurationComplete will not return for >500 ms in GEO.
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                h.SetupDrb(rnti, 1);
+                NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ctxReq{};
+                ctxReq.rnti = rnti;
+                h.gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ctxReq);
+
+                proxiesAtDrbCreate = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+                h.BindUlSpyOnDrb(rnti, 3);
+            });
+
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                for (uint8_t i = 0; i < 4; ++i)
+                {
+                    h.SendDlPacket(rnti, 1, 1000, static_cast<uint8_t>(0x20 + i));
+                }
+                Ptr<NrDataRadioBearerInfo> drb3 = h.gnbRrc->GetUeManager(rnti)->GetDrbMap().at(3);
+                NrMacSapUser::ReceivePduParameters rx{};
+                rx.p = CreateUlRlcAmPduWithPdcp(0, 0, 120);
+                rx.rnti = rnti;
+                rx.lcid = drb3->m_logicalChannelIdentity;
+                drb3->m_rlc->GetNrMacSapUser()->ReceivePdu(rx);
+            });
+
+            // Sample at t = 100 ms (70 ms after send, 55 ms before GEO 125 ms F1-U arrival).
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                dlBsrAt100Ms = static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 3}].size());
+                ulSduAt100Ms = static_cast<uint32_t>(h.pdcpSpy.ulTimesByKey[{rnti, 3}].size());
+                if (Ptr<NrNtnF1UProxy> proxy = h.FindProxyForDrb(rnti, 3))
+                {
+                    dddsStallsAt100Ms = proxy->GetStats().dddsStallEvents;
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(550));
+            Simulator::Run();
+
+            Ptr<NrNtnF1UProxy> proxy = h.FindProxyForDrb(rnti, 3);
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesAtDrbCreate,
+                1U,
+                "[1B] S11+S5 RTT > 5 ms must still attach F1-U proxy synchronously at DrbCreated "
+                "without waiting >500 ms for GEO RRCReconfigurationComplete");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlBsrAt100Ms,
+                0U,
+                "[1B] DL traffic sent after S11+S5 RTT > 5 ms must not bypass GEO F1-U at 0 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulSduAt100Ms,
+                0U,
+                "[1B] UL traffic sent after S11+S5 RTT > 5 ms must not bypass GEO F1-U at 0 ms");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dddsStallsAt100Ms,
+                2U,
+                "[1B] GEO DL burst must trigger TS 38.425 DDDS stalling prior to "
+                "RRCReconfigurationComplete");
+            const auto& dlTimes = h.macSpy.bsrTimesByKey[{rnti, 3}];
+            NS_TEST_EXPECT_MSG_EQ(dlTimes.empty(),
+                                  false,
+                                  "[1B] DL traffic must arrive at DU RLC after GEO F1-U delay");
+            if (!dlTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlTimes.front(),
+                    MilliSeconds(155),
+                    "[1B] First DL PDU must incur exact 125 ms GEO F1-U delay (30 + 125 ms)");
+            }
+            const auto& ulTimes = h.pdcpSpy.ulTimesByKey[{rnti, 3}];
+            NS_TEST_EXPECT_MSG_EQ(ulTimes.empty(),
+                                  false,
+                                  "[1B] UL traffic must arrive at CU PDCP after GEO F1-U delay");
+            if (!ulTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    ulTimes.front(),
+                    MilliSeconds(155),
+                    "[1B] UL PDU must incur exact 125 ms GEO F1-U delay (30 + 125 ms)");
+            }
+            NS_TEST_EXPECT_MSG_NE(proxy, nullptr, "[1B] F1-U proxy must be bound to DRB 3");
+            if (proxy)
+            {
+                const auto stats = proxy->GetStats();
+                NS_TEST_EXPECT_MSG_EQ(stats.dlPackets,
+                                      4U,
+                                      "[1B] 100% of DL traffic must traverse F1-U proxy");
+                NS_TEST_EXPECT_MSG_EQ(stats.ulPackets,
+                                      1U,
+                                      "[1B] 100% of UL traffic must traverse F1-U proxy");
+                NS_TEST_EXPECT_MSG_GT(stats.dddsReportsSent,
+                                      0U,
+                                      "[1B] DDDS credit reports must drain stalled GEO DL burst");
+                NS_TEST_EXPECT_MSG_EQ(proxy->GetCuPacingQueueBytes(),
+                                      0U,
+                                      "[1B] CU DDDS pacing queue must drain cleanly");
+            }
+        }
+
+        // --- Sub-case 1C: Dynamic dedicated DRB (QFI 3 -> DRB 5) on CONNECTED_NORMALLY UE ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(125), 2048, MilliSeconds(20), false, true);
+
+            uint16_t rnti = 0;
+            uint32_t proxiesBeforeDedicated = 0;
+            NrUeManager::State stateBeforeDedicated = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t proxiesAtDedicatedCreate = 0;
+            uint32_t dlBsrLcid5At120Ms = 99;
+            uint32_t ulSduLcid5At120Ms = 99;
+            uint64_t dedDddsStallsAt120Ms = 0;
+
+            // Complete initial attach with default DRB 3 (QFI 1) -> CONNECTED_NORMALLY.
+            Simulator::Schedule(MilliSeconds(5),
+                                [&]() { rnti = h.AttachUeConnectedWithDefaultDrb(10003); });
+
+            // At t = 60 ms: dynamically establish dedicated DRB 5 (QFI 3) on connected UE.
+            // Neither ConnectionEstablished nor RRCReconfigurationComplete fires yet.
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                stateBeforeDedicated = h.gnbRrc->GetUeManager(rnti)->GetState();
+                proxiesBeforeDedicated = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+
+                h.SetupDrb(rnti, 3);
+                proxiesAtDedicatedCreate = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+                h.BindUlSpyOnDrb(rnti, 5);
+            });
+
+            Simulator::Schedule(MilliSeconds(65), [&]() {
+                for (uint8_t i = 0; i < 4; ++i)
+                {
+                    h.SendDlPacket(rnti, 3, 1000, static_cast<uint8_t>(0x30 + i));
+                }
+                Ptr<NrDataRadioBearerInfo> drb5 = h.gnbRrc->GetUeManager(rnti)->GetDrbMap().at(5);
+                NrMacSapUser::ReceivePduParameters rx{};
+                rx.p = CreateUlRlcAmPduWithPdcp(0, 0, 120);
+                rx.rnti = rnti;
+                rx.lcid = drb5->m_logicalChannelIdentity;
+                drb5->m_rlc->GetNrMacSapUser()->ReceivePdu(rx);
+            });
+
+            Simulator::Schedule(MilliSeconds(120), [&]() {
+                dlBsrLcid5At120Ms =
+                    static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 5}].size());
+                ulSduLcid5At120Ms =
+                    static_cast<uint32_t>(h.pdcpSpy.ulTimesByKey[{rnti, 5}].size());
+                if (Ptr<NrNtnF1UProxy> dedProxy = h.FindProxyForDrb(rnti, 5))
+                {
+                    dedDddsStallsAt120Ms = dedProxy->GetStats().dddsStallEvents;
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(600));
+            Simulator::Run();
+
+            Ptr<NrNtnF1UProxy> dedProxy = h.FindProxyForDrb(rnti, 5);
+            NS_TEST_EXPECT_MSG_EQ(
+                stateBeforeDedicated,
+                NrUeManager::CONNECTED_NORMALLY,
+                "[1C] Precondition: UE must be in CONNECTED_NORMALLY before dedicated DRB setup");
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesBeforeDedicated,
+                1U,
+                "[1C] Precondition: default DRB 3 must already have 1 F1-U proxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesAtDedicatedCreate,
+                2U,
+                "[1C] Dynamic dedicated DRB setup on connected UE must attach second F1-U proxy "
+                "synchronously at DrbCreated without waiting for RRCReconfigurationComplete");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlBsrLcid5At120Ms,
+                0U,
+                "[1C] Dedicated DRB 5 DL traffic must not bypass GEO F1-U at 0 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulSduLcid5At120Ms,
+                0U,
+                "[1C] Dedicated DRB 5 UL traffic must not bypass GEO F1-U at 0 ms");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dedDddsStallsAt120Ms,
+                2U,
+                "[1C] Dedicated DRB 5 DL burst must enforce TS 38.425 DDDS stalling");
+            const auto& dlTimes = h.macSpy.bsrTimesByKey[{rnti, 5}];
+            NS_TEST_EXPECT_MSG_EQ(dlTimes.empty(),
+                                  false,
+                                  "[1C] Dedicated DRB 5 DL must reach DU RLC after F1-U delay");
+            if (!dlTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlTimes.front(),
+                    MilliSeconds(190),
+                    "[1C] Dedicated DRB 5 DL must incur exact 125 ms F1-U delay (65 + 125 ms)");
+            }
+            const auto& ulTimes = h.pdcpSpy.ulTimesByKey[{rnti, 5}];
+            NS_TEST_EXPECT_MSG_EQ(ulTimes.empty(),
+                                  false,
+                                  "[1C] Dedicated DRB 5 UL must reach CU PDCP after F1-U delay");
+            if (!ulTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    ulTimes.front(),
+                    MilliSeconds(190),
+                    "[1C] Dedicated DRB 5 UL must incur exact 125 ms F1-U delay (65 + 125 ms)");
+            }
+            NS_TEST_EXPECT_MSG_NE(dedProxy, nullptr, "[1C] F1-U proxy must be bound to DRB 5");
+            if (dedProxy)
+            {
+                const auto stats = dedProxy->GetStats();
+                NS_TEST_EXPECT_MSG_EQ(stats.dlPackets,
+                                      4U,
+                                      "[1C] All 4 dedicated DRB DL packets must traverse F1-U");
+                NS_TEST_EXPECT_MSG_EQ(stats.ulPackets,
+                                      1U,
+                                      "[1C] Dedicated DRB UL packet must traverse F1-U");
+                NS_TEST_EXPECT_MSG_GT(stats.dddsReportsSent,
+                                      0U,
+                                      "[1C] Dedicated DRB DDDS reports must drain stalled burst");
+            }
+        }
+
+        // --- Sub-case 1D-i: Late Install() on pre-existing UE + subsequent dedicated DRB ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(20), 262144, MilliSeconds(10), false, false);
+
+            uint16_t rnti = 0;
+            uint32_t proxiesAfterLateInstall = 0;
+            uint32_t proxiesAfterDedicated = 0;
+
+            // Attach UE with DRB 3 BEFORE NrNtnF1SplitManager::Install() is called.
+            Simulator::Schedule(MilliSeconds(5),
+                                [&]() { rnti = h.AttachUeConnectedWithDefaultDrb(10004); });
+
+            // Late-install manager while UE already exists, then dynamically add DRB 5.
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                NS_TEST_ASSERT_MSG_EQ(h.InstallManager(MilliSeconds(20)),
+                                      true,
+                                      "[1D-i] Late NrNtnF1SplitManager::Install must succeed");
+                proxiesAfterLateInstall = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+
+                h.SetupDrb(rnti, 3);
+                proxiesAfterDedicated = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+                h.SendDlPacket(rnti, 3, 200, 0x44);
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(proxiesAfterLateInstall,
+                                  1U,
+                                  "[1D-i] Late Install() must wrap pre-existing DRB 3");
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesAfterDedicated,
+                2U,
+                "[1D-i] Late Install() must hook DrbCreated on pre-existing NrUeManagers so "
+                "later dedicated DRB 5 attaches synchronously");
+            const auto& dlTimes = h.macSpy.bsrTimesByKey[{rnti, 5}];
+            NS_TEST_EXPECT_MSG_EQ(dlTimes.empty(),
+                                  false,
+                                  "[1D-i] Dedicated DRB 5 DL must reach DU RLC");
+            if (!dlTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlTimes.front(),
+                    MilliSeconds(35),
+                    "[1D-i] Dedicated DRB 5 DL must incur 20 ms F1-U delay (15 + 20 ms)");
+            }
+        }
+
+        // --- Sub-case 1D-ii: Synchronous DrbCreated during DoRecvHandoverRequest() ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(15), 262144, MilliSeconds(10), false, true);
+
+            uint32_t proxiesSyncAfterHoReq = 0;
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                NrEpcX2SapUser::HandoverRequestParams hoReq{};
+                hoReq.oldGnbUeX2apId = 1;
+                hoReq.cause = NrEpcX2Sap::HandoverDesirableForRadioReason;
+                hoReq.sourceCellId = 99;
+                hoReq.targetCellId = 1;
+                hoReq.mmeUeS1apId = 10005;
+                for (uint8_t qfi : {static_cast<uint8_t>(1), static_cast<uint8_t>(3)})
+                {
+                    NrEpcX2Sap::ErabToBeSetupItem item{};
+                    item.erabId = qfi;
+                    item.erabLevelQosParameters = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+                    item.dlForwarding = false;
+                    item.transportLayerAddress = Ipv4Address("10.0.0.1");
+                    item.gtpTeid = h.nextTeid++;
+                    hoReq.bearers.push_back(item);
+                }
+
+                h.gnbRrc->GetEpcX2SapUser()->RecvHandoverRequest(hoReq);
+                // Sample synchronously BEFORE any 0-delay simulator event runs.
+                proxiesSyncAfterHoReq = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+            });
+
+            Simulator::Stop(MilliSeconds(30));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesSyncAfterHoReq,
+                2U,
+                "[1D-ii] DoRecvHandoverRequest() must synchronously attach F1-U proxies to all "
+                "admitted HO-in DRBs via DrbCreated without waiting for a deferred 0 ns event");
+        }
+
+        // --- Sub-case 1D-iii: Post-ResetContextForFreshConnection DRB recreation (RTT > 5 ms) ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(20), 262144, MilliSeconds(10), false, true);
+
+            uint16_t rnti = 0;
+            Ptr<NrNtnF1UProxy> firstProxy;
+            Ptr<NrNtnF1UProxy> recreatedProxy;
+            uint32_t proxiesAtRecreatedDrb = 0;
+            bool recreatedMatchesNewBearer = false;
+
+            // Initial attach with DRB 3 -> CONNECTED_NORMALLY.
+            Simulator::Schedule(MilliSeconds(5),
+                                [&]() { rnti = h.AttachUeConnectedWithDefaultDrb(10006); });
+
+            // Reconnect on same RNTI via ResetContextForFreshConnection() (no RemoveUe/AddUe).
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                firstProxy = h.FindProxyForDrb(rnti, 3);
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 10006;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+
+                NrRrcSap::RrcConnectionSetupCompleted setupComp{};
+                setupComp.rrcTransactionIdentifier = 1;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti,
+                                                                                    setupComp);
+            });
+
+            // 15 ms later (> 5 ms S11+S5 RTT, no RRCReconfigurationComplete): recreate DRB 3.
+            Simulator::Schedule(MilliSeconds(35), [&]() {
+                h.macSpy.bsrTimesByKey.clear();
+                h.SetupDrb(rnti, 1);
+                NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ctxReq{};
+                ctxReq.rnti = rnti;
+                h.gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ctxReq);
+
+                proxiesAtRecreatedDrb = static_cast<uint32_t>(h.f1Mgr->GetF1UProxies().size());
+                recreatedProxy = h.FindProxyForDrb(rnti, 3);
+                recreatedMatchesNewBearer = (recreatedProxy != nullptr);
+                h.SendDlPacket(rnti, 1, 200, 0x55);
+            });
+
+            Simulator::Stop(MilliSeconds(80));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_NE(firstProxy, nullptr, "[1D-iii] Precondition: initial proxy");
+            NS_TEST_EXPECT_MSG_EQ(
+                proxiesAtRecreatedDrb,
+                1U,
+                "[1D-iii] Recreated DRB 3 after ResetContextForFreshConnection must have 1 active "
+                "F1-U proxy immediately (pruning stale proxy)");
+            NS_TEST_EXPECT_MSG_EQ(
+                recreatedMatchesNewBearer,
+                true,
+                "[1D-iii] Active F1-U proxy must bind to recreated DRB 3 PDCP/RLC pair");
+            if (firstProxy && recreatedProxy)
+            {
+                NS_TEST_EXPECT_MSG_NE(
+                    PeekPointer(recreatedProxy),
+                    PeekPointer(firstProxy),
+                    "[1D-iii] Recreated DRB 3 must receive a fresh F1-U proxy instance");
+            }
+            const auto& dlTimes = h.macSpy.bsrTimesByKey[{rnti, 3}];
+            NS_TEST_EXPECT_MSG_EQ(dlTimes.empty(),
+                                  false,
+                                  "[1D-iii] Post-reconnect DL packet must reach DU RLC");
+            if (!dlTimes.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlTimes.front(),
+                    MilliSeconds(55),
+                    "[1D-iii] Post-reconnect DL packet must incur 20 ms F1-U delay (35 + 20 ms)");
+            }
+            firstProxy = nullptr;
+            recreatedProxy = nullptr;
+        }
+
+        // --- Sub-case 1D-iv: Clean DrbCreated disconnect on UE release, DoDispose, destructor ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(10), 262144, MilliSeconds(10), false, true);
+
+            uint16_t rnti1 = 0;
+            uint16_t rnti2 = 0;
+            uint32_t ue1RefCountAfterRelease = 99;
+            bool emptyAfterDisposeDrb = false;
+
+            Simulator::Schedule(MilliSeconds(5), [&]() {
+                rnti1 = h.AttachUeConnectedWithDefaultDrb(10101);
+                rnti2 = h.AttachUeConnectedWithDefaultDrb(10102);
+            });
+
+            // Release UE 1: verify manager drops any NrUeManager reference cleanly.
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                Ptr<NrUeManager> obsUe1 = h.gnbRrc->GetUeManager(rnti1);
+                obsUe1->SendRrcConnectionRelease();
+                ue1RefCountAfterRelease = obsUe1->GetReferenceCount();
+                obsUe1 = nullptr;
+            });
+
+            // Dispose manager, then fire DrbCreated on still-connected UE 2.
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                h.f1Mgr->Dispose();
+                h.SetupDrb(rnti2, 3);
+                emptyAfterDisposeDrb = h.f1Mgr->GetF1UProxies().empty();
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ue1RefCountAfterRelease,
+                1U,
+                "[1D-iv] Releasing a UE must disconnect DrbCreated and release any held "
+                "Ptr<NrUeManager>");
+            NS_TEST_EXPECT_MSG_EQ(
+                emptyAfterDisposeDrb,
+                true,
+                "[1D-iv] Disposed NrNtnF1SplitManager must not attach proxies when DrbCreated "
+                "fires on surviving UEs");
+        }
+
+        // Destructor (~NrNtnF1SplitManager without Dispose()) must disconnect DrbCreated cleanly.
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(10), 262144, MilliSeconds(10), false, true);
+
+            uint16_t rnti = 0;
+            bool drb5CreatedAfterDestroy = false;
+
+            Simulator::Schedule(MilliSeconds(5),
+                                [&]() { rnti = h.AttachUeConnectedWithDefaultDrb(10201); });
+
+            // Drop last Ptr<NrNtnF1SplitManager> after initial messages settle, then fire
+            // DrbCreated on the surviving NrUeManager (must not UAF freed manager).
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                h.f1Mgr = nullptr;
+                h.SetupDrb(rnti, 3);
+                drb5CreatedAfterDestroy =
+                    (h.gnbRrc->GetUeManager(rnti)->GetDrbMap().count(5) == 1U);
+            });
+
+            Simulator::Stop(MilliSeconds(50));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                drb5CreatedAfterDestroy,
+                true,
+                "[1D-iv] Destroying NrNtnF1SplitManager without Dispose() must disconnect "
+                "DrbCreated cleanly so subsequent DRB creation does not UAF");
+        }
+    }
+
+    /**
+     * @brief Part 2: Verify NrNtnF1CProxy::SendRrcConnectionSetup() stale DL RRC cancellation.
+     */
+    void RunCancelStaleDlOnSetupTests()
+    {
+        // --- Sub-case 2A: Direct NrNtnF1CProxy unit check (all non-release DL types + sibling) ---
+        {
+            Config::Reset();
+            OrderTrackingGnbRrcSapUser spy;
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<NrGnbNetDevice>();
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrNtnF1CProxy> f1c = CreateObject<NrNtnF1CProxy>();
+            F1CProxyUnitCleanupGuard guard{f1c, gnbDev, gnbRrc, proto};
+
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+            gnbRrc->AggregateObject(proto);
+            gnbRrc->SetNrGnbRrcSapUser(&spy);
+            gnbDev->SetRrc(gnbRrc);
+
+            f1c->SetFixedOneWayDelay(MilliSeconds(20));
+            NS_TEST_ASSERT_MSG_EQ(f1c->Install(gnbDev),
+                                  true,
+                                  "[2A] NrNtnF1CProxy::Install must succeed");
+
+            Simulator::Schedule(MilliSeconds(10), [f1c]() {
+                f1c->SetupUe(1, NrGnbRrcSapUser::SetupUeParameters{});
+                f1c->SetupUe(2, NrGnbRrcSapUser::SetupUeParameters{});
+            });
+
+            // At t = 20 ms: enqueue stale non-release DL events on RNTI 1 (due at 40 ms) plus a
+            // legitimate DL reconfiguration on sibling RNTI 2 (due at 40 ms).
+            Simulator::Schedule(MilliSeconds(20), [f1c]() {
+                NrRrcSap::RrcConnectionSetup staleSetup{};
+                staleSetup.rrcTransactionIdentifier = 0;
+                f1c->SendRrcConnectionSetup(1, staleSetup);
+
+                NrRrcSap::RrcConnectionReconfiguration hoCmd{};
+                hoCmd.rrcTransactionIdentifier = 1;
+                hoCmd.haveMobilityControlInfo = true;
+                hoCmd.mobilityControlInfo.targetPhysCellId = 99;
+                f1c->SendRrcConnectionReconfiguration(1, hoCmd);
+
+                NrRrcSap::RrcConnectionReestablishment reest{};
+                reest.rrcTransactionIdentifier = 1;
+                f1c->SendRrcConnectionReestablishment(1, reest);
+                f1c->SendRrcConnectionReestablishmentReject(
+                    1,
+                    NrRrcSap::RrcConnectionReestablishmentReject{});
+                f1c->SendRrcConnectionReject(1, NrRrcSap::RrcConnectionReject{});
+
+                NrRrcSap::RrcConnectionReconfiguration siblingReconf{};
+                siblingReconf.rrcTransactionIdentifier = 2;
+                siblingReconf.haveMobilityControlInfo = false;
+                f1c->SendRrcConnectionReconfiguration(2, siblingReconf);
+            });
+
+            // At t = 25 ms (T + dt < T + d): reconnect on RNTI 1 sends fresh RrcConnectionSetup
+            // without RemoveUe()/SetupUe(). Must cancel all pending non-release DL events on 1.
+            Simulator::Schedule(MilliSeconds(25), [f1c]() {
+                NrRrcSap::RrcConnectionSetup freshSetup{};
+                freshSetup.rrcTransactionIdentifier = 2;
+                f1c->SendRrcConnectionSetup(1, freshSetup);
+            });
+
+            // At t = 30 ms: legitimate post-reconnect reconfiguration for RNTI 1 (due at 50 ms).
+            Simulator::Schedule(MilliSeconds(30), [f1c]() {
+                NrRrcSap::RrcConnectionReconfiguration newReconf{};
+                newReconf.rrcTransactionIdentifier = 3;
+                newReconf.haveMobilityControlInfo = false;
+                f1c->SendRrcConnectionReconfiguration(1, newReconf);
+            });
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            std::vector<OrderTrackingGnbRrcSapUser::Record> rnti1Recs;
+            std::vector<OrderTrackingGnbRrcSapUser::Record> rnti2Recs;
+            for (const auto& rec : spy.records)
+            {
+                if (rec.rnti == 1)
+                {
+                    rnti1Recs.push_back(rec);
+                }
+                else if (rec.rnti == 2)
+                {
+                    rnti2Recs.push_back(rec);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rnti1Recs.size(),
+                2U,
+                "[2A] SendRrcConnectionSetup must cancel all 5 stale pre-setup non-release DL "
+                "messages on RNTI 1, delivering only fresh Setup and post-setup Reconfiguration");
+            if (rnti1Recs.size() >= 1U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rnti1Recs[0].kind == OrderTrackingGnbRrcSapUser::MsgKind::SETUP,
+                    true,
+                    "[2A] First delivered DL RRC message on RNTI 1 must be fresh Setup, not a "
+                    "stale Reconfiguration/HO Command");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rnti1Recs[0].txId),
+                                      2U,
+                                      "[2A] Delivered Setup must be the fresh txId=2 message");
+                NS_TEST_EXPECT_MSG_EQ(rnti1Recs[0].time,
+                                      MilliSeconds(45),
+                                      "[2A] Fresh Setup must deliver at 25 + 20 ms");
+            }
+            if (rnti1Recs.size() >= 2U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rnti1Recs[1].kind == OrderTrackingGnbRrcSapUser::MsgKind::RECONFIGURATION,
+                    true,
+                    "[2A] Second delivered DL RRC message on RNTI 1 must be post-setup Reconf");
+                NS_TEST_EXPECT_MSG_EQ(
+                    rnti1Recs[1].hasMobilityControlInfo,
+                    false,
+                    "[2A] Post-setup Reconfiguration must not be the aborted HO Command");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rnti1Recs[1].txId),
+                                      3U,
+                                      "[2A] Post-setup Reconfiguration must carry txId=3");
+                NS_TEST_EXPECT_MSG_EQ(rnti1Recs[1].time,
+                                      MilliSeconds(50),
+                                      "[2A] Post-setup Reconfiguration must deliver at 30 + 20 ms");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rnti2Recs.size(),
+                1U,
+                "[2A] Cancelling RNTI 1 stale DL events must not cancel sibling RNTI 2 messages");
+            if (rnti2Recs.size() == 1U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rnti2Recs[0].kind == OrderTrackingGnbRrcSapUser::MsgKind::RECONFIGURATION,
+                    true,
+                    "[2A] Sibling RNTI 2 Reconfiguration must deliver normally");
+                NS_TEST_EXPECT_MSG_EQ(rnti2Recs[0].time,
+                                      MilliSeconds(40),
+                                      "[2A] Sibling RNTI 2 Reconfiguration must arrive at 40 ms");
+            }
+        }
+
+        // --- Sub-case 2B: Real NrGnbRrc + ResetContextForFreshConnection (HANDOVER_LEAVING) +
+        // Real NrGnbRrcProtocolReal SRB1 PDCP/RLC-AM ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(20), 262144, MilliSeconds(10), true, true);
+
+            uint16_t rnti = 0;
+            uint32_t srb1TxSnPreHo = 99;
+            NrUeManager::State stateAfterHoAck = NrUeManager::INITIAL_RANDOM_ACCESS;
+            NrUeManager::State stateAfterReconnect = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t srb1TxSnAtReset = 99;
+            uint32_t srb1TxSnAt72Ms = 99;
+            uint32_t srb1BsrAt72Ms = 99;
+            uint32_t srb0BsrAt72Ms = 99;
+            uint32_t srb1TxSnAt78Ms = 99;
+            uint32_t srb1BsrAt78Ms = 99;
+            std::vector<Time> srb0BsrAt78Ms;
+            uint32_t srb1TxSnAfterNewAttach = 99;
+
+            auto getSrb1Pdcp = [&]() -> Ptr<NrPdcp> {
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+                if (!ueMgr)
+                {
+                    return nullptr;
+                }
+                PointerValue srb1Val;
+                ueMgr->GetAttribute("Srb1", srb1Val);
+                Ptr<NrSignalingRadioBearerInfo> srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>();
+                return srb1 ? srb1->m_pdcp : nullptr;
+            };
+
+            // t = 5 ms: initial attach with DRB 3 -> CONNECTED_NORMALLY; initial Setup and
+            // Reconfiguration drain across 20 ms F1-C at t = 25 ms.
+            Simulator::Schedule(MilliSeconds(5),
+                                [&]() { rnti = h.AttachUeConnectedWithDefaultDrb(20001); });
+
+            // t = 50 ms: initiate HO and receive HandoverRequestAck -> CU sends Handover Command
+            // over F1-C (due at DU SRB1 at T + d = 70 ms) and enters HANDOVER_LEAVING.
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                srb1TxSnPreHo = getSrb1Pdcp()->GetStatus().txSn;
+
+                h.gnbRrc->SendHandoverRequest(rnti, 2);
+
+                NrRrcSap::RrcConnectionReconfiguration hoCmd = BuildRealRrcHandoverCommand(2, 55);
+                Ptr<Packet> encodedHo =
+                    h.proto->GetNrGnbRrcSapUser()->EncodeHandoverCommand(hoCmd);
+
+                NrEpcX2SapUser::HandoverRequestAckParams ack{};
+                ack.oldGnbUeX2apId = rnti;
+                ack.newGnbUeX2apId = 55;
+                ack.sourceCellId = 1;
+                ack.targetCellId = 2;
+                ack.admittedBearers.push_back({1});
+                ack.rrcContext = encodedHo;
+                h.gnbRrc->GetEpcX2SapUser()->RecvHandoverRequestAck(ack);
+
+                stateAfterHoAck = h.gnbRrc->GetUeManager(rnti)->GetState();
+            });
+
+            // t = 55 ms (T + dt, dt = 5 ms < d = 20 ms): UE reconnects on existing C-RNTI ->
+            // ResetContextForFreshConnection() re-establishes SRB1 in-place (SN=0) without
+            // RemoveUe()/SetupUe(), then sends RrcConnectionSetup (due at DU SRB0 at 75 ms).
+            Simulator::Schedule(MilliSeconds(55), [&]() {
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 20001;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+
+                Simulator::ScheduleNow([&]() {
+                    stateAfterReconnect = h.gnbRrc->GetUeManager(rnti)->GetState();
+                    srb1TxSnAtReset = getSrb1Pdcp()->GetStatus().txSn;
+                    h.macSpy.bsrTimesByKey.clear();
+                });
+            });
+
+            // t = 72 ms: strictly after aborted HO Command's scheduled 70 ms arrival, before
+            // RrcConnectionSetup arrives on SRB0 at 75 ms.
+            Simulator::Schedule(MilliSeconds(72), [&]() {
+                srb1TxSnAt72Ms = getSrb1Pdcp()->GetStatus().txSn;
+                srb1BsrAt72Ms = static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 1}].size());
+                srb0BsrAt72Ms = static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 0}].size());
+            });
+
+            // t = 78 ms: after fresh RrcConnectionSetup delivered on SRB0 at 75 ms.
+            Simulator::Schedule(MilliSeconds(78), [&]() {
+                srb1TxSnAt78Ms = getSrb1Pdcp()->GetStatus().txSn;
+                srb1BsrAt78Ms = static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 1}].size());
+                srb0BsrAt78Ms = h.macSpy.bsrTimesByKey[{rnti, 0}];
+            });
+
+            // t = 80 ms: complete fresh connection setup -> legitimate new reconfiguration arrives
+            // on DU SRB1 at 100 ms (80 + 20 ms) taking PDCP SN=0 cleanly.
+            Simulator::Schedule(MilliSeconds(80), [&]() {
+                NrRrcSap::RrcConnectionSetupCompleted sc{};
+                sc.rrcTransactionIdentifier = 1;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti, sc);
+
+                Simulator::ScheduleNow([&]() {
+                    h.SetupDrb(rnti, 1);
+                    NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ctx{};
+                    ctx.rnti = rnti;
+                    h.gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ctx);
+                });
+            });
+
+            Simulator::Schedule(MilliSeconds(110), [&]() {
+                srb1TxSnAfterNewAttach = getSrb1Pdcp()->GetStatus().txSn;
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1TxSnPreHo,
+                1U,
+                "[2B] Precondition: initial reconfiguration must have advanced SRB1 txSn to 1");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAfterHoAck,
+                NrUeManager::HANDOVER_LEAVING,
+                "[2B] Precondition: HandoverRequestAck must enter HANDOVER_LEAVING");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAfterReconnect,
+                NrUeManager::CONNECTION_SETUP,
+                "[2B] Precondition: ResetContextForFreshConnection must enter CONNECTION_SETUP");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1TxSnAtReset,
+                0U,
+                "[2B] Precondition: ResetContextForFreshConnection must reset SRB1 PDCP txSn=0");
+            NS_TEST_EXPECT_MSG_EQ(
+                h.x2Spy.hoCancelCount,
+                1U,
+                "[2B] Precondition: ResetContextForFreshConnection must send X2 HandoverCancel");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1TxSnAt72Ms,
+                0U,
+                "[2B] Aborted Handover Command scheduled for T+d (70 ms) must be cancelled by "
+                "SendRrcConnectionSetup and must NOT be injected into freshly reset SRB1 at SN=0");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1BsrAt72Ms,
+                0U,
+                "[2B] No aborted Handover Command may enqueue a DU SRB1 RLC-AM BSR at 70 ms "
+                "before RrcConnectionSetup arrives at 75 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb0BsrAt72Ms,
+                0U,
+                "[2B] Fresh RrcConnectionSetup must not arrive on SRB0 before 75 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb0BsrAt78Ms.size(),
+                1U,
+                "[2B] Fresh RrcConnectionSetup must deliver on DU SRB0 at 75 ms");
+            if (!srb0BsrAt78Ms.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    srb0BsrAt78Ms.front(),
+                    MilliSeconds(75),
+                    "[2B] Fresh RrcConnectionSetup must arrive on SRB0 at T+dt+d (75 ms)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1TxSnAt78Ms,
+                0U,
+                "[2B] SRB1 PDCP txSn must remain 0 after RrcConnectionSetup delivery");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1BsrAt78Ms,
+                0U,
+                "[2B] SRB1 RLC-AM must remain clean after RrcConnectionSetup delivery");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1TxSnAfterNewAttach,
+                1U,
+                "[2B] Only the new connection's legitimate RrcConnectionReconfiguration may "
+                "consume SRB1 PDCP SN=0");
+            const auto& postSrb1Bsrs = h.macSpy.bsrTimesByKey[{rnti, 1}];
+            NS_TEST_EXPECT_MSG_EQ(
+                postSrb1Bsrs.empty(),
+                false,
+                "[2B] Legitimate post-reconnect RrcConnectionReconfiguration must reach DU SRB1");
+            if (!postSrb1Bsrs.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    postSrb1Bsrs.front(),
+                    MilliSeconds(100),
+                    "[2B] First post-reconnect SRB1 transmission must be the legitimate new "
+                    "reconfiguration at 100 ms, never the aborted HO Command at 70 ms");
+            }
+        }
+
+        // --- Sub-case 2C: Real NrGnbRrc + ResetContextForFreshConnection (CONNECTED_NORMALLY) +
+        // Real NrGnbRrcProtocolReal SRB1 PDCP/RLC-AM ---
+        {
+            SyncDrbF1UnitHarness h;
+            h.Init(MilliSeconds(20), 262144, MilliSeconds(10), true, true);
+
+            uint16_t rnti = 0;
+            NrUeManager::State stateAfterReleaseQosFlow = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t srb1TxSnAt72Ms = 99;
+            uint32_t srb1BsrAt72Ms = 99;
+            uint32_t srb1TxSnAt78Ms = 99;
+            std::vector<Time> srb0BsrAt78Ms;
+
+            auto getSrb1Pdcp = [&]() -> Ptr<NrPdcp> {
+                Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+                if (!ueMgr)
+                {
+                    return nullptr;
+                }
+                PointerValue srb1Val;
+                ueMgr->GetAttribute("Srb1", srb1Val);
+                Ptr<NrSignalingRadioBearerInfo> srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>();
+                return srb1 ? srb1->m_pdcp : nullptr;
+            };
+
+            Simulator::Schedule(MilliSeconds(5),
+                                [&]() { rnti = h.AttachUeConnectedWithDefaultDrb(20002); });
+
+            // t = 50 ms: release DRB 3 while staying in CONNECTED_NORMALLY -> emits in-flight
+            // RrcConnectionReconfiguration (drbToReleaseList) scheduled for T + d = 70 ms.
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                h.gnbRrc->DoSendReleaseQosFlow(20002, rnti, 1);
+                stateAfterReleaseQosFlow = h.gnbRrc->GetUeManager(rnti)->GetState();
+            });
+
+            // t = 55 ms: UE reconnects on same RNTI from CONNECTED_NORMALLY ->
+            // ResetContextForFreshConnection() resets SRB1 to SN=0 and calls SendRrcConnectionSetup
+            // (due at 75 ms).
+            Simulator::Schedule(MilliSeconds(55), [&]() {
+                NrRrcSap::RrcConnectionRequest req{};
+                req.ueIdentity = 20002;
+                h.gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, req);
+                Simulator::ScheduleNow([&]() { h.macSpy.bsrTimesByKey.clear(); });
+            });
+
+            Simulator::Schedule(MilliSeconds(72), [&]() {
+                srb1TxSnAt72Ms = getSrb1Pdcp()->GetStatus().txSn;
+                srb1BsrAt72Ms = static_cast<uint32_t>(h.macSpy.bsrTimesByKey[{rnti, 1}].size());
+            });
+
+            Simulator::Schedule(MilliSeconds(78), [&]() {
+                srb1TxSnAt78Ms = getSrb1Pdcp()->GetStatus().txSn;
+                srb0BsrAt78Ms = h.macSpy.bsrTimesByKey[{rnti, 0}];
+            });
+
+            Simulator::Stop(MilliSeconds(90));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAfterReleaseQosFlow,
+                NrUeManager::CONNECTED_NORMALLY,
+                "[2C] Precondition: DoSendReleaseQosFlow keeps UE in CONNECTED_NORMALLY");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1TxSnAt72Ms,
+                0U,
+                "[2C] Stale DRB-release RrcConnectionReconfiguration from CONNECTED_NORMALLY "
+                "must be cancelled on SendRrcConnectionSetup instead of poisoning reset SRB1");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1BsrAt72Ms,
+                0U,
+                "[2C] No stale SRB1 BSR may fire at 70 ms from cancelled reconfiguration");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb1TxSnAt78Ms,
+                0U,
+                "[2C] SRB1 PDCP txSn must stay 0 after fresh RrcConnectionSetup at 75 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                srb0BsrAt78Ms.size(),
+                1U,
+                "[2C] Fresh RrcConnectionSetup must deliver cleanly on SRB0 at 75 ms");
+            if (!srb0BsrAt78Ms.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    srb0BsrAt78Ms.front(),
+                    MilliSeconds(75),
+                    "[2C] Fresh RrcConnectionSetup must arrive on SRB0 at 75 ms");
+            }
+        }
+
+        // --- Sub-case 2D: Shrinking dynamic F1-C delay (30 ms -> 10 ms) on reconnect ---
+        {
+            Config::Reset();
+            OrderTrackingGnbRrcSapUser spy;
+            Ptr<NrGnbNetDevice> gnbDev = CreateObject<NrGnbNetDevice>();
+            Ptr<NrGnbRrc> gnbRrc = CreateObject<NrGnbRrc>();
+            Ptr<nr::NrGnbRrcProtocolReal> proto = CreateObject<nr::NrGnbRrcProtocolReal>();
+            Ptr<NrNtnF1CProxy> f1c = CreateObject<NrNtnF1CProxy>();
+            F1CProxyUnitCleanupGuard guard{f1c, gnbDev, gnbRrc, proto};
+
+            gnbDev->SetAttribute("NrGnbComponentCarrierManager",
+                                 PointerValue(CreateObject<NrNoOpComponentCarrierManager>()));
+            gnbRrc->AggregateObject(proto);
+            gnbRrc->SetNrGnbRrcSapUser(&spy);
+            gnbDev->SetRrc(gnbRrc);
+
+            NS_TEST_ASSERT_MSG_EQ(
+                f1c->Install(gnbDev,
+                             MakeBoundCallback(&StepShrinkingF1DelayProvider,
+                                               MilliSeconds(51),
+                                               MilliSeconds(30),
+                                               MilliSeconds(10))),
+                true,
+                "[2D] NrNtnF1CProxy::Install with shrinking delay provider must succeed");
+
+            Simulator::Schedule(MilliSeconds(10), [f1c]() {
+                f1c->SetupUe(1, NrGnbRrcSapUser::SetupUeParameters{});
+            });
+            Simulator::Schedule(MilliSeconds(50), [f1c]() {
+                NrRrcSap::RrcConnectionReconfiguration hoCmd{};
+                hoCmd.rrcTransactionIdentifier = 1;
+                hoCmd.haveMobilityControlInfo = true;
+                hoCmd.mobilityControlInfo.targetPhysCellId = 2;
+                f1c->SendRrcConnectionReconfiguration(1, hoCmd);
+            });
+            Simulator::Schedule(MilliSeconds(55), [f1c]() {
+                NrRrcSap::RrcConnectionSetup freshSetup{};
+                freshSetup.rrcTransactionIdentifier = 2;
+                f1c->SendRrcConnectionSetup(1, freshSetup);
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                spy.records.size(),
+                1U,
+                "[2D] Shrinking F1-C delay reconnect must cancel stale HO Command and deliver "
+                "only fresh RrcConnectionSetup");
+            if (spy.records.size() == 1U)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    spy.records[0].kind == OrderTrackingGnbRrcSapUser::MsgKind::SETUP,
+                    true,
+                    "[2D] Only delivered message must be fresh RrcConnectionSetup");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(spy.records[0].txId),
+                                      2U,
+                                      "[2D] Delivered Setup must carry txId=2");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    spy.records[0].time,
+                    MilliSeconds(65),
+                    "[2D] Fresh Setup must incur at least the 10 ms F1-C delay (55 + 10 ms)");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunSyncDrbCreatedTests();
+        RunCancelStaleDlOnSetupTests();
+    }
+};
+
 class NrNtnF1SplitTestSuite : public TestSuite
 {
   public:
@@ -15136,6 +17007,7 @@ class NrNtnF1SplitTestSuite : public TestSuite
         AddTestCase(new NrNtnHelperMultiEpcMmeAndPerSatPointingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1CProxySapUafAndIdealSetupGuardsTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnF1UProxyNullRlcSapUserGuardTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnF1SplitSyncDrbAndSetupCancelTestCase(), Duration::QUICK);
     }
 };
 
