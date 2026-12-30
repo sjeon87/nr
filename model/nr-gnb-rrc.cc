@@ -1980,12 +1980,13 @@ void
 NrUeManager::RecvSnStatusTransfer(NrEpcX2SapUser::SnStatusTransferParams params)
 {
     NS_LOG_FUNCTION(this);
-    if (!m_awaitingSnStatusTransfer || m_sourceCellId == 0 ||
+    if (!m_awaitingSnStatusTransfer || params.newGnbUeX2apId != m_rnti || m_sourceCellId == 0 ||
         params.sourceCellId != m_sourceCellId || m_sourceX2apId == 0 ||
         params.oldGnbUeX2apId != m_sourceX2apId)
     {
         NS_LOG_INFO("Ignoring stale or mismatched X2 SN STATUS TRANSFER for RNTI "
                     << m_rnti << " (awaiting=" << m_awaitingSnStatusTransfer
+                    << ", msg newGnbUeX2apId=" << params.newGnbUeX2apId
                     << ", msg sourceCellId=" << params.sourceCellId
                     << ", expected=" << m_sourceCellId
                     << ", msg oldGnbUeX2apId=" << params.oldGnbUeX2apId
@@ -2011,6 +2012,17 @@ NrUeManager::RecvSnStatusTransfer(NrEpcX2SapUser::SnStatusTransferParams params)
             // 3GPP TS 38.423 Sec. 8.2.2: a DRB listed in SN STATUS TRANSFER may have
             // been released locally or not admitted at the target gNB; skip it cleanly.
             NS_LOG_WARN("Ignoring X2 SN STATUS TRANSFER for missing DRBID "
+                        << static_cast<uint32_t>(drbId) << " (QFI "
+                        << static_cast<uint32_t>(erabIt->erabId) << ") on RNTI " << m_rnti);
+            continue;
+        }
+        // 3GPP TS 38.423 Sec. 8.2.2: PDCP SN status preservation applies only to RLC-AM DRBs
+        // (NrRlcAm or NrNtnRlcAm); skip non-AM (e.g. UM) bearers in mixed PER_BASED mode.
+        if (!drbIt->second->m_rlc ||
+            (drbIt->second->m_rlc->GetObject<NrRlcAm>() == nullptr &&
+             drbIt->second->m_rlc->GetObject<NrNtnRlcAm>() == nullptr))
+        {
+            NS_LOG_WARN("Ignoring X2 SN STATUS TRANSFER for non-AM DRBID "
                         << static_cast<uint32_t>(drbId) << " (QFI "
                         << static_cast<uint32_t>(erabIt->erabId) << ") on RNTI " << m_rnti);
             continue;
@@ -3206,7 +3218,7 @@ NrGnbRrc::DoDispose()
     m_cmacSapUser.clear();
     for (auto& reserved : m_reservedRntis)
     {
-        reserved.second.Cancel();
+        reserved.second.expiryEvent.Cancel();
     }
     m_reservedRntis.clear();
     for (auto& [x2apId, tx] : m_choPrepTransactions)
@@ -4707,7 +4719,8 @@ NrGnbRrc::EraseChoPrepTransaction(uint16_t sourceX2apId)
     const uint16_t rnti = it->second.rnti;
     it->second.cleanupEvent.Cancel();
     m_choPrepTransactions.erase(it);
-    if (rnti != 0 && !HasUeManager(rnti) && !HasPendingChoPrepForRnti(rnti))
+    if (rnti != 0 && !HasUeManager(rnti) && !HasPendingChoPrepForRnti(rnti) &&
+        !IsRntiReservedForSnStatusTransfer(rnti))
     {
         ReleaseRntiReservation(rnti);
     }
@@ -4853,13 +4866,16 @@ NrGnbRrc::DoRecvHandoverPreparationFailure(NrEpcX2SapUser::HandoverPreparationFa
         Ptr<NrUeManager> ueManager = GetUeManager(rnti);
         ueManager->RecvHandoverPreparationFailure(params.targetCellId, false);
         // The source UE context released on a failure received in HANDOVER_LEAVING concludes
-        // the handover, so the RNTI it names may be handed out again.
-        if (!HasUeManager(rnti) && !HasPendingChoPrepForRnti(rnti))
+        // the outgoing handover, so the RNTI it names may be handed out again unless still
+        // referenced by pending CHO preparations or an in-flight incoming X2 SN STATUS TRANSFER.
+        if (!HasUeManager(rnti) && !HasPendingChoPrepForRnti(rnti) &&
+            !IsRntiReservedForSnStatusTransfer(rnti))
         {
             ReleaseRntiReservation(rnti);
         }
     }
-    else if (rnti != 0 && !HasPendingChoPrepForRnti(rnti))
+    else if (rnti != 0 && !HasPendingChoPrepForRnti(rnti) &&
+             !IsRntiReservedForSnStatusTransfer(rnti))
     {
         ReleaseRntiReservation(rnti);
     }
@@ -4941,9 +4957,10 @@ NrGnbRrc::DoRecvUeContextRelease(NrEpcX2SapUser::UeContextReleaseParams params)
         GetUeManager(rnti)->RecvUeContextRelease(params);
         RemoveUe(rnti);
     }
-    // The handover this message concludes is over, so the RNTI it names may be handed out
-    // again unless in-flight CHO preparations for other candidates still reference this RNTI.
-    if (rnti != 0 && !HasPendingChoPrepForRnti(rnti))
+    // The outgoing handover this message concludes is over, so the RNTI it names may be handed out
+    // again unless in-flight CHO preparations for other candidates or a pending incoming X2 SN
+    // STATUS TRANSFER still reference this RNTI.
+    if (rnti != 0 && !HasPendingChoPrepForRnti(rnti) && !IsRntiReservedForSnStatusTransfer(rnti))
     {
         ReleaseRntiReservation(rnti);
     }
@@ -5285,9 +5302,16 @@ NrGnbRrc::ReleaseRntiReservation(uint16_t rnti)
     auto it = m_reservedRntis.find(rnti);
     if (it != m_reservedRntis.end())
     {
-        it->second.Cancel();
+        it->second.expiryEvent.Cancel();
         m_reservedRntis.erase(it);
     }
+}
+
+bool
+NrGnbRrc::IsRntiReservedForSnStatusTransfer(uint16_t rnti) const
+{
+    auto it = m_reservedRntis.find(rnti);
+    return it != m_reservedRntis.end() && it->second.awaitingSnStatusTransfer;
 }
 
 void
@@ -5316,10 +5340,13 @@ NrGnbRrc::RemoveUe(uint16_t rnti)
                                       << ", awaitingSnStatusTransfer=" << awaitingSnStatusTransfer
                                       << ")");
         ReleaseRntiReservation(rnti);
-        m_reservedRntis[rnti] = Simulator::Schedule(m_rntiReservationDuration,
-                                                    &NrGnbRrc::ReleaseRntiReservation,
-                                                    this,
-                                                    rnti);
+        RntiReservation reservation;
+        reservation.expiryEvent = Simulator::Schedule(m_rntiReservationDuration,
+                                                      &NrGnbRrc::ReleaseRntiReservation,
+                                                      this,
+                                                      rnti);
+        reservation.awaitingSnStatusTransfer = awaitingSnStatusTransfer;
+        m_reservedRntis[rnti] = reservation;
     }
     // Drop any pending handover-trigger timestamp for a UE that leaves without
     // completing a handover (e.g. handover failure), so the map does not leak.

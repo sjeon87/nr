@@ -1879,6 +1879,18 @@ class NR_EXPORT NrGnbRrc : public Object
     void ReleaseRntiReservation(uint16_t rnti);
 
     /**
+     * @brief Check whether @p rnti is currently reserved because a removed UE context was still
+     *        awaiting an in-flight incoming X2 SN STATUS TRANSFER.
+     *
+     * Outgoing handover completion, failure, or CHO preparation cleanup must not release such a
+     * reservation early; it expires only after #m_rntiReservationDuration.
+     *
+     * @param rnti The C-RNTI to query.
+     * @return True if @p rnti has an active reservation held for incoming X2 SN STATUS TRANSFER.
+     */
+    bool IsRntiReservedForSnStatusTransfer(uint16_t rnti) const;
+
+    /**
      *
      * @param flow the specification of a QoS flow
      *
@@ -2066,11 +2078,21 @@ class NR_EXPORT NrGnbRrc : public Object
     /// Last allocated RNTI
     uint16_t m_lastAllocatedRnti;
     /**
-     * RNTIs of UE contexts destroyed while a handover was still in progress, kept out of the
-     * allocation pool until the X2 exchange that names them concludes. Reusing one straight
-     * away would make a late UE CONTEXT RELEASE address whichever UE inherited it.
+     * @brief Reservation state for a removed UE's C-RNTI while X2 signaling may still be in flight.
      */
-    std::map<uint16_t, EventId> m_reservedRntis;
+    struct RntiReservation
+    {
+        EventId expiryEvent; ///< Timer releasing the RNTI after #m_rntiReservationDuration
+        bool awaitingSnStatusTransfer{
+            false}; ///< True when held for an in-flight incoming X2 SN STATUS TRANSFER
+    };
+
+    /**
+     * RNTIs of UE contexts destroyed while a handover or incoming X2 SN STATUS TRANSFER was still
+     * in progress, kept out of the allocation pool until the X2 exchange that names them concludes.
+     * Reusing one straight away would make a late X2 message address whichever UE inherited it.
+     */
+    std::map<uint16_t, RntiReservation> m_reservedRntis;
     /// How long an RNTI stays reserved after a handover was interrupted
     Time m_rntiReservationDuration;
 
