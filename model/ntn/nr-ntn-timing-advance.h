@@ -151,6 +151,15 @@ class NR_EXPORT NrNtnTimingAdvance : public Object
     uint32_t GetNTaOffsetTc() const;
 
     /**
+     * @brief Convert a fixed timing advance offset N_TA_offset in Tc units to a Time duration
+     *        (3GPP TS 38.213 Sec. 4.2 / TS 38.133 Table 7.1.2-2).
+     *
+     * @param nTaOffsetTc Fixed timing advance offset in Tc units.
+     * @return Timing advance offset duration N_TA_offset * Tc.
+     */
+    static Time TaOffsetFromTc(uint32_t nTaOffsetTc);
+
+    /**
      * @brief Get fixed timing advance offset N_TA_offset * Tc as a Time duration.
      *
      * @return Timing advance offset duration.

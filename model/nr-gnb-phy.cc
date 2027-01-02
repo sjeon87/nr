@@ -10,6 +10,7 @@
 
 #include "nr-gnb-phy.h"
 
+#include "bandwidth-part-ue.h"
 #include "beam-manager.h"
 #include "bwp-manager-gnb.h"
 #include "nr-ch-access-manager.h"
@@ -18,6 +19,7 @@
 #include "nr-ue-net-device.h"
 #include "nr-ue-phy.h"
 #include "ntn/nr-ntn-common.h"
+#include "ntn/nr-ntn-timing-advance.h"
 
 #include "ns3/boolean.h"
 #include "ns3/double.h"
@@ -63,9 +65,17 @@ NrGnbPhy::~NrGnbPhy()
 }
 
 void
+NrGnbPhy::NotifyConstructionCompleted()
+{
+    NrPhy::NotifyConstructionCompleted();
+    m_constructionCompleted = true;
+}
+
+void
 NrGnbPhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    CancelPreScheduledUlVarTtis();
     m_scheduledCtrlMsgs.clear();
     m_pendingToSendUlByDciSlot.clear();
     m_scheduledUlTargetSlots.clear();
@@ -173,6 +183,15 @@ NrGnbPhy::GetTypeId()
                           UintegerValue(0),
                           MakeUintegerAccessor(&NrGnbPhy::SetKmac, &NrGnbPhy::GetKmac),
                           MakeUintegerChecker<uint32_t>(0, 16384))
+            .AddAttribute("NTaOffsetTc",
+                          "Cell-wide fixed timing advance offset N_TA_offset in Tc units "
+                          "(3GPP TS 38.213 Sec. 4.2 / TS 38.133 Table 7.1.2-2; "
+                          "e.g., 0, 13792, 25600, 39936; default auto-infers from registered "
+                          "NTN UEs until explicitly configured).",
+                          UintegerValue(0),
+                          MakeUintegerAccessor(&NrGnbPhy::SetNTaOffsetTc,
+                                               &NrGnbPhy::GetNTaOffsetTc),
+                          MakeUintegerChecker<uint32_t>())
             .AddAttribute("TbDecodeLatency",
                           "Transport block decode latency",
                           TimeValue(MicroSeconds(100)),
@@ -566,6 +585,7 @@ NrGnbPhy::StartEventLoop(uint16_t frame, uint8_t subframe, uint16_t slot)
                  << "\t Channel central freq: " << GetCentralFrequency() << " Hz" << std::endl
                  << "\t Num. RB: " << GetRbNum());
     SfnSf startSlot(frame, subframe, slot, GetNumerology());
+    CancelPreScheduledUlVarTtis();
     m_pendingToSendUlByDciSlot.clear();
     m_scheduledUlTargetSlots.clear();
     m_scheduledDlTargetSlots.clear();
@@ -866,6 +886,7 @@ NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
             activePendingTargets.insert(newTargetIdx);
             pendingK2s[idx] = newK2;
             m_scheduledUlTargetSlots.insert(newTargetIdx);
+            CancelPreScheduledUlVarTtisForSlot(oldTarget);
 
             if (SlotAllocInfoExists(newTarget))
             {
@@ -933,6 +954,11 @@ NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
             }
         }
     }
+
+    if (m_hasStartedSlot && m_startSlotFinished)
+    {
+        SchedulePreSlotUlAllocations();
+    }
 }
 
 uint32_t
@@ -951,6 +977,307 @@ uint32_t
 NrGnbPhy::GetKmac() const
 {
     return m_kMac;
+}
+
+void
+NrGnbPhy::SetNTaOffsetTc(uint32_t nTaOffsetTc)
+{
+    NS_LOG_FUNCTION(this << nTaOffsetTc);
+    const bool explicitCall = m_constructionCompleted || (nTaOffsetTc > 0);
+    const bool changed =
+        (m_nTaOffsetTc != nTaOffsetTc) || (explicitCall && !m_hasExplicitNTaOffset);
+    m_nTaOffsetTc = nTaOffsetTc;
+    if (explicitCall)
+    {
+        m_hasExplicitNTaOffset = true;
+    }
+    if (!changed)
+    {
+        return;
+    }
+
+    RefreshPreSlotUlAllocations();
+    if (m_isPrimary || PeekPointer(GetPrimaryGnbPhy()) == this)
+    {
+        if (auto gnbDev = DynamicCast<NrGnbNetDevice>(m_netDevice))
+        {
+            for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
+            {
+                Ptr<NrGnbPhy> siblingPhy = gnbDev->GetPhy(static_cast<uint8_t>(cc));
+                if (siblingPhy && PeekPointer(siblingPhy) != this &&
+                    !siblingPhy->m_hasExplicitNTaOffset)
+                {
+                    siblingPhy->RefreshPreSlotUlAllocations();
+                }
+            }
+        }
+    }
+}
+
+uint32_t
+NrGnbPhy::GetNTaOffsetTc() const
+{
+    return m_nTaOffsetTc;
+}
+
+bool
+NrGnbPhy::HasExplicitNTaOffset() const
+{
+    return m_hasExplicitNTaOffset;
+}
+
+Ptr<NrUePhy>
+NrGnbPhy::TryGetUePhyForCarrier(const Ptr<const NrUeNetDevice>& ueDev) const
+{
+    if (!ueDev)
+    {
+        return nullptr;
+    }
+    const uint32_t arfcn = DoGetArfcn();
+    const auto ccMap = const_cast<NrUeNetDevice*>(PeekPointer(ueDev))->GetCcMap();
+    for (const auto& [bwpId, bwp] : ccMap)
+    {
+        if (bwp && bwp->GetArfcn() == arfcn)
+        {
+            return bwp->GetPhy();
+        }
+    }
+    return nullptr;
+}
+
+Time
+NrGnbPhy::GetCellUlTaOffset() const
+{
+    if (m_hasExplicitNTaOffset)
+    {
+        return NrNtnTimingAdvance::TaOffsetFromTc(m_nTaOffsetTc);
+    }
+    if (Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
+        primary && PeekPointer(primary) != this && primary->m_hasExplicitNTaOffset)
+    {
+        return NrNtnTimingAdvance::TaOffsetFromTc(primary->m_nTaOffsetTc);
+    }
+
+    // Auto-infer a single cell-wide N_TA_offset from registered NTN UEs when NTaOffsetTc was not
+    // explicitly configured on NrGnbPhy (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2).
+    bool foundNtnUe = false;
+    uint32_t inferredOffsetTc = 0;
+    for (const auto& ueDev : m_deviceMap)
+    {
+        if (Ptr<NrUePhy> uePhy = TryGetUePhyForCarrier(ueDev))
+        {
+            if (Ptr<NrNtnTimingAdvance> ta = uePhy->GetNtnTimingAdvance())
+            {
+                const uint32_t ueOffsetTc = ta->GetNTaOffsetTc();
+                if (!foundNtnUe)
+                {
+                    inferredOffsetTc = ueOffsetTc;
+                    foundNtnUe = true;
+                }
+                else if (ueOffsetTc != inferredOffsetTc)
+                {
+                    NS_LOG_WARN("Conflicting UE NTaOffsetTc ("
+                                << ueOffsetTc << " Tc) vs cell-wide inferred N_TA_offset ("
+                                << inferredOffsetTc
+                                << " Tc); enforcing single cell-wide N_TA_offset");
+                }
+            }
+        }
+    }
+    return foundNtnUe ? NrNtnTimingAdvance::TaOffsetFromTc(inferredOffsetTc) : Time(0);
+}
+
+void
+NrGnbPhy::RefreshPreSlotUlAllocations()
+{
+    if (m_hasStartedSlot && m_startSlotFinished)
+    {
+        CancelPendingPreScheduledUlVarTtis();
+        SchedulePreSlotUlAllocations();
+    }
+}
+
+void
+NrGnbPhy::OnSlotAllocInfoPushed([[maybe_unused]] const SfnSf& sfn)
+{
+    if (m_hasStartedSlot && m_startSlotFinished)
+    {
+        SchedulePreSlotUlAllocations();
+    }
+}
+
+bool
+NrGnbPhy::IsPreScheduledUlVarTti(const SfnSf& targetSfn,
+                                 const std::shared_ptr<DciInfoElementTdma>& dci) const
+{
+    for (const auto& entry : m_preScheduledUlVarTtis)
+    {
+        if (entry.targetSfn == targetSfn && entry.dci == dci)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
+NrGnbPhy::PrunePreScheduledUlVarTtis()
+{
+    if (m_preScheduledUlVarTtis.empty() || !m_hasStartedSlot)
+    {
+        return;
+    }
+    const uint64_t curSlotIdx = m_currentSlot.Normalize();
+    const uint16_t curMu = GetNumerology();
+    m_preScheduledUlVarTtis.erase(
+        std::remove_if(m_preScheduledUlVarTtis.begin(),
+                       m_preScheduledUlVarTtis.end(),
+                       [curSlotIdx, curMu](const PreScheduledUlVarTti& entry) {
+                           return entry.targetSfn.GetNumerology() != curMu ||
+                                  entry.targetSfn.Normalize() <= curSlotIdx;
+                       }),
+        m_preScheduledUlVarTtis.end());
+}
+
+void
+NrGnbPhy::CancelPreScheduledUlVarTtis()
+{
+    for (auto& entry : m_preScheduledUlVarTtis)
+    {
+        if (entry.eventId.IsPending())
+        {
+            Simulator::Cancel(entry.eventId);
+        }
+    }
+    m_preScheduledUlVarTtis.clear();
+}
+
+void
+NrGnbPhy::CancelPendingPreScheduledUlVarTtis()
+{
+    m_preScheduledUlVarTtis.erase(
+        std::remove_if(m_preScheduledUlVarTtis.begin(),
+                       m_preScheduledUlVarTtis.end(),
+                       [](PreScheduledUlVarTti& entry) {
+                           if (entry.eventId.IsPending())
+                           {
+                               Simulator::Cancel(entry.eventId);
+                               return true;
+                           }
+                           return false;
+                       }),
+        m_preScheduledUlVarTtis.end());
+}
+
+void
+NrGnbPhy::CancelPreScheduledUlVarTtisForRnti(uint16_t rnti)
+{
+    m_preScheduledUlVarTtis.erase(
+        std::remove_if(m_preScheduledUlVarTtis.begin(),
+                       m_preScheduledUlVarTtis.end(),
+                       [rnti](PreScheduledUlVarTti& entry) {
+                           if (entry.dci && entry.dci->m_rnti == rnti)
+                           {
+                               if (entry.eventId.IsPending())
+                               {
+                                   Simulator::Cancel(entry.eventId);
+                               }
+                               return true;
+                           }
+                           return false;
+                       }),
+        m_preScheduledUlVarTtis.end());
+}
+
+void
+NrGnbPhy::CancelPreScheduledUlVarTtisForSlot(const SfnSf& targetSfn)
+{
+    m_preScheduledUlVarTtis.erase(
+        std::remove_if(m_preScheduledUlVarTtis.begin(),
+                       m_preScheduledUlVarTtis.end(),
+                       [&targetSfn](PreScheduledUlVarTti& entry) {
+                           if (entry.targetSfn == targetSfn && entry.eventId.IsPending())
+                           {
+                               Simulator::Cancel(entry.eventId);
+                               return true;
+                           }
+                           return false;
+                       }),
+        m_preScheduledUlVarTtis.end());
+}
+
+void
+NrGnbPhy::SchedulePreSlotUlAllocations()
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_hasStartedSlot || !HasUlSlot() || GetSlotPeriod().IsZero())
+    {
+        return;
+    }
+
+    const uint16_t curMu = GetNumerology();
+    if (m_lastStartedSlot.GetNumerology() != curMu)
+    {
+        return;
+    }
+
+    const Time taOffset = GetCellUlTaOffset();
+    if (!taOffset.IsStrictlyPositive())
+    {
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    const Time slotPeriod = GetSlotPeriod();
+    const Time symPeriod = GetSymbolPeriod();
+    const Time nextSlotStart = m_lastSlotStart + slotPeriod;
+    const uint64_t anchorSlotIdx = m_lastStartedSlot.Normalize();
+
+    for (const auto& alloc : GetSlotAllocInfoList())
+    {
+        if (alloc.m_sfnSf.GetNumerology() != curMu)
+        {
+            continue;
+        }
+        const uint64_t allocSlotIdx = alloc.m_sfnSf.Normalize();
+        if (allocSlotIdx <= anchorSlotIdx)
+        {
+            continue;
+        }
+        const Time allocSlotStart = m_lastSlotStart + slotPeriod * (allocSlotIdx - anchorSlotIdx);
+
+        for (const auto& varTti : alloc.m_varTtiAllocInfo)
+        {
+            if (!varTti.m_dci || varTti.m_dci->m_format != DciInfoElementTdma::UL)
+            {
+                continue;
+            }
+            const Time dlRefTime = allocSlotStart + symPeriod * varTti.m_dci->m_symStart;
+            const Time shiftedStart = (dlRefTime > taOffset) ? (dlRefTime - taOffset) : Time(0);
+            if (shiftedStart >= allocSlotStart || shiftedStart >= nextSlotStart)
+            {
+                continue;
+            }
+            if (IsPreScheduledUlVarTti(alloc.m_sfnSf, varTti.m_dci))
+            {
+                continue;
+            }
+
+            const Time delay = (shiftedStart > now) ? (shiftedStart - now) : Time(0);
+            EventId ev = Simulator::Schedule(delay,
+                                             &NrGnbPhy::StartUlVarTti,
+                                             this,
+                                             varTti.m_dci,
+                                             alloc.m_sfnSf,
+                                             dlRefTime,
+                                             taOffset);
+            m_preScheduledUlVarTtis.push_back(
+                PreScheduledUlVarTti{alloc.m_sfnSf, varTti.m_dci, ev});
+            NS_LOG_INFO("Pre-scheduled UL allocation "
+                        << *(varTti.m_dci) << " for slot " << alloc.m_sfnSf << " with delay "
+                        << delay.As(Time::US) << " (N_TA_offset=" << taOffset.As(Time::US) << ")");
+        }
+    }
 }
 
 Ptr<const NrGnbPhy>
@@ -1871,11 +2198,14 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
                                 "then start the slot");
                     CallMacForSlotIndication(m_currentSlot);
                     DoStartSlot();
+                    PrunePreScheduledUlVarTtis();
+                    SchedulePreSlotUlAllocations();
                     return; // Exit without calling anything else
                 }
             }
             // If the channel was not granted, queue back the allocation,
             // without calling the MAC for a new slot
+            CancelPendingPreScheduledUlVarTtis();
             auto slotAllocCopy = m_currSlotAllocInfo;
             auto newSfnSf = slotAllocCopy.m_sfnSf;
             newSfnSf.Add(1);
@@ -1947,25 +2277,39 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
 
         if (!m_currSlotAllocInfo.m_varTtiAllocInfo.empty())
         {
+            const Time taOffset = GetCellUlTaOffset();
             for (const auto& alloc : m_currSlotAllocInfo.m_varTtiAllocInfo)
             {
                 if (alloc.m_dci->m_type == DciInfoElementTdma::CTRL &&
                     alloc.m_dci->m_format == DciInfoElementTdma::UL)
                 {
-                    Time start = GetSymbolPeriod() * alloc.m_dci->m_symStart;
-                    NS_LOG_INFO("Schedule UL CTRL at " << start);
-                    Simulator::Schedule(start, &NrGnbPhy::UlCtrl, this, alloc.m_dci);
+                    if (!IsPreScheduledUlVarTti(m_currentSlot, alloc.m_dci))
+                    {
+                        const Time nominalOffset = GetSymbolPeriod() * alloc.m_dci->m_symStart;
+                        const Time start =
+                            (nominalOffset > taOffset) ? (nominalOffset - taOffset) : Time(0);
+                        NS_LOG_INFO("Schedule UL CTRL at " << start);
+                        Simulator::Schedule(start, &NrGnbPhy::UlCtrl, this, alloc.m_dci);
+                    }
                 }
                 else if (alloc.m_dci->m_type == DciInfoElementTdma::SRS &&
                          alloc.m_dci->m_format == DciInfoElementTdma::UL)
                 {
-                    Time start = GetSymbolPeriod() * alloc.m_dci->m_symStart;
-                    NS_LOG_INFO("Schedule UL SRS at " << start);
-                    Simulator::Schedule(start, &NrGnbPhy::UlSrs, this, alloc.m_dci);
+                    if (!IsPreScheduledUlVarTti(m_currentSlot, alloc.m_dci))
+                    {
+                        const Time nominalOffset = GetSymbolPeriod() * alloc.m_dci->m_symStart;
+                        const Time start =
+                            (nominalOffset > taOffset) ? (nominalOffset - taOffset) : Time(0);
+                        NS_LOG_INFO("Schedule UL SRS at " << start);
+                        Simulator::Schedule(start, &NrGnbPhy::UlSrs, this, alloc.m_dci);
+                    }
                 }
             }
         }
     }
+
+    PrunePreScheduledUlVarTtis();
+    SchedulePreSlotUlAllocations();
 }
 
 void
@@ -2350,6 +2694,7 @@ NrGnbPhy::FillTheEvent()
 {
     NS_LOG_FUNCTION(this);
 
+    const Time cellTaOffset = GetCellUlTaOffset();
     uint8_t lastSymStart = 0;
     for (const auto& allocation : m_currSlotAllocInfo.m_varTtiAllocInfo)
     {
@@ -2361,11 +2706,37 @@ NrGnbPhy::FillTheEvent()
             m_dlCtrlScheduledInCurrentSlot = true;
         }
 
-        auto varTtiStart = GetSymbolPeriod() * allocation.m_dci->m_symStart;
-        Simulator::Schedule(varTtiStart, &NrGnbPhy::StartVarTti, this, allocation.m_dci);
+        const Time nominalOffset = GetSymbolPeriod() * allocation.m_dci->m_symStart;
+        if (allocation.m_dci->m_format == DciInfoElementTdma::UL)
+        {
+            if (IsPreScheduledUlVarTti(m_currentSlot, allocation.m_dci))
+            {
+                NS_LOG_INFO("Skipping already pre-scheduled UL allocation "
+                            << *(allocation.m_dci) << " for slot " << m_currentSlot);
+            }
+            else
+            {
+                const Time dlRefTime = m_lastSlotStart + nominalOffset;
+                const Time varTtiStart =
+                    (nominalOffset > cellTaOffset) ? (nominalOffset - cellTaOffset) : Time(0);
+                Simulator::Schedule(varTtiStart,
+                                    &NrGnbPhy::StartUlVarTti,
+                                    this,
+                                    allocation.m_dci,
+                                    m_currentSlot,
+                                    dlRefTime,
+                                    cellTaOffset);
+                NS_LOG_INFO("Scheduled UL allocation "
+                            << *(allocation.m_dci) << " at " << varTtiStart
+                            << " (N_TA_offset=" << cellTaOffset.As(Time::US) << ")");
+            }
+        }
+        else
+        {
+            Simulator::Schedule(nominalOffset, &NrGnbPhy::StartVarTti, this, allocation.m_dci);
+            NS_LOG_INFO("Scheduled allocation " << *(allocation.m_dci) << " at " << nominalOffset);
+        }
         lastSymStart = allocation.m_dci->m_symStart;
-
-        NS_LOG_INFO("Scheduled allocation " << *(allocation.m_dci) << " at " << varTtiStart);
     }
 
     m_currSlotAllocInfo.m_varTtiAllocInfo.clear();
@@ -2731,10 +3102,21 @@ NrGnbPhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 Time
 NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
-    NS_LOG_FUNCTION(this);
+    const Time taOffset = GetCellUlTaOffset();
+    const Time dlRefTime = m_lastSlotStart + GetSymbolPeriod() * dci->m_symStart;
+    return UlDataWithTiming(dci, m_currentSlot, dlRefTime, taOffset);
+}
 
-    NS_LOG_DEBUG("Starting UL DATA TTI at symbol " << +m_currSymStart << " to "
-                                                   << +m_currSymStart + dci->m_numSym);
+Time
+NrGnbPhy::UlDataWithTiming(const std::shared_ptr<DciInfoElementTdma>& dci,
+                           const SfnSf& targetSfn,
+                           Time dlRefTime,
+                           Time appliedTaOffset)
+{
+    NS_LOG_FUNCTION(this << targetSfn << dlRefTime << appliedTaOffset);
+
+    NS_LOG_DEBUG("Starting UL DATA TTI for slot " << targetSfn << " at symbol " << +dci->m_symStart
+                                                  << " to " << +dci->m_symStart + dci->m_numSym);
 
     Time varTtiPeriod = GetSymbolPeriod() * dci->m_numSym;
 
@@ -2745,55 +3127,98 @@ NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
         return varTtiPeriod;
     }
 
-    m_spectrumPhy->AddExpectedTb({dci->m_ndi,
-                                  dci->m_tbSize,
-                                  dci->m_mcs,
-                                  dci->m_rank,
-                                  dci->m_rnti,
-                                  FromRBGBitmaskToRBAssignment(dci->m_rbgBitmask),
-                                  dci->m_harqProcess,
-                                  dci->m_rv,
-                                  false,
-                                  dci->m_symStart,
-                                  dci->m_numSym,
-                                  m_currentSlot,
-                                  dci->m_harqFeedbackDisabled,
-                                  dci->m_hasNdiToggle,
-                                  dci->m_ndiToggle,
-                                  dci->m_tbGenId});
+    m_spectrumPhy->AddExpectedTbWithTimingRef(
+        {dci->m_ndi,
+         dci->m_tbSize,
+         dci->m_mcs,
+         dci->m_rank,
+         dci->m_rnti,
+         FromRBGBitmaskToRBAssignment(dci->m_rbgBitmask),
+         dci->m_harqProcess,
+         dci->m_rv,
+         false,
+         dci->m_symStart,
+         dci->m_numSym,
+         targetSfn,
+         dci->m_harqFeedbackDisabled,
+         dci->m_hasNdiToggle,
+         dci->m_ndiToggle,
+         dci->m_tbGenId},
+        dlRefTime,
+        appliedTaOffset);
 
-    bool found = false;
-    for (auto& i : m_deviceMap)
+    if (!m_spectrumPhy->IsTransmitting())
     {
-        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
-        uint64_t ueRnti = GetUePhy(ueDev)->GetRnti();
-        if (dci->m_rnti == ueRnti)
+        bool found = false;
+        for (auto& i : m_deviceMap)
         {
-            // Even if we change the beamforming vector, we hope that the scheduler
-            // has scheduled UEs within the same beam (and, therefore, have the same
-            // beamforming vector)
-            // Beamforming vector should be available only when the node has a UPA antenna
-            // device
-            if (DynamicCast<UniformPlanarArray>(m_spectrumPhy->GetAntenna()))
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
+            Ptr<NrUePhy> uePhy = TryGetUePhyForCarrier(ueDev);
+            if (uePhy && dci->m_rnti != 0 && dci->m_rnti == uePhy->GetRnti())
             {
-                ChangeBeamformingVector(i); // assume the control signal is omni
+                // Even if we change the beamforming vector, we hope that the scheduler
+                // has scheduled UEs within the same beam (and, therefore, have the same
+                // beamforming vector)
+                // Beamforming vector should be available only when the node has a UPA antenna
+                // device
+                if (DynamicCast<UniformPlanarArray>(m_spectrumPhy->GetAntenna()))
+                {
+                    ChangeBeamformingVector(i); // assume the control signal is omni
+                }
+                found = true;
+                break;
             }
-            found = true;
-            break;
         }
-    }
-    // In case UE was not attached via NrHelper::AttachToGnb(),
-    // assume quasi omni beamforming until we have the opportunity to scan for a beam
-    if (!found)
-    {
-        ChangeBeamformingVector(nullptr);
+        // In case UE was not attached via NrHelper::AttachToGnb(),
+        // assume quasi omni beamforming until we have the opportunity to scan for a beam
+        if (!found)
+        {
+            ChangeBeamformingVector(nullptr);
+        }
     }
 
     NS_LOG_INFO("GNB RXing UL DATA frame "
-                << m_currentSlot << " symbols " << static_cast<uint32_t>(dci->m_symStart) << "-"
+                << targetSfn << " symbols " << static_cast<uint32_t>(dci->m_symStart) << "-"
                 << static_cast<uint32_t>(dci->m_symStart + dci->m_numSym - 1) << " start "
                 << Simulator::Now() << " end " << Simulator::Now() + varTtiPeriod);
     return varTtiPeriod;
+}
+
+void
+NrGnbPhy::StartUlVarTti(const std::shared_ptr<DciInfoElementTdma>& dci,
+                        const SfnSf& targetSfn,
+                        Time dlRefTime,
+                        Time appliedTaOffset)
+{
+    NS_LOG_FUNCTION(this << targetSfn << dlRefTime << appliedTaOffset);
+    NS_ASSERT(dci && dci->m_format == DciInfoElementTdma::UL);
+
+    if (DynamicCast<UniformPlanarArray>(m_spectrumPhy->GetAntenna()) &&
+        !m_spectrumPhy->IsTransmitting())
+    {
+        ChangeToQuasiOmniBeamformingVector(); // assume the control signal is omni
+    }
+
+    if (targetSfn == m_currentSlot)
+    {
+        m_currSymStart = dci->m_symStart;
+    }
+
+    Time varTtiPeriod;
+    if (dci->m_type == DciInfoElementTdma::CTRL)
+    {
+        varTtiPeriod = UlCtrl(dci);
+    }
+    else if (dci->m_type == DciInfoElementTdma::DATA || dci->m_type == DciInfoElementTdma::MSG3)
+    {
+        varTtiPeriod = UlDataWithTiming(dci, targetSfn, dlRefTime, appliedTaOffset);
+    }
+    else if (dci->m_type == DciInfoElementTdma::SRS)
+    {
+        varTtiPeriod = UlSrs(dci);
+    }
+
+    Simulator::Schedule(varTtiPeriod, &NrGnbPhy::EndVarTti, this, dci);
 }
 
 void
@@ -2828,37 +3253,40 @@ NrGnbPhy::UlSrs(const std::shared_ptr<DciInfoElementTdma>& dci)
 
     m_spectrumPhy->AddExpectedSrsRnti(dci->m_rnti);
 
-    bool found = false;
-
-    // if yes, and the rnti for the current SRS is not found in the list,
-    // the code will not abort
-    for (auto& i : m_deviceMap)
+    if (!m_spectrumPhy->IsTransmitting())
     {
-        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
-        uint64_t ueRnti = GetUePhy(ueDev)->GetRnti();
-        if (dci->m_rnti == ueRnti)
+        bool found = false;
+
+        // if yes, and the rnti for the current SRS is not found in the list,
+        // the code will not abort
+        for (auto& i : m_deviceMap)
         {
-            // Even if we change the beamforming vector, we hope that the scheduler
-            // has scheduled UEs within the same beam (and, therefore, have the same
-            // beamforming vector)
-            // Beamforming vector should be available only when the node has a UPA antenna
-            // device
-            if (DynamicCast<UniformPlanarArray>(m_spectrumPhy->GetAntenna()))
+            Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(i);
+            Ptr<NrUePhy> uePhy = TryGetUePhyForCarrier(ueDev);
+            if (uePhy && dci->m_rnti != 0 && dci->m_rnti == uePhy->GetRnti())
             {
-                ChangeBeamformingVector(i); // assume the control signal is omni
+                // Even if we change the beamforming vector, we hope that the scheduler
+                // has scheduled UEs within the same beam (and, therefore, have the same
+                // beamforming vector)
+                // Beamforming vector should be available only when the node has a UPA antenna
+                // device
+                if (DynamicCast<UniformPlanarArray>(m_spectrumPhy->GetAntenna()))
+                {
+                    ChangeBeamformingVector(i); // assume the control signal is omni
+                }
+                found = true;
+                break;
             }
-            found = true;
-            break;
         }
-    }
 
-    // In case UE was not attached via NrHelper::AttachToGnb(),
-    // assume quasi omni beamforming until we have the opportunity to scan for a beam
-    if (!found)
-    {
-        ChangeBeamformingVector(nullptr);
-        NS_LOG_WARN("The UE for which is scheduled this SRS does not have yet initialized RNTI. "
-                    "RAR message was not received yet.");
+        // In case UE was not attached via NrHelper::AttachToGnb(),
+        // assume quasi omni beamforming until we have the opportunity to scan for a beam
+        if (!found)
+        {
+            ChangeBeamformingVector(nullptr);
+            NS_LOG_WARN("The UE for which is scheduled this SRS does not have yet initialized "
+                        "RNTI. RAR message was not received yet.");
+        }
     }
 
     NS_LOG_INFO("GNB RXing UL SRS frame "
@@ -3087,6 +3515,10 @@ NrGnbPhy::RegisterUe(uint64_t imsi, const Ptr<NrUeNetDevice>& ueDevice)
         {
             AssignCsiRsOffset(ueDevice);
         }
+        if (m_hasStartedSlot && m_startSlotFinished)
+        {
+            SchedulePreSlotUlAllocations();
+        }
         return (true);
     }
     else
@@ -3113,6 +3545,10 @@ NrGnbPhy::DeregisterUe(uint64_t imsi)
         ues.erase(*it);
     }
     m_deviceMap.erase(it);
+    if (!m_hasExplicitNTaOffset)
+    {
+        RefreshPreSlotUlAllocations();
+    }
 }
 
 void
@@ -3425,6 +3861,7 @@ NrGnbPhy::DoRemoveUe(uint16_t rnti)
     if (it != m_ueAttachedRnti.end())
     {
         m_ueAttachedRnti.erase(it);
+        CancelPreScheduledUlVarTtisForRnti(rnti);
         ClearRntiSlotAllocInfo(rnti);
         if (m_spectrumPhy)
         {

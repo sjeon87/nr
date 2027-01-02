@@ -38243,6 +38243,1607 @@ class NrNtnSpectrumPhyContractedRxBwSwitchTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Component-level verification that gNB UL reception timing (NrGnbPhy::UlData / pre-slot
+ *        ExpectedTb arming) and NrSpectrumPhy::IsUlExpectedTbTimingCompatible() account for
+ *        cell-wide N_TA_offset per 3GPP TS 38.213 Sec. 4.2 and TS 38.133 Table 7.1.2-2:
+ *        (1) Standard TS 38.133 Table 7.1.2-2 offsets (NTaOffsetTc = 25600 at mu = 3 where
+ *            13.02 us > T_sym = 8.93 us, and NTaOffsetTc = 39936 at mu = 2 where
+ *            20.31 us > T_sym = 17.86 us) bind multi-symbol PUSCH and unattached TC-RNTI RACH
+ *            MSG3 with default MaxTaResidualTolerance = 0 (SISO & MIMO) and drive UL MCS
+ *            adaptation on real NrMacSchedulerTdmaRR;
+ *        (2) Short 1-symbol (and 2-symbol) PUSCH bursts whose EndRxData() completes strictly
+ *            before N * T_slot + symStart * T_sym decode cleanly regardless of
+ *            MaxTaResidualTolerance (both 0 and 50 us), with UL CQI stamped to the true target
+ *            slot N rather than slot N - 1;
+ *        (3) FR2 Ka-band NTaOffsetTc = 13792 (7.015 us at mu = 3, 79% of T_sym = 8.929 us)
+ *            consumes 0% of the residual TA tolerance budget: symmetric +/-5 us residuals bind
+ *            cleanly while +/-12 us out-of-tolerance bursts (including +4.985 us relative to the
+ *            unshifted DL slot boundary) are rejected;
+ *        (4) Consecutive-slot same-RNTI back-to-back grants (full-slot and 1-symbol) and
+ *            multi-UE TDMA spanning slot N - 1 -> slot N decode without clobbering or SINR
+ *            cross-corruption;
+ *        (5) Full-stack Real-RRC 600 km LEO FDD end-to-end verification (NrHelper, default
+ *            MaxTaResidualTolerance = 0, standalone NR without aerospace) across control
+ *            NTaOffsetTc = 0 (mu = 3), 25600 (mu = 3), 39936 (mu = 2), and FR2 13792 (mu = 3)
+ *            with -3.0 us negative residual TA error.
+ */
+class NrNtnGnbUlNTaOffsetBindingTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnGnbUlNTaOffsetBindingTestCase()
+        : TestCase("Verify cell-wide N_TA_offset in gNB UL reception timing and ExpectedTb "
+                   "binding (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2)")
+    {
+    }
+
+  private:
+    /**
+     * @brief RAII component rig wiring a real NrGnbPhy, NrSpectrumPhy, optional real
+     *        NrMacSchedulerTdmaRR, and registered NrUeNetDevice / NrUePhy / NrNtnTimingAdvance
+     *        instances sharing a cell-wide N_TA_offset.
+     */
+    struct GnbUlNTaOffsetRig
+    {
+        static constexpr uint16_t CELL_ID = 1;       ///< Serving cell ID
+        static constexpr uint32_t NUM_RBS = 10;      ///< Exact UL BWP width in RBs (1 RB per RBG)
+        static constexpr uint32_t TB_SIZE = 256;     ///< Default UL TB size in bytes
+        static constexpr uint8_t DEFAULT_MCS = 4;    ///< Default UL MCS (low waterfall)
+        static constexpr uint8_t LCID = 3;           ///< Logical channel ID for NrRadioBearerTag
+        static constexpr double NOISE_PSD = 1.0;     ///< Unit noise PSD so rxPsd == linear SINR
+        static constexpr double HIGH_SNR_PSD = 100.0; ///< +20 dB linear SINR
+
+        /**
+         * Captured UL HARQ feedback entry.
+         */
+        struct UlHarqRecord
+        {
+            Time time;       ///< Feedback emission timestamp
+            UlHarqInfo info; ///< Emitted UL HARQ feedback payload
+        };
+
+        /**
+         * Registered NTN UE handles owned by the rig.
+         */
+        struct RegisteredUe
+        {
+            uint64_t imsi{0};              ///< UE IMSI
+            uint16_t rnti{0};              ///< Configured UE RNTI (0 for unattached MSG3)
+            Ptr<NrUeNetDevice> ueDev;      ///< UE net device registered in NrGnbPhy::m_deviceMap
+            Ptr<BandwidthPartUe> bwpUe;    ///< UE UL bandwidth part container
+            Ptr<NrUePhy> uePhy;            ///< Real NrUePhy carrying NrNtnTimingAdvance
+            Ptr<NrSpectrumPhy> ueSpecPhy;  ///< Real UE NrSpectrumPhy used as params->txPhy
+            Ptr<NrNtnTimingAdvance> ntnTa; ///< UE NTN timing advance manager with NTaOffsetTc
+        };
+
+        uint8_t numerology{0};                     ///< Configured NR numerology mu
+        double centerFreqHz{30.0e9};               ///< UL carrier center frequency in Hz
+        NodeContainer gnbNodes;                    ///< Minimal node owning gNB mobility
+        Ptr<ConstantPositionMobilityModel> gnbMob; ///< gNB satellite mobility model (600 km)
+        Ptr<ConstantPositionMobilityModel> ueMob;  ///< Ground UE mobility model
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel; ///< Speed-of-light delay model
+        Ptr<MultiModelSpectrumChannel> channel;    ///< Spectrum channel
+        Ptr<NrAlwaysOnAccessManager> cam;          ///< Always-on channel access manager
+        Ptr<NrGnbPhy> gnbPhy;                      ///< Real NrGnbPhy running StartSlot/UlData
+        Ptr<NrSpectrumPhy> gnbSpecPhy;             ///< Real gNB NrSpectrumPhy under test
+        Ptr<NrChunkProcessor> dataSinrProc;        ///< SISO data chunk processor
+        Ptr<NrMimoChunkProcessor> dataMimoProc;    ///< Optional MIMO data chunk processor
+        Ptr<NrMacSchedulerTdmaRR> sched;           ///< Optional real TDMA RR scheduler
+        Ptr<NrAmc> ulAmc;                          ///< UL AMC attached to real scheduler
+        UlCqiRecordingPhySapUser phySapUser{NUM_RBS}; ///< Recording PHY SAP user
+        std::unique_ptr<UlCqiSchedSapUser> schedSapUser; ///< Optional scheduler SAP user
+        UlCqiCschedSapUser cschedSapUser;          ///< Optional Csched SAP user
+        std::deque<RegisteredUe> ues;              ///< Registered NTN UE handles (stable refs)
+
+        std::vector<UlHarqRecord> ulHarqRecords;    ///< Captured UL HARQ feedbacks
+        std::map<uint16_t, uint32_t> decodedByRnti; ///< Decoded packet count per RNTI
+        uint32_t deliveredPackets{0};               ///< Total decoded UL data packets
+        uint32_t rxCtrlCount{0};                    ///< Total non-SRS UL CTRL messages received
+
+        /**
+         * Construct a real NrGnbPhy + NrSpectrumPhy rig for N_TA_offset testing.
+         *
+         * @param mu NR numerology (2 or 3).
+         * @param maxTaTol MaxTaResidualTolerance attribute value on gnbSpecPhy.
+         * @param enableMimo True to wire MIMO chunk processor; false for SISO.
+         * @param attachScheduler True to wire a real NrMacSchedulerTdmaRR.
+         */
+        GnbUlNTaOffsetRig(uint8_t mu,
+                          Time maxTaTol,
+                          bool enableMimo,
+                          bool attachScheduler = false)
+            : numerology(mu)
+        {
+            Config::Reset();
+            RngSeedManager::SetSeed(1);
+            RngSeedManager::SetRun(1);
+
+            gnbNodes.Create(1);
+            gnbMob = CreateObject<ConstantPositionMobilityModel>();
+            gnbMob->SetPosition(Vector(0.0, 0.0, 600000.0));
+            gnbNodes.Get(0)->AggregateObject(gnbMob);
+
+            ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+
+            delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+            channel = CreateObject<MultiModelSpectrumChannel>();
+            channel->SetPropagationDelayModel(delayModel);
+            cam = CreateObject<NrAlwaysOnAccessManager>();
+
+            // 18 * 100 kHz * 2^mu / (12 * 15 kHz * 2^mu) == exact 10 RBs with RbOverhead == 0.
+            const uint16_t bwIn100kHz = static_cast<uint16_t>(18u * (1u << mu));
+
+            gnbPhy = CreateObject<NrGnbPhy>();
+            gnbPhy->DoSetCellId(CELL_ID);
+            gnbPhy->SetBwpId(0);
+            gnbPhy->InstallCentralFrequency(centerFreqHz);
+            gnbPhy->SetAttribute("Numerology", UintegerValue(mu));
+            gnbPhy->SetRbOverhead(0.0);
+            gnbPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+            gnbPhy->SetN2Delay(2);
+            gnbPhy->SetPhySapUser(&phySapUser);
+            gnbPhy->SetCam(cam);
+
+            gnbSpecPhy = CreateObject<NrSpectrumPhy>();
+            gnbSpecPhy->SetIsGnb(true);
+            gnbSpecPhy->InstallPhy(gnbPhy);
+            gnbSpecPhy->SetDevice(nullptr);
+            gnbSpecPhy->SetMobility(gnbMob);
+            gnbSpecPhy->SetChannel(channel);
+            gnbSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+            gnbSpecPhy->SetAttribute("MaxTaResidualTolerance", TimeValue(maxTaTol));
+            gnbSpecPhy->SetDataErrorModelEnabled(true);
+            gnbSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+            gnbSpecPhy->AssignStreams(1);
+            cam->SetNrSpectrumPhy(gnbSpecPhy);
+
+            gnbPhy->InstallSpectrumPhy(gnbSpecPhy);
+            gnbPhy->GetGnbCphySapProvider()->SetBandwidth(bwIn100kHz, bwIn100kHz);
+            NS_ABORT_MSG_IF(gnbPhy->GetRbNum() != NUM_RBS,
+                            "Expected exact 10 RBs in GnbUlNTaOffsetRig, got "
+                                << gnbPhy->GetRbNum());
+
+            Ptr<SpectrumValue> noisePsd = Create<SpectrumValue>(gnbPhy->GetSpectrumModel());
+            *noisePsd = NOISE_PSD;
+            gnbSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+            dataSinrProc = Create<NrChunkProcessor>();
+            if (!enableMimo)
+            {
+                dataSinrProc->AddCallback(MakeCallback(&NrGnbPhy::GenerateDataCqiReport, gnbPhy));
+            }
+            dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, gnbSpecPhy));
+            gnbSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+            if (enableMimo)
+            {
+                dataMimoProc = Create<NrMimoChunkProcessor>();
+                dataMimoProc->AddCallback(
+                    MakeCallback(&NrSpectrumPhy::UpdateMimoSinrPerceived, gnbSpecPhy));
+                dataMimoProc->AddCallback(
+                    MakeCallback(&NrGnbPhy::GenerateMimoDataCqiReport, gnbPhy));
+                gnbSpecPhy->AddDataMimoChunkProcessor(dataMimoProc);
+            }
+
+            gnbSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+                +[](GnbUlNTaOffsetRig* rig, const Ptr<Packet>& pkt) {
+                    ++rig->deliveredPackets;
+                    NrRadioBearerTag tag;
+                    if (pkt && pkt->PeekPacketTag(tag))
+                    {
+                        ++rig->decodedByRnti[tag.GetRnti()];
+                    }
+                },
+                this));
+
+            gnbSpecPhy->SetPhyRxCtrlEndOkCallback(
+                [this](const std::list<Ptr<NrControlMessage>>& msgs, uint32_t) {
+                    for (const auto& msg : msgs)
+                    {
+                        if (msg && msg->GetMessageType() != NrControlMessage::SRS)
+                        {
+                            ++rxCtrlCount;
+                        }
+                    }
+                });
+
+            gnbSpecPhy->SetPhyUlHarqFeedbackCallback(MakeBoundCallback(
+                +[](GnbUlNTaOffsetRig* rig, const UlHarqInfo& info) {
+                    rig->ulHarqRecords.push_back(UlHarqRecord{Simulator::Now(), info});
+                },
+                this));
+
+            if (attachScheduler)
+            {
+                sched = CreateObject<NrMacSchedulerTdmaRR>();
+                sched->SetAttribute("FixedMcsDl", BooleanValue(true));
+                sched->SetAttribute("StartingMcsDl", UintegerValue(0));
+                sched->SetAttribute("FixedMcsUl", BooleanValue(false));
+                sched->SetAttribute("StartingMcsUl", UintegerValue(0));
+                sched->SetAttribute("CqiTimerThreshold", TimeValue(MilliSeconds(500)));
+                sched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+                sched->SetAttribute("MaxHarqReTx", UintegerValue(3));
+                sched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+                sched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+
+                ulAmc = CreateObject<NrAmc>();
+                ulAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+                sched->InstallDlAmc(CreateObject<NrAmc>());
+                sched->InstallUlAmc(ulAmc);
+                sched->SetDlCtrlSyms(1);
+                sched->SetUlCtrlSyms(1);
+
+                schedSapUser = std::make_unique<UlCqiSchedSapUser>(gnbPhy->GetSpectrumModel(),
+                                                                   CELL_ID,
+                                                                   gnbPhy->GetSlotPeriod());
+                sched->SetMacSchedSapUser(schedSapUser.get());
+                sched->SetMacCschedSapUser(&cschedSapUser);
+                phySapUser.SetSchedProvider(sched->GetMacSchedSapProvider());
+
+                NrMacCschedSapProvider::CschedCellConfigReqParameters cellCfg{};
+                cellCfg.m_ulBandwidth = NUM_RBS;
+                cellCfg.m_dlBandwidth = NUM_RBS;
+                sched->GetMacCschedSapProvider()->CschedCellConfigReq(cellCfg);
+            }
+        }
+
+        /**
+         * RAII teardown: destroys simulator events and disposes all ns-3 objects before stack
+         * SAP/mock members go out of scope so assertion failures exit cleanly without SIGSEGV.
+         */
+        ~GnbUlNTaOffsetRig()
+        {
+            Simulator::Destroy();
+            phySapUser.SetSchedProvider(nullptr);
+            if (sched)
+            {
+                sched->SetMacSchedSapUser(nullptr);
+                sched->SetMacCschedSapUser(nullptr);
+                sched->Dispose();
+                sched = nullptr;
+            }
+            if (gnbSpecPhy)
+            {
+                gnbSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+                gnbSpecPhy->SetPhyRxCtrlEndOkCallback(nullptr);
+                gnbSpecPhy->SetPhyUlHarqFeedbackCallback(
+                    NrSpectrumPhy::NrPhyUlHarqFeedbackCallback());
+                gnbSpecPhy->Dispose();
+                gnbSpecPhy = nullptr;
+            }
+            if (gnbPhy)
+            {
+                gnbPhy->SetPhySapUser(nullptr);
+                gnbPhy->Dispose();
+                gnbPhy = nullptr;
+            }
+            for (auto& ue : ues)
+            {
+                if (ue.ueDev)
+                {
+                    ue.ueDev->Dispose();
+                    ue.ueDev = nullptr;
+                }
+                ue.bwpUe = nullptr;
+                ue.uePhy = nullptr;
+                ue.ueSpecPhy = nullptr;
+                ue.ntnTa = nullptr;
+            }
+            ues.clear();
+            if (cam)
+            {
+                cam->Dispose();
+                cam = nullptr;
+            }
+            dataSinrProc = nullptr;
+            dataMimoProc = nullptr;
+            ulAmc = nullptr;
+            delayModel = nullptr;
+            channel = nullptr;
+            gnbMob = nullptr;
+            ueMob = nullptr;
+        }
+
+        GnbUlNTaOffsetRig(const GnbUlNTaOffsetRig&) = delete;
+        GnbUlNTaOffsetRig& operator=(const GnbUlNTaOffsetRig&) = delete;
+
+        /**
+         * Register a real NrUeNetDevice + NrUePhy + NrSpectrumPhy + NrNtnTimingAdvance on
+         * gnbPhy with cell-wide @p nTaOffsetTc.
+         *
+         * @param imsi UE IMSI.
+         * @param rnti UE RNTI to assign to NrUePhy (0 for unattached RACH MSG3 test).
+         * @param nTaOffsetTc Cell-wide N_TA_offset in Tc units (TS 38.133 Table 7.1.2-2).
+         * @param addRntiToGnbCphy True to also register @p rnti via NrGnbCphySapProvider::AddUe.
+         * @return Reference to the created RegisteredUe handle.
+         */
+        const RegisteredUe& RegisterNtnUe(uint64_t imsi,
+                                          uint16_t rnti,
+                                          uint32_t nTaOffsetTc,
+                                          bool addRntiToGnbCphy = true)
+        {
+            RegisteredUe ue;
+            ue.imsi = imsi;
+            ue.rnti = rnti;
+
+            ue.ntnTa = CreateObject<NrNtnTimingAdvance>();
+            ue.ntnTa->SetUeMobility(ueMob);
+            ue.ntnTa->SetSatelliteMobility(gnbMob);
+            ue.ntnTa->SetPropagationDelayModel(delayModel);
+            ue.ntnTa->SetAttribute("NTaOffsetTc", UintegerValue(nTaOffsetTc));
+
+            ue.uePhy = CreateObject<NrUePhy>();
+            ue.uePhy->InstallCentralFrequency(centerFreqHz);
+            ue.uePhy->SetNumerology(numerology);
+            ue.uePhy->SetPattern("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|");
+            ue.uePhy->SetNtnTimingAdvance(ue.ntnTa);
+
+            ue.ueSpecPhy = CreateObject<NrSpectrumPhy>();
+            ue.ueSpecPhy->SetIsGnb(false);
+            ue.ueSpecPhy->InstallPhy(ue.uePhy);
+            ue.ueSpecPhy->SetMobility(ueMob);
+            ue.ueSpecPhy->SetAntenna(CreateObject<UniformPlanarArray>());
+            ue.uePhy->InstallSpectrumPhy(ue.ueSpecPhy);
+
+            if (rnti > 0)
+            {
+                ue.uePhy->GetUeCphySapProvider()->SetRnti(rnti);
+            }
+
+            ue.bwpUe = CreateObject<BandwidthPartUe>();
+            ue.bwpUe->SetPhy(ue.uePhy);
+            ue.bwpUe->SetMac(CreateObject<NrUeMac>());
+            ue.bwpUe->SetArfcn(gnbPhy->DoGetArfcn());
+
+            ue.ueDev = CreateObject<NrUeNetDevice>();
+            ue.ueDev->SetImsi(imsi);
+            std::map<uint8_t, Ptr<BandwidthPartUe>> ccMap;
+            ccMap.emplace(0u, ue.bwpUe);
+            ue.ueDev->SetCcMap(ccMap);
+
+            NS_ABORT_MSG_IF(gnbPhy->GetUePhy(ue.ueDev) != ue.uePhy,
+                            "ARFCN lookup mismatch between NrGnbPhy and registered NrUeNetDevice");
+
+            gnbPhy->RegisterUe(imsi, ue.ueDev);
+            if (addRntiToGnbCphy && rnti > 0)
+            {
+                gnbPhy->GetGnbCphySapProvider()->AddUe(rnti);
+            }
+            ues.push_back(std::move(ue));
+            return ues.back();
+        }
+
+        /**
+         * Build SfnSf for monotonic @p slotIdx at the configured numerology.
+         *
+         * @param slotIdx Monotonic slot index starting from 0.
+         * @return Corresponding SfnSf.
+         */
+        SfnSf MakeSfn(uint32_t slotIdx) const
+        {
+            SfnSf sfn(0, 0, 0, numerology);
+            sfn.Add(slotIdx);
+            return sfn;
+        }
+
+        /**
+         * Return all RB indices {0 .. NUM_RBS - 1}.
+         *
+         * @return Vector of all RB indices.
+         */
+        static std::vector<int> AllRbs()
+        {
+            std::vector<int> rbs(NUM_RBS);
+            std::iota(rbs.begin(), rbs.end(), 0);
+            return rbs;
+        }
+
+        /**
+         * Convert an RB list to a NUM_RBS boolean RBG bitmask (1 RB per RBG).
+         *
+         * @param rbs Assigned RB indices.
+         * @return Boolean RBG bitmask.
+         */
+        static std::vector<bool> MakeRbgBitmask(const std::vector<int>& rbs)
+        {
+            std::vector<bool> mask(NUM_RBS, false);
+            for (int rb : rbs)
+            {
+                mask.at(static_cast<std::size_t>(rb)) = true;
+            }
+            return mask;
+        }
+
+        /**
+         * Register a UE and UL logical channel in the real NrMacSchedulerTdmaRR.
+         *
+         * @param rnti UE C-RNTI.
+         */
+        void RegisterSchedulerUe(uint16_t rnti)
+        {
+            NS_ABORT_IF(sched == nullptr);
+            NrMacCschedSapProvider::CschedUeConfigReqParameters ueCfg{};
+            ueCfg.m_rnti = rnti;
+            ueCfg.m_beamId = BeamId(0, 0);
+            sched->GetMacCschedSapProvider()->CschedUeConfigReq(ueCfg);
+
+            NrMacCschedSapProvider::CschedLcConfigReqParameters lcCfg{};
+            lcCfg.m_rnti = rnti;
+            nr::LogicalChannelConfigListElement_s lc{};
+            lc.m_logicalChannelIdentity = LCID;
+            lc.m_logicalChannelGroup = 1;
+            lc.m_direction = nr::LogicalChannelConfigListElement_s::DIR_UL;
+            lc.m_qosBearerType = nr::LogicalChannelConfigListElement_s::QBT_NON_GBR;
+            lc.m_fiveQi = 9;
+            lcCfg.m_logicalChannelConfigList.push_back(lc);
+            sched->GetMacCschedSapProvider()->CschedLcConfigReq(lcCfg);
+        }
+
+        /**
+         * Deliver a Short BSR and trigger real NrMacSchedulerTdmaRR UL scheduling for @p slotIdx.
+         *
+         * @param slotIdx Target UL slot index.
+         * @param rntis UEs with pending BSR.
+         * @param bsrLevel 5-bit BSR level.
+         * @return Produced SlotAllocInfo.
+         */
+        SlotAllocInfo TriggerSchedulerUlSlot(uint32_t slotIdx,
+                                             const std::vector<uint16_t>& rntis,
+                                             uint8_t bsrLevel = 25)
+        {
+            NS_ABORT_IF(sched == nullptr || !schedSapUser);
+            const SfnSf targetSfn = MakeSfn(slotIdx);
+
+            NrMacSchedSapProvider::SchedUlMacCtrlInfoReqParameters macCtrl{};
+            macCtrl.m_sfnSf = targetSfn;
+            for (uint16_t rnti : rntis)
+            {
+                MacCeElement ce{};
+                ce.m_rnti = rnti;
+                ce.m_macCeType = MacCeElement::BSR;
+                ce.m_macCeValue.m_bufferStatus = {0, bsrLevel, 0, 0};
+                macCtrl.m_macCeList.push_back(ce);
+            }
+            sched->GetMacSchedSapProvider()->SchedUlMacCtrlInfoReq(macCtrl);
+
+            schedSapUser->m_lastAlloc.reset();
+            NrMacSchedSapProvider::SchedUlTriggerReqParameters trig{};
+            trig.m_snfSf = targetSfn;
+            trig.m_slotType = LteNrTddSlotType::UL;
+            sched->GetMacSchedSapProvider()->SchedUlTriggerReq(trig);
+            NS_ABORT_MSG_IF(!schedSapUser->m_lastAlloc.has_value(),
+                            "Real scheduler did not emit SchedConfigInd for slot " << slotIdx);
+            return *schedSapUser->m_lastAlloc;
+        }
+
+        /**
+         * Start the real NrGnbPhy slot event loop at slot 0 (t = 0).
+         */
+        void StartGnbSlotLoop()
+        {
+            gnbPhy->ScheduleStartEventLoop(gnbNodes.Get(0)->GetId(), 0, 0, 0);
+        }
+
+        /**
+         * Construct a UL DATA or MSG3 DciInfoElementTdma.
+         *
+         * @param rnti UE RNTI (or TC-RNTI for MSG3).
+         * @param symStart Starting OFDM symbol index.
+         * @param numSym Number of OFDM symbols.
+         * @param harqPid HARQ process ID.
+         * @param rbs Assigned RB indices.
+         * @param isMsg3 True for RACH MSG3, false for PUSCH DATA.
+         * @param tbSize Transport block size in bytes.
+         * @param mcs MCS index.
+         * @return Allocated DciInfoElementTdma.
+         */
+        static std::shared_ptr<DciInfoElementTdma> MakeUlDci(uint16_t rnti,
+                                                             uint8_t symStart,
+                                                             uint8_t numSym,
+                                                             uint8_t harqPid,
+                                                             const std::vector<int>& rbs,
+                                                             bool isMsg3 = false,
+                                                             uint32_t tbSize = TB_SIZE,
+                                                             uint8_t mcs = DEFAULT_MCS)
+        {
+            auto dci = std::make_shared<DciInfoElementTdma>(
+                rnti,
+                DciInfoElementTdma::UL,
+                symStart,
+                numSym,
+                mcs,
+                1,
+                nullptr,
+                tbSize,
+                1,
+                0,
+                isMsg3 ? DciInfoElementTdma::MSG3 : DciInfoElementTdma::DATA,
+                0,
+                0);
+            dci->m_harqProcess = harqPid;
+            dci->m_rbgBitmask = MakeRbgBitmask(rbs);
+            return dci;
+        }
+
+        /**
+         * Install @p alloc into NrGnbPhy 1 full slot ahead (1 ns before StartSlot(slotIdx - 1))
+         * so gNB PHY holds slot N's UL grants across the entire preceding slot N - 1 (125 us at
+         * mu = 3, 250 us at mu = 2 >> max 20.31 us N_TA_offset) without triggering standalone
+         * UL-only PHY self-routing of UL DCIs at slot N - N2Delay when m_netDevice is null.
+         *
+         * @param slotIdx Target slot index (must be >= 2).
+         * @param alloc SlotAllocInfo to install.
+         */
+        void ScheduleInstallSlotAllocAhead(uint32_t slotIdx, const SlotAllocInfo& alloc)
+        {
+            NS_ABORT_MSG_IF(slotIdx < 2, "ScheduleInstallSlotAllocAhead requires slotIdx >= 2");
+            const Time installTime = gnbPhy->GetSlotPeriod() * (slotIdx - 1) - NanoSeconds(1);
+            Simulator::Schedule(installTime, [this, alloc]() {
+                gnbPhy->GetPhySapProvider()->SetSlotAllocInfo(alloc);
+            });
+        }
+
+        /**
+         * Build and install a UL SlotAllocInfo 1 full slot ahead of @p slotIdx.
+         *
+         * @param slotIdx Target slot index (must be >= 2).
+         * @param ulDcis UL DATA/MSG3 DCIs in non-decreasing symStart order.
+         * @param includeUlCtrlAtSym13 True to append 1-symbol UL CTRL at symbol 13.
+         */
+        void ScheduleUlSlotAllocAhead(uint32_t slotIdx,
+                                      const std::vector<std::shared_ptr<DciInfoElementTdma>>& ulDcis,
+                                      bool includeUlCtrlAtSym13 = true)
+        {
+            SlotAllocInfo alloc(MakeSfn(slotIdx));
+            alloc.m_type = SlotAllocInfo::UL;
+            for (const auto& dci : ulDcis)
+            {
+                alloc.m_varTtiAllocInfo.emplace_back(dci);
+            }
+            if (includeUlCtrlAtSym13)
+            {
+                alloc.m_varTtiAllocInfo.emplace_back(phySapUser.GetUlCtrlDci());
+            }
+            alloc.m_numSymAlloc = alloc.GetAllocInfoNumSymbols();
+            ScheduleInstallSlotAllocAhead(slotIdx, alloc);
+        }
+
+        /**
+         * Build a SpectrumValue carrying @p psdVal on @p rbs and 0 elsewhere.
+         *
+         * @param rbs Active RB indices.
+         * @param psdVal PSD value on each active RB.
+         * @return Allocated SpectrumValue.
+         */
+        Ptr<SpectrumValue> MakePsd(const std::vector<int>& rbs, double psdVal) const
+        {
+            Ptr<SpectrumValue> psd = Create<SpectrumValue>(gnbPhy->GetSpectrumModel());
+            *psd = 0.0;
+            for (int rb : rbs)
+            {
+                (*psd)[rb] = psdVal;
+            }
+            return psd;
+        }
+
+        /**
+         * Build a 1x1xNUM_RBS channel matrix matching @p psd for MIMO evaluation.
+         *
+         * @param psd Received PSD across RBs.
+         * @return Allocated Complex3DVector channel matrix.
+         */
+        Ptr<MatrixBasedChannelModel::Complex3DVector> MakeChannelMatrix(
+            const Ptr<const SpectrumValue>& psd) const
+        {
+            auto chanMat = Create<MatrixBasedChannelModel::Complex3DVector>(1, 1, NUM_RBS);
+            for (uint32_t rb = 0; rb < NUM_RBS; ++rb)
+            {
+                const double val = psd->ValuesAt(rb);
+                if (val > 0.0)
+                {
+                    chanMat->Elem(0, 0, rb) = std::complex<double>(std::sqrt(val), 0.0);
+                }
+            }
+            return chanMat;
+        }
+
+        /**
+         * Schedule a physically causal UL DATA RF burst from @p ue for (@p slotIdx, @p symStart,
+         * @p numSym) using TS 38.213 Sec. 4.2 UL timing:
+         *   t_tx  = slotIdx * T_slot + symStart * T_sym + 1 ns - T_p - N_TA_offset * Tc + deltaTa
+         *   t_arr = t_tx + T_p = slotIdx * T_slot + symStart * T_sym + 1 ns - N_TA_offset * Tc
+         *           + deltaTa.
+         *
+         * @param ue Registered NTN UE handle providing txPhy and NrNtnTimingAdvance.
+         * @param rnti Packet/signal RNTI (equals ue.rnti for DATA or TC-RNTI for MSG3).
+         * @param slotIdx Target UL slot index.
+         * @param symStart Starting OFDM symbol index.
+         * @param numSym Number of OFDM symbols.
+         * @param rbs Active RB indices.
+         * @param psdVal Received PSD on active RBs (linear SINR against unit noise).
+         * @param residualTa Residual TA error delta_TA (negative = early, positive = late).
+         * @param tbSize Transport block size in bytes.
+         * @return Physical arrival timestamp at gNB.
+         */
+        Time ScheduleUeUlBurst(const RegisteredUe& ue,
+                               uint16_t rnti,
+                               uint32_t slotIdx,
+                               uint8_t symStart,
+                               uint8_t numSym,
+                               const std::vector<int>& rbs,
+                               double psdVal,
+                               Time residualTa = Time(0),
+                               uint32_t tbSize = TB_SIZE)
+        {
+            const Time slotPeriod = gnbPhy->GetSlotPeriod();
+            const Time symPeriod = gnbPhy->GetSymbolPeriod();
+            const Time tDlRef = slotPeriod * slotIdx + symPeriod * symStart;
+            const Time tp = ue.ntnTa->GetTrueOneWayDelay();
+            const Time taOffset = ue.ntnTa->GetTaOffset();
+            const Time tTx = tDlRef + NanoSeconds(1) - tp - taOffset + residualTa;
+            const Time tArr = tTx + tp;
+            const Time dataDur = symPeriod * numSym - NanoSeconds(2);
+            NS_ABORT_MSG_IF(tTx <= Time(0),
+                            "slotIdx too small for physically causal UE UL TX (tTx=" << tTx << ")");
+
+            auto params = Create<NrSpectrumSignalParametersDataFrame>();
+            params->duration = dataDur;
+            params->txPhy = ue.ueSpecPhy;
+            params->txTime = tTx;
+            params->psd = MakePsd(rbs, psdVal);
+            params->spectrumChannelMatrix = MakeChannelMatrix(params->psd);
+            params->cellId = CELL_ID;
+            params->rnti = rnti;
+            params->subcarrierSpacingHz = static_cast<double>(gnbPhy->GetSubcarrierSpacing());
+
+            Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+            Ptr<Packet> pkt = Create<Packet>(tbSize);
+            pkt->AddPacketTag(NrRadioBearerTag(rnti, LCID, tbSize));
+            pb->AddPacket(pkt);
+            params->packetBurst = pb;
+
+            Simulator::Schedule(tArr, &NrSpectrumPhy::StartRx, gnbSpecPhy, params);
+            return tArr;
+        }
+
+        /**
+         * Schedule a physically causal non-SRS UL CTRL burst at symbol 13 of @p slotIdx
+         * shifted by cell-wide N_TA_offset.
+         *
+         * @param ue Registered NTN UE handle.
+         * @param rnti UE RNTI.
+         * @param slotIdx Target UL slot index.
+         * @param rbs Active RB indices.
+         * @param psdVal Received PSD on active RBs.
+         */
+        void ScheduleUeUlCtrl(const RegisteredUe& ue,
+                              uint16_t rnti,
+                              uint32_t slotIdx,
+                              const std::vector<int>& rbs,
+                              double psdVal)
+        {
+            const Time slotPeriod = gnbPhy->GetSlotPeriod();
+            const Time symPeriod = gnbPhy->GetSymbolPeriod();
+            const Time tDlRef = slotPeriod * slotIdx + symPeriod * 13;
+            const Time tp = ue.ntnTa->GetTrueOneWayDelay();
+            const Time taOffset = ue.ntnTa->GetTaOffset();
+            const Time tTx = tDlRef - tp - taOffset;
+            const Time tArr = tTx + tp;
+
+            auto params = Create<NrSpectrumSignalParametersUlCtrlFrame>();
+            params->duration = symPeriod - NanoSeconds(1);
+            params->txPhy = ue.ueSpecPhy;
+            params->txTime = tTx;
+            params->psd = MakePsd(rbs, psdVal);
+            params->spectrumChannelMatrix = MakeChannelMatrix(params->psd);
+            params->cellId = CELL_ID;
+
+            Ptr<NrSRMessage> sr = Create<NrSRMessage>();
+            sr->SetRNTI(rnti);
+            params->ctrlMsgList.push_back(sr);
+
+            Simulator::Schedule(tArr, &NrSpectrumPhy::StartRx, gnbSpecPhy, params);
+        }
+
+        /**
+         * Count recorded UL HARQ ACK or NACK feedbacks.
+         *
+         * @param ok True to count UlHarqInfo::Ok, false to count UlHarqInfo::NotOk.
+         * @return Count of matching UL HARQ records.
+         */
+        uint32_t CountUlHarq(bool ok) const
+        {
+            uint32_t count = 0;
+            for (const auto& rec : ulHarqRecords)
+            {
+                if ((ok && rec.info.m_receptionStatus == UlHarqInfo::Ok) ||
+                    (!ok && rec.info.m_receptionStatus == UlHarqInfo::NotOk))
+                {
+                    ++count;
+                }
+            }
+            return count;
+        }
+    };
+
+    /**
+     * Find the UL DATA DCI for @p rnti inside a SlotAllocInfo, or nullptr if absent.
+     *
+     * @param alloc Scheduled SlotAllocInfo.
+     * @param rnti Target UE RNTI.
+     * @return Matching UL DATA DCI or nullptr.
+     */
+    static std::shared_ptr<DciInfoElementTdma> FindUlDataDci(const SlotAllocInfo& alloc,
+                                                             uint16_t rnti)
+    {
+        for (const auto& v : alloc.m_varTtiAllocInfo)
+        {
+            if (v.m_dci && v.m_dci->m_format == DciInfoElementTdma::UL &&
+                v.m_dci->m_type == DciInfoElementTdma::DATA && v.m_dci->m_rnti == rnti)
+            {
+                return v.m_dci;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * Sub-test 1: Standard TS 38.133 Table 7.1.2-2 N_TA_offset values where
+     * N_TA_offset * Tc > T_sym (25600 Tc = 13.02 us at mu = 3 where T_sym = 8.93 us;
+     * 39936 Tc = 20.31 us at mu = 2 where T_sym = 17.86 us) with default
+     * MaxTaResidualTolerance = 0 across SISO, MIMO, real NrMacSchedulerTdmaRR UL MCS
+     * adaptation, and unattached TC-RNTI RACH MSG3, plus a zero-offset control baseline.
+     */
+    void RunStandardNTaOffsetMultiSymAndMsg3Check()
+    {
+        struct CaseSpec
+        {
+            const char* label;
+            uint8_t mu;
+            uint32_t nTaOffsetTc;
+            uint32_t slotIdx;
+            bool enableMimo;
+            bool isMsg3;
+            bool attachSched;
+        };
+
+        const std::array<CaseSpec, 7> cases = {{
+            {"1a(mu=3,N_TA_off=25600,SISO,PUSCH+Sched)", 3, 25600u, 20u, false, false, true},
+            {"1b(mu=3,N_TA_off=25600,MIMO,PUSCH)", 3, 25600u, 20u, true, false, false},
+            {"1c(mu=3,N_TA_off=25600,MIMO,MSG3-unattached)", 3, 25600u, 20u, true, true, false},
+            {"1d(mu=2,N_TA_off=39936,SISO,PUSCH+Sched)", 2, 39936u, 12u, false, false, true},
+            {"1e(mu=2,N_TA_off=39936,MIMO,PUSCH)", 2, 39936u, 12u, true, false, false},
+            {"1f(mu=2,N_TA_off=39936,SISO,MSG3-unattached)", 2, 39936u, 12u, false, true, false},
+            {"1g(control:mu=3,N_TA_off=0,MIMO,PUSCH)", 3, 0u, 20u, true, false, false},
+        }};
+
+        const auto allRbs = GnbUlNTaOffsetRig::AllRbs();
+
+        for (const auto& c : cases)
+        {
+            GnbUlNTaOffsetRig rig(c.mu, Time(0), c.enableMimo, c.attachSched);
+
+            TimeValue configuredTol;
+            rig.gnbSpecPhy->GetAttribute("MaxTaResidualTolerance", configuredTol);
+            NS_TEST_ASSERT_MSG_EQ(configuredTol.Get(),
+                                  Time(0),
+                                  c.label << ": test requires default MaxTaResidualTolerance = 0");
+
+            const uint16_t grantRnti = c.isMsg3 ? 42u : 1u;
+            const auto& ue = rig.RegisterNtnUe(1u,
+                                               c.isMsg3 ? 0u : grantRnti,
+                                               c.nTaOffsetTc,
+                                               !c.isMsg3);
+
+            const Time slotPeriod = rig.gnbPhy->GetSlotPeriod();
+            const Time symPeriod = rig.gnbPhy->GetSymbolPeriod();
+            if (c.nTaOffsetTc > 0u)
+            {
+                NS_TEST_ASSERT_MSG_GT(
+                    ue.ntnTa->GetTaOffset(),
+                    symPeriod,
+                    c.label << ": precondition requires N_TA_offset * Tc > T_sym");
+            }
+
+            uint8_t numSym = c.isMsg3 ? 12u : 13u;
+            uint32_t tbSize = GnbUlNTaOffsetRig::TB_SIZE;
+            constexpr double HIGH_LIN_SINR = 316.227766; // +25 dB
+            uint8_t adaptedMcs = 0;
+
+            if (c.attachSched)
+            {
+                rig.RegisterSchedulerUe(grantRnti);
+                const SlotAllocInfo slotAlloc =
+                    rig.TriggerSchedulerUlSlot(c.slotIdx, {grantRnti}, 25);
+                const auto dci = FindUlDataDci(slotAlloc, grantRnti);
+                NS_TEST_ASSERT_MSG_NE(dci, nullptr, c.label << ": scheduler must grant UL DATA");
+                NS_TEST_ASSERT_MSG_EQ(static_cast<uint32_t>(dci->m_mcs),
+                                      0u,
+                                      c.label << ": initial UL MCS must start at MCS 0");
+                numSym = dci->m_numSym;
+                tbSize = dci->m_tbSize;
+                rig.StartGnbSlotLoop();
+                rig.ScheduleInstallSlotAllocAhead(c.slotIdx, slotAlloc);
+            }
+            else
+            {
+                auto dci = GnbUlNTaOffsetRig::MakeUlDci(grantRnti,
+                                                        0u,
+                                                        numSym,
+                                                        0u,
+                                                        allRbs,
+                                                        c.isMsg3,
+                                                        tbSize);
+                rig.StartGnbSlotLoop();
+                rig.ScheduleUlSlotAllocAhead(c.slotIdx, {dci});
+            }
+
+            rig.ScheduleUeUlBurst(ue,
+                                  grantRnti,
+                                  c.slotIdx,
+                                  0u,
+                                  numSym,
+                                  allRbs,
+                                  HIGH_LIN_SINR,
+                                  Time(0),
+                                  tbSize);
+
+            if (c.attachSched)
+            {
+                Simulator::Schedule(slotPeriod * (c.slotIdx + 1) + MicroSeconds(50), [&]() {
+                    const SlotAllocInfo nextAlloc =
+                        rig.TriggerSchedulerUlSlot(c.slotIdx + 2, {grantRnti}, 25);
+                    if (const auto dciNext = FindUlDataDci(nextAlloc, grantRnti))
+                    {
+                        adaptedMcs = dciNext->m_mcs;
+                    }
+                });
+            }
+
+            Simulator::Stop(slotPeriod * (c.slotIdx + 4));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.decodedByRnti[grantRnti],
+                1u,
+                c.label << ": UL TB with cell-wide N_TA_offset must bind and decode");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                  1u,
+                                  c.label << ": UL TB with cell-wide N_TA_offset must HARQ ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false),
+                                  0u,
+                                  c.label << ": UL TB must not emit UL HARQ NACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports.size(),
+                                  1u,
+                                  c.label << ": UL TB must emit 1 UL CQI report");
+            if (!rig.phySapUser.m_reports.empty())
+            {
+                const auto& rep = rig.phySapUser.m_reports[0].params;
+                NS_TEST_EXPECT_MSG_EQ(rep.m_sfnSf,
+                                      rig.MakeSfn(c.slotIdx),
+                                      c.label << ": UL CQI must stamp target slot " << c.slotIdx);
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rep.m_symStart),
+                                      0u,
+                                      c.label << ": UL CQI must stamp symStart 0");
+            }
+            if (c.attachSched)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    static_cast<uint32_t>(adaptedMcs),
+                    15u,
+                    c.label << ": real NrMacSchedulerTdmaRR UL MCS must adapt upward from MCS 0 "
+                               "(got MCS "
+                            << static_cast<uint32_t>(adaptedMcs) << ")");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 2: Short 1-symbol (and 2-symbol) PUSCH whose EndRxData() completes strictly
+     * BEFORE the unshifted N * T_slot + symStart * T_sym instant, verifying NrGnbPhy shifts UL
+     * ExpectedTb arming earlier by N_TA_offset * Tc (including pre-slot arming during slot N - 1
+     * when symStart * T_sym < N_TA_offset * Tc) regardless of MaxTaResidualTolerance (tested at
+     * both 50 us and 0 ns), and stamps UL CQI with target slot N rather than slot N - 1.
+     */
+    void RunShortPuschCompletesBeforeDlSlotBoundaryCheck()
+    {
+        struct ShortPuschCase
+        {
+            const char* label;
+            uint8_t mu;
+            uint32_t nTaOffsetTc;
+            uint32_t slotIdx;
+            uint8_t symStart;
+            uint8_t numSym;
+            Time maxTaTol;
+            Time residualTa;
+            bool enableMimo;
+        };
+
+        const std::array<ShortPuschCase, 8> cases = {{
+            {"2a(mu=3,25600,sym0,1sym,tol=50us,MIMO)",
+             3,
+             25600u,
+             20u,
+             0u,
+             1u,
+             MicroSeconds(50),
+             Time(0),
+             true},
+            {"2b(mu=3,25600,sym0,1sym,tol=0,SISO)",
+             3,
+             25600u,
+             20u,
+             0u,
+             1u,
+             Time(0),
+             Time(0),
+             false},
+            {"2c(mu=3,25600,sym5,1sym,tol=50us,SISO)",
+             3,
+             25600u,
+             20u,
+             5u,
+             1u,
+             MicroSeconds(50),
+             Time(0),
+             false},
+            {"2d(mu=2,39936,sym0,1sym,tol=50us,MIMO)",
+             2,
+             39936u,
+             12u,
+             0u,
+             1u,
+             MicroSeconds(50),
+             Time(0),
+             true},
+            {"2e(mu=2,39936,sym0,1sym,tol=0,SISO)",
+             2,
+             39936u,
+             12u,
+             0u,
+             1u,
+             Time(0),
+             Time(0),
+             false},
+            {"2f(mu=2,39936,sym4,1sym,tol=50us,MIMO)",
+             2,
+             39936u,
+             12u,
+             4u,
+             1u,
+             MicroSeconds(50),
+             Time(0),
+             true},
+            {"2g(mu=3,39936,sym0,2sym,tol=50us,MIMO)",
+             3,
+             39936u,
+             20u,
+             0u,
+             2u,
+             MicroSeconds(50),
+             Time(0),
+             true},
+            {"2h(mu=3,13792,sym0,1sym,delta=-3us,tol=50us,SISO)",
+             3,
+             13792u,
+             20u,
+             0u,
+             1u,
+             MicroSeconds(50),
+             MicroSeconds(-3),
+             false},
+        }};
+
+        const auto allRbs = GnbUlNTaOffsetRig::AllRbs();
+
+        for (const auto& c : cases)
+        {
+            GnbUlNTaOffsetRig rig(c.mu, c.maxTaTol, c.enableMimo, false);
+            const auto& ue = rig.RegisterNtnUe(1u, 1u, c.nTaOffsetTc, true);
+
+            const Time slotPeriod = rig.gnbPhy->GetSlotPeriod();
+            const Time symPeriod = rig.gnbPhy->GetSymbolPeriod();
+            const Time unshiftedUlDataTime = slotPeriod * c.slotIdx + symPeriod * c.symStart;
+            const Time dataDur = symPeriod * c.numSym - NanoSeconds(2);
+
+            rig.StartGnbSlotLoop();
+            rig.ScheduleUlSlotAllocAhead(
+                c.slotIdx,
+                {GnbUlNTaOffsetRig::MakeUlDci(1u, c.symStart, c.numSym, 0u, allRbs)});
+
+            const Time arrTime = rig.ScheduleUeUlBurst(ue,
+                                                       1u,
+                                                       c.slotIdx,
+                                                       c.symStart,
+                                                       c.numSym,
+                                                       allRbs,
+                                                       GnbUlNTaOffsetRig::HIGH_SNR_PSD,
+                                                       c.residualTa);
+            NS_TEST_ASSERT_MSG_LT(
+                arrTime + dataDur,
+                unshiftedUlDataTime,
+                c.label << ": precondition requires EndRxData() to complete strictly before "
+                           "unshifted N * T_slot + symStart * T_sym");
+
+            Simulator::Stop(slotPeriod * (c.slotIdx + 3));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.decodedByRnti[1u],
+                1u,
+                c.label << ": short PUSCH completing before unshifted UlData() must still "
+                           "bind and decode regardless of MaxTaResidualTolerance");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                  1u,
+                                  c.label << ": short PUSCH must emit 1 UL HARQ ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(false),
+                                  0u,
+                                  c.label << ": short PUSCH must not emit UL HARQ NACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports.size(),
+                                  1u,
+                                  c.label << ": short PUSCH must emit 1 UL CQI report");
+            if (!rig.phySapUser.m_reports.empty())
+            {
+                const auto& rep = rig.phySapUser.m_reports[0].params;
+                NS_TEST_EXPECT_MSG_EQ(
+                    rep.m_sfnSf,
+                    rig.MakeSfn(c.slotIdx),
+                    c.label << ": UL CQI must stamp target slot " << c.slotIdx
+                            << " (not preceding slot " << (c.slotIdx - 1) << ")");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rep.m_symStart),
+                                      static_cast<uint32_t>(c.symStart),
+                                      c.label << ": UL CQI must stamp symStart "
+                                              << static_cast<uint32_t>(c.symStart));
+            }
+        }
+    }
+
+    /**
+     * Sub-test 3: FR2 Ka-band NTaOffsetTc = 13792 (7.015 us at mu = 3 where T_sym = 8.929 us,
+     * consuming 79% of the tolerance budget when uncompensated) with default
+     * MaxTaResidualTolerance = 0 (bindTol = T_sym = 8.929 us). Verifies the binding window is
+     * symmetrically centered on N * T_slot - 7.015 us (neither unshifted nor double-shifted nor
+     * blindly widened):
+     *   - 3a: delta_TA =  0.0 us -> ACCEPT (13-sym and 1-sym)
+     *   - 3b: delta_TA = -5.0 us (arrives at -12.015 us; 56% of T_sym) -> ACCEPT (13-sym & 1-sym)
+     *   - 3c: delta_TA = +5.0 us (arrives at  -2.015 us; 56% of T_sym) -> ACCEPT (13-sym & 1-sym)
+     *   - 3d: delta_TA = +12.0 us (arrives at +4.985 us, < T_sym from unshifted DL!) -> REJECT
+     *   - 3e: delta_TA = -12.0 us (arrives at -19.015 us, > T_sym from shifted UL!) -> REJECT
+     */
+    void RunFr2KaBandToleranceBudgetAndSymmetricCenteringCheck()
+    {
+        struct BudgetPoint
+        {
+            const char* label;
+            Time residualTa;
+            uint8_t numSym;
+            bool expectAccept;
+            bool enableMimo;
+        };
+
+        const std::array<BudgetPoint, 8> points = {{
+            {"3a-13sym(delta=0us,accept)", Time(0), 13u, true, true},
+            {"3a-1sym(delta=0us,accept)", Time(0), 1u, true, false},
+            {"3b-13sym(delta=-5us,accept)", MicroSeconds(-5), 13u, true, true},
+            {"3b-1sym(delta=-5us,accept)", MicroSeconds(-5), 1u, true, false},
+            {"3c-13sym(delta=+5us,accept)", MicroSeconds(5), 13u, true, true},
+            {"3c-1sym(delta=+5us,accept)", MicroSeconds(5), 1u, true, false},
+            {"3d-13sym(delta=+12us,anti-false-bind-reject)", MicroSeconds(12), 13u, false, true},
+            {"3e-13sym(delta=-12us,anti-widening-reject)", MicroSeconds(-12), 13u, false, false},
+        }};
+
+        constexpr uint8_t MU = 3;
+        constexpr uint32_t FR2_OFFSET_TC = 13792u;
+        constexpr uint32_t SLOT_IDX = 20u;
+        const auto allRbs = GnbUlNTaOffsetRig::AllRbs();
+
+        for (const auto& p : points)
+        {
+            GnbUlNTaOffsetRig rig(MU, Time(0), p.enableMimo, false);
+            const auto& ue = rig.RegisterNtnUe(1u, 1u, FR2_OFFSET_TC, true);
+            const Time slotPeriod = rig.gnbPhy->GetSlotPeriod();
+            const Time symPeriod = rig.gnbPhy->GetSymbolPeriod();
+
+            rig.StartGnbSlotLoop();
+            rig.ScheduleUlSlotAllocAhead(
+                SLOT_IDX,
+                {GnbUlNTaOffsetRig::MakeUlDci(1u, 0u, p.numSym, 0u, allRbs)});
+            const Time arrTime = rig.ScheduleUeUlBurst(ue,
+                                                       1u,
+                                                       SLOT_IDX,
+                                                       0u,
+                                                       p.numSym,
+                                                       allRbs,
+                                                       GnbUlNTaOffsetRig::HIGH_SNR_PSD,
+                                                       p.residualTa);
+
+            if (!p.expectAccept && p.residualTa > Time(0))
+            {
+                // Precondition for 3d: physical arrival is within T_sym of the UNSHIFTED DL
+                // boundary (+4.985 us < 8.929 us), so an unshifted receiver wrongly accepts it.
+                const Time unshiftedDiff = arrTime - (slotPeriod * SLOT_IDX);
+                NS_TEST_ASSERT_MSG_GT(unshiftedDiff,
+                                      Time(0),
+                                      p.label << ": 3d burst must arrive after unshifted DL slot");
+                NS_TEST_ASSERT_MSG_LT(unshiftedDiff,
+                                      symPeriod,
+                                      p.label << ": 3d burst must lie within T_sym of unshifted DL "
+                                                 "boundary to test centering shift");
+            }
+
+            Simulator::Stop(slotPeriod * (SLOT_IDX + 3));
+            Simulator::Run();
+
+            if (p.expectAccept)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.decodedByRnti[1u],
+                    1u,
+                    p.label << ": in-budget FR2 residual TA must bind and decode (N_TA_offset "
+                               "must not consume tolerance budget)");
+                NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                      1u,
+                                      p.label << ": in-budget FR2 residual TA must UL HARQ ACK");
+                NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports.size(),
+                                      1u,
+                                      p.label << ": in-budget FR2 residual TA must emit 1 UL CQI");
+                if (!rig.phySapUser.m_reports.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports[0].params.m_sfnSf,
+                                          rig.MakeSfn(SLOT_IDX),
+                                          p.label << ": UL CQI must stamp slot " << SLOT_IDX);
+                }
+            }
+            else
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.decodedByRnti[1u],
+                    0u,
+                    p.label << ": out-of-budget residual TA (|delta_TA| = 12 us > T_sym) must be "
+                               "rejected relative to N_TA_offset-shifted UL boundary");
+                NS_TEST_EXPECT_MSG_EQ(rig.ulHarqRecords.size(),
+                                      0u,
+                                      p.label << ": rejected out-of-budget burst must emit no "
+                                                 "UL HARQ feedback");
+                NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports.size(),
+                                      0u,
+                                      p.label << ": rejected out-of-budget burst must emit no "
+                                                 "UL CQI report");
+            }
+        }
+    }
+
+    /**
+     * Sub-test 4: Consecutive-slot same-RNTI back-to-back grants (full-slot 13-sym + UL CTRL and
+     * 1-sym PUSCH across 3 consecutive slots at mu = 3, NTaOffsetTc = 25600) and multi-UE TDMA in
+     * a single slot (mu = 2, NTaOffsetTc = 39936, spanning slot N - 1 -> slot N with distinct
+     * SNRs). Verifies exact shifted arming never clobbers a prior slot's TB for the same RNTI and
+     * preserves per-UE SINR isolation.
+     */
+    void RunConsecutiveSlotSameRntiAndMultiUeTdmaCheck()
+    {
+        const auto allRbs = GnbUlNTaOffsetRig::AllRbs();
+
+        // 4a: Consecutive slots 20, 21, 22 for the SAME RNTI = 1 at mu = 3, NTaOffsetTc = 25600,
+        // tested for both 13-symbol PUSCH (with intervening UL CTRL at sym 13) and 1-symbol PUSCH.
+        for (uint8_t numSym : {static_cast<uint8_t>(13u), static_cast<uint8_t>(1u)})
+        {
+            const std::string tag =
+                (numSym == 13u) ? "4a-13sym(consec-slots)" : "4a-1sym(consec-slots)";
+            GnbUlNTaOffsetRig rig(3, Time(0), true, false);
+            const auto& ue = rig.RegisterNtnUe(1u, 1u, 25600u, true);
+            const Time slotPeriod = rig.gnbPhy->GetSlotPeriod();
+
+            rig.StartGnbSlotLoop();
+            for (uint32_t k = 0; k < 3; ++k)
+            {
+                const uint32_t slotIdx = 20u + k;
+                rig.ScheduleUlSlotAllocAhead(
+                    slotIdx,
+                    {GnbUlNTaOffsetRig::MakeUlDci(1u, 0u, numSym, static_cast<uint8_t>(k), allRbs)},
+                    numSym == 13u);
+                rig.ScheduleUeUlBurst(ue,
+                                      1u,
+                                      slotIdx,
+                                      0u,
+                                      numSym,
+                                      allRbs,
+                                      GnbUlNTaOffsetRig::HIGH_SNR_PSD);
+                if (numSym == 13u)
+                {
+                    rig.ScheduleUeUlCtrl(ue, 1u, slotIdx, allRbs, GnbUlNTaOffsetRig::HIGH_SNR_PSD);
+                }
+            }
+
+            Simulator::Stop(slotPeriod * 26);
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.decodedByRnti[1u],
+                3u,
+                tag << ": all 3 consecutive-slot same-RNTI UL TBs must decode without clobbering");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulHarqRecords.size(),
+                                  3u,
+                                  tag << ": expected exactly 3 UL HARQ feedbacks");
+            for (uint32_t k = 0; k < 3 && k < rig.ulHarqRecords.size(); ++k)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rig.ulHarqRecords[k].info.m_receptionStatus,
+                                      UlHarqInfo::Ok,
+                                      tag << ": slot " << (20u + k) << " must HARQ ACK");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rig.ulHarqRecords[k].info.m_harqProcessId),
+                                      k,
+                                      tag << ": HARQ PID order must match slots 20, 21, 22");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports.size(),
+                                  3u,
+                                  tag << ": expected 3 UL CQI reports across consecutive slots");
+            for (uint32_t k = 0; k < 3 && k < rig.phySapUser.m_reports.size(); ++k)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports[k].params.m_sfnSf,
+                                      rig.MakeSfn(20u + k),
+                                      tag << ": CQI report " << k << " must stamp slot "
+                                          << (20u + k));
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(rig.phySapUser.m_reports[k].params.m_symStart),
+                    0u,
+                    tag << ": CQI report " << k << " must stamp symStart 0");
+            }
+            if (numSym == 13u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.rxCtrlCount,
+                    3u,
+                    tag << ": all 3 intervening N_TA_offset-shifted UL CTRL bursts must complete");
+            }
+        }
+
+        // 4b: Multi-UE TDMA in slot 12 at mu = 2, NTaOffsetTc = 39936 (20.3125 us > T_sym):
+        //   UE 1: sym 0 (1 sym)  -> starts AND ends before StartSlot(12)    (SNR = 10.0)
+        //   UE 2: sym 1..6 (6)   -> starts before StartSlot(12), ends in 12 (SNR = 316.23)
+        //   UE 3: sym 7..12 (6)  -> mid-slot 12                             (SNR = 40.0)
+        {
+            GnbUlNTaOffsetRig rig(2, Time(0), true, false);
+            const auto& ue1 = rig.RegisterNtnUe(1u, 1u, 39936u, true);
+            const auto& ue2 = rig.RegisterNtnUe(2u, 2u, 39936u, true);
+            const auto& ue3 = rig.RegisterNtnUe(3u, 3u, 39936u, true);
+            const Time slotPeriod = rig.gnbPhy->GetSlotPeriod();
+            constexpr uint32_t SLOT_IDX = 12u;
+            constexpr double UE1_SINR = 10.0;
+            constexpr double UE2_SINR = 316.227766;
+            constexpr double UE3_SINR = 40.0;
+
+            rig.StartGnbSlotLoop();
+            rig.ScheduleUlSlotAllocAhead(
+                SLOT_IDX,
+                {GnbUlNTaOffsetRig::MakeUlDci(1u, 0u, 1u, 0u, allRbs),
+                 GnbUlNTaOffsetRig::MakeUlDci(2u, 1u, 6u, 0u, allRbs),
+                 GnbUlNTaOffsetRig::MakeUlDci(3u, 7u, 6u, 0u, allRbs)});
+
+            rig.ScheduleUeUlBurst(ue1, 1u, SLOT_IDX, 0u, 1u, allRbs, UE1_SINR);
+            rig.ScheduleUeUlBurst(ue2, 2u, SLOT_IDX, 1u, 6u, allRbs, UE2_SINR);
+            rig.ScheduleUeUlBurst(ue3, 3u, SLOT_IDX, 7u, 6u, allRbs, UE3_SINR);
+
+            Simulator::Stop(slotPeriod * 15);
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[1u],
+                                  1u,
+                                  "4b: UE 1 (1-sym pre-slot TDMA) must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[2u],
+                                  1u,
+                                  "4b: UE 2 (straddling slot-11/12 TDMA) must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.decodedByRnti[3u],
+                                  1u,
+                                  "4b: UE 3 (mid-slot-12 TDMA) must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountUlHarq(true),
+                                  3u,
+                                  "4b: all 3 TDMA UEs must emit UL HARQ ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.phySapUser.m_reports.size(),
+                                  3u,
+                                  "4b: all 3 TDMA UEs must emit distinct UL CQI reports");
+
+            const std::array<uint8_t, 3> expectedSyms = {0u, 1u, 7u};
+            const std::array<double, 3> expectedSinrs = {UE1_SINR, UE2_SINR, UE3_SINR};
+            const std::array<double, 3> sinrTols = {0.2, 3.0, 0.5};
+            for (size_t i = 0; i < 3 && i < rig.phySapUser.m_reports.size(); ++i)
+            {
+                const auto& rep = rig.phySapUser.m_reports[i].params;
+                NS_TEST_EXPECT_MSG_EQ(rep.m_sfnSf,
+                                      rig.MakeSfn(SLOT_IDX),
+                                      "4b: TDMA UE " << (i + 1) << " CQI must stamp slot 12");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rep.m_symStart),
+                                      static_cast<uint32_t>(expectedSyms[i]),
+                                      "4b: TDMA UE " << (i + 1) << " CQI symStart mismatch");
+                if (!rep.m_ulCqi.m_sinr.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(
+                        rep.m_ulCqi.m_sinr.at(0),
+                        expectedSinrs[i],
+                        sinrTols[i],
+                        "4b: TDMA UE " << (i + 1)
+                                       << " SINR must remain isolated without cross-corruption");
+                }
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        RunStandardNTaOffsetMultiSymAndMsg3Check();
+        RunShortPuschCompletesBeforeDlSlotBoundaryCheck();
+        RunFr2KaBandToleranceBudgetAndSymmetricCenteringCheck();
+        RunConsecutiveSlotSameRntiAndMultiUeTdmaCheck();
+        RunLeoNTaOffsetE2eCase("E2E-1(control:mu=3,N_TA_off=0)", 3, 0u, 0.0);
+        RunLeoNTaOffsetE2eCase("E2E-2(mu=3,N_TA_off=25600)", 3, 25600u, 0.0);
+        RunLeoNTaOffsetE2eCase("E2E-3(mu=2,N_TA_off=39936)", 2, 39936u, 0.0);
+        RunLeoNTaOffsetE2eCase("E2E-4(mu=3,N_TA_off=13792,delta=-3us)", 3, 13792u, 450.0);
+    }
+
+    /**
+     * Sub-test 5: Full-stack Real-RRC end-to-end 600 km LEO FDD verification (NrHelper, real
+     * NrUePhy, NrGnbPhy, NrGnbMac, NrMacSchedulerTdmaRR, NrNtnTimingAdvance,
+     * ConstantSpeedPropagationDelayModel, default MaxTaResidualTolerance = 0, standalone NR
+     * without aerospace) across standard 3GPP TS 38.133 Table 7.1.2-2 N_TA_offset values.
+     *
+     * @param label Case identifier for diagnostic messages.
+     * @param mu NR numerology (2 or 3).
+     * @param nTaOffsetTc Fixed N_TA_offset in Tc units (TS 38.133 Table 7.1.2-2).
+     * @param ephemerisRangeErrorM Radial satellite ephemeris range overestimate in meters
+     *        (> 0 produces negative residual TA error delta_TA = -2 * err / c).
+     */
+    void RunLeoNTaOffsetE2eCase(const char* label,
+                                uint8_t mu,
+                                uint32_t nTaOffsetTc,
+                                double ephemerisRangeErrorM)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        struct AuditState
+        {
+            Time dataWindowStart{Seconds(0)};
+            uint8_t maxUlMcs{0};
+            uint32_t gnbUlTbCount{0};
+        } audit;
+
+        NtnTaSimulatorCleanupGuard cleanup;
+
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        const Time maxRtt = delayModel->GetDelay(satMob, ueMob) * 2;
+        const Time slotPeriod = MicroSeconds(1000 >> mu);
+        const uint32_t kOffsetSlots =
+            NrNtnTimingAdvance::ComputeRequiredKoffsetSlots(maxRtt, slotPeriod, 8);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(20.0e9, 50e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(30.0e9, 50e6, 1));
+
+        Ptr<NrChannelHelper> channelHelper = CreateObject<NrChannelHelper>();
+        channelHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        channelHelper->SetPropagationDelayModel(delayModel);
+        channelHelper->AssignChannelsToBands({bandDl, bandUl});
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetDlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetUlErrorModel("ns3::NrEesmIrT1");
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("FixedMcsDl", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("StartingMcsDl", UintegerValue(14));
+        nrHelper->SetSchedulerAttribute("FixedMcsUl", BooleanValue(false));
+        nrHelper->SetSchedulerAttribute("StartingMcsUl", UintegerValue(0));
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kOffsetSlots + 64));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        nrHelper->SetSchedulerAttribute("EnableSrsInUlSlots", BooleanValue(false));
+
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(80));
+        nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(maxRtt + MilliSeconds(20)));
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(200000));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(maxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(maxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(maxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(maxRtt * 3 + MilliSeconds(200)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("IsDualPolarized", BooleanValue(true));
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbPhy> gnbDlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 0);
+        Ptr<NrGnbPhy> gnbUlPhy = NrHelper::GetGnbPhy(gnbDevs.Get(0), 1);
+        gnbDlPhy->SetAttribute("Numerology", UintegerValue(mu));
+        gnbDlPhy->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+        gnbDlPhy->SetTxPower(46.0);
+
+        gnbUlPhy->SetAttribute("Numerology", UintegerValue(mu));
+        gnbUlPhy->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbUlPhy->SetAttribute("CellSpecificKoffset", UintegerValue(kOffsetSlots));
+
+        // Keep default MaxTaResidualTolerance = 0 on gNB UL spectrum PHY.
+        TimeValue ulTol;
+        gnbUlPhy->GetSpectrumPhy()->GetAttribute("MaxTaResidualTolerance", ulTol);
+        NS_TEST_ASSERT_MSG_EQ(ulTol.Get(),
+                              Time(0),
+                              label << ": gNB UL must keep default MaxTaResidualTolerance = 0");
+
+        Ptr<NrUePhy> ueDlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 0);
+        Ptr<NrUePhy> ueUlPhy = NrHelper::GetUePhy(ueDevs.Get(0), 1);
+        ueDlPhy->SetTxPower(45.0);
+        ueUlPhy->SetTxPower(45.0);
+
+        Ptr<NrNtnTimingAdvance> ta = CreateObject<NrNtnTimingAdvance>();
+        ta->SetUeMobility(ueMob);
+        ta->SetSatelliteMobility(satMob);
+        ta->SetPropagationDelayModel(delayModel);
+        ta->SetAttribute("NTaOffsetTc", UintegerValue(nTaOffsetTc));
+
+        if (ephemerisRangeErrorM != 0.0)
+        {
+            ta->SetAttribute("UseIdealOpenLoopTa", BooleanValue(false));
+            const Vector trueSatEcef = satMob->GetGeocentricPosition();
+            const Vector ueEcef = ueMob->GetGeocentricPosition();
+            const Vector diffVec = trueSatEcef - ueEcef;
+            const double diffLen = diffVec.GetLength();
+            const Vector shiftedSatEcef(
+                trueSatEcef.x + ephemerisRangeErrorM * diffVec.x / diffLen,
+                trueSatEcef.y + ephemerisRangeErrorM * diffVec.y / diffLen,
+                trueSatEcef.z + ephemerisRangeErrorM * diffVec.z / diffLen);
+            NrNtnEphemerisState eph;
+            eph.positionEcef = shiftedSatEcef;
+            eph.velocityEcef = Vector(0.0, 0.0, 0.0);
+            eph.epochTime = Seconds(0);
+            eph.validityDuration = Seconds(60.0);
+            ta->SetEphemeris(eph);
+
+            const Time residualTa = ta->GetResidualTaError(Seconds(0));
+            NS_TEST_ASSERT_MSG_LT(
+                residualTa,
+                MicroSeconds(-2),
+                label << ": ephemeris overestimate must produce negative residual TA (~-3 us)");
+            NS_TEST_ASSERT_MSG_GT(
+                ta->GetTaOffset() - residualTa,
+                gnbUlPhy->GetSymbolPeriod(),
+                label << ": total early shift (N_TA_offset - delta_TA) must exceed T_sym");
+        }
+
+        ueDlPhy->SetNtnTimingAdvance(ta);
+        ueUlPhy->SetNtnTimingAdvance(ta);
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        const Time appStart = MilliSeconds(160);
+        const Time simStop = MilliSeconds(380);
+        audit.dataWindowStart = appStart;
+
+        Ptr<NrGnbMac> gnbUlMac = NrHelper::GetGnbMac(gnbDevs.Get(0), 1);
+        gnbUlMac->TraceConnectWithoutContext(
+            "UlScheduling",
+            MakeBoundCallback(
+                +[](AuditState* st, NrSchedulingCallbackInfo info) {
+                    if (Simulator::Now() >= st->dataWindowStart && info.m_mcs > st->maxUlMcs)
+                    {
+                        st->maxUlMcs = info.m_mcs;
+                    }
+                },
+                &audit));
+        gnbUlPhy->GetSpectrumPhy()->TraceConnectWithoutContext(
+            "RxPacketTraceGnb",
+            MakeBoundCallback(
+                +[](AuditState* st, RxPacketTraceParams params) {
+                    if (!params.m_corrupt)
+                    {
+                        ++st->gnbUlTbCount;
+                    }
+                },
+                &audit));
+
+        constexpr uint32_t numPackets = 20;
+        constexpr uint32_t pktSize = 1000;
+        PacketSinkHelper ulSink("ns3::UdpSocketFactory",
+                                InetSocketAddress(Ipv4Address::GetAny(), 5600));
+        ApplicationContainer serverApps = ulSink.Install(remoteHost);
+        UdpClientHelper ulClient(remoteHostAddr, 5600);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(numPackets));
+        ulClient.SetAttribute("PacketSize", UintegerValue(pktSize));
+        ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(4)));
+        ApplicationContainer clientApps = ulClient.Install(ueNodes.Get(0));
+
+        serverApps.Start(MilliSeconds(20));
+        clientApps.Start(appStart);
+        serverApps.Stop(simStop);
+        clientApps.Stop(simStop - MilliSeconds(60));
+
+        Simulator::Stop(simStop);
+        Simulator::Run();
+
+        Ptr<NrUeRrc> ueRrc = DynamicCast<NrUeNetDevice>(ueDevs.Get(0))->GetRrc();
+        NS_TEST_EXPECT_MSG_EQ(
+            ueRrc->GetState(),
+            NrUeRrc::CONNECTED_NORMALLY,
+            label << ": Real RRC RACH Msg3 must complete attach under cell-wide N_TA_offset");
+        NS_TEST_EXPECT_MSG_NE(ueRrc->GetRnti(),
+                              0u,
+                              label << ": UE must hold non-zero RNTI after RACH Msg3");
+
+        const uint64_t ulRx = DynamicCast<PacketSink>(serverApps.Get(0))->GetTotalRx();
+        const uint64_t minExpected = static_cast<uint64_t>(numPackets) * pktSize * 8 / 10;
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ulRx,
+            minExpected,
+            label << ": UL PUSCH must deliver >= 80% UL UDP bytes under cell-wide N_TA_offset "
+                     "(got "
+                  << ulRx << " B)");
+        NS_TEST_EXPECT_MSG_GT(
+            audit.gnbUlTbCount,
+            5u,
+            label << ": gNB must decode UL TBs cleanly (got " << audit.gnbUlTbCount << ")");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(audit.maxUlMcs),
+            10u,
+            label << ": UL CQI must adapt UL MCS above initial MCS 0 (got "
+                  << static_cast<uint32_t>(audit.maxUlMcs) << ")");
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -38340,6 +39941,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnUePhyProcessRarWindowGatingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnConnectedSrTransMaxFallbackRachTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSpectrumPhyContractedRxBwSwitchTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnGnbUlNTaOffsetBindingTestCase(), Duration::QUICK);
     }
 };
 

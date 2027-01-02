@@ -969,6 +969,13 @@ NrPhy::PushBackSlotAllocInfo(const SlotAllocInfo& slotAllocInfo)
         }
         NS_LOG_DEBUG(output.str());
     }
+
+    OnSlotAllocInfoPushed(slotAllocInfo.m_sfnSf);
+}
+
+void
+NrPhy::OnSlotAllocInfoPushed([[maybe_unused]] const SfnSf& sfn)
+{
 }
 
 void

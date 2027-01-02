@@ -738,6 +738,13 @@ class NR_EXPORT NrPhy : public Object
     }
 
     /**
+     * @brief Hook invoked after PushBackSlotAllocInfo() inserts or merges a slot allocation.
+     *
+     * @param sfn Slot index of the inserted or merged SlotAllocInfo.
+     */
+    virtual void OnSlotAllocInfoPushed(const SfnSf& sfn);
+
+    /**
      * @brief Check if there are no control messages queued for this slot
      * @return true if there are no control messages queued for this slot
      */

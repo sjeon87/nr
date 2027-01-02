@@ -220,6 +220,41 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void SetKmac(uint32_t kMacSlots);
     uint32_t GetKmac() const;
 
+    /**
+     * @brief Configure cell-wide fixed timing advance offset N_TA_offset in Tc units
+     *        (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2, TS 38.331 n-TimingAdvanceOffset).
+     *
+     * @param nTaOffsetTc Fixed timing advance offset in Tc units (e.g., 0, 13792, 25600, 39936).
+     */
+    void SetNTaOffsetTc(uint32_t nTaOffsetTc);
+
+    /**
+     * @brief Get configured cell-wide fixed timing advance offset N_TA_offset in Tc units.
+     *
+     * @return Configured N_TA_offset in Tc units.
+     */
+    uint32_t GetNTaOffsetTc() const;
+
+    /**
+     * @brief Get effective cell-wide UL timing advance offset N_TA_offset * Tc.
+     *
+     * Returns the explicitly configured cell offset (including explicit 0 / n0 per TS 38.331)
+     * when configured on this PHY or inherited from the primary gNB PHY, or infers a single
+     * cell-wide offset from registered NTN UEs carrying NrNtnTimingAdvance when left in
+     * auto-infer mode.
+     *
+     * @return Cell-wide N_TA_offset * Tc duration.
+     */
+    Time GetCellUlTaOffset() const;
+
+    /**
+     * @brief Check whether NTaOffsetTc was explicitly configured on this gNB PHY.
+     *
+     * @return True if SetNTaOffsetTc() or NTaOffsetTc attribute was explicitly set, false if in
+     *         auto-infer mode.
+     */
+    bool HasExplicitNTaOffset() const;
+
     Time GetUeTimingAdvance(uint16_t rnti) const override;
     Time GetCellCommonTa() const override;
     uint16_t GetUlNumerology() const override;
@@ -602,6 +637,12 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void DoDispose() override;
 
     /**
+     * @brief Mark attribute construction complete so subsequent SetNTaOffsetTc(0) calls
+     *        distinguish explicit n0 configuration from default construction.
+     */
+    void NotifyConstructionCompleted() override;
+
+    /**
      * @brief Returns a boolean indicating whether the current allocation can
      *        fit in the available FH bandwidth.
      *
@@ -658,6 +699,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      * @see StartSlot
      */
     void EndSlot();
+
+    /**
+     * @brief Hook invoked after PushBackSlotAllocInfo() inserts or merges an allocation.
+     *
+     * @param sfn Slot index of the inserted or merged SlotAllocInfo.
+     */
+    void OnSlotAllocInfoPushed(const SfnSf& sfn) override;
 
     /**
      * @brief Start the processing of a variable TTI
@@ -793,6 +841,96 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      * the UEs.
      */
     Time UlData(const std::shared_ptr<DciInfoElementTdma>& dci) __attribute__((warn_unused_result));
+
+    /**
+     * @brief Start the processing of an uplink variable TTI shifted earlier by cell-wide
+     *        N_TA_offset * Tc (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2).
+     *
+     * @param dci Uplink DCI of the variable TTI.
+     * @param targetSfn Target UL slot index to stamp on ExpectedTb and UL CQI.
+     * @param dlRefTime Unshifted DL slot/symbol reference timestamp.
+     * @param appliedTaOffset Cell-wide N_TA_offset * Tc applied when scheduling this VarTTI.
+     */
+    void StartUlVarTti(const std::shared_ptr<DciInfoElementTdma>& dci,
+                       const SfnSf& targetSfn,
+                       Time dlRefTime,
+                       Time appliedTaOffset);
+
+    /**
+     * @brief Receive UL data for explicit @p targetSfn and timing reference.
+     *
+     * @param dci Uplink DATA or MSG3 DCI.
+     * @param targetSfn Target UL slot index to stamp on ExpectedTb.
+     * @param dlRefTime Unshifted DL slot/symbol reference timestamp.
+     * @param appliedTaOffset Cell-wide N_TA_offset * Tc applied when arming ExpectedTb.
+     * @return Duration of the UL data VarTTI.
+     */
+    Time UlDataWithTiming(const std::shared_ptr<DciInfoElementTdma>& dci,
+                          const SfnSf& targetSfn,
+                          Time dlRefTime,
+                          Time appliedTaOffset) __attribute__((warn_unused_result));
+
+    /**
+     * @brief Safely resolve the UE PHY operating on this gNB PHY's ARFCN, or nullptr if absent.
+     *
+     * @param ueDev Registered UE net device.
+     * @return Matching NrUePhy pointer, or nullptr.
+     */
+    Ptr<NrUePhy> TryGetUePhyForCarrier(const Ptr<const NrUeNetDevice>& ueDev) const;
+
+    /**
+     * @brief Schedule pre-slot UL VarTTIs for upcoming future slots whose N_TA_offset-shifted
+     *        reception start falls before their unshifted DL slot boundary and within the current
+     *        slot window.
+     */
+    void SchedulePreSlotUlAllocations();
+
+    /**
+     * @brief Cancel still-pending pre-slot UL VarTTIs and reschedule them under the current
+     *        cell-wide N_TA_offset when this PHY's slot loop is active.
+     */
+    void RefreshPreSlotUlAllocations();
+
+    /**
+     * @brief Check whether @p dci for @p targetSfn was already pre-scheduled before StartSlot.
+     *
+     * @param targetSfn Target UL slot index.
+     * @param dci Uplink DCI pointer.
+     * @return True if already tracked in m_preScheduledUlVarTtis.
+     */
+    bool IsPreScheduledUlVarTti(const SfnSf& targetSfn,
+                                const std::shared_ptr<DciInfoElementTdma>& dci) const;
+
+    /**
+     * @brief Prune consumed pre-scheduled UL tracking entries for slots <= m_currentSlot without
+     *        cancelling already-scheduled events.
+     */
+    void PrunePreScheduledUlVarTtis();
+
+    /**
+     * @brief Cancel all pending pre-scheduled UL VarTTI events and clear tracking state.
+     */
+    void CancelPreScheduledUlVarTtis();
+
+    /**
+     * @brief Cancel pending (not yet executed) pre-scheduled UL VarTTI events and erase them while
+     *        retaining already-executed entries until StartSlot consumes them.
+     */
+    void CancelPendingPreScheduledUlVarTtis();
+
+    /**
+     * @brief Cancel and remove pre-scheduled UL VarTTI events targeting @p rnti.
+     *
+     * @param rnti Removed UE RNTI.
+     */
+    void CancelPreScheduledUlVarTtisForRnti(uint16_t rnti);
+
+    /**
+     * @brief Cancel and remove pending pre-scheduled UL VarTTI events targeting @p targetSfn.
+     *
+     * @param targetSfn Migrated UL slot index.
+     */
+    void CancelPreScheduledUlVarTtisForSlot(const SfnSf& targetSfn);
 
     /**
      * @brief Receive UL SRS and return the time at which the transmission will end
@@ -1161,6 +1299,23 @@ class NR_EXPORT NrGnbPhy : public NrPhy
                            //!< prepare UL data
     uint32_t m_cellSpecificKoffset{0}; //!< 3GPP Rel-17 NTN cell-specific K_offset [slots]
     uint32_t m_kMac{0};                //!< 3GPP Rel-17 NTN K_mac [slots] (UE side)
+    uint32_t m_nTaOffsetTc{0};         ///< Cell-wide N_TA_offset in Tc units (TS 38.213 Sec. 4.2)
+    bool m_constructionCompleted{false}; ///< True after ObjectBase::ConstructSelf() completes
+    bool m_hasExplicitNTaOffset{false};  ///< True when NTaOffsetTc was explicitly configured
+
+    /**
+     * Tracking record for an uplink VarTTI pre-scheduled ahead of its DL slot boundary due to
+     * cell-wide N_TA_offset.
+     */
+    struct PreScheduledUlVarTti
+    {
+        SfnSf targetSfn;                         ///< Target UL slot index
+        std::shared_ptr<DciInfoElementTdma> dci; ///< Pre-scheduled UL DCI
+        EventId eventId;                         ///< Scheduled StartUlVarTti event ID
+    };
+
+    std::vector<PreScheduledUlVarTti>
+        m_preScheduledUlVarTtis; ///< Active pre-slot N_TA_offset-shifted UL VarTTI events
 
     SfnSf m_currentSlot;      //!< The current slot number
     bool m_isPrimary{false};    //!< Is this PHY a primary phy?
