@@ -444,6 +444,9 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
     bool DoTryReserveHdFddDlCtrlSlot(uint16_t rnti,
                                      const SfnSf& dlSfn,
                                      double taStepSec = 0.0) final;
+    bool DoRelocateUlSlotAllocation(const SfnSf& oldSfn,
+                                    const SfnSf& newSfn,
+                                    bool keepOldUlCtrl) final;
 
     /**
      * @brief Assign a fixed random variable stream number to the random variables
@@ -933,6 +936,22 @@ class NR_EXPORT NrMacSchedulerNs3 : public NrMacScheduler
          * @brief SlotElem default copy constructor
          */
         SlotElem(const SlotElem& o) = default;
+        /**
+         * @brief SlotElem default move constructor
+         */
+        SlotElem(SlotElem&& o) = default;
+        /**
+         * @brief SlotElem default copy assignment operator
+         * @param o source SlotElem
+         * @return reference to this SlotElem
+         */
+        SlotElem& operator=(const SlotElem& o) = default;
+        /**
+         * @brief SlotElem default move assignment operator
+         * @param o source SlotElem
+         * @return reference to this SlotElem
+         */
+        SlotElem& operator=(SlotElem&& o) = default;
 
         /**
          * @brief SlotElem constructor with the number of total symbol used for UL

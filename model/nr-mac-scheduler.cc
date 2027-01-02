@@ -154,6 +154,13 @@ class NrMacGeneralSchedSapProvider : public NrMacSchedSapProvider
         return m_scheduler->DoTryReserveHdFddDlCtrlSlot(rnti, dlSfn, taStepSec);
     }
 
+    bool RelocateUlSlotAllocation(const SfnSf& oldSfn,
+                                  const SfnSf& newSfn,
+                                  bool keepOldUlCtrl) override
+    {
+        return m_scheduler->DoRelocateUlSlotAllocation(oldSfn, newSfn, keepOldUlCtrl);
+    }
+
   private:
     NrMacScheduler* m_scheduler{nullptr};
 };

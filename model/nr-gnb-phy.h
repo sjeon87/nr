@@ -309,6 +309,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void DeregisterUe(uint64_t imsi);
 
     /**
+     * @brief Get the UE net devices currently registered with this gNB PHY.
+     *
+     * @return Const reference to the registered UE net device list.
+     */
+    const std::vector<Ptr<NrUeNetDevice>>& GetRegisteredUeDevices() const;
+
+    /**
      * Assign CSI-RS offset of a user
      * @param ueDevice the user device for which will be assign an offset value
      */
@@ -428,6 +435,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      * A primary PHY will send MIB and SIB1. By default, a PHY is "non-primary".
      */
     void SetPrimary();
+
+    /**
+     * @brief Check whether this PHY is marked as the primary PHY of the gNB.
+     *
+     * @return True if this PHY is primary, false otherwise.
+     */
+    bool IsPrimary() const;
 
     /**
      * @brief Start the ue Event Loop
@@ -568,6 +582,15 @@ class NR_EXPORT NrGnbPhy : public NrPhy
 
     bool HasSib19() const;
     void SetSib19Periodicity(Time periodicity);
+    /**
+     * @brief Request an immediate SIB19 broadcast on the next DL-capable subframe boundary.
+     *
+     * Forces QueueSib19() on the next eligible StartSlot() without waiting for
+     * m_sib19Periodicity to elapse (e.g., on transparent feeder-link gateway switchover per
+     * 3GPP TR 38.821 Sec. 5.1 and Sec. 6.2.1). The pending flag resets automatically once
+     * QueueSib19() transmits so subsequent broadcasts resume at m_sib19Periodicity.
+     */
+    void RequestImmediateSib19Broadcast();
     void SetAutoUpdateSib19Ephemeris(bool enable);
     typedef Callback<void, NrRrcSap::SystemInformationBlockType19&> Sib19ProviderCallback;
     void SetSib19EphemerisProvider(Sib19ProviderCallback cb);
@@ -819,6 +842,19 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     bool HasScheduledCtrlMsgs(const SfnSf& sfn) const;
 
     /**
+     * @brief Return the UL K2 delay list to dispatch in @p slot.
+     *
+     * Prefers the exact per-slot K2 list recorded when CallMacForSlotIndication() generated
+     * allocations for @p slot so mid-simulation CellSpecificKoffset or N2Delay updates drain
+     * already-generated UL allocations without shifting them out of sync with the scheduler.
+     * Falls back to m_toSendUl for startup slots preceding the first MAC indication.
+     *
+     * @param slot On-air DCI slot SfnSf.
+     * @return Copy of the K2 delay list for @p slot.
+     */
+    std::vector<uint32_t> GetToSendUlForSlot(const SfnSf& slot) const;
+
+    /**
      * @brief Return the primary DL PHY belonging to this gNB device (or this PHY if standalone).
      *
      * @return Primary gNB PHY pointer.
@@ -1011,8 +1047,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     Sib19ProviderCallback m_sib19ProviderCallback;    //!< Optional custom SIB19 updater
     void QueueSib19();                                //!< Enqueue wireless SIB19 broadcast
     Time m_lastSlotStart;                         //!< Time at which the last slot started
+    SfnSf m_lastStartedSlot;                      ///< Slot most recently started by StartSlot()
     bool m_hasStartedSlot{false};                 ///< True once StartSlot has initialized m_currentSlot
     bool m_startSlotFinished{false}; ///< True once StartSlot has completed for the current slot
+    bool m_sib19EvaluatedInLastStartedSlot{
+        false}; ///< True once StartSlot() evaluated SIB19 eligibility for m_lastStartedSlot
+    bool m_ctrlMsgsPoppedInLastStartedSlot{
+        false}; ///< True once ctrl msgs were popped for m_lastStartedSlot
     bool m_dlCtrlScheduledInCurrentSlot{
         false}; ///< True once a DL CTRL VarTTI has been scheduled in the current slot
     bool m_statsGeneratedInCurrentSlot{
@@ -1082,6 +1123,14 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     std::map<uint64_t, std::list<Ptr<NrControlMessage>>>
         m_scheduledCtrlMsgs; ///< Slot-pinned control messages keyed by normalized SfnSf index
 
+    std::map<uint64_t, std::vector<uint32_t>>
+        m_pendingToSendUlByDciSlot; ///< Exact K2 delays scheduled by CallMacForSlotIndication()
+                                    ///< for each upcoming DCI slot (keyed by normalized SfnSf)
+    std::set<uint64_t>
+        m_scheduledUlTargetSlots; ///< Normalized UL target slots already scheduled by MAC
+    std::set<uint64_t>
+        m_scheduledDlTargetSlots; ///< Normalized DL target slots already scheduled by MAC
+
     std::map<uint32_t, uint32_t> m_dlHarqfbPosition; //!< Map that indicates, for each DL slot,
                                                      //!< where the UE has to send the Harq Feedback
 
@@ -1114,9 +1163,10 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     uint32_t m_kMac{0};                //!< 3GPP Rel-17 NTN K_mac [slots] (UE side)
 
     SfnSf m_currentSlot;      //!< The current slot number
-    bool m_isPrimary{false};  //!< Is this PHY a primary phy?
-    bool m_pendingMib{false}; //!< Whether MIB transmission is deferred to a DL-capable slot
-    bool m_pendingSib{false}; //!< Whether SIB1 transmission is deferred to a DL-capable slot
+    bool m_isPrimary{false};    //!< Is this PHY a primary phy?
+    bool m_pendingMib{false};   //!< Whether MIB transmission is deferred to a DL-capable slot
+    bool m_pendingSib{false};   //!< Whether SIB1 transmission is deferred to a DL-capable slot
+    bool m_pendingSib19{false}; ///< Whether an immediate SIB19 broadcast has been requested
 
     bool m_enableCsiRs{false}; //!< Whether to enable or disable CSI-RS signalling
     CsiRsModel m_csiRsModel{CsiRsModel::CSI_RS_PER_UE}; //!< The CSI-RS model to be used

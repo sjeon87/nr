@@ -276,6 +276,23 @@ class NR_EXPORT NrMacScheduler : public Object
     {
         return true;
     }
+
+    /**
+     * @brief Relocate pending UL slot bookkeeping from @p oldSfn to @p newSfn when PHY shifts
+     *        unsent UL allocations during a mid-simulation CellSpecificKoffset enlargement.
+     *
+     * @param oldSfn Original scheduled UL slot SfnSf.
+     * @param newSfn Destination UL slot SfnSf.
+     * @param keepOldUlCtrl True if @p oldSfn remains a DL-capable TDD slot whose upcoming
+     *                      ScheduleDl() must still reserve UL CTRL symbols at @p oldSfn.
+     * @return True if scheduler bookkeeping was migrated cleanly, false to decline migration.
+     */
+    virtual bool DoRelocateUlSlotAllocation([[maybe_unused]] const SfnSf& oldSfn,
+                                            [[maybe_unused]] const SfnSf& newSfn,
+                                            [[maybe_unused]] bool keepOldUlCtrl)
+    {
+        return true;
+    }
     /**
      * Assign a fixed random variable stream number to the random variables
      * used by this model.  Return the number of streams (possibly zero) that

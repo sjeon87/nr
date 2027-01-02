@@ -13566,6 +13566,1000 @@ class NrNtnHelperIslWalkerTopologyTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TR 38.821 Sec. 5.1 / Sec. 6.2.1 and TS 38.213 Sec. 4.1 / Sec. 4.2
+ *        transparent bent-pipe Feeder-Link Switchover invariants in
+ *        NrNtnTransparentRelay::SwitchGateway():
+ *        (1) Force immediate SIB19 broadcast on NrGnbPhy (instead of waiting up to full
+ *            m_sib19Periodicity) so UEs converge rapidly to GW2's taCommon and maintain UL
+ *            delivery before the next periodic SIB19 window, without spamming subsequent slots;
+ *        (2) Update CellSpecificKoffset on all gNB PHYs (DL and UL BWPs, scaled by each BWP's
+ *            slot period across numerologies) and propagate the updated K_offset in SIB19 when
+ *            switching to a farther gateway whose 2-hop RTT exceeds initial K_offset;
+ *        (3) Flush NrNtnTimingAdvance retarded delay history on in-place SwitchGateway() so
+ *            GetRetardedOneWayDelay() never linearly interpolates across the GW1/GW2 step and
+ *            post-switchover DL slots stay aligned in both upward and downward switchovers;
+ *        (4) Verify all three fixes jointly on an orbiting SGP4 LEO-600 transparent link with
+ *            live bidirectional UL and DL traffic across mid-period SwitchGateway().
+ */
+class NrNtnTransparentSwitchGatewaySyncKoffsetHistoryTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrNtnTransparentSwitchGatewaySyncKoffsetHistoryTestCase()
+        : TestCase("Transparent SwitchGateway immediate SIB19 broadcast, CellSpecificKoffset "
+                   "update, and retarded delay history flush")
+    {
+    }
+
+  private:
+    /**
+     * RAII guard destroying simulator state before local trace targets unwind.
+     */
+    struct SimDestroyGuard
+    {
+        /**
+         * Destroy simulator state on scope exit.
+         */
+        ~SimDestroyGuard()
+        {
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * Captured SIB19 control message event at gNB TX or UE RX.
+     */
+    struct Sib19Event
+    {
+        Time time;                                    ///< Event simulation timestamp
+        SfnSf sfn;                                    ///< PHY SfnSf at event time
+        NrRrcSap::SystemInformationBlockType19 sib19; ///< SIB19 payload
+    };
+
+    /**
+     * Captured MIB reception event at UE DL PHY.
+     */
+    struct MibRxEvent
+    {
+        Time time; ///< UE RX simulation timestamp
+        SfnSf sfn; ///< UE DL PHY current SfnSf at RX time
+    };
+
+    /**
+     * Live transparent 2-hop single-satellite / single-UE cell rig.
+     */
+    struct TransparentCellRig
+    {
+        NodeContainer satNodes;                               ///< Satellite node container
+        NodeContainer ueNodes;                                ///< UE node container
+        Ptr<MobilityModel> satMob;                            ///< Satellite mobility model
+        Ptr<GeocentricEcefMobilityModel> ueMob;               ///< UE mobility model
+        Ptr<GeocentricEcefMobilityModel> gw1Mob;              ///< Initial gateway mobility model
+        Ptr<GeocentricEcefMobilityModel> gw2Mob;              ///< Target gateway mobility model
+        Ptr<AerospaceTwoHopPropagationDelayModel> twoHopDelay; ///< 2-hop delay model
+        Ptr<AerospaceFeederLinkController> feederCtrl;        ///< Feeder-link RF controller
+        Ptr<NrNtnTransparentRelay> relay;                     ///< Transparent relay manager
+        Ptr<NrNtnTimingAdvance> ueTa;                         ///< UE NTN timing advance manager
+        Ptr<NrGnbNetDevice> gnbDev;                           ///< gNB device
+        Ptr<NrUeNetDevice> ueDev;                             ///< UE device
+        Ptr<NrPointToPointEpcHelper> epcHelper;               ///< EPC helper
+        Ptr<IdealBeamformingHelper> bfHelper;                 ///< Beamforming helper
+        Ptr<NrHelper> nrHelper;                               ///< NR helper
+        Ptr<Node> remoteHost;                                 ///< Remote host node
+        Ipv4Address remoteHostAddr;                           ///< Remote host IPv4 address
+        Ipv4InterfaceContainer ueIp;                          ///< UE IPv4 interface container
+        Ptr<PacketSink> ulSink;                               ///< Remote-host UL UDP sink
+        Ptr<PacketSink> dlSink;                               ///< UE DL UDP sink
+    };
+
+    /**
+     * Record transmitted or received SIB19 control messages.
+     *
+     * @param out Destination event vector.
+     * @param sfn PHY slot index.
+     * @param cellId Cell identifier.
+     * @param rnti Control RNTI.
+     * @param bwpId Bandwidth part identifier.
+     * @param msg Control message pointer.
+     */
+    static void RecordSib19Msg(std::vector<Sib19Event>* out,
+                               SfnSf sfn,
+                               uint16_t cellId,
+                               uint16_t rnti,
+                               uint8_t bwpId,
+                               Ptr<const NrControlMessage> msg)
+    {
+        (void)cellId;
+        (void)rnti;
+        (void)bwpId;
+        if (!msg || msg->GetMessageType() != NrControlMessage::SIB19)
+        {
+            return;
+        }
+        Ptr<const NrSib19Message> sib19Msg = DynamicCast<const NrSib19Message>(msg);
+        if (sib19Msg)
+        {
+            out->push_back({Simulator::Now(), sfn, sib19Msg->GetSib19()});
+        }
+    }
+
+    /**
+     * Record received MIB control messages on UE DL PHY.
+     *
+     * @param out Destination MIB reception event vector.
+     * @param sfn UE DL PHY active SfnSf at reception time.
+     * @param cellId Cell identifier.
+     * @param rnti UE RNTI.
+     * @param bwpId Bandwidth part identifier.
+     * @param msg Control message pointer.
+     */
+    static void RecordUeMibMsg(std::vector<MibRxEvent>* out,
+                               SfnSf sfn,
+                               uint16_t cellId,
+                               uint16_t rnti,
+                               uint8_t bwpId,
+                               Ptr<const NrControlMessage> msg)
+    {
+        (void)cellId;
+        (void)rnti;
+        (void)bwpId;
+        if (msg && msg->GetMessageType() == NrControlMessage::MIB)
+        {
+            out->push_back({Simulator::Now(), sfn});
+        }
+    }
+
+    /**
+     * Build a live FDD transparent 2-hop LEO-600 cell with two terrestrial gateways.
+     *
+     * @param useSgp4Orbit True for orbiting SGP4 LEO-600 satellite; false for static LEO-600.
+     * @param gw1LonOffsetDeg Initial gateway longitude offset from sub-satellite point [deg].
+     * @param gw2LonOffsetDeg Target gateway longitude offset from sub-satellite point [deg].
+     * @param numerology Active NR subcarrier spacing numerology mu for DL and UL BWPs.
+     * @param initialKoffsetSlots Initial CellSpecificKoffset configured on both gNB PHYs [slots].
+     * @param sib19Periodicity Configured SIB19 refresh/broadcast periodicity.
+     * @param stopTime Simulation stop time for UDP client/sink windows.
+     * @param installTraffic True to install bidirectional UL and DL UDP flows.
+     * @return Populated TransparentCellRig.
+     */
+    static TransparentCellRig BuildTransparentCell(bool useSgp4Orbit,
+                                                   double gw1LonOffsetDeg,
+                                                   double gw2LonOffsetDeg,
+                                                   uint8_t numerology,
+                                                   uint32_t initialKoffsetSlots,
+                                                   Time sib19Periodicity,
+                                                   Time stopTime,
+                                                   bool installTraffic)
+    {
+        Config::Reset();
+        RngSeedManager::ResetNextStreamIndex();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        TransparentCellRig rig;
+        rig.satNodes.Create(1);
+        Vector satGeo(0.0, 0.0, 600000.0);
+        if (useSgp4Orbit)
+        {
+            Ptr<AerospaceSgp4MobilityModel> sgp4 = CreateObject<AerospaceSgp4MobilityModel>();
+            sgp4->SetCircularOrbit(600.0, 53.0, 0.0, 0.0);
+            rig.satNodes.Get(0)->AggregateObject(sgp4);
+            satGeo = sgp4->GetGeographicPosition();
+            rig.satMob = sgp4;
+        }
+        else
+        {
+            Ptr<GeocentricEcefMobilityModel> staticSat =
+                CreateObject<GeocentricEcefMobilityModel>();
+            staticSat->SetGeographicPosition(satGeo);
+            rig.satNodes.Get(0)->AggregateObject(staticSat);
+            rig.satMob = staticSat;
+        }
+
+        rig.ueNodes.Create(1);
+        rig.ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        rig.ueMob->SetGeographicPosition(Vector(satGeo.x, satGeo.y, 0.0));
+        rig.ueNodes.Get(0)->AggregateObject(rig.ueMob);
+
+        rig.gw1Mob = CreateObject<GeocentricEcefMobilityModel>();
+        rig.gw1Mob->SetGeographicPosition(Vector(satGeo.x, satGeo.y + gw1LonOffsetDeg, 0.0));
+
+        rig.gw2Mob = CreateObject<GeocentricEcefMobilityModel>();
+        rig.gw2Mob->SetGeographicPosition(Vector(satGeo.x, satGeo.y + gw2LonOffsetDeg, 0.0));
+
+        rig.twoHopDelay = CreateObject<AerospaceTwoHopPropagationDelayModel>();
+        rig.twoHopDelay->SetTransponderProcessingDelay(MicroSeconds(20));
+        rig.twoHopDelay->SetGatewayForSatellite(rig.satMob, rig.gw1Mob);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.0e9, 10e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.9e9, 10e6, 1));
+
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(rig.twoHopDelay);
+        chHelper->AssignChannelsToBands({bandDl, bandUl});
+        auto allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        rig.epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        rig.epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        rig.bfHelper = CreateObject<IdealBeamformingHelper>();
+        rig.bfHelper->SetAttribute("BeamformingMethod",
+                                   TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset", TimeValue(Seconds(1)));
+
+        rig.nrHelper = CreateObject<NrHelper>();
+        rig.nrHelper->SetEpcHelper(rig.epcHelper);
+        rig.nrHelper->SetBeamformingHelper(rig.bfHelper);
+        rig.nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        rig.nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        // HarqTimeoutSlots = 0 automatically honors dynamic CellSpecificKoffset updates.
+        rig.nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(0));
+        rig.nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        rig.nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(80));
+        rig.nrHelper->SetUeMacAttribute("NumHarqProcess", UintegerValue(32));
+
+        rig.nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        rig.nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        rig.nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        rig.nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+        rig.nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        rig.nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        rig.nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        rig.nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(35.0))));
+
+        auto gnbDevs = rig.nrHelper->InstallGnbDevice(rig.satNodes, allBwps);
+        auto ueDevs = rig.nrHelper->InstallUeDevice(rig.ueNodes, allBwps);
+
+        rig.gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        rig.ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        rig.gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(numerology));
+        rig.gnbDev->GetPhy(0)->SetAttribute("Pattern",
+                                            StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        rig.gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset",
+                                            UintegerValue(initialKoffsetSlots));
+        rig.gnbDev->GetPhy(0)->SetTxPower(46.0);
+
+        rig.gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(numerology));
+        rig.gnbDev->GetPhy(1)->SetAttribute("Pattern",
+                                            StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        rig.gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset",
+                                            UintegerValue(initialKoffsetSlots));
+
+        for (uint32_t cc = 0; cc < rig.gnbDev->GetCcMapSize(); ++cc)
+        {
+            rig.gnbDev->GetPhy(cc)->GetSpectrumPhy()->SetAttribute(
+                "MaxTaResidualTolerance",
+                TimeValue(MicroSeconds(50)));
+        }
+
+        rig.ueDev->GetPhy(0)->SetTxPower(45.0);
+        rig.ueDev->GetPhy(1)->SetTxPower(45.0);
+
+        rig.feederCtrl = CreateObject<AerospaceFeederLinkController>();
+        rig.feederCtrl->SetAttribute("CarrierFrequencyHz", DoubleValue(30.0e9));
+
+        rig.relay = CreateObject<NrNtnTransparentRelay>();
+        rig.relay->Configure(rig.gnbDev, rig.satMob, rig.gw1Mob, rig.twoHopDelay, rig.feederCtrl);
+        rig.relay->AttachUeDevice(rig.ueDev);
+        rig.relay->Start(sib19Periodicity);
+
+        rig.ueTa = CreateObject<NrNtnTimingAdvance>();
+        rig.ueTa->SetUeMobility(rig.ueMob);
+        rig.ueTa->SetSatelliteMobility(rig.satMob);
+        rig.ueTa->SetPropagationDelayModel(rig.twoHopDelay);
+        rig.ueDev->GetPhy(0)->SetNtnTimingAdvance(rig.ueTa);
+        rig.ueDev->GetPhy(1)->SetNtnTimingAdvance(rig.ueTa);
+
+        auto [remoteHost, remoteHostAddr] =
+            rig.epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(0));
+        rig.remoteHost = remoteHost;
+        rig.remoteHostAddr = remoteHostAddr;
+
+        InternetStackHelper internet;
+        internet.Install(rig.ueNodes);
+        rig.ueIp = rig.epcHelper->AssignUeIpv4Address(ueDevs);
+        rig.nrHelper->AttachToGnb(ueDevs.Get(0), gnbDevs.Get(0));
+
+        if (installTraffic)
+        {
+            const uint16_t dlPort = 9710;
+            const uint16_t ulPort = 9711;
+            PacketSinkHelper dlSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), dlPort));
+            PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), ulPort));
+            auto dlSinkApps = dlSinkHelper.Install(rig.ueNodes.Get(0));
+            auto ulSinkApps = ulSinkHelper.Install(rig.remoteHost);
+            dlSinkApps.Start(MilliSeconds(50));
+            dlSinkApps.Stop(stopTime);
+            ulSinkApps.Start(MilliSeconds(50));
+            ulSinkApps.Stop(stopTime);
+            rig.dlSink = DynamicCast<PacketSink>(dlSinkApps.Get(0));
+            rig.ulSink = DynamicCast<PacketSink>(ulSinkApps.Get(0));
+
+            UdpClientHelper dlClient(rig.ueIp.GetAddress(0), dlPort);
+            dlClient.SetAttribute("MaxPackets", UintegerValue(2000));
+            dlClient.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+            dlClient.SetAttribute("PacketSize", UintegerValue(200));
+            auto dlClientApps = dlClient.Install(rig.remoteHost);
+            dlClientApps.Start(MilliSeconds(100));
+            dlClientApps.Stop(stopTime - MilliSeconds(10));
+
+            UdpClientHelper ulClient(rig.remoteHostAddr, ulPort);
+            ulClient.SetAttribute("MaxPackets", UintegerValue(2000));
+            ulClient.SetAttribute("Interval", TimeValue(MilliSeconds(3)));
+            ulClient.SetAttribute("PacketSize", UintegerValue(200));
+            auto ulClientApps = ulClient.Install(rig.ueNodes.Get(0));
+            ulClientApps.Start(MilliSeconds(100));
+            ulClientApps.Stop(stopTime - MilliSeconds(10));
+        }
+
+        return rig;
+    }
+
+    /**
+     * Sub-test 1: Mid-period SwitchGateway() must force immediate SIB19 broadcast carrying GW2's
+     * taCommon without waiting for m_sib19Periodicity, without spamming subsequent slots, so the
+     * UE converges to GW2's taCommon and resumes UL delivery well before the next periodic window.
+     */
+    void VerifyImmediateSib19BroadcastAndUlRecovery()
+    {
+        std::vector<Sib19Event> gnbTxSib19s;
+        std::vector<Sib19Event> ueRxSib19s;
+        Time commonTaGw1 = Seconds(0);
+        Time commonTaGw2 = Seconds(0);
+        Time tpGw2 = Seconds(0);
+        double ueTaCommonAt200ms = 0.0;
+        Time ueResidualTaAt200ms = Seconds(0);
+        uint64_t ulRxBeforeSwitch = 0;
+        uint64_t ulRxAt210ms = 0;
+        uint64_t ulRxAt310ms = 0;
+
+        const Time sib19Period = MilliSeconds(160);
+        const Time switchTime = MilliSeconds(175) - MicroSeconds(100);
+        const Time stopTime = MilliSeconds(350);
+
+        // K_offset = 24 covers both GW1 (~8 ms RTT) and GW2 (~12.7 ms RTT), isolating bug (1).
+        TransparentCellRig rig =
+            BuildTransparentCell(false, 0.0, 10.0, 0, 24, sib19Period, stopTime, true);
+        SimDestroyGuard simGuard;
+
+        rig.gnbDev->GetPhy(0)->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordSib19Msg, &gnbTxSib19s));
+        rig.ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordSib19Msg, &ueRxSib19s));
+
+        commonTaGw1 = rig.relay->GetCurrentCommonTa();
+
+        Simulator::Schedule(switchTime, [&rig, &commonTaGw2, &tpGw2, &ulRxBeforeSwitch]() {
+            ulRxBeforeSwitch = rig.ulSink->GetTotalRx();
+            rig.relay->SwitchGateway(rig.gw2Mob);
+            commonTaGw2 = rig.relay->GetCurrentCommonTa();
+            tpGw2 = rig.twoHopDelay->GetDelay(rig.satMob, rig.ueMob);
+        });
+
+        Simulator::Schedule(MilliSeconds(200), [&rig, &ueTaCommonAt200ms, &ueResidualTaAt200ms]() {
+            ueTaCommonAt200ms = rig.ueTa->GetTaCommonInfo().taCommonSec;
+            ueResidualTaAt200ms = rig.ueTa->GetResidualTaError(Simulator::Now());
+        });
+
+        Simulator::Schedule(MilliSeconds(210), [&rig, &ulRxAt210ms]() {
+            ulRxAt210ms = rig.ulSink->GetTotalRx();
+        });
+
+        Simulator::Schedule(MilliSeconds(310), [&rig, &ulRxAt310ms]() {
+            ulRxAt310ms = rig.ulSink->GetTotalRx();
+        });
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_GT(commonTaGw2,
+                              commonTaGw1 + MilliSeconds(2),
+                              "Sub-test 1 precondition: GW2 common TA must exceed GW1 by > 2 ms");
+        NS_TEST_ASSERT_MSG_GT(ulRxBeforeSwitch,
+                              1000u,
+                              "Sub-test 1 precondition: pre-switchover UL UDP must flow on GW1");
+
+        // Locate first gNB SIB19 TX at or after switchTime.
+        const Sib19Event* firstPostTx = nullptr;
+        uint32_t spamCount = 0;
+        for (const auto& ev : gnbTxSib19s)
+        {
+            if (ev.time >= switchTime)
+            {
+                if (!firstPostTx)
+                {
+                    firstPostTx = &ev;
+                }
+                else if (ev.time <= firstPostTx->time + MilliSeconds(100))
+                {
+                    ++spamCount;
+                }
+            }
+        }
+        NS_TEST_ASSERT_MSG_NE(
+            firstPostTx,
+            nullptr,
+            "Sub-test 1: gNB must transmit SIB19 after mid-period SwitchGateway()");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            firstPostTx->time,
+            switchTime + MilliSeconds(2),
+            "Sub-test 1: SwitchGateway() must force immediate SIB19 broadcast within <= 2 ms "
+            "instead of waiting up to full m_sib19Periodicity (160 ms); got delay "
+                << (firstPostTx->time - switchTime).As(Time::MS));
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            firstPostTx->sib19.taCommonSec,
+            commonTaGw2.GetSeconds(),
+            1e-6,
+            "Sub-test 1: immediate post-switchover SIB19 must carry GW2 taCommonSec");
+        NS_TEST_EXPECT_MSG_EQ(
+            spamCount,
+            0u,
+            "Sub-test 1: forced SIB19 flag must reset after broadcast (no per-slot SIB19 flood)");
+
+        // Locate first UE SIB19 RX after switchTime carrying GW2 taCommon.
+        const Sib19Event* firstPostRx = nullptr;
+        for (const auto& ev : ueRxSib19s)
+        {
+            if (ev.time >= switchTime &&
+                std::abs(ev.sib19.taCommonSec - commonTaGw2.GetSeconds()) < 1e-5)
+            {
+                firstPostRx = &ev;
+                break;
+            }
+        }
+        NS_TEST_EXPECT_MSG_NE(
+            firstPostRx,
+            nullptr,
+            "Sub-test 1: UE must receive immediate post-switchover SIB19 with GW2 taCommon");
+        if (firstPostRx)
+        {
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                firstPostRx->time,
+                switchTime + tpGw2 + MilliSeconds(3),
+                "Sub-test 1: UE must receive immediate GW2 SIB19 within 1-way Tp_GW2 + 3 ms "
+                "(got delay "
+                    << (firstPostRx->time - switchTime).As(Time::MS) << ")");
+        }
+
+        // At t = 200 ms (120 ms BEFORE the old 320 ms periodic broadcast), UE must already have
+        // GW2's taCommon and near-zero residual TA error.
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueTaCommonAt200ms,
+            commonTaGw2.GetSeconds(),
+            1e-6,
+            "Sub-test 1: UE taCommon at t = 200 ms (120 ms before old periodic SIB19) must match "
+            "GW2");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            std::abs(ueResidualTaAt200ms.GetMicroSeconds()),
+            5,
+            "Sub-test 1: UE residual TA error at t = 200 ms must collapse to <= 5 us (got "
+                << ueResidualTaAt200ms.As(Time::US) << ")");
+
+        // Live UL delivery during [210 ms, 310 ms] (strictly BEFORE old 320 ms periodic window).
+        const uint64_t ulRxPrePeriodic =
+            (ulRxAt310ms >= ulRxAt210ms) ? (ulRxAt310ms - ulRxAt210ms) : 0;
+        NS_TEST_EXPECT_MSG_GT(
+            ulRxPrePeriodic,
+            2000u,
+            "Sub-test 1: live UL UDP must succeed during [210, 310] ms before the old 320 ms "
+            "periodic SIB19 window (stale GW1 taCommon causes 100% UL loss)");
+    }
+
+    /**
+     * Sub-test 2: Switching to a farther gateway whose 2-hop RTT exceeds initial
+     * CellSpecificKoffset must dynamically update CellSpecificKoffset on all gNB PHYs (DL and UL
+     * BWPs, scaled by each BWP's slot period) and broadcast the updated K_offset in SIB19 so UL
+     * traffic does not suffer permanent 100% failure.
+     *
+     * @param numerology NR numerology mu (0 -> 1 ms slots, 1 -> 0.5 ms slots).
+     * @param initialKoffsetSlots Tight GW1-sized initial K_offset [slots] (< GW2 RTT).
+     */
+    void VerifyKoffsetUpdateOnFartherGatewaySwitchover(uint8_t numerology,
+                                                       uint32_t initialKoffsetSlots)
+    {
+        std::vector<Sib19Event> gnbTxSib19s;
+        uint32_t kOffsetDlAfter = 0;
+        uint32_t kOffsetUlAfter = 0;
+        Time rttGw1 = Seconds(0);
+        Time rttGw2 = Seconds(0);
+        Time dlSlotPeriod = Seconds(0);
+        Time ulSlotPeriod = Seconds(0);
+        uint64_t ulRxPreSwitch = 0;
+        uint64_t ulRxAt350ms = 0;
+        uint64_t dlRxAt350ms = 0;
+
+        const Time switchTime = MilliSeconds(220) - MicroSeconds(100);
+        const Time stopTime = MilliSeconds(650);
+
+        // GW1 at nadir (RTT ~ 8.05 ms) -> GW2 at lon +15 deg (elev ~11.1 deg, RTT ~ 16.27 ms).
+        TransparentCellRig rig = BuildTransparentCell(false,
+                                                      0.0,
+                                                      15.0,
+                                                      numerology,
+                                                      initialKoffsetSlots,
+                                                      MilliSeconds(40),
+                                                      stopTime,
+                                                      true);
+        SimDestroyGuard simGuard;
+
+        rig.gnbDev->GetPhy(0)->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordSib19Msg, &gnbTxSib19s));
+
+        rttGw1 = rig.twoHopDelay->GetDelay(rig.satMob, rig.ueMob) * 2;
+        dlSlotPeriod = rig.gnbDev->GetPhy(0)->GetSlotPeriod();
+        ulSlotPeriod = rig.gnbDev->GetPhy(1)->GetSlotPeriod();
+
+        Simulator::Schedule(
+            switchTime,
+            [&rig, &kOffsetDlAfter, &kOffsetUlAfter, &rttGw2, &ulRxPreSwitch]() {
+                ulRxPreSwitch = rig.ulSink->GetTotalRx();
+                rig.relay->SwitchGateway(rig.gw2Mob);
+                kOffsetDlAfter = rig.gnbDev->GetPhy(0)->GetCellSpecificKoffset();
+                kOffsetUlAfter = rig.gnbDev->GetPhy(1)->GetCellSpecificKoffset();
+                rttGw2 = rig.twoHopDelay->GetDelay(rig.satMob, rig.ueMob) * 2;
+            });
+
+        Simulator::Schedule(MilliSeconds(350), [&rig, &ulRxAt350ms, &dlRxAt350ms]() {
+            ulRxAt350ms = rig.ulSink->GetTotalRx();
+            dlRxAt350ms = rig.dlSink->GetTotalRx();
+        });
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+
+        const uint64_t ulRxFinal = rig.ulSink->GetTotalRx();
+        const uint64_t dlRxFinal = rig.dlSink->GetTotalRx();
+        const uint32_t minReqDl = static_cast<uint32_t>(
+            std::ceil(rttGw2.GetSeconds() / dlSlotPeriod.GetSeconds()));
+        const uint32_t minReqUl = static_cast<uint32_t>(
+            std::ceil(rttGw2.GetSeconds() / ulSlotPeriod.GetSeconds()));
+
+        NS_TEST_ASSERT_MSG_LT(
+            rttGw1,
+            ulSlotPeriod * (initialKoffsetSlots + rig.gnbDev->GetPhy(1)->GetN2Delay()),
+            "Sub-test 2 (mu=" << +numerology << ") precondition: initial K2 must cover GW1 RTT");
+        NS_TEST_ASSERT_MSG_GT(
+            rttGw2,
+            ulSlotPeriod * (initialKoffsetSlots + rig.gnbDev->GetPhy(1)->GetN2Delay()),
+            "Sub-test 2 (mu=" << +numerology
+                              << ") precondition: GW2 RTT must exceed initial K2");
+        NS_TEST_ASSERT_MSG_GT(
+            ulRxPreSwitch,
+            1000u,
+            "Sub-test 2 (mu=" << +numerology
+                              << ") precondition: pre-switchover UL UDP must flow on GW1");
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            kOffsetDlAfter,
+            minReqDl,
+            "Sub-test 2 (mu=" << +numerology
+                              << "): SwitchGateway() must raise DL PHY CellSpecificKoffset to "
+                                 "cover GW2 2-hop RTT ("
+                              << minReqDl << " slots); got " << kOffsetDlAfter);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            kOffsetUlAfter,
+            minReqUl,
+            "Sub-test 2 (mu=" << +numerology
+                              << "): SwitchGateway() must raise UL PHY CellSpecificKoffset to "
+                                 "cover GW2 2-hop RTT ("
+                              << minReqUl << " slots); got " << kOffsetUlAfter);
+
+        const Sib19Event* firstPostTx = nullptr;
+        for (const auto& ev : gnbTxSib19s)
+        {
+            if (ev.time >= switchTime)
+            {
+                firstPostTx = &ev;
+                break;
+            }
+        }
+        NS_TEST_ASSERT_MSG_NE(
+            firstPostTx,
+            nullptr,
+            "Sub-test 2 (mu=" << +numerology << "): post-switchover SIB19 must be broadcast");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            firstPostTx->sib19.cellSpecificKoffsetSlots,
+            minReqDl,
+            "Sub-test 2 (mu=" << +numerology
+                              << "): post-switchover SIB19 cellSpecificKoffsetSlots must reflect "
+                                 "updated GW2 K_offset");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            rig.ueDev->GetPhy(0)->GetLastSib19().cellSpecificKoffsetSlots,
+            minReqDl,
+            "Sub-test 2 (mu=" << +numerology
+                              << "): UE last received SIB19 must carry updated GW2 K_offset");
+
+        const uint64_t ulRxPostSteady =
+            (ulRxFinal >= ulRxAt350ms) ? (ulRxFinal - ulRxAt350ms) : 0;
+        const uint64_t dlRxPostSteady =
+            (dlRxFinal >= dlRxAt350ms) ? (dlRxFinal - dlRxAt350ms) : 0;
+        NS_TEST_EXPECT_MSG_GT(
+            ulRxPostSteady,
+            3000u,
+            "Sub-test 2 (mu=" << +numerology
+                              << "): steady-state post-switchover UL UDP [350, 650] ms must "
+                                 "succeed after switching to farther GW2 (stale K_offset causes "
+                                 "permanent 100% UL failure)");
+        NS_TEST_EXPECT_MSG_GT(
+            dlRxPostSteady,
+            3000u,
+            "Sub-test 2 (mu=" << +numerology
+                              << "): steady-state post-switchover DL UDP [350, 650] ms must "
+                                 "succeed after switching to farther GW2");
+    }
+
+    /**
+     * Sub-test 3: In-place SwitchGateway() must flush NrNtnTimingAdvance retarded delay history
+     * so GetRetardedOneWayDelay() never linearly interpolates between GW1 and GW2 delays across
+     * the step, keeping post-switchover UE DL slots aligned to t_tx + Tp_new in both upward
+     * (GW1 -> GW2) and downward (GW2 -> GW1) gateway switchovers.
+     */
+    void VerifyRetardedDelayHistoryFlushAndDlSlotAlignment()
+    {
+        std::vector<MibRxEvent> ueMibRxs;
+        std::vector<Sib19Event> ueSib19Rxs;
+        Time tpGw1 = Seconds(0);
+        Time tpGw2 = Seconds(0);
+        Time retardedTpAt250 = Seconds(0);
+        Time retardedTpAt350 = Seconds(0);
+        uint64_t sfnBefore250 = 0;
+        uint64_t sfnAfter250 = 0;
+        uint64_t sfnBefore350 = 0;
+        uint64_t sfnAfter350 = 0;
+
+        // GW1 at lon +4.0 deg -> Tp_GW1 ~ 4.554 ms (~0.55 ms fractional offset).
+        // GW2 at lon +13.2 deg -> Tp_GW2 ~ 7.509 ms (~0.51 ms fractional offset).
+        // Both switchovers at 249.9 ms (GW1 -> GW2) and 349.9 ms (GW2 -> GW1) place the first
+        // post-switchover DL slot (250 and 350, carrying MIB + immediate SIB19) halfway between
+        // the UE's pre-switchover and post-switchover StartSlot samples (~0.5 * |delta_T_feeder|
+        // interpolation error if m_delayHistory is not flushed).
+        const Time sw1Time = MilliSeconds(250) - MicroSeconds(100);
+        const Time sw2Time = MilliSeconds(350) - MicroSeconds(100);
+        const Time stopTime = MilliSeconds(390);
+
+        TransparentCellRig rig =
+            BuildTransparentCell(false, 4.0, 13.2, 0, 24, MilliSeconds(160), stopTime, false);
+        SimDestroyGuard simGuard;
+
+        rig.ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordUeMibMsg, &ueMibRxs));
+        rig.ueDev->GetPhy(0)->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordSib19Msg, &ueSib19Rxs));
+
+        tpGw1 = rig.twoHopDelay->GetDelay(rig.satMob, rig.ueMob);
+        // Probe exact static GW2 2-hop one-way delay via a temporary switch before t = 0.
+        rig.twoHopDelay->SwitchGateway(rig.satMob, rig.gw2Mob);
+        tpGw2 = rig.twoHopDelay->GetDelay(rig.satMob, rig.ueMob);
+        rig.twoHopDelay->SwitchGateway(rig.satMob, rig.gw1Mob);
+
+        const Time arr250 = MilliSeconds(250) + tpGw2;
+        const Time arr350 = MilliSeconds(350) + tpGw1;
+
+        Simulator::Schedule(sw1Time, [&rig]() { rig.relay->SwitchGateway(rig.gw2Mob); });
+
+        Simulator::Schedule(arr250 - MicroSeconds(50), [&rig, &sfnBefore250]() {
+            sfnBefore250 = rig.ueDev->GetPhy(0)->GetCurrentSfnSf().Normalize();
+        });
+        Simulator::Schedule(arr250 + MicroSeconds(50), [&rig, &sfnAfter250, &retardedTpAt250]() {
+            sfnAfter250 = rig.ueDev->GetPhy(0)->GetCurrentSfnSf().Normalize();
+            retardedTpAt250 = rig.ueTa->GetRetardedOneWayDelay(MilliSeconds(250));
+        });
+
+        Simulator::Schedule(sw2Time, [&rig]() { rig.relay->SwitchGateway(rig.gw1Mob); });
+
+        Simulator::Schedule(arr350 - MicroSeconds(50), [&rig, &sfnBefore350]() {
+            sfnBefore350 = rig.ueDev->GetPhy(0)->GetCurrentSfnSf().Normalize();
+        });
+        Simulator::Schedule(arr350 + MicroSeconds(50), [&rig, &sfnAfter350, &retardedTpAt350]() {
+            sfnAfter350 = rig.ueDev->GetPhy(0)->GetCurrentSfnSf().Normalize();
+            retardedTpAt350 = rig.ueTa->GetRetardedOneWayDelay(MilliSeconds(350));
+        });
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+
+        const Time deltaTp = (tpGw2 > tpGw1) ? (tpGw2 - tpGw1) : (tpGw1 - tpGw2);
+        NS_TEST_ASSERT_MSG_GT(
+            deltaTp,
+            MilliSeconds(2),
+            "Sub-test 3 precondition: |Tp_GW2 - Tp_GW1| must exceed 2 ms");
+
+        // Upward switchover GW1 -> GW2 (slot 250): no GW1/GW2 linear interpolation.
+        const Time err250 = (retardedTpAt250 > tpGw2) ? (retardedTpAt250 - tpGw2)
+                                                      : (tpGw2 - retardedTpAt250);
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            err250,
+            MicroSeconds(5),
+            "Sub-test 3 (GW1->GW2): GetRetardedOneWayDelay(250 ms) must match Tp_GW2 ("
+                << tpGw2.As(Time::US) << ") without cross-step interpolation; got "
+                << retardedTpAt250.As(Time::US) << " (err=" << err250.As(Time::US) << ")");
+        NS_TEST_EXPECT_MSG_EQ(
+            sfnBefore250,
+            249u,
+            "Sub-test 3 (GW1->GW2): UE DL slot 250 must not start prematurely before "
+            "250 ms + Tp_GW2 (cross-step interpolation starts slot 250 ~1.5 ms early)");
+        NS_TEST_EXPECT_MSG_EQ(
+            sfnAfter250,
+            250u,
+            "Sub-test 3 (GW1->GW2): UE DL PHY must be in slot 250 right after 250 ms + Tp_GW2");
+
+        // Downward switchover GW2 -> GW1 (slot 350): no GW2/GW1 linear interpolation.
+        const Time err350 = (retardedTpAt350 > tpGw1) ? (retardedTpAt350 - tpGw1)
+                                                      : (tpGw1 - retardedTpAt350);
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            err350,
+            MicroSeconds(5),
+            "Sub-test 3 (GW2->GW1): GetRetardedOneWayDelay(350 ms) must match Tp_GW1 ("
+                << tpGw1.As(Time::US) << ") without cross-step interpolation; got "
+                << retardedTpAt350.As(Time::US) << " (err=" << err350.As(Time::US) << ")");
+        NS_TEST_EXPECT_MSG_EQ(
+            sfnBefore350,
+            349u,
+            "Sub-test 3 (GW2->GW1): UE DL PHY must still be in slot 349 before 350 ms + Tp_GW1");
+        NS_TEST_EXPECT_MSG_EQ(
+            sfnAfter350,
+            350u,
+            "Sub-test 3 (GW2->GW1): UE DL slot 350 must align to 350 ms + Tp_GW1 (cross-step "
+            "interpolation delays slot 350 ~1.5 ms late)");
+
+        // Verify gNB slot 250 and slot 350 MIBs arrive during UE DL slot 250 and 350.
+        bool matchedMib250 = false;
+        bool matchedMib350 = false;
+        for (const auto& mib : ueMibRxs)
+        {
+            if (mib.time >= arr250 && mib.time <= arr250 + MicroSeconds(200) &&
+                mib.sfn.Normalize() == 250u)
+            {
+                matchedMib250 = true;
+            }
+            if (mib.time >= arr350 && mib.time <= arr350 + MicroSeconds(200) &&
+                mib.sfn.Normalize() == 350u)
+            {
+                matchedMib350 = true;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            matchedMib250,
+            true,
+            "Sub-test 3 (GW1->GW2): gNB slot 250 MIB must be received while UE DL slot == 250");
+        NS_TEST_EXPECT_MSG_EQ(
+            matchedMib350,
+            true,
+            "Sub-test 3 (GW2->GW1): gNB slot 350 MIB must be received while UE DL slot == 350");
+
+        // Verify the immediate post-switchover SIB19 broadcasts also arrive on aligned slots.
+        bool matchedSib19At250 = false;
+        bool matchedSib19At350 = false;
+        for (const auto& sib : ueSib19Rxs)
+        {
+            if (sib.time >= arr250 && sib.time <= arr250 + MicroSeconds(200) &&
+                sib.sfn.Normalize() == 250u)
+            {
+                matchedSib19At250 = true;
+            }
+            if (sib.time >= arr350 && sib.time <= arr350 + MicroSeconds(200) &&
+                sib.sfn.Normalize() == 350u)
+            {
+                matchedSib19At350 = true;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            matchedSib19At250,
+            true,
+            "Sub-test 3 (GW1->GW2): immediate slot 250 SIB19 must arrive on aligned UE slot 250");
+        NS_TEST_EXPECT_MSG_EQ(
+            matchedSib19At350,
+            true,
+            "Sub-test 3 (GW2->GW1): immediate slot 350 SIB19 must arrive on aligned UE slot 350");
+    }
+
+    /**
+     * Sub-test 4: Combined end-to-end verification on an orbiting SGP4 LEO-600 transparent link
+     * exercising immediate SIB19 update, dynamic CellSpecificKoffset enlargement, and retarded
+     * delay history flush jointly under active bidirectional UL/DL traffic.
+     */
+    void VerifyOrbitingSgp4CombinedSwitchover()
+    {
+        std::vector<Sib19Event> gnbTxSib19s;
+        uint32_t kOffsetDlAfter = 0;
+        uint32_t kOffsetUlAfter = 0;
+        Time commonTaGw2 = Seconds(0);
+        Time tpGw2AtSwitch = Seconds(0);
+        Time rttGw2AtSwitch = Seconds(0);
+        Time retardedTpAt180 = Seconds(0);
+        double ueTaCommonAt210ms = 0.0;
+        Time ueResidualTaAt210ms = Seconds(0);
+        uint64_t ulRxBeforeSwitch = 0;
+        uint64_t ulRxAt220ms = 0;
+        uint64_t ulRxAt310ms = 0;
+        uint64_t ulRxAt350ms = 0;
+        uint64_t dlRxAt220ms = 0;
+
+        const Time sib19Period = MilliSeconds(160);
+        const Time switchTime = MilliSeconds(180) - MicroSeconds(100);
+        const Time stopTime = MilliSeconds(620);
+
+        // Moving SGP4 LEO-600 satellite, GW1 at lon +4.0 deg (Tp ~ 4.55 ms, RTT ~ 9.1 ms,
+        // initial K_offset = 10 -> K2 = 12 ms > 9.1 ms) -> GW2 at lon +15 deg (RTT ~ 16.3 ms >
+        // initial K2 = 12 ms), long SIB19 periodicity = 160 ms.
+        TransparentCellRig rig =
+            BuildTransparentCell(true, 4.0, 15.0, 0, 10, sib19Period, stopTime, true);
+        SimDestroyGuard simGuard;
+
+        rig.gnbDev->GetPhy(0)->TraceConnectWithoutContext(
+            "GnbPhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(&RecordSib19Msg, &gnbTxSib19s));
+
+        const Time dlSlotPeriod = rig.gnbDev->GetPhy(0)->GetSlotPeriod();
+        const Time ulSlotPeriod = rig.gnbDev->GetPhy(1)->GetSlotPeriod();
+
+        Simulator::Schedule(
+            switchTime,
+            [&rig,
+             &kOffsetDlAfter,
+             &kOffsetUlAfter,
+             &commonTaGw2,
+             &tpGw2AtSwitch,
+             &rttGw2AtSwitch,
+             &ulRxBeforeSwitch,
+             &retardedTpAt180]() {
+                ulRxBeforeSwitch = rig.ulSink->GetTotalRx();
+                rig.relay->SwitchGateway(rig.gw2Mob);
+                kOffsetDlAfter = rig.gnbDev->GetPhy(0)->GetCellSpecificKoffset();
+                kOffsetUlAfter = rig.gnbDev->GetPhy(1)->GetCellSpecificKoffset();
+                commonTaGw2 = rig.relay->GetCurrentCommonTa();
+                tpGw2AtSwitch = rig.twoHopDelay->GetDelay(rig.satMob, rig.ueMob);
+                rttGw2AtSwitch = tpGw2AtSwitch * 2;
+                Simulator::Schedule(tpGw2AtSwitch + MicroSeconds(150),
+                                    [&rig, &retardedTpAt180]() {
+                                        retardedTpAt180 =
+                                            rig.ueTa->GetRetardedOneWayDelay(MilliSeconds(180));
+                                    });
+            });
+
+        Simulator::Schedule(MilliSeconds(210), [&rig, &ueTaCommonAt210ms, &ueResidualTaAt210ms]() {
+            ueTaCommonAt210ms = rig.ueTa->GetTaCommonInfo().taCommonSec;
+            ueResidualTaAt210ms = rig.ueTa->GetResidualTaError(Simulator::Now());
+        });
+        Simulator::Schedule(MilliSeconds(220), [&rig, &ulRxAt220ms, &dlRxAt220ms]() {
+            ulRxAt220ms = rig.ulSink->GetTotalRx();
+            dlRxAt220ms = rig.dlSink->GetTotalRx();
+        });
+        Simulator::Schedule(MilliSeconds(310), [&rig, &ulRxAt310ms]() {
+            ulRxAt310ms = rig.ulSink->GetTotalRx();
+        });
+        Simulator::Schedule(MilliSeconds(350), [&rig, &ulRxAt350ms]() {
+            ulRxAt350ms = rig.ulSink->GetTotalRx();
+        });
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+
+        const uint64_t ulRxFinal = rig.ulSink->GetTotalRx();
+        const uint64_t dlRxFinal = rig.dlSink->GetTotalRx();
+        const uint32_t minReqDl = static_cast<uint32_t>(
+            std::ceil(rttGw2AtSwitch.GetSeconds() / dlSlotPeriod.GetSeconds()));
+        const uint32_t minReqUl = static_cast<uint32_t>(
+            std::ceil(rttGw2AtSwitch.GetSeconds() / ulSlotPeriod.GetSeconds()));
+
+        NS_TEST_ASSERT_MSG_GT(ulRxBeforeSwitch,
+                              1000u,
+                              "Sub-test 4 precondition: pre-switchover UL UDP must flow on GW1");
+
+        // (1) Immediate SIB19 broadcast within <= 2 ms of switchover.
+        const Sib19Event* firstPostTx = nullptr;
+        for (const auto& ev : gnbTxSib19s)
+        {
+            if (ev.time >= switchTime)
+            {
+                firstPostTx = &ev;
+                break;
+            }
+        }
+        NS_TEST_ASSERT_MSG_NE(firstPostTx, nullptr, "Sub-test 4: post-switchover SIB19 required");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            firstPostTx->time,
+            switchTime + MilliSeconds(2),
+            "Sub-test 4: SGP4 SwitchGateway() must force immediate SIB19 broadcast within <= 2 ms");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            firstPostTx->sib19.taCommonSec,
+            commonTaGw2.GetSeconds(),
+            5e-5,
+            "Sub-test 4: immediate SIB19 taCommonSec must track moving SGP4 GW2 delay");
+
+        // (2) Dynamic K_offset update on both DL and UL PHYs + SIB19.
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(kOffsetDlAfter,
+                                    minReqDl,
+                                    "Sub-test 4: DL PHY CellSpecificKoffset must cover GW2 RTT");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(kOffsetUlAfter,
+                                    minReqUl,
+                                    "Sub-test 4: UL PHY CellSpecificKoffset must cover GW2 RTT");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            firstPostTx->sib19.cellSpecificKoffsetSlots,
+            minReqDl,
+            "Sub-test 4: immediate SIB19 cellSpecificKoffsetSlots must reflect updated K_offset");
+
+        // (3) Retarded delay history flush (no GW1/GW2 cross-step interpolation).
+        const Time retardedErr = (retardedTpAt180 > tpGw2AtSwitch)
+                                     ? (retardedTpAt180 - tpGw2AtSwitch)
+                                     : (tpGw2AtSwitch - retardedTpAt180);
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            retardedErr,
+            MicroSeconds(50),
+            "Sub-test 4: GetRetardedOneWayDelay(180 ms) must track GW2 delay without cross-step "
+            "interpolation (got err="
+                << retardedErr.As(Time::US) << ")");
+
+        // Rapid UE TA convergence and bidirectional UL/DL delivery before & after old 320 ms
+        // periodic boundary.
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueTaCommonAt210ms,
+            commonTaGw2.GetSeconds(),
+            1e-4,
+            "Sub-test 4: UE taCommon at t = 210 ms must already reflect GW2");
+        NS_TEST_EXPECT_MSG_LT_OR_EQ(
+            std::abs(ueResidualTaAt210ms.GetMicroSeconds()),
+            50,
+            "Sub-test 4: UE residual TA error at t = 210 ms must stay <= 50 us");
+
+        const uint64_t ulRxPrePeriodic =
+            (ulRxAt310ms >= ulRxAt220ms) ? (ulRxAt310ms - ulRxAt220ms) : 0;
+        const uint64_t ulRxPostSteady =
+            (ulRxFinal >= ulRxAt350ms) ? (ulRxFinal - ulRxAt350ms) : 0;
+        const uint64_t dlRxPost =
+            (dlRxFinal >= dlRxAt220ms) ? (dlRxFinal - dlRxAt220ms) : 0;
+
+        NS_TEST_EXPECT_MSG_GT(
+            ulRxPrePeriodic,
+            1000u,
+            "Sub-test 4: SGP4 UL UDP must resume during [220, 310] ms before old 320 ms periodic "
+            "SIB19");
+        NS_TEST_EXPECT_MSG_GT(
+            ulRxPostSteady,
+            3000u,
+            "Sub-test 4: SGP4 steady-state UL UDP [350, 620] ms must flow on farther GW2");
+        NS_TEST_EXPECT_MSG_GT(
+            dlRxPost,
+            3000u,
+            "Sub-test 4: SGP4 post-switchover DL UDP [220, 620] ms must flow on farther GW2");
+    }
+
+    void DoRun() override
+    {
+        VerifyImmediateSib19BroadcastAndUlRecovery();
+        VerifyKoffsetUpdateOnFartherGatewaySwitchover(0, 10);
+        VerifyKoffsetUpdateOnFartherGatewaySwitchover(1, 19);
+        VerifyRetardedDelayHistoryFlushAndDlSlotAlignment();
+        VerifyOrbitingSgp4CombinedSwitchover();
+    }
+};
+
 class NrNtnPayloadArchitectureTestSuite : public TestSuite
 {
   public:
@@ -13586,6 +14580,8 @@ class NrNtnPayloadArchitectureTestSuite : public TestSuite
         AddTestCase(new NrNtnHelperChoDopplerRlcPdcpWiringTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnS1apDelayProxyLifetimeSafetyTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnHelperIslWalkerTopologyTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnTransparentSwitchGatewaySyncKoffsetHistoryTestCase(),
+                    Duration::QUICK);
     }
 };
 

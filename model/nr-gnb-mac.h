@@ -139,6 +139,20 @@ class NR_EXPORT NrGnbMac : public Object
     virtual void DoSlotUlIndication(const SfnSf& sfnSf, LteNrTddSlotType type);
 
     /**
+     * @brief Forward UL slot relocation from PHY to the MAC scheduler when CellSpecificKoffset
+     *        increases mid-simulation.
+     *
+     * @param oldSfn Original scheduled UL slot SfnSf.
+     * @param newSfn Destination UL slot SfnSf.
+     * @param keepOldUlCtrl True if @p oldSfn remains a DL-capable TDD slot whose upcoming
+     *                      ScheduleDl() must still reserve UL CTRL symbols at @p oldSfn.
+     * @return True if scheduler bookkeeping migrated cleanly, false to decline migration.
+     */
+    virtual bool DoRelocateUlSlotAllocation(const SfnSf& oldSfn,
+                                            const SfnSf& newSfn,
+                                            bool keepOldUlCtrl);
+
+    /**
      * @brief Set the current sfn
      * @param sfn Current sfn
      */
