@@ -26149,6 +26149,2464 @@ class NrNtnUeRrcHoRlcMaxRetxAndRachLessEventTestCase : public TestCase
     }
 };
 
+
+/**
+ * @ingroup tests
+ * @brief Spy NrEpcX2SapProvider recording every outgoing X2 HANDOVER REQUEST, HANDOVER CANCEL,
+ *        SN STATUS TRANSFER, and UE CONTEXT RELEASE with simulation timestamps.
+ */
+class ChoLifecycleX2SapProvider : public NrEpcX2SapProvider
+{
+  public:
+    /// Timestamped record of an outgoing X2 HANDOVER REQUEST.
+    struct HoReqRecord
+    {
+        Time time;                   ///< Transmission timestamp
+        HandoverRequestParams params; ///< Outgoing X2 HANDOVER REQUEST parameters
+    };
+
+    /// Timestamped record of an outgoing X2 HANDOVER CANCEL.
+    struct HoCancelRecord
+    {
+        Time time;                  ///< Transmission timestamp
+        HandoverCancelParams params; ///< Outgoing X2 HANDOVER CANCEL parameters
+    };
+
+    /// Timestamped record of an outgoing X2 SN STATUS TRANSFER.
+    struct SnStatusRecord
+    {
+        Time time;                    ///< Transmission timestamp
+        SnStatusTransferParams params; ///< Outgoing X2 SN STATUS TRANSFER parameters
+    };
+
+    void SendHandoverRequest(HandoverRequestParams params) override
+    {
+        hoRequests.push_back({Simulator::Now(), params});
+        if (onHandoverRequest)
+        {
+            onHandoverRequest(params);
+        }
+    }
+
+    void SendHandoverRequestAck(HandoverRequestAckParams /*params*/) override
+    {
+    }
+
+    void SendHandoverPreparationFailure(HandoverPreparationFailureParams /*params*/) override
+    {
+    }
+
+    void SendSnStatusTransfer(SnStatusTransferParams params) override
+    {
+        snStatusTransfers.push_back({Simulator::Now(), params});
+    }
+
+    void SendUeContextRelease(UeContextReleaseParams params) override
+    {
+        ueCtxReleases.push_back(params);
+    }
+
+    void SendLoadInformation(LoadInformationParams /*params*/) override
+    {
+    }
+
+    void SendResourceStatusUpdate(ResourceStatusUpdateParams /*params*/) override
+    {
+    }
+
+    void SendUeData(UeDataParams /*params*/) override
+    {
+    }
+
+    void SendHandoverCancel(HandoverCancelParams params) override
+    {
+        hoCancels.push_back({Simulator::Now(), params});
+    }
+
+    /**
+     * @brief Count outgoing X2 HANDOVER CANCEL messages targeting @p targetCellId starting from
+     *        index @p fromIdx.
+     *
+     * @param targetCellId Target cell ID to match.
+     * @param fromIdx Starting index in #hoCancels.
+     * @return Matching cancel count.
+     */
+    uint32_t CountCancelsForCell(uint16_t targetCellId, std::size_t fromIdx = 0) const
+    {
+        uint32_t count = 0;
+        for (std::size_t i = fromIdx; i < hoCancels.size(); ++i)
+        {
+            if (hoCancels[i].params.targetCellId == targetCellId)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Find the latest outgoing X2 HANDOVER REQUEST targeting @p targetCellId and matching
+     *        @p cause.
+     *
+     * @param targetCellId Target physical cell ID.
+     * @param cause Expected X2 handover cause.
+     * @param out Output parameter populated if found.
+     * @return True if a matching request was recorded.
+     */
+    bool FindLatestHoReq(uint16_t targetCellId,
+                         uint16_t cause,
+                         HandoverRequestParams& out) const
+    {
+        for (auto it = hoRequests.rbegin(); it != hoRequests.rend(); ++it)
+        {
+            if (it->params.targetCellId == targetCellId && it->params.cause == cause)
+            {
+                out = it->params;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<HoReqRecord> hoRequests;                ///< Recorded outgoing X2 HANDOVER REQUESTs
+    std::vector<HoCancelRecord> hoCancels;              ///< Recorded outgoing X2 HANDOVER CANCELs
+    std::vector<SnStatusRecord> snStatusTransfers;      ///< Recorded outgoing X2 SN STATUS TRANSFERs
+    std::vector<UeContextReleaseParams> ueCtxReleases;  ///< Recorded outgoing UE CONTEXT RELEASEs
+    std::function<void(const HandoverRequestParams&)>
+        onHandoverRequest; ///< Optional callback invoked on each outgoing HANDOVER REQUEST
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrGnbRrcSapUser recording every RRCReconfiguration and decoding per-target
+ *        handover commands encoded as 4-byte (targetCellId, targetRnti) payloads.
+ */
+class ChoLifecycleGnbRrcSapUser : public NrGnbRrcSapUser
+{
+  public:
+    /// Timestamped record of an outgoing RrcConnectionReconfiguration.
+    struct ReconfigRecord
+    {
+        Time time;                             ///< Transmission timestamp
+        uint16_t rnti{0};                      ///< Destination UE C-RNTI
+        RrcConnectionReconfiguration msg{};    ///< Full RRC reconfiguration message
+    };
+
+    /**
+     * @brief Encode (targetCellId, targetRnti) into a 4-byte handover command packet payload.
+     *
+     * @param targetCellId Target physical cell ID.
+     * @param targetRnti Target allocated C-RNTI.
+     * @return Encoded packet consumed by DecodeHandoverCommand().
+     */
+    static Ptr<Packet> PackTargetHoCmd(uint16_t targetCellId, uint16_t targetRnti)
+    {
+        uint8_t buf[4];
+        buf[0] = static_cast<uint8_t>((targetCellId >> 8) & 0xFFu);
+        buf[1] = static_cast<uint8_t>(targetCellId & 0xFFu);
+        buf[2] = static_cast<uint8_t>((targetRnti >> 8) & 0xFFu);
+        buf[3] = static_cast<uint8_t>(targetRnti & 0xFFu);
+        return Create<Packet>(buf, 4);
+    }
+
+    void SetupUe(uint16_t rnti, SetupUeParameters /*params*/) override
+    {
+        if (gnbRrcSapProvider)
+        {
+            NrGnbRrcSapProvider::CompleteSetupUeParameters csup{};
+            csup.srb0SapUser = &srb0Spy;
+            csup.srb1SapUser = &srb1Spy;
+            gnbRrcSapProvider->CompleteSetupUe(rnti, csup);
+        }
+    }
+
+    void RemoveUe(uint16_t /*rnti*/) override
+    {
+    }
+
+    void SendSystemInformation(uint16_t /*cellId*/, SystemInformation /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionSetup(uint16_t /*rnti*/, RrcConnectionSetup /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReconfiguration(uint16_t rnti,
+                                          RrcConnectionReconfiguration msg) override
+    {
+        reconfigs.push_back({Simulator::Now(), rnti, msg});
+        if (onReconfig)
+        {
+            onReconfig(rnti, msg);
+        }
+    }
+
+    void SendRrcConnectionReestablishment(uint16_t /*rnti*/,
+                                          RrcConnectionReestablishment /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReestablishmentReject(uint16_t /*rnti*/,
+                                                RrcConnectionReestablishmentReject /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionRelease(uint16_t /*rnti*/, RrcConnectionRelease /*msg*/) override
+    {
+    }
+
+    void SendRrcConnectionReject(uint16_t /*rnti*/, RrcConnectionReject /*msg*/) override
+    {
+    }
+
+    Ptr<Packet> EncodeHandoverPreparationInformation(HandoverPreparationInfo /*msg*/) override
+    {
+        return Create<Packet>(10);
+    }
+
+    HandoverPreparationInfo DecodeHandoverPreparationInformation(Ptr<Packet> /*p*/) override
+    {
+        return HandoverPreparationInfo{};
+    }
+
+    Ptr<Packet> EncodeHandoverCommand(RrcConnectionReconfiguration msg) override
+    {
+        return PackTargetHoCmd(msg.mobilityControlInfo.targetPhysCellId,
+                               msg.mobilityControlInfo.newUeIdentity);
+    }
+
+    RrcConnectionReconfiguration DecodeHandoverCommand(Ptr<Packet> p) override
+    {
+        RrcConnectionReconfiguration cmd{};
+        cmd.haveMobilityControlInfo = true;
+        cmd.haveNonCriticalExtension = false;
+        if (p && p->GetSize() >= 4u)
+        {
+            uint8_t buf[4] = {0, 0, 0, 0};
+            p->CopyData(buf, 4);
+            cmd.mobilityControlInfo.targetPhysCellId =
+                static_cast<uint16_t>((static_cast<uint16_t>(buf[0]) << 8) | buf[1]);
+            cmd.mobilityControlInfo.newUeIdentity =
+                static_cast<uint16_t>((static_cast<uint16_t>(buf[2]) << 8) | buf[3]);
+        }
+        return cmd;
+    }
+
+    NrGnbRrcSapProvider* gnbRrcSapProvider{nullptr}; ///< Target NrGnbRrc SAP provider
+    RrcDispStubRlcSapUser srb0Spy;                   ///< Safe SRB0 RLC SAP user spy
+    RrcDispSpyPdcpSapUser srb1Spy;                   ///< Safe SRB1 PDCP SAP user spy
+    std::vector<ReconfigRecord> reconfigs;           ///< Captured RRC reconfigurations
+    std::function<void(uint16_t, const RrcConnectionReconfiguration&)>
+        onReconfig; ///< Optional callback invoked on every SendRrcConnectionReconfiguration
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrHandoverManagementSapProvider capturing NotifyChoCompleted callbacks.
+ */
+class ChoLifecycleHoMgmtSapProvider : public NrHandoverManagementSapProvider
+{
+  public:
+    void ReportUeMeas(uint16_t /*rnti*/, NrRrcSap::MeasResults /*measResults*/) override
+    {
+    }
+
+    void NotifyUeConnected(uint16_t rnti) override
+    {
+        connectedRntis.push_back(rnti);
+    }
+
+    void NotifyChoCompleted(uint16_t rnti, uint16_t targetCellId) override
+    {
+        choCompletions.emplace_back(rnti, targetCellId);
+    }
+
+    std::vector<uint16_t> connectedRntis;                ///< Recorded NotifyUeConnected RNTIs
+    std::vector<std::pair<uint16_t, uint16_t>> choCompletions; ///< Recorded (rnti, targetCellId)
+};
+
+/**
+ * @ingroup tests
+ * @brief Lightweight standalone source NrGnbRrc harness for deterministic CHO preparation,
+ *        cancellation, head-of-line, and condReconfigId lifecycle tests.
+ *
+ * All stack-allocated spies and trace counters are declared before ns-3 Ptr members, and the
+ * RAII destructor disposes every UE manager, DRB/SRB entity, NrGnbRrc, and BandwidthPartGnb
+ * and calls Simulator::Destroy() before any stack spy unwinds.
+ */
+struct ChoLifecycleGnbHarness
+{
+    static constexpr uint16_t kSourceCellId = 1; ///< Source gNB physical cell ID
+    static constexpr uint8_t kAmQfi = 1;         ///< Default AM DRB QoS flow ID (DRB 3)
+    static constexpr uint32_t kLiveDlSn = 5;     ///< Pre-HO source AM PDCP TX SN
+    static constexpr uint32_t kLiveUlSn = 3;     ///< Pre-HO source AM PDCP RX SN
+
+    HoDrbQfiSpyMacSapProvider macSpy;       ///< MAC SAP spy
+    RrcDispStubGnbCmacSapProvider cmacStub; ///< CMAC SAP stub
+    RrcDispStubGnbCphySapProvider cphyStub; ///< CPHY SAP stub
+    HoDrbQfiSpyCcmRrcSapProvider ccmSpy;    ///< CCM SAP spy
+    HoDrbQfiSpyS1SapProvider s1Spy;         ///< S1 SAP spy
+    ChoLifecycleX2SapProvider x2Spy;        ///< X2 SAP spy
+    ChoLifecycleGnbRrcSapUser rrcUserSpy;   ///< RRC SAP user spy
+    ChoLifecycleHoMgmtSapProvider hoMgmtSpy; ///< Handover management SAP spy
+    uint32_t prepFailureTraceCount{0};      ///< HandoverFailurePreparation trace count
+
+    Ptr<NrGnbRrc> gnbRrc;      ///< Source NrGnbRrc under test
+    Ptr<BandwidthPartGnb> bwp; ///< Single serving BWP carrier
+
+    /**
+     * @brief Initialize standalone source NrGnbRrc (cell 1) with AM RLC bearers and spies.
+     *
+     * @param prepTimeout TRELOCprep duration configured on HandoverPreparationTimeoutDuration.
+     */
+    void Init(Time prepTimeout = MilliSeconds(200))
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbRrc = CreateObject<NrGnbRrc>();
+        gnbRrc->GetNrCcmRrcSapUser()->SetNumberOfComponentCarriers(1);
+        gnbRrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_AM_ALWAYS));
+        gnbRrc->SetAttribute("EnableRachLessHandover", BooleanValue(true));
+        gnbRrc->SetAttribute("HandoverPreparationTimeoutDuration", TimeValue(prepTimeout));
+
+        rrcUserSpy.gnbRrcSapProvider = gnbRrc->GetNrGnbRrcSapProvider();
+        gnbRrc->SetNrGnbCmacSapProvider(&cmacStub, 0);
+        gnbRrc->SetNrGnbCphySapProvider(&cphyStub, 0);
+        gnbRrc->SetNrCcmRrcSapProvider(&ccmSpy);
+        gnbRrc->SetNrMacSapProvider(&macSpy);
+        gnbRrc->SetS1SapProvider(&s1Spy);
+        gnbRrc->SetEpcX2SapProvider(&x2Spy);
+        gnbRrc->SetNrGnbRrcSapUser(&rrcUserSpy);
+        gnbRrc->SetNrHandoverManagementSapProvider(&hoMgmtSpy);
+        gnbRrc->SetForwardUpCallback(MakeCallback(+[](Ptr<Packet>) {}));
+        gnbRrc->TraceConnectWithoutContext(
+            "HandoverFailurePreparation",
+            MakeBoundCallback(
+                +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                &prepFailureTraceCount));
+
+        bwp = CreateObject<BandwidthPartGnb>();
+        bwp->SetCellId(kSourceCellId);
+        bwp->SetBwpId(0);
+        Ptr<NrGnbPhy> phy = CreateObject<NrGnbPhy>();
+        Ptr<NrGnbMac> mac = CreateObject<NrGnbMac>();
+        Ptr<NrMacSchedulerTdmaRR> sched = CreateObject<NrMacSchedulerTdmaRR>();
+        phy->SetPhySapUser(mac->GetPhySapUser());
+        mac->SetNrMacSchedSapProvider(sched->GetMacSchedSapProvider());
+        sched->SetMacSchedSapUser(mac->GetNrMacSchedSapUser());
+        bwp->SetPhy(phy);
+        bwp->SetMac(mac);
+        bwp->SetNrMacScheduler(sched);
+        std::map<uint8_t, Ptr<BandwidthPartGnb>> ccMap;
+        ccMap[0] = bwp;
+        gnbRrc->ConfigureCarriers(ccMap);
+        gnbRrc->ConfigureCell(ccMap);
+    }
+
+    /**
+     * @brief Schedule initial attach of a UE with one AM DRB (QFI 1 / DRB 3) and advance its
+     *        PDCP TX/RX sequence numbers to (kLiveDlSn, kLiveUlSn) by t = 5 ms.
+     *
+     * @param imsi UE IMSI.
+     * @return Allocated source C-RNTI.
+     */
+    uint16_t ScheduleAttachUeWithLiveAmDrb(uint64_t imsi = 1001)
+    {
+        const uint16_t rnti = gnbRrc->GetNrGnbCmacSapUser()->AllocateTemporaryCellRnti();
+        Simulator::Schedule(MilliSeconds(1), [this, rnti, imsi]() {
+            NrRrcSap::RrcConnectionRequest creq{};
+            creq.ueIdentity = imsi;
+            gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionRequest(rnti, creq);
+        });
+        Simulator::Schedule(MilliSeconds(2), [this, rnti]() {
+            NrRrcSap::RrcConnectionSetupCompleted sc{};
+            gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionSetupCompleted(rnti, sc);
+        });
+        Simulator::Schedule(MilliSeconds(3), [this, rnti]() {
+            NrEpcGnbS1SapUser::DataRadioBearerSetupRequestParameters drbReq{};
+            drbReq.rnti = rnti;
+            drbReq.flow = NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+            drbReq.qfi = kAmQfi;
+            drbReq.gtpTeid = 7001;
+            drbReq.transportLayerAddress = Ipv4Address("10.0.0.1");
+            gnbRrc->GetS1SapUser()->DataRadioBearerSetupRequest(drbReq);
+
+            NrEpcGnbS1SapUser::InitialContextSetupRequestParameters ics{};
+            ics.rnti = rnti;
+            gnbRrc->GetS1SapUser()->InitialContextSetupRequest(ics);
+        });
+        Simulator::Schedule(MilliSeconds(4), [this, rnti]() {
+            NrRrcSap::RrcConnectionReconfigurationCompleted rc{};
+            gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(rnti, rc);
+        });
+        Simulator::Schedule(MilliSeconds(5), [this, rnti]() {
+            for (uint32_t i = 0; i < kLiveDlSn; ++i)
+            {
+                Ptr<Packet> p = Create<Packet>(64);
+                NrQosFlowTag qTag(rnti, kAmQfi);
+                p->AddPacketTag(qTag);
+                gnbRrc->SendData(p);
+            }
+            if (gnbRrc->HasUeManager(rnti))
+            {
+                auto ueMgr = gnbRrc->GetUeManager(rnti);
+                auto it3 = ueMgr->GetDrbMap().find(3);
+                if (it3 != ueMgr->GetDrbMap().end() && it3->second && it3->second->m_pdcp)
+                {
+                    for (uint32_t sn = 0; sn < kLiveUlSn; ++sn)
+                    {
+                        it3->second->m_pdcp->GetNrRlcSapUser()->ReceivePdcpPdu(
+                            RrcDispBuildPdcpDataPdu(sn, 48, 12));
+                    }
+                }
+            }
+        });
+        return rnti;
+    }
+
+    /**
+     * @brief Build a CondEventT1 ChoCandidateConfig targeting @p targetCellId.
+     *
+     * @param targetCellId Candidate target physical cell ID.
+     * @param t1Threshold Absolute T1 threshold time.
+     * @param t1Duration Active T1 window duration.
+     * @return Populated ChoCandidateConfig.
+     */
+    static NrHandoverManagementSapUser::ChoCandidateConfig MakeT1Candidate(
+        uint16_t targetCellId,
+        Time t1Threshold = Seconds(5.0),
+        Time t1Duration = MilliSeconds(200))
+    {
+        NrHandoverManagementSapUser::ChoCandidateConfig cand{};
+        cand.targetCellId = targetCellId;
+        NrRrcSap::CondTriggerConfig trig{};
+        trig.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+        trig.t1Threshold = t1Threshold;
+        trig.t1Duration = t1Duration;
+        cand.condExecutionCond.push_back(trig);
+        return cand;
+    }
+
+    /**
+     * @brief Inject an X2 HANDOVER REQUEST ACK matching @p req with target C-RNTI @p targetRnti.
+     *
+     * @param req Outgoing X2 HANDOVER REQUEST parameters being acknowledged.
+     * @param targetRnti Target C-RNTI (newGnbUeX2apId) assigned by the target cell.
+     */
+    void InjectHoRequestAck(const NrEpcX2Sap::HandoverRequestParams& req, uint16_t targetRnti)
+    {
+        NrEpcX2SapUser::HandoverRequestAckParams ack{};
+        ack.oldGnbUeX2apId = req.oldGnbUeX2apId;
+        ack.newGnbUeX2apId = targetRnti;
+        ack.sourceCellId = req.sourceCellId;
+        ack.targetCellId = req.targetCellId;
+        for (const auto& b : req.bearers)
+        {
+            NrEpcX2Sap::ErabAdmittedItem adm{};
+            adm.erabId = b.erabId;
+            ack.admittedBearers.push_back(adm);
+        }
+        ack.rrcContext = ChoLifecycleGnbRrcSapUser::PackTargetHoCmd(req.targetCellId, targetRnti);
+        gnbRrc->GetEpcX2SapUser()->RecvHandoverRequestAck(ack);
+    }
+
+    /**
+     * @brief Deliver RRCConnectionReconfigurationComplete from UE @p rnti.
+     *
+     * @param rnti Source UE C-RNTI.
+     */
+    void CompleteRrcReconfig(uint16_t rnti)
+    {
+        NrRrcSap::RrcConnectionReconfigurationCompleted comp{};
+        comp.rrcTransactionIdentifier = 0;
+        gnbRrc->GetNrGnbRrcSapProvider()->RecvRrcConnectionReconfigurationCompleted(rnti, comp);
+    }
+
+    /**
+     * @brief Dispose all ns-3 objects owned by this harness before stack spies unwind.
+     */
+    ~ChoLifecycleGnbHarness()
+    {
+        x2Spy.onHandoverRequest = nullptr;
+        rrcUserSpy.onReconfig = nullptr;
+        if (gnbRrc)
+        {
+            for (const auto& [rnti, ueMgr] : gnbRrc->GetUeMap())
+            {
+                if (!ueMgr)
+                {
+                    continue;
+                }
+                for (const auto& [drbId, drb] : ueMgr->GetDrbMap())
+                {
+                    if (drb)
+                    {
+                        if (drb->m_pdcp)
+                        {
+                            drb->m_pdcp->Dispose();
+                        }
+                        if (drb->m_rlc)
+                        {
+                            drb->m_rlc->Dispose();
+                        }
+                    }
+                }
+                PointerValue srb1Val;
+                ueMgr->GetAttribute("Srb1", srb1Val);
+                if (auto srb1 = srb1Val.Get<NrSignalingRadioBearerInfo>())
+                {
+                    if (srb1->m_pdcp)
+                    {
+                        srb1->m_pdcp->Dispose();
+                    }
+                    if (srb1->m_rlc)
+                    {
+                        srb1->m_rlc->Dispose();
+                    }
+                }
+                if (auto srb0 = ueMgr->GetSrb0())
+                {
+                    if (srb0->m_rlc)
+                    {
+                        srb0->m_rlc->Dispose();
+                    }
+                }
+                ueMgr->Dispose();
+            }
+            gnbRrc->Dispose();
+            gnbRrc = nullptr;
+        }
+        if (bwp)
+        {
+            bwp->Dispose();
+            bwp = nullptr;
+        }
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP TS 38.300 Sec. 9.2.3.4, TS 38.331 Sec. 5.3.5.13.3, and TS 38.423 Sec. 8.2.4
+ *        source-gNB CHO transaction lifecycle fixes in NrUeManager / NrGnbRrc:
+ *        - Part 1: PrepareHandover() must not prematurely cancel delivered CHO candidates upon
+ *          entering HANDOVER_PREPARATION (or while reconfigurationWithSync is still in flight in
+ *          HANDOVER_LEAVING), so autonomous CHO completion (UE CONTEXT RELEASE -> SN STATUS
+ *          TRANSFER + context release) and CHO execution failure (HANDOVER PREPARATION FAILURE ->
+ *          sibling cancel + context release) are handled cleanly during reactive HO races, while
+ *          reactive HO preparation failure preserves delivered CHO candidates and reactive HO
+ *          completion cancels unused CHO candidates;
+ *        - Part 2: PrepareConditionalHandover() must defer X2 HANDOVER CANCEL for replaced
+ *          delivered CHO targets until UE acknowledges condReconfigToRemoveList via
+ *          RRCReconfigurationComplete, and SendConditionalReconfigurationIfReady() must deliver
+ *          condReconfigToRemoveList and ready ACKed candidates without head-of-line blocking
+ *          behind any single un-ACKed candidate (including under periodic 50 ms refresh);
+ *        - Part 3: AllocateCondReconfigId() must not union m_pendingChoRemoveIds with active
+ *          m_choCandidates, allowing full (8-of-8) and partial candidate replacement at
+ *          MaxNrofCondCells (8) while maintaining unique 1..8 IDs and strict MaxNrofCondCells
+ *          enforcement for >8 active candidates.
+ */
+class NrNtnGnbRrcChoPrepCancelLifecycleTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnGnbRrcChoPrepCancelLifecycleTestCase()
+        : TestCase("3GPP TS 38.300, 38.331, and 38.423 source gNB CHO reactive-HO cancel timing, "
+                   "non-blocking removal and addMod delivery, and MaxNrofCondCells replacement")
+    {
+    }
+
+  private:
+    /**
+     * @brief Check whether @p snMsgs contains an X2 SN STATUS TRANSFER matching the expected
+     *        source/target identifiers and live AM DRB PDCP sequence numbers.
+     *
+     * @param snMsgs Recorded outgoing X2 SN STATUS TRANSFER records.
+     * @param oldX2apId Expected Source gNB UE X2AP ID.
+     * @param newX2apId Expected Target gNB UE X2AP ID.
+     * @param targetCellId Expected target physical cell ID.
+     * @param expectedDlSn Expected AM DRB DL PDCP SN.
+     * @param expectedUlSn Expected AM DRB UL PDCP SN.
+     * @return True if a matching SN STATUS TRANSFER record was sent.
+     */
+    static bool HasMatchingSnStatus(const std::vector<ChoLifecycleX2SapProvider::SnStatusRecord>& snMsgs,
+                                    uint16_t oldX2apId,
+                                    uint16_t newX2apId,
+                                    uint16_t targetCellId,
+                                    uint32_t expectedDlSn,
+                                    uint32_t expectedUlSn)
+    {
+        for (const auto& rec : snMsgs)
+        {
+            if (rec.params.oldGnbUeX2apId == oldX2apId &&
+                rec.params.newGnbUeX2apId == newX2apId &&
+                rec.params.targetCellId == targetCellId)
+            {
+                for (const auto& item : rec.params.erabsSubjectToStatusTransferList)
+                {
+                    if (item.erabId == ChoLifecycleGnbHarness::kAmQfi &&
+                        item.dlPdcpSn == expectedDlSn && item.ulPdcpSn == expectedUlSn)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief Helper to prepare and deliver CHO candidates {2, 3} on @p h by t = 15 ms.
+     *
+     * @param h Standalone gNB RRC harness.
+     * @param rnti Source UE C-RNTI.
+     * @param req2 Output X2 HANDOVER REQUEST recorded for Cell 2.
+     * @param req3 Output X2 HANDOVER REQUEST recorded for Cell 3.
+     */
+    static void SchedulePrepareAndDeliverCells2And3(ChoLifecycleGnbHarness& h,
+                                                    uint16_t rnti,
+                                                    NrEpcX2Sap::HandoverRequestParams& req2,
+                                                    NrEpcX2Sap::HandoverRequestParams& req3)
+    {
+        Simulator::Schedule(MilliSeconds(10), [&h, rnti, &req2, &req3]() {
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(
+                {ChoLifecycleGnbHarness::MakeT1Candidate(2),
+                 ChoLifecycleGnbHarness::MakeT1Candidate(3)});
+            h.x2Spy.FindLatestHoReq(2, NrEpcX2Sap::ConditionalHandover, req2);
+            h.x2Spy.FindLatestHoReq(3, NrEpcX2Sap::ConditionalHandover, req3);
+        });
+        Simulator::Schedule(MilliSeconds(12), [&h, rnti, &req2, &req3]() {
+            h.InjectHoRequestAck(req2, 202);
+            if (h.gnbRrc->HasUeManager(rnti) &&
+                h.gnbRrc->GetUeManager(rnti)->GetState() == NrUeManager::CONNECTION_RECONFIGURATION)
+            {
+                h.CompleteRrcReconfig(rnti);
+            }
+            h.InjectHoRequestAck(req3, 203);
+            if (h.gnbRrc->HasUeManager(rnti) &&
+                h.gnbRrc->GetUeManager(rnti)->GetState() == NrUeManager::CONNECTION_RECONFIGURATION)
+            {
+                h.CompleteRrcReconfig(rnti);
+            }
+        });
+    }
+
+    /**
+     * @brief Sub-test 1A: Autonomous CHO completion (DoRecvUeContextRelease) arriving while source
+     *        gNB is in HANDOVER_PREPARATION for a reactive handover must NOT be dropped: source
+     *        must not cancel delivered CHO targets upon PrepareHandover(), must transmit X2 SN
+     *        STATUS TRANSFER with live AM DRB PDCP SNs to the chosen CHO target, cancel unused
+     *        sibling CHO targets, invoke NotifyChoCompleted, and release the source UE context.
+     */
+    void VerifyReactiveHoPrepAllowsChoCompletionWithSnStatus()
+    {
+        const std::string tag = "[Part 1A: CHO completion in HANDOVER_PREPARATION] ";
+        ChoLifecycleGnbHarness h;
+        h.Init(MilliSeconds(500));
+
+        const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(1101);
+        NrEpcX2Sap::HandoverRequestParams req2{};
+        NrEpcX2Sap::HandoverRequestParams req3{};
+        SchedulePrepareAndDeliverCells2And3(h, rnti, req2, req3);
+
+        NrUeManager::State stateAfterPrepHo = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t prematureCancelsCell2 = 999;
+        uint32_t prematureCancelsCell3 = 999;
+        bool hasUeAfterChoRelease = true;
+
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            Ptr<NrUeManager> ueMgr = h.gnbRrc->GetUeManager(rnti);
+            NS_TEST_ASSERT_MSG_NE(ueMgr, nullptr, tag + "Precondition: UE manager must exist");
+            ueMgr->PrepareHandover(4);
+            stateAfterPrepHo = ueMgr->GetState();
+            prematureCancelsCell2 = h.x2Spy.CountCancelsForCell(2);
+            prematureCancelsCell3 = h.x2Spy.CountCancelsForCell(3);
+        });
+
+        // t = 25 ms (still in HANDOVER_PREPARATION, before reactive Cell 4 answers): UE finishes
+        // autonomous CHO on delivered candidate Cell 2.
+        Simulator::Schedule(MilliSeconds(25), [&]() {
+            NrEpcX2SapUser::UeContextReleaseParams rel{};
+            rel.oldGnbUeX2apId = req2.oldGnbUeX2apId;
+            rel.newGnbUeX2apId = 202;
+            rel.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+            rel.targetCellId = 2;
+            h.gnbRrc->GetEpcX2SapUser()->RecvUeContextRelease(rel);
+            hasUeAfterChoRelease = h.gnbRrc->HasUeManager(rnti);
+        });
+
+        Simulator::Stop(MilliSeconds(40));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_NE(req2.oldGnbUeX2apId,
+                              0u,
+                              tag + "Precondition: CHO Cell 2 X2 request must have been sent");
+        NS_TEST_ASSERT_MSG_NE(req3.oldGnbUeX2apId,
+                              0u,
+                              tag + "Precondition: CHO Cell 3 X2 request must have been sent");
+        NS_TEST_EXPECT_MSG_EQ(stateAfterPrepHo,
+                              NrUeManager::HANDOVER_PREPARATION,
+                              tag + "PrepareHandover(4) must enter HANDOVER_PREPARATION");
+        NS_TEST_EXPECT_MSG_EQ(
+            prematureCancelsCell2,
+            0u,
+            tag + "PrepareHandover() must NOT prematurely send X2 HANDOVER CANCEL to delivered "
+                  "CHO candidate Cell 2 upon entering HANDOVER_PREPARATION");
+        NS_TEST_EXPECT_MSG_EQ(
+            prematureCancelsCell3,
+            0u,
+            tag + "PrepareHandover() must NOT prematurely send X2 HANDOVER CANCEL to delivered "
+                  "CHO candidate Cell 3 upon entering HANDOVER_PREPARATION");
+        NS_TEST_EXPECT_MSG_EQ(
+            HasMatchingSnStatus(h.x2Spy.snStatusTransfers,
+                                req2.oldGnbUeX2apId,
+                                202,
+                                2,
+                                ChoLifecycleGnbHarness::kLiveDlSn,
+                                ChoLifecycleGnbHarness::kLiveUlSn),
+            true,
+            tag + "Autonomous CHO UE CONTEXT RELEASE in HANDOVER_PREPARATION must send X2 SN "
+                  "STATUS TRANSFER to Cell 2 carrying live AM DRB PDCP SNs (5/3)");
+        NS_TEST_EXPECT_MSG_EQ(hasUeAfterChoRelease,
+                              false,
+                              tag + "Source gNB must release UE context upon autonomous CHO "
+                                    "completion in HANDOVER_PREPARATION (no context leak)");
+        NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(2),
+                              0u,
+                              tag + "Chosen CHO target Cell 2 must never receive X2 HANDOVER "
+                                    "CANCEL");
+        NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(3),
+                              1u,
+                              tag + "Unused sibling CHO candidate Cell 3 must receive X2 HANDOVER "
+                                    "CANCEL upon CHO completion to Cell 2");
+        const std::vector<std::pair<uint16_t, uint16_t>> expectedCompletions = {{rnti, 2}};
+        NS_TEST_EXPECT_MSG_EQ((h.hoMgmtSpy.choCompletions == expectedCompletions),
+                              true,
+                              tag + "Source gNB must invoke NotifyChoCompleted(rnti, 2)");
+    }
+
+    /**
+     * @brief Sub-test 1B: Autonomous CHO execution failure (DoRecvHandoverPreparationFailure for a
+     *        delivered CHO target) arriving while source gNB is in HANDOVER_PREPARATION must NOT
+     *        be dropped: source must cancel unused sibling CHO targets, release the departed
+     *        source UE context, and avoid sending any follow-up condReconfigToRemoveList.
+     */
+    void VerifyReactiveHoPrepAllowsChoExecutionFailureCleanup()
+    {
+        const std::string tag = "[Part 1B: CHO execution failure in HANDOVER_PREPARATION] ";
+        ChoLifecycleGnbHarness h;
+        h.Init(MilliSeconds(500));
+
+        const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(1102);
+        NrEpcX2Sap::HandoverRequestParams req2{};
+        NrEpcX2Sap::HandoverRequestParams req3{};
+        SchedulePrepareAndDeliverCells2And3(h, rnti, req2, req3);
+
+        uint32_t prematureCancelsCell2 = 999;
+        uint32_t prematureCancelsCell3 = 999;
+        std::size_t reconfigsBeforeFail = 0;
+        std::size_t reconfigsAfterFail = 999;
+        bool hasUeAfterChoFail = true;
+
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            h.gnbRrc->GetUeManager(rnti)->PrepareHandover(4);
+            prematureCancelsCell2 = h.x2Spy.CountCancelsForCell(2);
+            prematureCancelsCell3 = h.x2Spy.CountCancelsForCell(3);
+            reconfigsBeforeFail = h.rrcUserSpy.reconfigs.size();
+        });
+
+        // t = 25 ms (still in HANDOVER_PREPARATION): delivered CHO target Cell 2 reports execution
+        // failure (e.g. max RACH in HANDOVER_JOINING).
+        Simulator::Schedule(MilliSeconds(25), [&]() {
+            NrEpcX2SapUser::HandoverPreparationFailureParams fail{};
+            fail.oldGnbUeX2apId = req2.oldGnbUeX2apId;
+            fail.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+            fail.targetCellId = 2;
+            h.gnbRrc->GetEpcX2SapUser()->RecvHandoverPreparationFailure(fail);
+            hasUeAfterChoFail = h.gnbRrc->HasUeManager(rnti);
+            reconfigsAfterFail = h.rrcUserSpy.reconfigs.size();
+        });
+
+        Simulator::Stop(MilliSeconds(40));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(prematureCancelsCell2,
+                              0u,
+                              tag + "PrepareHandover() must not prematurely cancel Cell 2");
+        NS_TEST_EXPECT_MSG_EQ(prematureCancelsCell3,
+                              0u,
+                              tag + "PrepareHandover() must not prematurely cancel Cell 3");
+        NS_TEST_EXPECT_MSG_EQ(hasUeAfterChoFail,
+                              false,
+                              tag + "Delivered CHO execution failure in HANDOVER_PREPARATION must "
+                                    "release the departed source UE context");
+        NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(2),
+                              0u,
+                              tag + "Failed CHO target Cell 2 must not receive X2 HANDOVER CANCEL");
+        NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(3),
+                              1u,
+                              tag + "Sibling CHO candidate Cell 3 must receive X2 HANDOVER CANCEL "
+                                    "when Cell 2 reports CHO execution failure");
+        NS_TEST_EXPECT_MSG_EQ(reconfigsAfterFail,
+                              reconfigsBeforeFail,
+                              tag + "Source gNB must not send any follow-up RRC reconfiguration "
+                                    "to the departed UE upon CHO execution failure");
+    }
+
+    /**
+     * @brief Sub-test 1C: Verify reactive-HO lifecycle across all remaining boundary cases:
+     *        (i) Reactive HO preparation failure returns UE to CONNECTED_NORMALLY with delivered
+     *            CHO candidates still valid for later autonomous CHO completion;
+     *        (ii) Autonomous CHO completion in HANDOVER_LEAVING (air RTT before
+     *             reconfigurationWithSync reaches UE) transfers AM SN STATUS TRANSFER to the CHO
+     *             target, cancels sibling CHO targets, and releases the source UE context;
+     *        (iii) Autonomous CHO execution failure in HANDOVER_LEAVING cancels sibling CHO
+     *              targets and releases the departed source UE context;
+     *        (iv) Positive control: when reactive HO itself completes (UE CONTEXT RELEASE for
+     *             reactive target), source cancels all unused delivered CHO targets cleanly.
+     */
+    void VerifyReactiveHoLeavingAndPrepFailureChoLifecycle()
+    {
+        // 1C-i: Reactive HO preparation failure preserves delivered CHO candidate.
+        {
+            const std::string tag = "[Part 1C-i: Reactive HO prep failure preserves CHO] ";
+            ChoLifecycleGnbHarness h;
+            h.Init(MilliSeconds(500));
+
+            const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(1103);
+            NrEpcX2Sap::HandoverRequestParams req2{};
+            NrEpcX2Sap::HandoverRequestParams req3{};
+            SchedulePrepareAndDeliverCells2And3(h, rnti, req2, req3);
+
+            NrUeManager::State stateAfterReactiveFail = NrUeManager::HANDOVER_PREPARATION;
+            uint32_t cancelsAfterReactiveFail = 999;
+            bool hasUeAfterChoComplete = true;
+
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                h.gnbRrc->GetUeManager(rnti)->PrepareHandover(4);
+            });
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                NrEpcX2SapUser::HandoverPreparationFailureParams fail{};
+                fail.oldGnbUeX2apId = rnti;
+                fail.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+                fail.targetCellId = 4;
+                h.gnbRrc->GetEpcX2SapUser()->RecvHandoverPreparationFailure(fail);
+                if (h.gnbRrc->HasUeManager(rnti))
+                {
+                    stateAfterReactiveFail = h.gnbRrc->GetUeManager(rnti)->GetState();
+                }
+                cancelsAfterReactiveFail =
+                    h.x2Spy.CountCancelsForCell(2) + h.x2Spy.CountCancelsForCell(3);
+            });
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                NrEpcX2SapUser::UeContextReleaseParams rel{};
+                rel.oldGnbUeX2apId = req2.oldGnbUeX2apId;
+                rel.newGnbUeX2apId = 202;
+                rel.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+                rel.targetCellId = 2;
+                h.gnbRrc->GetEpcX2SapUser()->RecvUeContextRelease(rel);
+                hasUeAfterChoComplete = h.gnbRrc->HasUeManager(rnti);
+            });
+
+            Simulator::Stop(MilliSeconds(45));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(stateAfterReactiveFail,
+                                  NrUeManager::CONNECTED_NORMALLY,
+                                  tag + "Reactive HO prep failure must return to "
+                                        "CONNECTED_NORMALLY");
+            NS_TEST_EXPECT_MSG_EQ(cancelsAfterReactiveFail,
+                                  0u,
+                                  tag + "Failed reactive HO preparation must leave delivered CHO "
+                                        "candidates intact (zero X2 HANDOVER CANCEL)");
+            NS_TEST_EXPECT_MSG_EQ(
+                HasMatchingSnStatus(h.x2Spy.snStatusTransfers,
+                                    req2.oldGnbUeX2apId,
+                                    202,
+                                    2,
+                                    ChoLifecycleGnbHarness::kLiveDlSn,
+                                    ChoLifecycleGnbHarness::kLiveUlSn),
+                true,
+                tag + "Subsequent autonomous CHO completion to surviving Cell 2 must send live "
+                      "X2 SN STATUS TRANSFER (5/3)");
+            NS_TEST_EXPECT_MSG_EQ(hasUeAfterChoComplete,
+                                  false,
+                                  tag + "Source UE context must release upon CHO completion");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(3),
+                                  1u,
+                                  tag + "Sibling Cell 3 must be cancelled upon CHO completion");
+        }
+
+        // 1C-ii: Autonomous CHO completion in HANDOVER_LEAVING (air RTT window).
+        {
+            const std::string tag = "[Part 1C-ii: CHO completion in HANDOVER_LEAVING] ";
+            ChoLifecycleGnbHarness h;
+            h.Init(MilliSeconds(500));
+
+            const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(1104);
+            NrEpcX2Sap::HandoverRequestParams req2{};
+            NrEpcX2Sap::HandoverRequestParams req3{};
+            NrEpcX2Sap::HandoverRequestParams reactiveReq4{};
+            SchedulePrepareAndDeliverCells2And3(h, rnti, req2, req3);
+
+            NrUeManager::State stateAtLeaving = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t prematureCancelsAtLeaving = 999;
+            bool hasUeAfterChoRelease = true;
+
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                h.gnbRrc->GetUeManager(rnti)->PrepareHandover(4);
+                h.x2Spy.FindLatestHoReq(4,
+                                        NrEpcX2SapProvider::HandoverDesirableForRadioReason,
+                                        reactiveReq4);
+            });
+            Simulator::Schedule(MilliSeconds(23), [&]() {
+                h.InjectHoRequestAck(reactiveReq4, 404);
+                stateAtLeaving = h.gnbRrc->GetUeManager(rnti)->GetState();
+                prematureCancelsAtLeaving =
+                    h.x2Spy.CountCancelsForCell(2) + h.x2Spy.CountCancelsForCell(3);
+            });
+            // t = 26 ms: while reactive reconfigurationWithSync is still in flight over the air,
+            // UE completes autonomous CHO on delivered Cell 2.
+            Simulator::Schedule(MilliSeconds(26), [&]() {
+                NrEpcX2SapUser::UeContextReleaseParams rel{};
+                rel.oldGnbUeX2apId = req2.oldGnbUeX2apId;
+                rel.newGnbUeX2apId = 202;
+                rel.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+                rel.targetCellId = 2;
+                h.gnbRrc->GetEpcX2SapUser()->RecvUeContextRelease(rel);
+                hasUeAfterChoRelease = h.gnbRrc->HasUeManager(rnti);
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(stateAtLeaving,
+                                  NrUeManager::HANDOVER_LEAVING,
+                                  tag + "Precondition: reactive HO ACK must enter "
+                                        "HANDOVER_LEAVING");
+            NS_TEST_EXPECT_MSG_EQ(
+                prematureCancelsAtLeaving,
+                0u,
+                tag + "Delivered CHO candidates must NOT be cancelled upon entering "
+                      "HANDOVER_LEAVING while reconfigurationWithSync is still in flight over Uu");
+            NS_TEST_EXPECT_MSG_EQ(
+                HasMatchingSnStatus(h.x2Spy.snStatusTransfers,
+                                    req2.oldGnbUeX2apId,
+                                    202,
+                                    2,
+                                    ChoLifecycleGnbHarness::kLiveDlSn,
+                                    ChoLifecycleGnbHarness::kLiveUlSn),
+                true,
+                tag + "Autonomous CHO UE CONTEXT RELEASE in HANDOVER_LEAVING must send live X2 "
+                      "SN STATUS TRANSFER (5/3) to chosen CHO target Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(hasUeAfterChoRelease,
+                                  false,
+                                  tag + "Source UE context must release upon CHO completion in "
+                                        "HANDOVER_LEAVING");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(2),
+                                  0u,
+                                  tag + "Chosen CHO target Cell 2 must never receive X2 HANDOVER "
+                                        "CANCEL");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(3),
+                                  1u,
+                                  tag + "Sibling CHO candidate Cell 3 must receive X2 HANDOVER "
+                                        "CANCEL");
+            const std::vector<std::pair<uint16_t, uint16_t>> expectedCompletions = {{rnti, 2}};
+            NS_TEST_EXPECT_MSG_EQ((h.hoMgmtSpy.choCompletions == expectedCompletions),
+                                  true,
+                                  tag + "Source gNB must invoke NotifyChoCompleted(rnti, 2)");
+        }
+
+        // 1C-iii: Autonomous CHO execution failure in HANDOVER_LEAVING.
+        {
+            const std::string tag = "[Part 1C-iii: CHO execution failure in HANDOVER_LEAVING] ";
+            ChoLifecycleGnbHarness h;
+            h.Init(MilliSeconds(500));
+
+            const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(1105);
+            NrEpcX2Sap::HandoverRequestParams req2{};
+            NrEpcX2Sap::HandoverRequestParams req3{};
+            NrEpcX2Sap::HandoverRequestParams reactiveReq4{};
+            SchedulePrepareAndDeliverCells2And3(h, rnti, req2, req3);
+
+            std::size_t reconfigsBeforeFail = 0;
+            std::size_t reconfigsAfterFail = 999;
+            bool hasUeAfterFail = true;
+
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                h.gnbRrc->GetUeManager(rnti)->PrepareHandover(4);
+                h.x2Spy.FindLatestHoReq(4,
+                                        NrEpcX2SapProvider::HandoverDesirableForRadioReason,
+                                        reactiveReq4);
+            });
+            Simulator::Schedule(MilliSeconds(23), [&]() {
+                h.InjectHoRequestAck(reactiveReq4, 404);
+                reconfigsBeforeFail = h.rrcUserSpy.reconfigs.size();
+            });
+            Simulator::Schedule(MilliSeconds(26), [&]() {
+                NrEpcX2SapUser::HandoverPreparationFailureParams fail{};
+                fail.oldGnbUeX2apId = req2.oldGnbUeX2apId;
+                fail.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+                fail.targetCellId = 2;
+                h.gnbRrc->GetEpcX2SapUser()->RecvHandoverPreparationFailure(fail);
+                hasUeAfterFail = h.gnbRrc->HasUeManager(rnti);
+                reconfigsAfterFail = h.rrcUserSpy.reconfigs.size();
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(hasUeAfterFail,
+                                  false,
+                                  tag + "CHO execution failure in HANDOVER_LEAVING must release "
+                                        "departed source UE context");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(2),
+                                  0u,
+                                  tag + "Failed CHO target Cell 2 must not receive X2 HANDOVER "
+                                        "CANCEL");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(3),
+                                  1u,
+                                  tag + "Sibling CHO candidate Cell 3 must receive X2 HANDOVER "
+                                        "CANCEL");
+            NS_TEST_EXPECT_MSG_EQ(reconfigsAfterFail,
+                                  reconfigsBeforeFail,
+                                  tag + "Source gNB must not send follow-up RRC reconfiguration");
+        }
+
+        // 1C-iv: Positive control -- reactive HO succeeds and cancels unused CHO targets at release.
+        {
+            const std::string tag = "[Part 1C-iv: Reactive HO completion cancels unused CHO] ";
+            ChoLifecycleGnbHarness h;
+            h.Init(MilliSeconds(500));
+
+            const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(1106);
+            NrEpcX2Sap::HandoverRequestParams req2{};
+            NrEpcX2Sap::HandoverRequestParams req3{};
+            NrEpcX2Sap::HandoverRequestParams reactiveReq4{};
+            SchedulePrepareAndDeliverCells2And3(h, rnti, req2, req3);
+
+            uint32_t cancelsBeforeReactiveRel = 999;
+            bool hasUeAfterReactiveRel = true;
+
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                h.gnbRrc->GetUeManager(rnti)->PrepareHandover(4);
+                h.x2Spy.FindLatestHoReq(4,
+                                        NrEpcX2SapProvider::HandoverDesirableForRadioReason,
+                                        reactiveReq4);
+            });
+            Simulator::Schedule(MilliSeconds(23), [&]() {
+                h.InjectHoRequestAck(reactiveReq4, 404);
+                cancelsBeforeReactiveRel =
+                    h.x2Spy.CountCancelsForCell(2) + h.x2Spy.CountCancelsForCell(3);
+            });
+            Simulator::Schedule(MilliSeconds(28), [&]() {
+                NrEpcX2SapUser::UeContextReleaseParams rel{};
+                rel.oldGnbUeX2apId = rnti;
+                rel.newGnbUeX2apId = 404;
+                rel.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+                rel.targetCellId = 4;
+                h.gnbRrc->GetEpcX2SapUser()->RecvUeContextRelease(rel);
+                hasUeAfterReactiveRel = h.gnbRrc->HasUeManager(rnti);
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(cancelsBeforeReactiveRel,
+                                  0u,
+                                  tag + "Unused CHO candidates must not be cancelled before "
+                                        "reactive HO completes");
+            NS_TEST_EXPECT_MSG_EQ(hasUeAfterReactiveRel,
+                                  false,
+                                  tag + "Source UE context must release upon reactive HO "
+                                        "completion");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(2),
+                                  1u,
+                                  tag + "Unused CHO candidate Cell 2 must receive X2 HANDOVER "
+                                        "CANCEL upon reactive HO completion");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(3),
+                                  1u,
+                                  tag + "Unused CHO candidate Cell 3 must receive X2 HANDOVER "
+                                        "CANCEL upon reactive HO completion");
+        }
+    }
+
+    /**
+     * @brief Sub-test 1D: Full-stack 3-satellite NTN E2E race where source Sat 0 enters
+     *        HANDOVER_PREPARATION toward Sat 2 over a 40 ms X2 ISL delay 20 ms before UE's
+     *        delivered CondEventT1 CHO executes autonomously to Sat 1. Verifies CHO completes to
+     *        Sat 1, real serialized X2 SN STATUS TRANSFER arrives at Sat 1 with non-zero AM PDCP
+     *        SNs, post-CHO DL/UL UDP traffic succeeds, and Sat 0 releases the source UE context.
+     */
+    void VerifyE2eNtnReactiveHoPrepChoCompletionRace()
+    {
+        const std::string tag = "[Part 1D: E2E NTN reactive HO prep vs autonomous CHO race] ";
+        bool x2DelaySet = false;
+        NrUeManager::State sat0StateAtReactivePrep = NrUeManager::INITIAL_RANDOM_ACCESS;
+        uint32_t sat1UeAtPrep = 0;
+        uint32_t sat1HoEndOkCount = 0;
+        uint32_t sat0UeCountAt650 = 999;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sat0UeCountAtEnd = 999;
+        uint32_t postChoDlReceived = 0;
+        uint32_t postChoUlReceived = 0;
+        std::vector<NrEpcX2Sap::SnStatusTransferParams> sat1SnMsgs;
+        uint16_t cell1 = 0;
+
+        {
+            SpyForwardingX2SapUser sat1X2Spy;
+            TaggedUdpReceiver ueDlRx;
+            TaggedUdpReceiver remoteUlRx;
+            TaggedUdpSender remoteDlTx;
+            TaggedUdpSender ueUlTx;
+            PdcpHoCleanupGuard cleanup;
+            cleanup.x2Spies.push_back(&sat1X2Spy);
+            cleanup.udpReceivers.push_back(&ueDlRx);
+            cleanup.udpReceivers.push_back(&remoteUlRx);
+            cleanup.udpSenders.push_back(&remoteDlTx);
+            cleanup.udpSenders.push_back(&ueUlTx);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, -10.0, 600000.0),
+                                                    Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, 10.0, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventT1");
+            const uint16_t cell0 = s.cellIds[0];
+            cell1 = s.cellIds[1];
+            const uint16_t cell2 = s.cellIds[2];
+
+            // 40 ms one-way X2 ISL delay between source Sat 0 and reactive target Sat 2 (80 ms
+            // RTT) so Sat 0 stays in HANDOVER_PREPARATION while UE executes CHO to Sat 1.
+            x2DelaySet =
+                SetX2ChannelDelay(s.satNodes.Get(0), s.satNodes.Get(2), MilliSeconds(40));
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrUeRrc> ueRrc = s.ueDev->GetRrc();
+
+            sat0Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+            sat1Rrc->SetAttribute("QosFlowToRlcMapping", EnumValue(NrGnbRrc::RLC_NTN_AM_ALWAYS));
+            ueRrc->SetAttribute("UseNtnRlcAm", BooleanValue(true));
+            Config::SetDefault("ns3::NrPdcp::SnFieldLength", UintegerValue(12));
+            Config::SetDefault("ns3::NrPdcp::EnableReordering", BooleanValue(true));
+
+            sat1X2Spy.Attach(s.satNodes.Get(1)->GetObject<NrEpcX2>(), sat1Rrc);
+
+            Ptr<Node> remoteHost;
+            Ipv4Address remoteHostAddr;
+            Ipv4Address ueAddr;
+            AttachRemoteHostToNtnScenario(s, remoteHost, remoteHostAddr, ueAddr);
+
+            constexpr uint16_t kDlPort = 9601;
+            constexpr uint16_t kUlPort = 9602;
+            ueDlRx.Install(s.ueNodes.Get(0), kDlPort);
+            remoteUlRx.Install(remoteHost, kUlPort);
+            remoteDlTx.Install(remoteHost, ueAddr, kDlPort);
+            ueUlTx.Install(s.ueNodes.Get(0), remoteHostAddr, kUlPort);
+
+            s.srcChoAlg->SetAttribute("T1LeadTime", TimeValue(MilliSeconds(200)));
+            s.srcChoAlg->SetAttributeFailSafe("T1Duration", TimeValue(MilliSeconds(200)));
+
+            NrNtnChoAlgorithm::CellNtnContext servCtx;
+            servCtx.cellId = cell0;
+            servCtx.satMob = s.satMobs[0];
+            servCtx.referenceLocationEcef = GeoToEcef(0.0, -10.0, 0.0);
+            servCtx.tServiceStop = MilliSeconds(800);
+            s.srcChoAlg->RegisterServingCell(servCtx);
+
+            NrNtnChoAlgorithm::CellNtnContext neigh1Ctx;
+            neigh1Ctx.cellId = cell1;
+            neigh1Ctx.satMob = s.satMobs[1];
+            neigh1Ctx.referenceLocationEcef = GeoToEcef(0.0, 0.0, 0.0);
+            neigh1Ctx.tServiceStop = Seconds(5.0);
+            s.srcChoAlg->RegisterNeighborCell(neigh1Ctx);
+
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            ueRrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+            sat1Rrc->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t) { ++(*c); },
+                    &sat1HoEndOkCount));
+
+            Simulator::Schedule(MilliSeconds(180),
+                                [alg = s.srcChoAlg]() { alg->EvaluateAllUes(); });
+
+            // Send 6 pre-CHO DL and UL UDP packets to advance AM PDCP SNs on source Sat 0.
+            for (uint32_t i = 0; i < 6u; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(300 + i * 20), [&, i]() {
+                    remoteDlTx.Send(i, 0xB1);
+                    ueUlTx.Send(i, 0xB2);
+                });
+            }
+
+            // t = 580 ms (20 ms before T1 threshold 600 ms): trigger reactive HO to Sat 2 over
+            // 40 ms X2 ISL so Sat 0 stays in HANDOVER_PREPARATION when autonomous CHO fires.
+            Simulator::Schedule(MilliSeconds(580), [&, cell2]() {
+                sat1UeAtPrep = sat1Rrc->GetUeMap().size();
+                const uint16_t srcRnti = ueRrc->GetRnti();
+                sat0Rrc->SendHandoverRequest(srcRnti, cell2);
+                if (sat0Rrc->HasUeManager(srcRnti))
+                {
+                    sat0StateAtReactivePrep = sat0Rrc->GetUeManager(srcRnti)->GetState();
+                }
+            });
+
+            // t = 650 ms (after T1 CHO at 600 ms, before reactive target Sat 2 ACK at 660 ms):
+            // source Sat 0 must already have processed Sat 1's UE CONTEXT RELEASE and released
+            // the UE context (not waited for Sat 2's HandoverJoiningTimeout at 860 ms).
+            Simulator::Schedule(MilliSeconds(650),
+                                [&]() { sat0UeCountAt650 = sat0Rrc->GetUeMap().size(); });
+
+            // Send 6 post-CHO DL and UL UDP packets after CHO completion to verify AM PDCP SN sync.
+            for (uint32_t i = 0; i < 6u; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(720 + i * 20), [&, i]() {
+                    remoteDlTx.Send(100u + i, 0xC1);
+                    ueUlTx.Send(100u + i, 0xC2);
+                });
+            }
+
+            Simulator::Stop(MilliSeconds(1050));
+            Simulator::Run();
+
+            ueFinalCell = ueRrc->GetCellId();
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+            sat1SnMsgs = sat1X2Spy.snStatusMsgs;
+            postChoDlReceived = ueDlRx.CountUniqueSeqByTag(0xC1);
+            postChoUlReceived = remoteUlRx.CountUniqueSeqByTag(0xC2);
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(x2DelaySet, true, tag + "40 ms X2 ISL delay must be configured");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAtPrep,
+                              1u,
+                              tag + "Candidate Sat 1 must be pre-prepared before reactive HO");
+        NS_TEST_EXPECT_MSG_EQ(sat0StateAtReactivePrep,
+                              NrUeManager::HANDOVER_PREPARATION,
+                              tag + "Source Sat 0 must enter HANDOVER_PREPARATION at t = 580 ms");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              tag + "UE must autonomously execute CondEventT1 CHO at t = 600 ms");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              tag + "Autonomous CHO to Sat 1 must complete during reactive HO "
+                                    "HANDOVER_PREPARATION");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell1, tag + "UE must complete CHO onto Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell1, tag + "UE serving cell must be Sat 1");
+        NS_TEST_EXPECT_MSG_EQ(sat1HoEndOkCount,
+                              1u,
+                              tag + "Target Sat 1 gNB RRC must complete CHO HandoverEndOk (not "
+                                    "fail on a prematurely cancelled HANDOVER_JOINING context)");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAt650,
+                              0u,
+                              tag + "Source Sat 0 must release UE context upon Sat 1's CHO UE "
+                                    "CONTEXT RELEASE before Sat 2's reactive ACK arrives at "
+                                    "t = 660 ms");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              0u,
+                              tag + "Source Sat 0 must release UE context upon autonomous CHO "
+                                    "completion (no context leak)");
+        NS_TEST_EXPECT_MSG_EQ(sat1SnMsgs.size(),
+                              1u,
+                              tag + "Target Sat 1 must receive source Sat 0's real serialized X2 "
+                                    "SN STATUS TRANSFER over NrEpcX2");
+        if (sat1SnMsgs.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(!sat1SnMsgs[0].erabsSubjectToStatusTransferList.empty() &&
+                                      sat1SnMsgs[0].erabsSubjectToStatusTransferList[0].dlPdcpSn >=
+                                          3u &&
+                                      sat1SnMsgs[0].erabsSubjectToStatusTransferList[0].ulPdcpSn >=
+                                          3u,
+                                  true,
+                                  tag + "X2 SN STATUS TRANSFER must carry non-zero AM DRB DL/UL "
+                                        "PDCP SNs from source Sat 0");
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(postChoDlReceived,
+                                    4u,
+                                    tag + "Post-CHO DL UDP traffic must succeed on synced AM PDCP");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(postChoUlReceived,
+                                    4u,
+                                    tag + "Post-CHO UL UDP traffic must succeed on synced AM PDCP");
+    }
+
+    /**
+     * @brief Sub-test 2A: Verify replaced delivered CHO targets defer X2 HANDOVER CANCEL until UE
+     *        acknowledges condReconfigToRemoveList via RRCReconfigurationComplete, while
+     *        condReconfigToRemoveList and ready ACKed candidates are never blocked behind an
+     *        un-ACKed replacement candidate; also verify race completion to a replaced target and
+     *        immediate cancellation of an undelivered candidate.
+     */
+    void VerifyDeferredCancelAndNonBlockingRemovalAndAddMod()
+    {
+        // 2A-i: Replace delivered Cell 2 with {Cell 3 (un-ACKed), Cell 4 (fast)}.
+        {
+            const std::string tag = "[Part 2A-i: Deferred X2 cancel and non-blocking removal/add] ";
+            ChoLifecycleGnbHarness h;
+            h.Init(Seconds(2.0));
+
+            const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(2101);
+            NrEpcX2Sap::HandoverRequestParams req2{};
+            NrEpcX2Sap::HandoverRequestParams req4{};
+            uint8_t cell2CondId = 0;
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(
+                    {ChoLifecycleGnbHarness::MakeT1Candidate(2)});
+                h.x2Spy.FindLatestHoReq(2, NrEpcX2Sap::ConditionalHandover, req2);
+            });
+            Simulator::Schedule(MilliSeconds(12), [&]() {
+                h.InjectHoRequestAck(req2, 202);
+                for (const auto& rec : h.rrcUserSpy.reconfigs)
+                {
+                    if (rec.msg.haveConditionalReconfiguration &&
+                        !rec.msg.conditionalReconfiguration.condReconfigToAddModList.empty())
+                    {
+                        cell2CondId =
+                            rec.msg.conditionalReconfiguration.condReconfigToAddModList.front()
+                                .condReconfigId;
+                    }
+                }
+                h.CompleteRrcReconfig(rnti);
+            });
+
+            std::size_t reconfigIdxAtReplace = 0;
+            uint32_t cancelsCell2Immediately = 999;
+            bool removeSentImmediately = false;
+            NrUeManager::State stateAfterReplace = NrUeManager::INITIAL_RANDOM_ACCESS;
+            uint32_t cancelsCell2BeforeUeAck = 999;
+            uint32_t cancelsCell2AfterUeAck = 0;
+            bool cell4DeliveredBeforeTrelocPrep = false;
+            bool cell3IncludedBeforeTrelocPrep = false;
+            uint32_t prepFailAt100ms = 999;
+            uint32_t prepFailAfterTrelocPrep = 0;
+
+            // t = 20 ms: replace delivered Cell 2 with Cell 3 (never ACKs) + Cell 4 (fast).
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                reconfigIdxAtReplace = h.rrcUserSpy.reconfigs.size();
+                h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(
+                    {ChoLifecycleGnbHarness::MakeT1Candidate(3),
+                     ChoLifecycleGnbHarness::MakeT1Candidate(4)});
+                h.x2Spy.FindLatestHoReq(4, NrEpcX2Sap::ConditionalHandover, req4);
+                cancelsCell2Immediately = h.x2Spy.CountCancelsForCell(2);
+                stateAfterReplace = h.gnbRrc->GetUeManager(rnti)->GetState();
+                for (std::size_t i = reconfigIdxAtReplace; i < h.rrcUserSpy.reconfigs.size(); ++i)
+                {
+                    const auto& cfg = h.rrcUserSpy.reconfigs[i].msg.conditionalReconfiguration;
+                    if (h.rrcUserSpy.reconfigs[i].msg.haveConditionalReconfiguration &&
+                        std::find(cfg.condReconfigToRemoveList.begin(),
+                                  cfg.condReconfigToRemoveList.end(),
+                                  cell2CondId) != cfg.condReconfigToRemoveList.end())
+                    {
+                        removeSentImmediately = true;
+                    }
+                }
+            });
+
+            // t = 25 ms: fast candidate Cell 4 ACKs while removal RRCReconfigurationComplete is
+            // still pending (Cell 3 never ACKs).
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                if (req4.oldGnbUeX2apId != 0)
+                {
+                    h.InjectHoRequestAck(req4, 204);
+                }
+                cancelsCell2BeforeUeAck = h.x2Spy.CountCancelsForCell(2);
+            });
+
+            // t = 30 ms: UE acknowledges removal RRCReconfiguration via RRCReconfigurationComplete.
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                if (h.gnbRrc->HasUeManager(rnti) &&
+                    h.gnbRrc->GetUeManager(rnti)->GetState() ==
+                        NrUeManager::CONNECTION_RECONFIGURATION)
+                {
+                    h.CompleteRrcReconfig(rnti);
+                }
+            });
+
+            // CompleteRrcReconfig dispatches via Simulator::ScheduleNow(); observe X2 CANCEL once
+            // the scheduled completion event has executed.
+            Simulator::Schedule(MilliSeconds(31), [&]() {
+                cancelsCell2AfterUeAck = h.x2Spy.CountCancelsForCell(2);
+            });
+
+            // t = 35 ms (1.985 s before 2.0 s TRELOCprep): Cell 4 must already be delivered.
+            Simulator::Schedule(MilliSeconds(35), [&]() {
+                for (std::size_t i = reconfigIdxAtReplace; i < h.rrcUserSpy.reconfigs.size(); ++i)
+                {
+                    if (!h.rrcUserSpy.reconfigs[i].msg.haveConditionalReconfiguration)
+                    {
+                        continue;
+                    }
+                    for (const auto& item :
+                         h.rrcUserSpy.reconfigs[i].msg.conditionalReconfiguration
+                             .condReconfigToAddModList)
+                    {
+                        if (item.condRrcReconfig)
+                        {
+                            const uint16_t tgt =
+                                item.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+                            if (tgt == 4)
+                            {
+                                cell4DeliveredBeforeTrelocPrep = true;
+                            }
+                            if (tgt == 3)
+                            {
+                                cell3IncludedBeforeTrelocPrep = true;
+                            }
+                        }
+                    }
+                }
+                if (h.gnbRrc->HasUeManager(rnti) &&
+                    h.gnbRrc->GetUeManager(rnti)->GetState() ==
+                        NrUeManager::CONNECTION_RECONFIGURATION)
+                {
+                    h.CompleteRrcReconfig(rnti);
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(100),
+                                [&]() { prepFailAt100ms = h.prepFailureTraceCount; });
+            Simulator::Schedule(MilliSeconds(2050),
+                                [&]() { prepFailAfterTrelocPrep = h.prepFailureTraceCount; });
+
+            Simulator::Stop(MilliSeconds(2100));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_NE(cell2CondId,
+                                  0u,
+                                  tag + "Precondition: Cell 2 must have been assigned a valid "
+                                        "condReconfigId");
+            NS_TEST_EXPECT_MSG_EQ(
+                cancelsCell2Immediately,
+                0u,
+                tag + "PrepareConditionalHandover() must NOT immediately send X2 HANDOVER CANCEL "
+                      "to replaced delivered target Cell 2 before UE acknowledges removal "
+                      "(TS 38.423 Sec. 8.2.4)");
+            NS_TEST_EXPECT_MSG_EQ(
+                removeSentImmediately,
+                true,
+                tag + "condReconfigToRemoveList for replaced delivered Cell 2 must be transmitted "
+                      "immediately without blocking behind un-ACKed Cell 3 or Cell 4 "
+                      "(TS 38.331 Sec. 5.3.5.13.3)");
+            NS_TEST_EXPECT_MSG_EQ(stateAfterReplace,
+                                  NrUeManager::CONNECTION_RECONFIGURATION,
+                                  tag + "Source must enter CONNECTION_RECONFIGURATION for "
+                                        "condReconfigToRemoveList delivery");
+            NS_TEST_EXPECT_MSG_EQ(
+                cancelsCell2BeforeUeAck,
+                0u,
+                tag + "Cell 2 must still NOT receive X2 HANDOVER CANCEL before UE sends "
+                      "RRCReconfigurationComplete acknowledging removal");
+            NS_TEST_EXPECT_MSG_EQ(
+                cancelsCell2AfterUeAck,
+                1u,
+                tag + "Cell 2 must receive X2 HANDOVER CANCEL once UE confirms removal via "
+                      "RRCReconfigurationComplete");
+            NS_TEST_EXPECT_MSG_EQ(
+                cell4DeliveredBeforeTrelocPrep,
+                true,
+                tag + "Ready ACKed candidate Cell 4 must be delivered immediately after removal "
+                      "completes without head-of-line blocking behind un-ACKed Cell 3 (2.0 s "
+                      "TRELOCprep)");
+            NS_TEST_EXPECT_MSG_EQ(cell3IncludedBeforeTrelocPrep,
+                                  false,
+                                  tag + "Un-ACKed candidate Cell 3 must not be included in "
+                                        "condReconfigToAddModList");
+            NS_TEST_EXPECT_MSG_EQ(prepFailAt100ms,
+                                  0u,
+                                  tag + "Cell 3 TRELOCprep must not fire before 2.0 s");
+            NS_TEST_EXPECT_MSG_EQ(prepFailAfterTrelocPrep,
+                                  1u,
+                                  tag + "Un-ACKed Cell 3 must still expire cleanly at 2.0 s "
+                                        "TRELOCprep");
+        }
+
+        // 2A-ii: Race where UE executes autonomous CHO to replaced delivered Cell 2 while
+        // condReconfigToRemoveList for {Cell 2, Cell 3} is still in flight (before UE ACK).
+        {
+            const std::string tag =
+                "[Part 2A-ii: Autonomous CHO to replaced target before removal ACK] ";
+            ChoLifecycleGnbHarness h;
+            h.Init(Seconds(2.0));
+
+            const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(2102);
+            NrEpcX2Sap::HandoverRequestParams req2{};
+            NrEpcX2Sap::HandoverRequestParams req3{};
+            SchedulePrepareAndDeliverCells2And3(h, rnti, req2, req3);
+
+            uint32_t cancelsCell2BeforeCho = 999;
+            bool hasUeAfterCho = true;
+
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(
+                    {ChoLifecycleGnbHarness::MakeT1Candidate(4)});
+                cancelsCell2BeforeCho = h.x2Spy.CountCancelsForCell(2);
+            });
+            // t = 25 ms (before UE acknowledges condReconfigToRemoveList): UE executes autonomous
+            // CHO to Cell 2 and completes.
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                NrEpcX2SapUser::UeContextReleaseParams rel{};
+                rel.oldGnbUeX2apId = req2.oldGnbUeX2apId;
+                rel.newGnbUeX2apId = 202;
+                rel.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+                rel.targetCellId = 2;
+                h.gnbRrc->GetEpcX2SapUser()->RecvUeContextRelease(rel);
+                hasUeAfterCho = h.gnbRrc->HasUeManager(rnti);
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(cancelsCell2BeforeCho,
+                                  0u,
+                                  tag + "Replaced delivered Cell 2 must not be cancelled on X2 "
+                                        "before UE acknowledges condReconfigToRemoveList");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(2),
+                                  0u,
+                                  tag + "Chosen Cell 2 must never receive X2 HANDOVER CANCEL");
+            NS_TEST_EXPECT_MSG_EQ(
+                HasMatchingSnStatus(h.x2Spy.snStatusTransfers,
+                                    req2.oldGnbUeX2apId,
+                                    202,
+                                    2,
+                                    ChoLifecycleGnbHarness::kLiveDlSn,
+                                    ChoLifecycleGnbHarness::kLiveUlSn),
+                true,
+                tag + "Autonomous CHO completion to pending-removal Cell 2 must send live X2 SN "
+                      "STATUS TRANSFER (5/3)");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(3),
+                                  1u,
+                                  tag + "Other pending-removal sibling Cell 3 must receive X2 "
+                                        "HANDOVER CANCEL upon CHO completion to Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(h.x2Spy.CountCancelsForCell(4),
+                                  1u,
+                                  tag + "In-flight replacement candidate Cell 4 must receive X2 "
+                                        "HANDOVER CANCEL upon CHO completion to Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(hasUeAfterCho,
+                                  false,
+                                  tag + "Source UE context must release cleanly");
+        }
+
+        // 2A-iii: Positive control -- removing an undelivered candidate cancels immediately on X2
+        // without emitting any condReconfigToRemoveList.
+        {
+            const std::string tag = "[Part 2A-iii: Undelivered candidate cancels immediately] ";
+            ChoLifecycleGnbHarness h;
+            h.Init(Seconds(2.0));
+
+            const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(2103);
+            std::size_t reconfigsBefore = 0;
+            std::size_t reconfigsAfter = 999;
+            uint32_t cancelsImmediately = 0;
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                reconfigsBefore = h.rrcUserSpy.reconfigs.size();
+                h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(
+                    {ChoLifecycleGnbHarness::MakeT1Candidate(2)});
+                h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover({});
+                cancelsImmediately = h.x2Spy.CountCancelsForCell(2);
+                reconfigsAfter = h.rrcUserSpy.reconfigs.size();
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(cancelsImmediately,
+                                  1u,
+                                  tag + "Undelivered CHO candidate must be cancelled immediately "
+                                        "via X2 HANDOVER CANCEL");
+            NS_TEST_EXPECT_MSG_EQ(reconfigsAfter,
+                                  reconfigsBefore,
+                                  tag + "Removing an undelivered CHO candidate must not emit "
+                                        "condReconfigToRemoveList");
+        }
+    }
+
+    /**
+     * @brief Sub-test 2B: Verify periodic 50 ms PrepareConditionalHandover() refreshes (mirroring
+     *        NrNtnChoAlgorithm::StartEvaluation(MilliSeconds(50))) with a permanently unreachable
+     *        candidate (Cell 2, TRELOCprep = 2.0 s) never starve ready candidates (Cells 3, 4, 5,
+     *        6), never block condExecutionCond updates on an already-delivered candidate, never
+     *        block condReconfigToRemoveList, defer X2 HANDOVER CANCEL until UE removal ACK, and
+     *        never spuriously re-transmit unmodified candidates.
+     */
+    void VerifyPeriodicEvaluationDoesNotStarveReadyCandidatesOrRemovals()
+    {
+        const std::string tag = "[Part 2B: Periodic 50 ms eval non-blocking delivery] ";
+        ChoLifecycleGnbHarness h;
+        h.Init(Seconds(2.0));
+
+        const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(2201);
+
+        // Auto-ACK every candidate except unreachable Cell 2 after 2 ms; auto-complete every RRC
+        // reconfiguration after 2 ms.
+        std::vector<Time> reconfigCompleteTimes;
+        h.x2Spy.onHandoverRequest = [&h](const NrEpcX2Sap::HandoverRequestParams& req) {
+            if (req.cause == NrEpcX2Sap::ConditionalHandover && req.targetCellId != 2)
+            {
+                const uint16_t targetRnti = static_cast<uint16_t>(200u + req.targetCellId);
+                Simulator::Schedule(MilliSeconds(2), [&h, req, targetRnti]() {
+                    h.InjectHoRequestAck(req, targetRnti);
+                });
+            }
+        };
+        h.rrcUserSpy.onReconfig =
+            [&h, &reconfigCompleteTimes](uint16_t ueRnti,
+                                         const NrRrcSap::RrcConnectionReconfiguration& msg) {
+                if (msg.haveConditionalReconfiguration)
+                {
+                    Simulator::Schedule(MilliSeconds(2), [&h, &reconfigCompleteTimes, ueRnti]() {
+                        if (h.gnbRrc->HasUeManager(ueRnti) &&
+                            h.gnbRrc->GetUeManager(ueRnti)->GetState() ==
+                                NrUeManager::CONNECTION_RECONFIGURATION)
+                        {
+                            h.CompleteRrcReconfig(ueRnti);
+                            reconfigCompleteTimes.push_back(Simulator::Now());
+                        }
+                    });
+                }
+            };
+
+        // Phase 1 (t = 20 ms): {Cell 2 (unreachable), Cell 3 (fast), Cell 4 (fast)}.
+        std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> activeSet = {
+            ChoLifecycleGnbHarness::MakeT1Candidate(2, Seconds(5.0)),
+            ChoLifecycleGnbHarness::MakeT1Candidate(3, Seconds(5.0)),
+            ChoLifecycleGnbHarness::MakeT1Candidate(4, Seconds(5.0))};
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(activeSet);
+        });
+
+        // Periodic 50 ms refresh mirroring StartEvaluation(MilliSeconds(50)).
+        for (uint32_t tMs = 70; tMs <= 2150; tMs += 50)
+        {
+            Simulator::Schedule(MilliSeconds(tMs), [&]() {
+                if (h.gnbRrc->HasUeManager(rnti))
+                {
+                    h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(activeSet);
+                }
+            });
+        }
+
+        std::set<uint16_t> deliveredAt50;
+        std::size_t reconfigIdxBeforeMod = 0;
+        bool cell4ModDeliveredAt90 = false;
+        std::size_t reconfigIdxBeforeSwap = 0;
+        Time cell3RemovalCompleteTime = Seconds(0);
+        uint32_t cell3CancelsBeforeAck = 999;
+        bool cell3RemovedAt150 = false;
+        bool cell5DeliveredAt150 = false;
+        uint32_t cell4ResentCountDuringSwap = 0;
+        uint32_t cell3CancelsAt150 = 0;
+        Time cell3FirstCancelTime = Seconds(0);
+        bool cell6DeliveredAt2080 = false;
+
+        // t = 50 ms (1.97 s before TRELOCprep): both ready Cells 3 and 4 must already be delivered.
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            for (const auto& rec : h.rrcUserSpy.reconfigs)
+            {
+                if (!rec.msg.haveConditionalReconfiguration)
+                {
+                    continue;
+                }
+                for (const auto& item :
+                     rec.msg.conditionalReconfiguration.condReconfigToAddModList)
+                {
+                    if (item.condRrcReconfig)
+                    {
+                        deliveredAt50.insert(
+                            item.condRrcReconfig->mobilityControlInfo.targetPhysCellId);
+                    }
+                }
+            }
+            // Phase 2 (t = 50 ms): modify Cell 4's condExecutionCond while Cell 2 is still
+            // un-ACKed (exercises PrepareConditionalHandover's !anyPendingAck gate).
+            reconfigIdxBeforeMod = h.rrcUserSpy.reconfigs.size();
+            activeSet = {ChoLifecycleGnbHarness::MakeT1Candidate(2, Seconds(5.0)),
+                         ChoLifecycleGnbHarness::MakeT1Candidate(3, Seconds(5.0)),
+                         ChoLifecycleGnbHarness::MakeT1Candidate(4, Seconds(6.0))};
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(activeSet);
+        });
+
+        // t = 90 ms: verify Cell 4 modified condition was delivered promptly without waiting for
+        // Cell 2's TRELOCprep.
+        Simulator::Schedule(MilliSeconds(90), [&]() {
+            for (std::size_t i = reconfigIdxBeforeMod; i < h.rrcUserSpy.reconfigs.size(); ++i)
+            {
+                if (!h.rrcUserSpy.reconfigs[i].msg.haveConditionalReconfiguration)
+                {
+                    continue;
+                }
+                for (const auto& item :
+                     h.rrcUserSpy.reconfigs[i].msg.conditionalReconfiguration
+                         .condReconfigToAddModList)
+                {
+                    if (item.condRrcReconfig &&
+                        item.condRrcReconfig->mobilityControlInfo.targetPhysCellId == 4 &&
+                        !item.condExecutionCond.empty() &&
+                        item.condExecutionCond[0].t1Threshold == Seconds(6.0))
+                    {
+                        cell4ModDeliveredAt90 = true;
+                    }
+                }
+            }
+        });
+
+        // Phase 3 (t = 100 ms): replace Cell 3 with fast Cell 5 while keeping unmodified Cell 4
+        // and still-unreachable Cell 2.
+        Simulator::Schedule(MilliSeconds(100), [&]() {
+            reconfigIdxBeforeSwap = h.rrcUserSpy.reconfigs.size();
+            activeSet = {ChoLifecycleGnbHarness::MakeT1Candidate(2, Seconds(5.0)),
+                         ChoLifecycleGnbHarness::MakeT1Candidate(4, Seconds(6.0)),
+                         ChoLifecycleGnbHarness::MakeT1Candidate(5, Seconds(5.0))};
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(activeSet);
+            cell3CancelsBeforeAck = h.x2Spy.CountCancelsForCell(3);
+        });
+
+        // t = 150 ms (1.87 s before TRELOCprep): Cell 3 removal & Cell 5 addMod must be complete.
+        Simulator::Schedule(MilliSeconds(150), [&]() {
+            for (std::size_t i = reconfigIdxBeforeSwap; i < h.rrcUserSpy.reconfigs.size(); ++i)
+            {
+                const auto& rec = h.rrcUserSpy.reconfigs[i];
+                if (!rec.msg.haveConditionalReconfiguration)
+                {
+                    continue;
+                }
+                if (!rec.msg.conditionalReconfiguration.condReconfigToRemoveList.empty())
+                {
+                    cell3RemovedAt150 = true;
+                    cell3RemovalCompleteTime = rec.time + MilliSeconds(2);
+                }
+                for (const auto& item :
+                     rec.msg.conditionalReconfiguration.condReconfigToAddModList)
+                {
+                    if (item.condRrcReconfig)
+                    {
+                        const uint16_t tgt =
+                            item.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+                        if (tgt == 5)
+                        {
+                            cell5DeliveredAt150 = true;
+                        }
+                        if (tgt == 4)
+                        {
+                            ++cell4ResentCountDuringSwap;
+                        }
+                    }
+                }
+            }
+            cell3CancelsAt150 = h.x2Spy.CountCancelsForCell(3);
+            for (const auto& c : h.x2Spy.hoCancels)
+            {
+                if (c.params.targetCellId == 3)
+                {
+                    cell3FirstCancelTime = c.time;
+                    break;
+                }
+            }
+        });
+
+        // Phase 4 (t = 2040 ms, after Cell 2's first 2.0 s TRELOCprep at t = 2020 ms): update
+        // periodic set so the t = 2050 ms refresh re-attempts unreachable Cell 2 + new fast Cell 6.
+        Simulator::Schedule(MilliSeconds(2040), [&]() {
+            activeSet = {ChoLifecycleGnbHarness::MakeT1Candidate(2, Seconds(5.0)),
+                         ChoLifecycleGnbHarness::MakeT1Candidate(4, Seconds(6.0)),
+                         ChoLifecycleGnbHarness::MakeT1Candidate(5, Seconds(5.0)),
+                         ChoLifecycleGnbHarness::MakeT1Candidate(6, Seconds(5.0))};
+        });
+
+        Simulator::Schedule(MilliSeconds(2080), [&]() {
+            for (const auto& rec : h.rrcUserSpy.reconfigs)
+            {
+                if (!rec.msg.haveConditionalReconfiguration)
+                {
+                    continue;
+                }
+                for (const auto& item :
+                     rec.msg.conditionalReconfiguration.condReconfigToAddModList)
+                {
+                    if (item.condRrcReconfig &&
+                        item.condRrcReconfig->mobilityControlInfo.targetPhysCellId == 6)
+                    {
+                        cell6DeliveredAt2080 = true;
+                    }
+                }
+            }
+        });
+
+        Simulator::Stop(MilliSeconds(2100));
+        Simulator::Run();
+
+        const std::set<uint16_t> expectedAt50 = {3, 4};
+        NS_TEST_EXPECT_MSG_EQ((deliveredAt50 == expectedAt50),
+                              true,
+                              tag + "Ready candidates Cells 3 and 4 must both be delivered by "
+                                    "t = 50 ms without blocking behind unreachable Cell 2");
+        NS_TEST_EXPECT_MSG_EQ(cell4ModDeliveredAt90,
+                              true,
+                              tag + "Modifying condExecutionCond on already-ACKed Cell 4 while "
+                                    "Cell 2 is un-ACKed must be delivered promptly without waiting "
+                                    "for TRELOCprep");
+        NS_TEST_EXPECT_MSG_EQ(cell3CancelsBeforeAck,
+                              0u,
+                              tag + "Replaced delivered Cell 3 must not receive X2 HANDOVER CANCEL "
+                                    "before UE acknowledges condReconfigToRemoveList");
+        NS_TEST_EXPECT_MSG_EQ(cell3RemovedAt150,
+                              true,
+                              tag + "condReconfigToRemoveList for Cell 3 must be sent promptly "
+                                    "without blocking behind un-ACKed Cell 2");
+        NS_TEST_EXPECT_MSG_EQ(cell3CancelsAt150,
+                              1u,
+                              tag + "Cell 3 must receive X2 HANDOVER CANCEL after UE removal ACK");
+        if (cell3CancelsAt150 > 0 && cell3RemovedAt150)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(cell3FirstCancelTime,
+                                        cell3RemovalCompleteTime,
+                                        tag + "Cell 3 X2 HANDOVER CANCEL must not precede UE "
+                                              "RRCReconfigurationComplete");
+        }
+        NS_TEST_EXPECT_MSG_EQ(cell5DeliveredAt150,
+                              true,
+                              tag + "Fast replacement Cell 5 must be delivered promptly without "
+                                    "blocking behind un-ACKed Cell 2");
+        NS_TEST_EXPECT_MSG_EQ(cell4ResentCountDuringSwap,
+                              0u,
+                              tag + "Unmodified retained Cell 4 must not be spuriously re-sent in "
+                                    "condReconfigToAddModList (TS 38.331 Sec. 5.3.5.13.3)");
+        NS_TEST_EXPECT_MSG_EQ(cell6DeliveredAt2080,
+                              true,
+                              tag + "Under periodic 50 ms refresh after TRELOCprep, re-attempting "
+                                    "unreachable Cell 2 must not starve new fast candidate Cell 6");
+    }
+
+    /**
+     * @brief Sub-test 2C: Full-stack 4-satellite NTN E2E test verifying that replacing delivered
+     *        Sat 1 (CondEventT1 at t = 500 ms) with {Sat 2 (X2 RX dropped, 2.0 s TRELOCprep),
+     *        Sat 3 (healthy CondEventD1)} immediately removes Sat 1 on the UE before cancelling
+     *        Sat 1 over X2, prevents unauthorized/broken CHO execution to removed Sat 1 at
+     *        t = 500 ms, and delivers ready candidate Sat 3 immediately so UE autonomously
+     *        completes CHO to Sat 3 long before Sat 2's 2.0 s TRELOCprep expires.
+     */
+    void VerifyE2eNtnReplacedTargetNotDeletedBeforeRemovalAndUnblockedSibling()
+    {
+        const std::string tag = "[Part 2C: E2E NTN replacement non-blocking removal & sibling] ";
+        SpyGnbRrcSapUser spy;
+        uint16_t cell3 = 0;
+        uint32_t sat1UeAt300 = 0;
+        uint32_t sat1UeAt460 = 999;
+        uint32_t sat3UeAt460 = 0;
+        uint32_t hoStartAt520 = 999;
+        uint32_t hoStartCount = 0;
+        uint32_t hoEndOkCount = 0;
+        uint16_t finalCellId = 0;
+        uint16_t ueFinalCell = 0;
+        uint32_t sat0UeCountAtEnd = 999;
+
+        {
+            NtnChoSimCleanupGuard cleanup(&spy);
+
+            NtnChoScenario s = BuildNtnChoScenario({Vector(0.0, 0.0, 600000.0),
+                                                    Vector(0.0, -2.6, 600000.0),
+                                                    Vector(0.0, -5.2, 600000.0),
+                                                    Vector(0.0, 2.6, 600000.0)},
+                                                   Vector(0.0, 0.0, 0.0),
+                                                   "CondEventD1");
+            const uint16_t cell1 = s.cellIds[1];
+            const uint16_t cell2 = s.cellIds[2];
+            cell3 = s.cellIds[3];
+
+            Ptr<NrGnbRrc> sat0Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(0))->GetRrc();
+            Ptr<NrGnbRrc> sat1Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(1))->GetRrc();
+            Ptr<NrGnbRrc> sat3Rrc = DynamicCast<NrGnbNetDevice>(s.gnbDevs.Get(3))->GetRrc();
+            sat0Rrc->SetAttribute("HandoverPreparationTimeoutDuration", TimeValue(Seconds(2.0)));
+            spy.Attach(sat0Rrc);
+
+            // Drop 100% of X2 packets arriving at Sat 2 from Sat 0 so Sat 2 never answers CHO prep.
+            Ptr<PointToPointNetDevice> sat2X2Dev =
+                FindX2P2pDevice(s.satNodes.Get(2), s.satNodes.Get(0));
+            NS_TEST_ASSERT_MSG_NE(sat2X2Dev,
+                                  nullptr,
+                                  tag + "Sat 2 X2 device to Sat 0 must exist");
+            Ptr<RateErrorModel> dropSat2Rx = CreateObject<RateErrorModel>();
+            dropSat2Rx->SetUnit(RateErrorModel::ERROR_UNIT_PACKET);
+            dropSat2Rx->SetRate(1.0);
+            sat2X2Dev->SetReceiveErrorModel(dropSat2Rx);
+
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverStart",
+                MakeBoundCallback(
+                    +[](uint32_t* c, uint64_t, uint16_t, uint16_t, uint16_t) { ++(*c); },
+                    &hoStartCount));
+            s.ueDev->GetRrc()->TraceConnectWithoutContext(
+                "HandoverEndOk",
+                MakeBoundCallback(
+                    +[](std::pair<uint32_t*, uint16_t*> out, uint64_t, uint16_t cid, uint16_t) {
+                        ++(*out.first);
+                        *out.second = cid;
+                    },
+                    std::make_pair(&hoEndOkCount, &finalCellId)));
+
+            // t = 200 ms: prepare & deliver Sat 1 with CondEventT1 window [500 ms, 700 ms).
+            Simulator::Schedule(MilliSeconds(200), [&, cell1]() {
+                const uint16_t rnti = s.ueDev->GetRrc()->GetRnti();
+                NrHandoverManagementSapUser::ChoCandidateConfig c1{};
+                c1.targetCellId = cell1;
+                NrRrcSap::CondTriggerConfig t1{};
+                t1.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+                t1.t1Threshold = MilliSeconds(500);
+                t1.t1Duration = MilliSeconds(200);
+                c1.condExecutionCond.push_back(t1);
+                sat0Rrc->GetUeManager(rnti)->PrepareConditionalHandover({c1});
+            });
+
+            Simulator::Schedule(MilliSeconds(300),
+                                [&]() { sat1UeAt300 = sat1Rrc->GetUeMap().size(); });
+
+            // t = 350 ms: replace delivered Sat 1 with unreachable Sat 2 + healthy CondEventD1 Sat 3.
+            Simulator::Schedule(MilliSeconds(350), [&, cell2]() {
+                const uint16_t rnti = s.ueDev->GetRrc()->GetRnti();
+                NrRrcSap::CondTriggerConfig d1Sat2{};
+                d1Sat2.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_D1;
+                d1Sat2.referenceLocation1Ecef = GeoToEcef(0.0, 0.0, 0.0);
+                d1Sat2.referenceLocation2Ecef = GeoToEcef(0.0, -5.2, 0.0);
+                d1Sat2.distanceThresh1M = 200000.0;
+                d1Sat2.distanceThresh2M = 150000.0;
+                d1Sat2.hysteresisLocationM = 10000.0;
+                d1Sat2.timeToTrigger = MilliSeconds(80);
+                NrHandoverManagementSapUser::ChoCandidateConfig c2{};
+                c2.targetCellId = cell2;
+                c2.condExecutionCond.push_back(d1Sat2);
+
+                NrRrcSap::CondTriggerConfig d1Sat3 = d1Sat2;
+                d1Sat3.referenceLocation2Ecef = GeoToEcef(0.0, 2.6, 0.0);
+                NrHandoverManagementSapUser::ChoCandidateConfig c3{};
+                c3.targetCellId = cell3;
+                c3.condExecutionCond.push_back(d1Sat3);
+
+                sat0Rrc->GetUeManager(rnti)->PrepareConditionalHandover({c2, c3});
+            });
+
+            // t = 460 ms (before Sat 1's 500 ms T1 AND 1.89 s before Sat 2's 2.0 s TRELOCprep):
+            // Sat 1 must already be removed/cancelled and Sat 3 delivered; sever source RRC DL.
+            Simulator::Schedule(MilliSeconds(460), [&]() {
+                sat1UeAt460 = sat1Rrc->GetUeMap().size();
+                sat3UeAt460 = sat3Rrc->GetUeMap().size();
+                spy.dropAllReconfigs = true;
+            });
+
+            // t = 520 ms (after Sat 1's old 500 ms T1 threshold): confirm UE did NOT execute CHO
+            // to removed Sat 1, then move UE East toward ready replacement Sat 3.
+            Simulator::Schedule(MilliSeconds(520), [&, mob = s.ueMob]() {
+                hoStartAt520 = hoStartCount;
+                mob->SetGeographicPosition(Vector(0.0, 2.10, 0.0));
+            });
+
+            // Stop at t = 1000 ms (1.35 s before Sat 2's 2.0 s TRELOCprep expires at t = 2350 ms).
+            Simulator::Stop(MilliSeconds(1000));
+            Simulator::Run();
+
+            ueFinalCell = s.ueDev->GetRrc()->GetCellId();
+            sat0UeCountAtEnd = sat0Rrc->GetUeMap().size();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAt300,
+                              1u,
+                              tag + "Precondition: Sat 1 must be prepared at t = 300 ms");
+        NS_TEST_EXPECT_MSG_EQ(sat1UeAt460,
+                              0u,
+                              tag + "Removed Sat 1 must be un-armed and cancelled by t = 460 ms "
+                                    "without waiting for unreachable Sat 2's 2.0 s TRELOCprep");
+        NS_TEST_EXPECT_MSG_EQ(sat3UeAt460,
+                              1u,
+                              tag + "Healthy replacement Sat 3 must be prepared by t = 460 ms");
+        NS_TEST_EXPECT_MSG_EQ(hoStartAt520,
+                              0u,
+                              tag + "UE must NOT execute CHO to replaced Sat 1 at t = 500 ms "
+                                    "(condReconfigToRemoveList must not be blocked behind Sat 2)");
+        NS_TEST_EXPECT_MSG_EQ(hoStartCount,
+                              1u,
+                              tag + "UE must autonomously execute CHO to healthy replacement Sat 3 "
+                                    "despite severed source RRC DL and 1.35 s before Sat 2's "
+                                    "TRELOCprep");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              tag + "Autonomous CHO to healthy replacement Sat 3 must complete");
+        NS_TEST_EXPECT_MSG_EQ(finalCellId, cell3, tag + "UE must hand over to replacement Sat 3");
+        NS_TEST_EXPECT_MSG_EQ(ueFinalCell, cell3, tag + "UE serving cell must be Sat 3");
+        NS_TEST_EXPECT_MSG_EQ(sat0UeCountAtEnd,
+                              0u,
+                              tag + "Source Sat 0 must release UE context upon CHO completion");
+    }
+
+    /**
+     * @brief Replay captured conditionalReconfiguration messages in exact 3GPP TS 38.331
+     *        Sec. 5.3.5.13.3 order (condReconfigToRemoveList before condReconfigToAddModList) and
+     *        report the resulting UE VarConditionalReconfig map (condReconfigId -> targetCellId),
+     *        plus whether any addMod overwrote a different unremoved target cell on the same ID.
+     *
+     * @param reconfigs Captured RRCReconfiguration messages.
+     * @param varCondReconfig Output UE VarConditionalReconfig table.
+     * @param hadUnremovedIdCollision Set true if an addMod overwrote a different unremoved target.
+     * @param hadInvalidId Set true if any condReconfigId was outside 1..MaxNrofCondCells.
+     */
+    static void ReplayUeCondReconfigTable(
+        const std::vector<ChoLifecycleGnbRrcSapUser::ReconfigRecord>& reconfigs,
+        std::map<uint8_t, uint16_t>& varCondReconfig,
+        bool& hadUnremovedIdCollision,
+        bool& hadInvalidId)
+    {
+        varCondReconfig.clear();
+        hadUnremovedIdCollision = false;
+        hadInvalidId = false;
+        for (const auto& rec : reconfigs)
+        {
+            if (!rec.msg.haveConditionalReconfiguration)
+            {
+                continue;
+            }
+            const auto& cfg = rec.msg.conditionalReconfiguration;
+            // TS 38.331 Sec. 5.3.5.13.3 step 1: condReconfigToRemoveList first.
+            for (uint8_t remId : cfg.condReconfigToRemoveList)
+            {
+                varCondReconfig.erase(remId);
+            }
+            // TS 38.331 Sec. 5.3.5.13.3 step 2: condReconfigToAddModList second.
+            for (const auto& item : cfg.condReconfigToAddModList)
+            {
+                if (item.condReconfigId < 1u ||
+                    item.condReconfigId > NrRrcSap::MaxNrofCondCells)
+                {
+                    hadInvalidId = true;
+                    continue;
+                }
+                const uint16_t tgt =
+                    item.condRrcReconfig
+                        ? item.condRrcReconfig->mobilityControlInfo.targetPhysCellId
+                        : 0u;
+                auto it = varCondReconfig.find(item.condReconfigId);
+                if (it != varCondReconfig.end() && it->second != tgt)
+                {
+                    hadUnremovedIdCollision = true;
+                }
+                varCondReconfig[item.condReconfigId] = tgt;
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-test 3A: Full 8-cell replacement at MaxNrofCondCells (8) ({2..9} -> {10..17})
+     *        must allocate all 8 replacement condReconfigIds (1..8) instead of returning 0 and
+     *        permanently discarding all replacement candidates, while still capping >8 active
+     *        candidates at MaxNrofCondCells (8).
+     */
+    void VerifyFullEightCellReplacementAtMaxNrofCondCells()
+    {
+        const std::string tag = "[Part 3A: Full 8-cell replacement at MaxNrofCondCells] ";
+        ChoLifecycleGnbHarness h;
+        h.Init(Seconds(2.0));
+
+        const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(3101);
+
+        // Auto-ACK every CHO HANDOVER REQUEST after 5 ms and auto-complete every conditional
+        // RRCReconfiguration after 2 ms.
+        h.x2Spy.onHandoverRequest = [&h](const NrEpcX2Sap::HandoverRequestParams& req) {
+            if (req.cause == NrEpcX2Sap::ConditionalHandover)
+            {
+                const uint16_t targetRnti = static_cast<uint16_t>(200u + req.targetCellId);
+                Simulator::Schedule(MilliSeconds(5), [&h, req, targetRnti]() {
+                    h.InjectHoRequestAck(req, targetRnti);
+                });
+            }
+        };
+        h.rrcUserSpy.onReconfig = [&h](uint16_t ueRnti,
+                                       const NrRrcSap::RrcConnectionReconfiguration& msg) {
+            if (msg.haveConditionalReconfiguration)
+            {
+                Simulator::Schedule(MilliSeconds(2), [&h, ueRnti]() {
+                    if (h.gnbRrc->HasUeManager(ueRnti) &&
+                        h.gnbRrc->GetUeManager(ueRnti)->GetState() ==
+                            NrUeManager::CONNECTION_RECONFIGURATION)
+                    {
+                        h.CompleteRrcReconfig(ueRnti);
+                    }
+                });
+            }
+        };
+
+        // t = 10 ms: prepare & deliver 8 initial CHO candidates {2..9} (MaxNrofCondCells).
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> initial8;
+            for (uint16_t cid = 2; cid <= 9; ++cid)
+            {
+                initial8.push_back(ChoLifecycleGnbHarness::MakeT1Candidate(cid));
+            }
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(initial8);
+        });
+
+        // t = 35 ms: positive control -- requesting 9 active candidates {2..10} must respect
+        // MaxNrofCondCells (8) and not prepare 9th cell 10.
+        bool cell10RequestedWhenAtCap = true;
+        std::size_t reqIdxBeforeFullReplace = 0;
+        std::size_t cancelIdxBeforeFullReplace = 0;
+        uint32_t oldCancelsBeforeUeAck = 999;
+
+        Simulator::Schedule(MilliSeconds(35), [&]() {
+            std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> nineActive;
+            for (uint16_t cid = 2; cid <= 10; ++cid)
+            {
+                nineActive.push_back(ChoLifecycleGnbHarness::MakeT1Candidate(cid));
+            }
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(nineActive);
+            NrEpcX2Sap::HandoverRequestParams tmp{};
+            cell10RequestedWhenAtCap =
+                h.x2Spy.FindLatestHoReq(10, NrEpcX2Sap::ConditionalHandover, tmp);
+        });
+
+        // t = 40 ms: full 8-cell replacement {2..9} -> {10..17}.
+        Simulator::Schedule(MilliSeconds(40), [&]() {
+            reqIdxBeforeFullReplace = h.x2Spy.hoRequests.size();
+            cancelIdxBeforeFullReplace = h.x2Spy.hoCancels.size();
+            std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> replacement8;
+            for (uint16_t cid = 10; cid <= 17; ++cid)
+            {
+                replacement8.push_back(ChoLifecycleGnbHarness::MakeT1Candidate(cid));
+            }
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(replacement8);
+            oldCancelsBeforeUeAck = 0;
+            for (uint16_t cid = 2; cid <= 9; ++cid)
+            {
+                oldCancelsBeforeUeAck +=
+                    h.x2Spy.CountCancelsForCell(cid, cancelIdxBeforeFullReplace);
+            }
+        });
+
+        // t = 80 ms: snapshot delivered UE table, then execute autonomous CHO to replacement Cell
+        // 17 to confirm live transaction tracking across all 8 replacement cells.
+        std::map<uint8_t, uint16_t> ueTableAt80;
+        bool hadCollisionAt80 = true;
+        bool hadInvalidIdAt80 = true;
+        std::set<uint16_t> replacementReqCells;
+        uint32_t oldCancelsAt80 = 0;
+        std::size_t cancelIdxBeforeChoExec = 0;
+        NrEpcX2Sap::HandoverRequestParams req17{};
+        bool hasUeAfterChoExec = true;
+
+        Simulator::Schedule(MilliSeconds(80), [&]() {
+            ReplayUeCondReconfigTable(h.rrcUserSpy.reconfigs,
+                                      ueTableAt80,
+                                      hadCollisionAt80,
+                                      hadInvalidIdAt80);
+            for (std::size_t i = reqIdxBeforeFullReplace; i < h.x2Spy.hoRequests.size(); ++i)
+            {
+                if (h.x2Spy.hoRequests[i].params.cause == NrEpcX2Sap::ConditionalHandover)
+                {
+                    replacementReqCells.insert(h.x2Spy.hoRequests[i].params.targetCellId);
+                }
+            }
+            for (uint16_t cid = 2; cid <= 9; ++cid)
+            {
+                oldCancelsAt80 += h.x2Spy.CountCancelsForCell(cid, cancelIdxBeforeFullReplace);
+            }
+            cancelIdxBeforeChoExec = h.x2Spy.hoCancels.size();
+            if (h.x2Spy.FindLatestHoReq(17, NrEpcX2Sap::ConditionalHandover, req17))
+            {
+                NrEpcX2SapUser::UeContextReleaseParams rel{};
+                rel.oldGnbUeX2apId = req17.oldGnbUeX2apId;
+                rel.newGnbUeX2apId = 217;
+                rel.sourceCellId = ChoLifecycleGnbHarness::kSourceCellId;
+                rel.targetCellId = 17;
+                h.gnbRrc->GetEpcX2SapUser()->RecvUeContextRelease(rel);
+            }
+            hasUeAfterChoExec = h.gnbRrc->HasUeManager(rnti);
+        });
+
+        Simulator::Stop(MilliSeconds(95));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(cell10RequestedWhenAtCap,
+                              false,
+                              tag + "Requesting 9 active CHO candidates must still respect "
+                                    "MaxNrofCondCells (8) and skip the 9th cell");
+        NS_TEST_EXPECT_MSG_EQ(oldCancelsBeforeUeAck,
+                              0u,
+                              tag + "Full 8-cell replacement must defer X2 HANDOVER CANCEL for "
+                                    "old delivered cells {2..9} until UE removal ACK");
+        const std::set<uint16_t> expectedReplacementCells = {10, 11, 12, 13, 14, 15, 16, 17};
+        NS_TEST_EXPECT_MSG_EQ((replacementReqCells == expectedReplacementCells),
+                              true,
+                              tag + "Full 8-cell replacement at MaxNrofCondCells (8) must send "
+                                    "X2 HANDOVER REQUEST for all 8 replacement cells {10..17} "
+                                    "(sent="
+                                  << replacementReqCells.size() << ")");
+        NS_TEST_EXPECT_MSG_EQ(oldCancelsAt80,
+                              8u,
+                              tag + "All 8 replaced old cells {2..9} must receive X2 HANDOVER "
+                                    "CANCEL once UE acknowledges condReconfigToRemoveList");
+        NS_TEST_EXPECT_MSG_EQ(hadInvalidIdAt80,
+                              false,
+                              tag + "All allocated condReconfigIds must be in 1..8");
+        NS_TEST_EXPECT_MSG_EQ(hadCollisionAt80,
+                              false,
+                              tag + "condReconfigToRemoveList must precede or accompany ID reuse "
+                                    "so no addMod overwrites an unremoved target (TS 38.331 Sec. "
+                                    "5.3.5.13.3)");
+        NS_TEST_EXPECT_MSG_EQ(ueTableAt80.size(),
+                              8u,
+                              tag + "UE VarConditionalReconfig must hold all 8 replacement cells "
+                                    "after full 8-cell replacement (got "
+                                  << ueTableAt80.size() << ")");
+        std::set<uint16_t> ueTargetsAt80;
+        for (const auto& [id, tgt] : ueTableAt80)
+        {
+            ueTargetsAt80.insert(tgt);
+        }
+        NS_TEST_EXPECT_MSG_EQ((ueTargetsAt80 == expectedReplacementCells),
+                              true,
+                              tag + "UE VarConditionalReconfig targets must equal {10..17}");
+        NS_TEST_EXPECT_MSG_EQ(
+            HasMatchingSnStatus(h.x2Spy.snStatusTransfers,
+                                req17.oldGnbUeX2apId,
+                                217,
+                                17,
+                                ChoLifecycleGnbHarness::kLiveDlSn,
+                                ChoLifecycleGnbHarness::kLiveUlSn),
+            true,
+            tag + "Autonomous CHO to replacement Cell 17 must transfer live AM PDCP SNs (5/3)");
+        uint32_t siblingReplacementCancels = 0;
+        for (uint16_t cid = 10; cid <= 16; ++cid)
+        {
+            siblingReplacementCancels +=
+                h.x2Spy.CountCancelsForCell(cid, cancelIdxBeforeChoExec);
+        }
+        NS_TEST_EXPECT_MSG_EQ(siblingReplacementCancels,
+                              7u,
+                              tag + "CHO completion to Cell 17 must cancel the other 7 "
+                                    "replacement cells {10..16}");
+        NS_TEST_EXPECT_MSG_EQ(hasUeAfterChoExec,
+                              false,
+                              tag + "Source UE context must release upon CHO completion to Cell "
+                                    "17");
+    }
+
+    /**
+     * @brief Sub-test 3B: Partial replacement while at MaxNrofCondCells (8) ({2..9} ->
+     *        {2..7, 10, 11}) must allocate the 2 freed condReconfigIds for {10, 11} without
+     *        discarding them, preserve retained cells {2..7} with their original IDs and zero
+     *        spurious re-transmissions, and cancel removed cells {8, 9} only after UE removal ACK.
+     */
+    void VerifyPartialReplacementAtMaxNrofCondCellsPreservesRetainedCandidates()
+    {
+        const std::string tag = "[Part 3B: Partial 2-of-8 replacement at MaxNrofCondCells] ";
+        ChoLifecycleGnbHarness h;
+        h.Init(Seconds(2.0));
+
+        const uint16_t rnti = h.ScheduleAttachUeWithLiveAmDrb(3102);
+
+        h.x2Spy.onHandoverRequest = [&h](const NrEpcX2Sap::HandoverRequestParams& req) {
+            if (req.cause == NrEpcX2Sap::ConditionalHandover)
+            {
+                const uint16_t targetRnti = static_cast<uint16_t>(200u + req.targetCellId);
+                Simulator::Schedule(MilliSeconds(5), [&h, req, targetRnti]() {
+                    h.InjectHoRequestAck(req, targetRnti);
+                });
+            }
+        };
+        h.rrcUserSpy.onReconfig = [&h](uint16_t ueRnti,
+                                       const NrRrcSap::RrcConnectionReconfiguration& msg) {
+            if (msg.haveConditionalReconfiguration)
+            {
+                Simulator::Schedule(MilliSeconds(2), [&h, ueRnti]() {
+                    if (h.gnbRrc->HasUeManager(ueRnti) &&
+                        h.gnbRrc->GetUeManager(ueRnti)->GetState() ==
+                            NrUeManager::CONNECTION_RECONFIGURATION)
+                    {
+                        h.CompleteRrcReconfig(ueRnti);
+                    }
+                });
+            }
+        };
+
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> initial8;
+            for (uint16_t cid = 2; cid <= 9; ++cid)
+            {
+                initial8.push_back(ChoLifecycleGnbHarness::MakeT1Candidate(cid));
+            }
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(initial8);
+        });
+
+        std::map<uint8_t, uint16_t> initialTable;
+        std::size_t reqIdxBeforePartial = 0;
+        std::size_t reconfigIdxBeforePartial = 0;
+        std::size_t cancelIdxBeforePartial = 0;
+        uint32_t cancels8And9BeforeAck = 999;
+
+        Simulator::Schedule(MilliSeconds(40), [&]() {
+            bool tmpCol = false;
+            bool tmpInv = false;
+            ReplayUeCondReconfigTable(h.rrcUserSpy.reconfigs, initialTable, tmpCol, tmpInv);
+            reqIdxBeforePartial = h.x2Spy.hoRequests.size();
+            reconfigIdxBeforePartial = h.rrcUserSpy.reconfigs.size();
+            cancelIdxBeforePartial = h.x2Spy.hoCancels.size();
+
+            std::vector<NrHandoverManagementSapUser::ChoCandidateConfig> partialReplace;
+            for (uint16_t cid : {2u, 3u, 4u, 5u, 6u, 7u, 10u, 11u})
+            {
+                partialReplace.push_back(
+                    ChoLifecycleGnbHarness::MakeT1Candidate(static_cast<uint16_t>(cid)));
+            }
+            h.gnbRrc->GetUeManager(rnti)->PrepareConditionalHandover(partialReplace);
+            cancels8And9BeforeAck =
+                h.x2Spy.CountCancelsForCell(8, cancelIdxBeforePartial) +
+                h.x2Spy.CountCancelsForCell(9, cancelIdxBeforePartial);
+        });
+
+        std::map<uint8_t, uint16_t> finalTable;
+        bool hadCollision = true;
+        bool hadInvalidId = true;
+        std::set<uint16_t> newReqCells;
+        uint32_t retainedSpuriousAddModCount = 0;
+        uint32_t retainedCancelCount = 0;
+        uint32_t removed8And9CancelsAfterAck = 0;
+
+        Simulator::Schedule(MilliSeconds(80), [&]() {
+            ReplayUeCondReconfigTable(h.rrcUserSpy.reconfigs,
+                                      finalTable,
+                                      hadCollision,
+                                      hadInvalidId);
+            for (std::size_t i = reqIdxBeforePartial; i < h.x2Spy.hoRequests.size(); ++i)
+            {
+                if (h.x2Spy.hoRequests[i].params.cause == NrEpcX2Sap::ConditionalHandover)
+                {
+                    newReqCells.insert(h.x2Spy.hoRequests[i].params.targetCellId);
+                }
+            }
+            for (std::size_t i = reconfigIdxBeforePartial; i < h.rrcUserSpy.reconfigs.size(); ++i)
+            {
+                if (!h.rrcUserSpy.reconfigs[i].msg.haveConditionalReconfiguration)
+                {
+                    continue;
+                }
+                for (const auto& item :
+                     h.rrcUserSpy.reconfigs[i].msg.conditionalReconfiguration
+                         .condReconfigToAddModList)
+                {
+                    if (item.condRrcReconfig)
+                    {
+                        const uint16_t tgt =
+                            item.condRrcReconfig->mobilityControlInfo.targetPhysCellId;
+                        if (tgt >= 2 && tgt <= 7)
+                        {
+                            ++retainedSpuriousAddModCount;
+                        }
+                    }
+                }
+            }
+            for (uint16_t cid = 2; cid <= 7; ++cid)
+            {
+                retainedCancelCount += h.x2Spy.CountCancelsForCell(cid, cancelIdxBeforePartial);
+            }
+            removed8And9CancelsAfterAck =
+                h.x2Spy.CountCancelsForCell(8, cancelIdxBeforePartial) +
+                h.x2Spy.CountCancelsForCell(9, cancelIdxBeforePartial);
+        });
+
+        Simulator::Stop(MilliSeconds(95));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(cancels8And9BeforeAck,
+                              0u,
+                              tag + "Removed delivered cells {8, 9} must defer X2 HANDOVER CANCEL "
+                                    "until UE removal ACK");
+        const std::set<uint16_t> expectedNewReqs = {10, 11};
+        NS_TEST_EXPECT_MSG_EQ((newReqCells == expectedNewReqs),
+                              true,
+                              tag + "Partial 2-of-8 replacement at MaxNrofCondCells (8) must "
+                                    "send X2 HANDOVER REQUEST for both replacement cells {10, 11} "
+                                    "(sent="
+                                  << newReqCells.size() << ")");
+        NS_TEST_EXPECT_MSG_EQ(retainedCancelCount,
+                              0u,
+                              tag + "Retained cells {2..7} must never receive X2 HANDOVER CANCEL");
+        NS_TEST_EXPECT_MSG_EQ(retainedSpuriousAddModCount,
+                              0u,
+                              tag + "Unmodified retained cells {2..7} must not be spuriously "
+                                    "re-sent in condReconfigToAddModList");
+        NS_TEST_EXPECT_MSG_EQ(removed8And9CancelsAfterAck,
+                              2u,
+                              tag + "Removed cells {8, 9} must receive X2 HANDOVER CANCEL after "
+                                    "UE removal ACK");
+        NS_TEST_EXPECT_MSG_EQ(hadInvalidId, false, tag + "All condReconfigIds must be in 1..8");
+        NS_TEST_EXPECT_MSG_EQ(hadCollision,
+                              false,
+                              tag + "Replacement IDs must not collide with unremoved entries");
+        NS_TEST_EXPECT_MSG_EQ(finalTable.size(),
+                              8u,
+                              tag + "UE VarConditionalReconfig must hold all 8 cells after "
+                                    "partial replacement (got "
+                                  << finalTable.size() << ")");
+        std::set<uint16_t> finalTargets;
+        for (const auto& [id, tgt] : finalTable)
+        {
+            finalTargets.insert(tgt);
+        }
+        const std::set<uint16_t> expectedFinalTargets = {2, 3, 4, 5, 6, 7, 10, 11};
+        NS_TEST_EXPECT_MSG_EQ((finalTargets == expectedFinalTargets),
+                              true,
+                              tag + "UE VarConditionalReconfig targets must equal {2..7, 10, 11}");
+        for (const auto& [id, tgt] : initialTable)
+        {
+            if (tgt >= 2 && tgt <= 7)
+            {
+                auto it = finalTable.find(id);
+                NS_TEST_EXPECT_MSG_EQ(it != finalTable.end() && it->second == tgt,
+                                      true,
+                                      tag + "Retained cell " << tgt
+                                                             << " must preserve its original "
+                                                                "condReconfigId "
+                                                             << static_cast<uint32_t>(id));
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        // Part 1: PrepareHandover() premature CancelAllChoCandidates(0) on reactive HO.
+        VerifyReactiveHoPrepAllowsChoCompletionWithSnStatus();
+        VerifyReactiveHoPrepAllowsChoExecutionFailureCleanup();
+        VerifyReactiveHoLeavingAndPrepFailureChoLifecycle();
+        VerifyE2eNtnReactiveHoPrepChoCompletionRace();
+
+        // Part 2: Deferred X2 HANDOVER CANCEL on replaced delivered CHO targets and non-blocking
+        // delivery of condReconfigToRemoveList and ready candidates behind un-ACKed candidates.
+        VerifyDeferredCancelAndNonBlockingRemovalAndAddMod();
+        VerifyPeriodicEvaluationDoesNotStarveReadyCandidatesOrRemovals();
+        VerifyE2eNtnReplacedTargetNotDeletedBeforeRemovalAndUnblockedSibling();
+
+        // Part 3: AllocateCondReconfigId() exhaustion on full and partial 8-cell replacement.
+        VerifyFullEightCellReplacementAtMaxNrofCondCells();
+        VerifyPartialReplacementAtMaxNrofCondCellsPreservesRetainedCandidates();
+    }
+};
+
 /**
  * @ingroup tests
  * @brief Test suite for 3GPP Rel-17/18 NTN CHO and RACH-less group handover.
@@ -26184,6 +28642,7 @@ class NrNtnChoGroupHoTestSuite : public TestSuite
         AddTestCase(new NrNtnSnStatusTransferContextAndRntiGuardTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeRrcChoExecuteEventGuardTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnUeRrcHoRlcMaxRetxAndRachLessEventTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnGnbRrcChoPrepCancelLifecycleTestCase(), Duration::QUICK);
     }
 };
 
