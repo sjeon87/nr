@@ -3952,12 +3952,12 @@ NrSpectrumPhy::StartRxCsiRs(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsPar
     // A UE without an RNTI (not connected yet) is not the target of any CSI-RS
     if (m_rnti != 0 && csiRsParams->rnti == m_rnti)
     {
+        const Time rxStart = Simulator::Now();
+        const Time rxEnd = rxStart + csiRsParams->duration;
         if (!m_isGnb)
         {
             if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
             {
-                const Time rxStart = Simulator::Now();
-                const Time rxEnd = rxStart + csiRsParams->duration;
                 if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
                 {
                     NS_LOG_DEBUG("HD-FDD UE RF switch in UL TX/guard; ignoring overlapping "
@@ -3984,9 +3984,12 @@ NrSpectrumPhy::StartRxCsiRs(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsPar
         m_interferenceCsiRs->AddSignalMimo(csiRsParams, csiRsParams->duration);
         // declare the start of the reception of the CSI-RS signal
         m_interferenceCsiRs->StartRxMimo(csiRsParams);
-        // declare the end of the reception of the CSI-RS signal
-        m_endRxCsiRsEvent =
-            Simulator::Schedule(csiRsParams->duration, &NrInterference::EndRx, m_interferenceCsiRs);
+        // declare the end of the reception of the CSI-RS signal (or abort on HD-FDD conflict)
+        m_endRxCsiRsEvent = Simulator::Schedule(csiRsParams->duration,
+                                                &NrSpectrumPhy::EndRxCsiRs,
+                                                this,
+                                                rxStart,
+                                                rxEnd);
 
         // Check after the DL control, which tells whether the UE is scheduled in
         // this slot; with a propagation delay, the CSI-RS sent at the end of the
@@ -3995,14 +3998,54 @@ NrSpectrumPhy::StartRxCsiRs(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsPar
             std::max(m_ctrlEndTime - Simulator::Now(), Time(0)) + NanoSeconds(2),
             &NrSpectrumPhy::CheckIfCsiImNeeded,
             this,
-            csiRsParams);
+            csiRsParams,
+            rxStart,
+            rxEnd);
     }
 }
 
 void
-NrSpectrumPhy::CheckIfCsiImNeeded(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsParams)
+NrSpectrumPhy::EndRxCsiRs(Time rxStart, Time rxEnd)
 {
-    NS_LOG_FUNCTION(this);
+    NS_LOG_FUNCTION(this << rxStart << rxEnd);
+    m_endRxCsiRsEvent = EventId();
+    m_activeCsiRsSignal = nullptr;
+
+    if (!m_isGnb)
+    {
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
+            {
+                NS_LOG_DEBUG("HD-FDD UE aborting CSI-RS reception ["
+                             << rxStart.As(Time::US) << ", " << rxEnd.As(Time::US)
+                             << "] due to overlapping UL TX or switching guard violation");
+                if (m_checkCsiImEvent.IsPending())
+                {
+                    Simulator::Cancel(m_checkCsiImEvent);
+                }
+                m_checkCsiImEvent = EventId();
+                if (m_interferenceCsiRs)
+                {
+                    m_interferenceCsiRs->AbortRx();
+                }
+                return;
+            }
+        }
+    }
+
+    if (m_interferenceCsiRs)
+    {
+        m_interferenceCsiRs->EndRx();
+    }
+}
+
+void
+NrSpectrumPhy::CheckIfCsiImNeeded(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsParams,
+                                  Time csiRsStart,
+                                  Time csiRsEnd)
+{
+    NS_LOG_FUNCTION(this << csiRsStart << csiRsEnd);
     m_checkCsiImEvent = EventId();
 
     // The UE may have changed its bandwidth, and so its spectrum model, since it received
@@ -4021,6 +4064,19 @@ NrSpectrumPhy::CheckIfCsiImNeeded(const Ptr<NrSpectrumSignalParametersCsiRs>& cs
     }
 
     Ptr<NrUePhy> nrUePhy = DynamicCast<NrUePhy>(m_phy);
+    if (!nrUePhy)
+    {
+        return;
+    }
+    if (!m_isGnb && nrUePhy->IsHalfDuplexFdd() &&
+        nrUePhy->HasHdFddUlTxConflict(csiRsStart, csiRsEnd))
+    {
+        NS_LOG_DEBUG("HD-FDD UE suppressing CSI-RS CQI/CSI-IM for ["
+                     << csiRsStart.As(Time::US) << ", " << csiRsEnd.As(Time::US)
+                     << "] due to overlapping UL TX or switching guard violation");
+        return;
+    }
+
     bool pdschCsiEnabled = nrUePhy->GetCsiFeedbackType() & CsiFeedbackFlag::CQI_PDSCH_MIMO;
 
     // CSI-IM enabled
@@ -4049,21 +4105,15 @@ NrSpectrumPhy::ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams)
 {
     NS_LOG_FUNCTION(this);
     NS_ASSERT(m_interferenceCsiIm);
-    const Time csiImDuration =
-        m_phy->GetSymbolPeriod() * (DynamicCast<NrUePhy>(m_phy))->GetCsiImDuration();
-    if (!m_isGnb)
+    Ptr<NrUePhy> uePhy = DynamicCast<NrUePhy>(m_phy);
+    NS_ASSERT(uePhy);
+    const Time csiImDuration = m_phy->GetSymbolPeriod() * uePhy->GetCsiImDuration();
+    const Time rxStart = Simulator::Now();
+    const Time rxEnd = rxStart + csiImDuration;
+    if (!m_isGnb && uePhy->IsHalfDuplexFdd() && uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
     {
-        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
-        {
-            const Time rxStart = Simulator::Now();
-            const Time rxEnd = rxStart + csiImDuration;
-            if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
-            {
-                NS_LOG_DEBUG("HD-FDD UE RF switch in UL TX/guard; skipping overlapping "
-                             "CSI-IM measurement");
-                return;
-            }
-        }
+        NS_LOG_DEBUG("HD-FDD UE RF switch in UL TX/guard; skipping overlapping CSI-IM measurement");
+        return;
     }
     if (m_endRxCsiImEvent.IsPending())
     {
@@ -4083,11 +4133,43 @@ NrSpectrumPhy::ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams)
     m_activeCsiImSignal = fakeCsiImSignal;
     m_interferenceCsiIm->AddSignalMimo(fakeCsiImSignal, fakeCsiImSignal->duration);
     m_interferenceCsiIm->StartRxMimo(fakeCsiImSignal);
-    // schedule NrInterference event when CSI-IM ends to calculate pass the CSI-IM interference
-    // to the corresponding callback function
+    // schedule CSI-IM completion to pass interference to callbacks (or abort on HD-FDD conflict)
     m_endRxCsiImEvent = Simulator::Schedule(fakeCsiImSignal->duration,
-                                            &NrInterference::EndRx,
-                                            m_interferenceCsiIm);
+                                            &NrSpectrumPhy::EndRxCsiIm,
+                                            this,
+                                            rxStart,
+                                            rxEnd);
+}
+
+void
+NrSpectrumPhy::EndRxCsiIm(Time rxStart, Time rxEnd)
+{
+    NS_LOG_FUNCTION(this << rxStart << rxEnd);
+    m_endRxCsiImEvent = EventId();
+    m_activeCsiImSignal = nullptr;
+
+    if (!m_isGnb)
+    {
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
+            {
+                NS_LOG_DEBUG("HD-FDD UE aborting CSI-IM measurement ["
+                             << rxStart.As(Time::US) << ", " << rxEnd.As(Time::US)
+                             << "] due to overlapping UL TX or switching guard violation");
+                if (m_interferenceCsiIm)
+                {
+                    m_interferenceCsiIm->AbortRx();
+                }
+                return;
+            }
+        }
+    }
+
+    if (m_interferenceCsiIm)
+    {
+        m_interferenceCsiIm->EndRx();
+    }
 }
 
 bool
