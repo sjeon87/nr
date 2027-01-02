@@ -906,8 +906,12 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
      * @brief Checks if CSI-IM measurement is needed, if not, then it checks if needed to
      * call directly the generation of CSI feedback
      * @param csiRsParams CSI-RS parameters that will be reused for CSI-IM measurement
+     * @param csiRsStart Start time of the triggering CSI-RS reception window
+     * @param csiRsEnd End time of the triggering CSI-RS reception window
      */
-    void CheckIfCsiImNeeded(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsParams);
+    void CheckIfCsiImNeeded(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsParams,
+                            Time csiRsStart,
+                            Time csiRsEnd);
 
     /// @brief Filter the received SINR chunks for a particular DL or UL signal
     /// @param rnti The RNTI for the expected receive signal (transmitting or receiving UE)
@@ -1112,6 +1116,26 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
      * @param csiRsParams CSI-RS signal parameters used to seed the CSI-IM window.
      */
     void ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams);
+    /**
+     * @brief Complete or abort CSI-RS interference evaluation at the end of a CSI-RS window.
+     *
+     * Aborts m_interferenceCsiRs and cancels pending CSI-IM/CQI checks when an HD-FDD UE incurs an
+     * overlapping UL TX or switching guard violation during [rxStart, rxEnd].
+     *
+     * @param rxStart Start time of the CSI-RS reception window.
+     * @param rxEnd End time of the CSI-RS reception window.
+     */
+    void EndRxCsiRs(Time rxStart, Time rxEnd);
+    /**
+     * @brief Complete or abort CSI-IM interference evaluation at the end of a CSI-IM window.
+     *
+     * Aborts m_interferenceCsiIm instead of invoking EndRx() when an HD-FDD UE incurs a
+     * mid-CSI-IM UL TX overlap or switching guard violation during [rxStart, rxEnd].
+     *
+     * @param rxStart Start time of the CSI-IM measurement window.
+     * @param rxEnd End time of the CSI-IM measurement window.
+     */
+    void EndRxCsiIm(Time rxStart, Time rxEnd);
     /**
      * @return Whether this UE has scheduled DL DATA in this slot
      */

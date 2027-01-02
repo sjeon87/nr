@@ -19,6 +19,7 @@
 #include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nr-amc.h"
 #include "ns3/nr-as-sap.h"
+#include "ns3/nr-cb-two-port.h"
 #include "ns3/nr-ch-access-manager.h"
 #include "ns3/nr-channel-helper.h"
 #include "ns3/nr-chunk-processor.h"
@@ -38,6 +39,7 @@
 #include "ns3/nr-mac-scheduler-ofdma-rr.h"
 #include "ns3/nr-mac-scheduler-tdma-rr.h"
 #include "ns3/nr-mac-short-bsr-ce.h"
+#include "ns3/nr-mimo-chunk-processor.h"
 #include "ns3/nr-mimo-matrices.h"
 #include "ns3/nr-ntn-common.h"
 #include "ns3/nr-ntn-doppler-model.h"
@@ -47,6 +49,7 @@
 #include "ns3/nr-pdcp-header.h"
 #include "ns3/nr-pdcp.h"
 #include "ns3/nr-phy-sap.h"
+#include "ns3/nr-pm-search-full.h"
 #include "ns3/nr-point-to-point-epc-helper.h"
 #include "ns3/nr-radio-bearer-info.h"
 #include "ns3/nr-radio-bearer-tag.h"
@@ -39279,6 +39282,1578 @@ class NrUePhyCrossSlotK0DeferredNdiTestCase : public TestCase
     }
 };
 
+/**
+ * @ingroup tests
+ * @brief UE CPHY SAP user stub recording MIB receptions and Layer-1 measurement reports.
+ */
+class HdFddConflictTestCphySapUser : public NrUeCphySapUser
+{
+  public:
+    void RecvMasterInformationBlock(uint16_t cellId,
+                                    uint32_t arfcn,
+                                    NrRrcSap::MasterInformationBlock mib) override
+    {
+        (void)cellId;
+        (void)arfcn;
+        (void)mib;
+        ++rxMibCount;
+    }
+
+    void RecvSystemInformationBlockType1(uint16_t cellId,
+                                         uint32_t arfcn,
+                                         NrRrcSap::SystemInformationBlockType1 sib1) override
+    {
+        (void)cellId;
+        (void)arfcn;
+        (void)sib1;
+    }
+
+    void ReportUeMeasurements(UeMeasurementsParameters params) override
+    {
+        for (const auto& el : params.m_ueMeasurementsList)
+        {
+            reportedMeasCellIds.push_back(el.m_cellId);
+        }
+    }
+
+    void NotifyOutOfSync() override
+    {
+    }
+
+    void NotifyInSync() override
+    {
+    }
+
+    void ResetSyncIndicationCounter() override
+    {
+    }
+
+    uint32_t rxMibCount{0};                   ///< Count of MIB deliveries via CPHY SAP
+    std::vector<uint16_t> reportedMeasCellIds; ///< Cell IDs reported via ReportUeMeasurements
+};
+
+/**
+ * @ingroup tests
+ * @brief Spy NrPmSearchFull subclass capturing PmiUpdate flags and averaged interference
+ *        covariance diagonal seen by NrUePhy::GenerateDlCqiReportMimo().
+ */
+class HdFddSpyPmSearch : public NrPmSearchFull
+{
+  public:
+    /**
+     * Captured invocation of CreateCqiFeedbackMimo().
+     */
+    struct CallRecord
+    {
+        Time time;           ///< Simulation timestamp of MIMO CQI invocation
+        PmiUpdate pmiUpdate; ///< Wideband and subband PMI update flags
+        double covDiag00{0}; ///< Real part of m_covMat(0, 0, 0) passed to PM search
+    };
+
+    /**
+     * Return the TypeId for HdFddSpyPmSearch.
+     *
+     * @return TypeId instance.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::HdFddSpyPmSearch")
+                                .SetParent<NrPmSearchFull>()
+                                .AddConstructor<HdFddSpyPmSearch>();
+        return tid;
+    }
+
+    PmCqiInfo CreateCqiFeedbackMimo(const NrMimoSignal& rxSignalRb, PmiUpdate pmiUpdate) override
+    {
+        double cov00 = 0.0;
+        if (rxSignalRb.m_covMat.GetSize() > 0)
+        {
+            cov00 = std::real(rxSignalRb.m_covMat(0, 0, 0));
+        }
+        calls.push_back({Simulator::Now(), pmiUpdate, cov00});
+        return NrPmSearchFull::CreateCqiFeedbackMimo(rxSignalRb, pmiUpdate);
+    }
+
+    std::vector<CallRecord> calls; ///< Recorded MIMO CSI feedback invocations
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII paired DL/UL FDD UE rig wiring SISO/MIMO data chunk processors, DL CTRL/RS-power
+ *        chunk processors, PSS callback, and BWP-0-to-BWP-1 PUCCH routing to verify that HD-FDD
+ *        UL TX conflicts abort interference evaluation instead of firing EndRx/PSS callbacks.
+ */
+struct HdFddConflictInterferenceRig
+{
+    static constexpr uint16_t CELL_ID = 1;       ///< Serving cell ID
+    static constexpr uint16_t NEIGHBOR_CELL = 2; ///< Neighbor cell ID
+    static constexpr uint16_t UE_RNTI = 1;       ///< Connected UE RNTI
+    static constexpr uint64_t UE_IMSI = 1;       ///< UE IMSI
+    static constexpr uint32_t TB_SIZE = 512;     ///< DL transport block size in bytes
+    static constexpr uint8_t MCS = 10;           ///< Fixed DL MCS index
+    static constexpr uint8_t LCID = 3;           ///< Logical channel ID for NrRadioBearerTag
+
+    /**
+     * Captured PSS callback invocation.
+     */
+    struct PssRecord
+    {
+        Time time;          ///< Simulation timestamp of PSS callback
+        uint16_t cellId{0}; ///< Cell ID passed to m_phyRxPssCallback
+    };
+
+    UeHdFddTestPhySapUser dlPhySapUser;       ///< DL UE PHY SAP user stub
+    UeHdFddTestPhySapUser ulPhySapUser;       ///< UL UE PHY SAP user stub
+    HdFddConflictTestCphySapUser dlCphyUser;  ///< DL UE CPHY SAP user stub
+    HdFddConflictTestCphySapUser ulCphyUser;  ///< UL UE CPHY SAP user stub
+
+    uint32_t dataSinrChunkCount{0};       ///< Data SINR chunk processor End() invocations
+    uint32_t dataPowerChunkCount{0};      ///< Data RS power chunk processor End() invocations
+    uint32_t dataMimoSinrChunkCount{0};   ///< Data MIMO SINR chunk processor End() invocations
+    uint32_t dataMimoSignalChunkCount{0}; ///< Data MIMO signal chunk processor End() invocations
+    uint32_t dlCtrlSinrChunkCount{0};     ///< DL CTRL SINR chunk processor End() invocations
+    uint32_t rsPowerChunkCount{0};        ///< CTRL RS power chunk processor End() invocations
+    uint32_t dlDataSnrTraceCount{0};      ///< NrSpectrumPhy::ReportWbDlDataSnrPerceived count
+    uint32_t dataInterfSnrTraceCount{0};  ///< m_interferenceData SnrPerProcessedChunk trace count
+    uint32_t dlDataSinrTraceCount{0};     ///< NrUePhy::DlDataSinr trace count
+    uint32_t dlCtrlSinrTraceCount{0};     ///< NrUePhy::DlCtrlSinr trace count
+    uint32_t cqiFeedbackCount{0};         ///< NrUePhy::CqiFeedbackTrace count
+    uint32_t dlDeliveredPackets{0};       ///< Delivered DL DATA packets
+    uint32_t dlRxCtrlMsgCount{0};         ///< Control messages traced by UePhyRxedCtrlMsgsTrace
+    uint32_t ulTxDlCqiCount{0};           ///< PUCCH DL_CQI messages traced on UL BWP
+    std::vector<DlHarqInfo> dlHarqFbs;    ///< DL HARQ feedback indications
+    std::vector<PssRecord> pssCallbacks;  ///< Recorded m_phyRxPssCallback invocations
+    std::vector<std::pair<Time, Time>> ulTxCtrlIntervals; ///< UL SpectrumPhy TxCtrlTrace windows
+
+    Ptr<Node> node;                              ///< UE host node
+    Ptr<ConstantPositionMobilityModel> mob;      ///< Static UE mobility
+    Ptr<NrUeNetDevice> ueDev;                    ///< Paired FDD UE net device
+    Ptr<BwpManagerUe> bwpMgr;                    ///< UE BWP manager routing BWP 0 -> BWP 1
+    Ptr<BandwidthPartUe> bwpDl;                  ///< BWP 0 (DL)
+    Ptr<BandwidthPartUe> bwpUl;                  ///< BWP 1 (UL)
+    Ptr<MultiModelSpectrumChannel> dlChan;       ///< DL spectrum channel
+    Ptr<MultiModelSpectrumChannel> ulChan;       ///< UL spectrum channel
+    Ptr<NrUePhy> dlPhy;                          ///< DL BWP UE PHY
+    Ptr<NrUePhy> ulPhy;                          ///< UL BWP UE PHY
+    Ptr<NrSpectrumPhy> dlSpecPhy;                ///< DL BWP UE SpectrumPhy
+    Ptr<NrSpectrumPhy> ulSpecPhy;                ///< UL BWP UE SpectrumPhy
+    Ptr<NrAlwaysOnAccessManager> dlCam;          ///< DL channel access manager
+    Ptr<NrAlwaysOnAccessManager> ulCam;          ///< UL channel access manager
+    Ptr<HdFddSpyPmSearch> spyPmSearch;           ///< Spy PM search when MIMO is enabled
+    Ptr<NrChunkProcessor> dataSinrProc;          ///< Data SISO SINR chunk processor
+    Ptr<NrChunkProcessor> dataPowerProc;         ///< Data RS power chunk processor
+    Ptr<NrMimoChunkProcessor> dataMimoProc;      ///< Data MIMO chunk processor
+    Ptr<NrChunkProcessor> dlCtrlSinrProc;        ///< DL CTRL SINR chunk processor
+    Ptr<NrChunkProcessor> rsPowerProc;           ///< CTRL RS power chunk processor
+    std::vector<int> dlRbBitmap;                 ///< All DL BWP RB indices
+
+    /**
+     * Construct a paired DL/UL FDD UE rig for HD-FDD interference/callback abort tests.
+     *
+     * @param hdFddEnable True to enable UE-side Half-Duplex FDD enforcement.
+     * @param switchGuard Configured UE-side HD-FDD switching guard duration.
+     * @param enableMimo True to wire 2x2 PDSCH MIMO CSI feedback (PdschMimoReceived + PM search),
+     *        false to wire SISO PDSCH CQI feedback (GenerateDlCqiReport).
+     * @param alphaCovMat Moving average factor for NrUePhy::AlphaCovMat.
+     * @param wbPmiInterval Wideband PMI update interval for NrUePhy::WbPmiUpdateInterval.
+     * @param sbPmiInterval Subband PMI update interval for NrUePhy::SbPmiUpdateInterval.
+     */
+    HdFddConflictInterferenceRig(bool hdFddEnable,
+                                 Time switchGuard,
+                                 bool enableMimo,
+                                 double alphaCovMat = 0.5,
+                                 Time wbPmiInterval = MilliSeconds(9),
+                                 Time sbPmiInterval = MilliSeconds(5))
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        node = CreateObject<Node>();
+        mob = CreateObject<ConstantPositionMobilityModel>();
+        mob->SetPosition(Vector(0.0, 0.0, 0.0));
+        node->AggregateObject(mob);
+
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(node);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+        bwpMgr = CreateObject<BwpManagerUe>();
+        bwpMgr->SetOutputLink(0, 1);
+        ueDev->SetAttribute("NrUeComponentCarrierManager", PointerValue(bwpMgr));
+
+        dlChan = CreateObject<MultiModelSpectrumChannel>();
+        ulChan = CreateObject<MultiModelSpectrumChannel>();
+        dlSpecPhy = CreateObject<NrSpectrumPhy>();
+        ulSpecPhy = CreateObject<NrSpectrumPhy>();
+        dlPhy = CreateObject<NrUePhy>();
+        ulPhy = CreateObject<NrUePhy>();
+        dlCam = CreateObject<NrAlwaysOnAccessManager>();
+        ulCam = CreateObject<NrAlwaysOnAccessManager>();
+
+        auto configurePhy = [&](Ptr<NrUePhy> phy,
+                                Ptr<NrSpectrumPhy> specPhy,
+                                Ptr<MultiModelSpectrumChannel> chan,
+                                Ptr<NrAlwaysOnAccessManager> cam,
+                                UeHdFddTestPhySapUser* phyUser,
+                                HdFddConflictTestCphySapUser* cphyUser,
+                                uint8_t bwpId,
+                                double freqHz,
+                                const std::string& pattern) {
+            specPhy->SetIsGnb(false);
+            specPhy->InstallPhy(phy);
+            specPhy->SetDevice(ueDev);
+            specPhy->SetChannel(chan);
+            specPhy->SetMobility(mob);
+            specPhy->SetAntenna(CreateObject<IsotropicAntennaModel>());
+            specPhy->SetDataErrorModelEnabled(true);
+            specPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+            specPhy->AssignStreams(1);
+            cam->SetNrSpectrumPhy(specPhy);
+
+            Ptr<NrAmc> dlAmc = CreateObject<NrAmc>();
+            dlAmc->SetDlMode();
+            dlAmc->SetErrorModelType(NrEesmIrT1::GetTypeId());
+
+            phy->InstallSpectrumPhy(specPhy);
+            phy->SetDevice(ueDev);
+            phy->SetBwpId(bwpId);
+            phy->InstallCentralFrequency(freqHz);
+            phy->SetNumerology(0);
+            phy->GetUeCphySapProvider()->SetDlBandwidth(50);
+            phy->SetNumRbPerRbg(1);
+            phy->SetTxPower(23.0);
+            phy->SetPattern("UL|");
+            phy->SetPattern(pattern);
+            phy->SetDlCtrlSyms(1);
+            phy->SetUlCtrlSyms(1);
+            phy->SetDlAmc(dlAmc);
+            phy->SetCam(cam);
+            phy->SetPhySapUser(phyUser);
+            phy->SetUeCphySapUser(cphyUser);
+            phy->SetAttribute("AlphaCovMat", DoubleValue(alphaCovMat));
+            phy->SetAttribute("WbPmiUpdateInterval", TimeValue(wbPmiInterval));
+            phy->SetAttribute("SbPmiUpdateInterval", TimeValue(sbPmiInterval));
+            phy->SetAttribute("UeMeasurementsFilterPeriod", TimeValue(MilliSeconds(5)));
+            phy->RegisterToGnb(CELL_ID);
+            phy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+            phy->GetUeCphySapProvider()->ConfigureUplink(phy->DoGetArfcn(), 50);
+            phy->GetPhySapProvider()->NotifyConnectionSuccessful();
+            phy->SetHalfDuplexFdd(hdFddEnable);
+            phy->SetHdFddSwitchGuard(switchGuard);
+        };
+
+        configurePhy(dlPhy,
+                     dlSpecPhy,
+                     dlChan,
+                     dlCam,
+                     &dlPhySapUser,
+                     &dlCphyUser,
+                     0,
+                     2.0e9,
+                     "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        configurePhy(ulPhy,
+                     ulSpecPhy,
+                     ulChan,
+                     ulCam,
+                     &ulPhySapUser,
+                     &ulCphyUser,
+                     1,
+                     1.9e9,
+                     "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|");
+
+        bwpDl = CreateObject<BandwidthPartUe>();
+        bwpDl->SetPhy(dlPhy);
+        bwpDl->SetMac(CreateObject<NrUeMac>());
+        bwpDl->SetArfcn(dlPhy->DoGetArfcn());
+        bwpUl = CreateObject<BandwidthPartUe>();
+        bwpUl->SetPhy(ulPhy);
+        bwpUl->SetMac(CreateObject<NrUeMac>());
+        bwpUl->SetArfcn(ulPhy->DoGetArfcn());
+        ueDev->SetCcMap({{0, bwpDl}, {1, bwpUl}});
+
+        auto dlNoisePsd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+        *dlNoisePsd = 1.0;
+        dlSpecPhy->SetNoisePowerSpectralDensity(dlNoisePsd);
+        auto ulNoisePsd = Create<SpectrumValue>(ulPhy->GetSpectrumModel());
+        *ulNoisePsd = 1.0;
+        ulSpecPhy->SetNoisePowerSpectralDensity(ulNoisePsd);
+
+        dlRbBitmap.resize(dlPhy->GetRbNum());
+        std::iota(dlRbBitmap.begin(), dlRbBitmap.end(), 0);
+
+        // Wire data SISO SINR and RS power chunk processors.
+        dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, dlSpecPhy));
+        dataSinrProc->AddCallback(MakeBoundCallback(
+            +[](HdFddConflictInterferenceRig* rig, const SpectrumValue&) {
+                ++rig->dataSinrChunkCount;
+            },
+            this));
+        if (!enableMimo)
+        {
+            dataSinrProc->AddCallback(MakeCallback(&NrUePhy::GenerateDlCqiReport, dlPhy));
+        }
+        dlSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        dataPowerProc = Create<NrChunkProcessor>();
+        dataPowerProc->AddCallback(MakeBoundCallback(
+            +[](HdFddConflictInterferenceRig* rig, const SpectrumValue&) {
+                ++rig->dataPowerChunkCount;
+            },
+            this));
+        dlSpecPhy->AddDataPowerChunkProcessor(dataPowerProc);
+
+        if (enableMimo)
+        {
+            spyPmSearch = CreateObject<HdFddSpyPmSearch>();
+            spyPmSearch->SetAttribute("CodebookType", TypeIdValue(NrCbTwoPort::GetTypeId()));
+            spyPmSearch->SetAttribute("RankLimit", UintegerValue(2));
+            spyPmSearch->SetGnbParams(true, 1, 1);
+            spyPmSearch->SetUeParams(2);
+            spyPmSearch->SetSubbandSize(4);
+            spyPmSearch->InitCodebooks();
+            dlPhy->SetPmSearch(spyPmSearch);
+
+            dataMimoProc = Create<NrMimoChunkProcessor>();
+            dataMimoProc->AddCallback(
+                MakeCallback(&NrSpectrumPhy::UpdateMimoSinrPerceived, dlSpecPhy));
+            dataMimoProc->AddCallback(MakeCallback(&NrUePhy::PdschMimoReceived, dlPhy));
+            dataMimoProc->AddCallback(
+                MimoSinrChunksCb([this](const std::vector<MimoSinrChunk>&) {
+                    ++dataMimoSinrChunkCount;
+                }));
+            dataMimoProc->AddCallback(
+                MimoSignalChunksCb([this](const std::vector<MimoSignalChunk>&) {
+                    ++dataMimoSignalChunkCount;
+                }));
+            dlSpecPhy->AddDataMimoChunkProcessor(dataMimoProc);
+        }
+
+        // Wire DL CTRL SINR and RS power chunk processors identically to NrHelper::CreateUePhy.
+        dlCtrlSinrProc = Create<NrChunkProcessor>();
+        dlCtrlSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::ReportDlCtrlSinr, dlSpecPhy));
+        dlCtrlSinrProc->AddCallback(MakeBoundCallback(
+            +[](HdFddConflictInterferenceRig* rig, const SpectrumValue&) {
+                ++rig->dlCtrlSinrChunkCount;
+            },
+            this));
+        dlSpecPhy->AddDlCtrlSinrChunkProcessor(dlCtrlSinrProc);
+
+        rsPowerProc = Create<NrChunkProcessor>();
+        rsPowerProc->AddCallback(MakeCallback(&NrUePhy::ReportRsReceivedPower, dlPhy));
+        rsPowerProc->AddCallback(MakeBoundCallback(
+            +[](HdFddConflictInterferenceRig* rig, const SpectrumValue&) {
+                ++rig->rsPowerChunkCount;
+            },
+            this));
+        dlSpecPhy->AddRsPowerChunkProcessor(rsPowerProc);
+
+        // Connect callbacks and traces.
+        dlSpecPhy->TraceConnectWithoutContext(
+            "DlDataSnrTrace",
+            Callback<void,
+                     const SfnSf,
+                     const uint16_t,
+                     const uint8_t,
+                     const uint64_t,
+                     const double>([this](const SfnSf,
+                                          const uint16_t,
+                                          const uint8_t,
+                                          const uint64_t,
+                                          const double) { ++dlDataSnrTraceCount; }));
+        dlSpecPhy->GetNrInterference()->TraceConnectWithoutContext(
+            "SnrPerProcessedChunk",
+            MakeBoundCallback(
+                +[](HdFddConflictInterferenceRig* rig, double) {
+                    ++rig->dataInterfSnrTraceCount;
+                },
+                this));
+        dlPhy->TraceConnectWithoutContext(
+            "DlDataSinr",
+            MakeBoundCallback(
+                +[](HdFddConflictInterferenceRig* rig, uint16_t, uint16_t, double, uint16_t) {
+                    ++rig->dlDataSinrTraceCount;
+                },
+                this));
+        dlPhy->TraceConnectWithoutContext(
+            "DlCtrlSinr",
+            MakeBoundCallback(
+                +[](HdFddConflictInterferenceRig* rig, uint16_t, uint16_t, double, uint16_t) {
+                    ++rig->dlCtrlSinrTraceCount;
+                },
+                this));
+        dlPhy->TraceConnectWithoutContext(
+            "CqiFeedbackTrace",
+            MakeBoundCallback(
+                +[](HdFddConflictInterferenceRig* rig, uint16_t, uint8_t, uint8_t, uint8_t) {
+                    ++rig->cqiFeedbackCount;
+                },
+                this));
+        dlPhy->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](HdFddConflictInterferenceRig* rig,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage>) { ++rig->dlRxCtrlMsgCount; },
+                this));
+        ulPhy->TraceConnectWithoutContext(
+            "UePhyTxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](HdFddConflictInterferenceRig* rig,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::DL_CQI)
+                    {
+                        ++rig->ulTxDlCqiCount;
+                    }
+                },
+                this));
+        ulSpecPhy->TraceConnectWithoutContext(
+            "TxCtrlTrace",
+            MakeBoundCallback(
+                +[](HdFddConflictInterferenceRig* rig, Time duration) {
+                    const Time now = Simulator::Now();
+                    rig->ulTxCtrlIntervals.emplace_back(now, now + duration);
+                },
+                this));
+
+        dlSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](HdFddConflictInterferenceRig* rig, const Ptr<Packet>&) {
+                ++rig->dlDeliveredPackets;
+            },
+            this));
+        dlSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](HdFddConflictInterferenceRig* rig, const DlHarqInfo& info) {
+                rig->dlHarqFbs.push_back(info);
+            },
+            this));
+        dlSpecPhy->SetPhyRxCtrlEndOkCallback(std::bind(&NrUeNetDevice::RouteIngoingCtrlMsgs,
+                                                       ueDev,
+                                                       std::placeholders::_1,
+                                                       dlPhy->DoGetArfcn()));
+        dlSpecPhy->SetPhyRxPssCallback(MakeBoundCallback(
+            +[](HdFddConflictInterferenceRig* rig, uint16_t cellId, const Ptr<SpectrumValue>& p) {
+                rig->pssCallbacks.push_back({Simulator::Now(), cellId});
+                if (rig->dlPhy)
+                {
+                    rig->dlPhy->ReceivePss(cellId, p);
+                }
+            },
+            this));
+    }
+
+    /**
+     * RAII destructor: detaches callbacks/SAPs, disposes objects, and calls Simulator::Destroy()
+     * before stack members unwind.
+     */
+    ~HdFddConflictInterferenceRig()
+    {
+        dlPhySapUser.onSlotIndication = nullptr;
+        ulPhySapUser.onSlotIndication = nullptr;
+        if (dlSpecPhy)
+        {
+            dlSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            dlSpecPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            dlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            dlSpecPhy->SetPhyRxPssCallback(NrSpectrumPhy::NrPhyRxPssCallback());
+            dlSpecPhy->Dispose();
+            dlSpecPhy = nullptr;
+        }
+        if (ulSpecPhy)
+        {
+            ulSpecPhy->Dispose();
+            ulSpecPhy = nullptr;
+        }
+        if (dlPhy)
+        {
+            dlPhy->SetPhySapUser(nullptr);
+            dlPhy->SetUeCphySapUser(nullptr);
+            dlPhy->SetDevice(nullptr);
+            dlPhy->Dispose();
+            dlPhy = nullptr;
+        }
+        if (ulPhy)
+        {
+            ulPhy->SetPhySapUser(nullptr);
+            ulPhy->SetUeCphySapUser(nullptr);
+            ulPhy->SetDevice(nullptr);
+            ulPhy->Dispose();
+            ulPhy = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (bwpMgr)
+        {
+            bwpMgr->Dispose();
+            bwpMgr = nullptr;
+        }
+        if (dlCam)
+        {
+            dlCam->Dispose();
+            dlCam = nullptr;
+        }
+        if (ulCam)
+        {
+            ulCam->Dispose();
+            ulCam = nullptr;
+        }
+        if (node)
+        {
+            node->Dispose();
+            node = nullptr;
+        }
+        spyPmSearch = nullptr;
+        dataSinrProc = nullptr;
+        dataPowerProc = nullptr;
+        dataMimoProc = nullptr;
+        dlCtrlSinrProc = nullptr;
+        rsPowerProc = nullptr;
+        bwpDl = nullptr;
+        bwpUl = nullptr;
+        dlChan = nullptr;
+        ulChan = nullptr;
+        mob = nullptr;
+        Simulator::Destroy();
+        Config::Reset();
+    }
+
+    HdFddConflictInterferenceRig(const HdFddConflictInterferenceRig&) = delete;
+    HdFddConflictInterferenceRig& operator=(const HdFddConflictInterferenceRig&) = delete;
+
+    /**
+     * Start both DL and UL slot event loops at slot 0 so outgoing DL_CQI reports route to UL PUCCH.
+     */
+    void StartSlotLoops()
+    {
+        dlPhy->ScheduleStartEventLoop(node->GetId(), 0, 0, 0);
+        ulPhy->ScheduleStartEventLoop(node->GetId(), 0, 0, 0);
+    }
+
+    /**
+     * Count DL HARQ ACK indications recorded so far.
+     *
+     * @return Count of DlHarqInfo::ACK entries.
+     */
+    uint32_t CountDlHarqAcks() const
+    {
+        uint32_t count = 0;
+        for (const auto& fb : dlHarqFbs)
+        {
+            if (fb.m_harqStatus == DlHarqInfo::ACK)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Build a serving-cell DL DATA spectrum signal (SISO or 2x2 MIMO).
+     *
+     * @param duration Signal duration.
+     * @param power Linear per-RB PSD power (relative to unit noise PSD).
+     * @param withMimo True to populate 2x2 spectrumChannelMatrix and rank-1 precodingMatrix.
+     * @return Constructed NrSpectrumSignalParametersDataFrame.
+     */
+    Ptr<NrSpectrumSignalParametersDataFrame> MakeDlDataParams(Time duration,
+                                                              double power,
+                                                              bool withMimo) const
+    {
+        Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+        Ptr<Packet> pkt = Create<Packet>(100);
+        pkt->AddPacketTag(NrRadioBearerTag(UE_RNTI, LCID, 100));
+        pb->AddPacket(pkt);
+
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = duration;
+        params->psd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+        *(params->psd) = power;
+        params->cellId = CELL_ID;
+        params->rnti = UE_RNTI;
+        params->packetBurst = pb;
+
+        if (withMimo)
+        {
+            const size_t nRbs = dlPhy->GetRbNum();
+            auto chan = Create<ComplexMatrixArray>(2, 2, nRbs);
+            auto prec = Create<ComplexMatrixArray>(2, 1, nRbs);
+            const double amp = std::sqrt(power);
+            for (size_t rb = 0; rb < nRbs; ++rb)
+            {
+                chan->Elem(0, 0, rb) = amp;
+                chan->Elem(1, 1, rb) = amp;
+                prec->Elem(0, 0, rb) = 1.0;
+                prec->Elem(1, 0, rb) = 0.0;
+            }
+            params->spectrumChannelMatrix = chan;
+            params->precodingMatrix = prec;
+        }
+        return params;
+    }
+
+    /**
+     * Build a 2x2 neighbor-cell MIMO interfering DATA signal adding @p interfPower to cov(0,0).
+     *
+     * @param duration Signal duration.
+     * @param interfPower Linear per-RB interference power on RX port 0.
+     * @return Constructed NrSpectrumSignalParametersDataFrame from NEIGHBOR_CELL.
+     */
+    Ptr<NrSpectrumSignalParametersDataFrame> MakeMimoInterfererParams(Time duration,
+                                                                      double interfPower) const
+    {
+        const size_t nRbs = dlPhy->GetRbNum();
+        auto params = Create<NrSpectrumSignalParametersDataFrame>();
+        params->duration = duration;
+        params->psd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+        *(params->psd) = interfPower;
+        params->cellId = NEIGHBOR_CELL;
+        params->rnti = 99;
+
+        auto chan = Create<ComplexMatrixArray>(2, 2, nRbs);
+        auto prec = Create<ComplexMatrixArray>(2, 1, nRbs);
+        const double amp = std::sqrt(interfPower);
+        for (size_t rb = 0; rb < nRbs; ++rb)
+        {
+            chan->Elem(0, 0, rb) = amp;
+            chan->Elem(1, 1, rb) = amp;
+            prec->Elem(0, 0, rb) = 1.0;
+            prec->Elem(1, 0, rb) = 0.0;
+        }
+        params->spectrumChannelMatrix = chan;
+        params->precodingMatrix = prec;
+        return params;
+    }
+
+    /**
+     * Schedule an AddExpectedTb + StartRx pair for a serving-cell DL DATA burst.
+     *
+     * @param at Wall-clock arrival time.
+     * @param duration DL DATA burst duration.
+     * @param harqPid HARQ process ID.
+     * @param sfn Slot identifier for ExpectedTb.
+     * @param power Linear per-RB PSD power.
+     * @param withMimo True for 2x2 MIMO channel/precoder matrices.
+     */
+    void ScheduleDlDataRx(Time at,
+                          Time duration,
+                          uint8_t harqPid,
+                          const SfnSf& sfn,
+                          double power,
+                          bool withMimo)
+    {
+        auto params = MakeDlDataParams(duration, power, withMimo);
+        ExpectedTb tb(1,
+                      TB_SIZE,
+                      MCS,
+                      1,
+                      UE_RNTI,
+                      dlRbBitmap,
+                      harqPid,
+                      0,
+                      true,
+                      1,
+                      13,
+                      sfn,
+                      false);
+        Simulator::Schedule(at - Simulator::Now(), [this, params, tb]() {
+            dlSpecPhy->AddExpectedTb(tb);
+            dlSpecPhy->StartRx(params);
+        });
+    }
+
+    /**
+     * Schedule a neighbor-cell MIMO interferer arrival on DL SpectrumPhy.
+     *
+     * @param at Wall-clock arrival time.
+     * @param duration Interferer duration.
+     * @param interfPower Linear per-RB interference power on RX port 0.
+     */
+    void ScheduleMimoInterfererRx(Time at, Time duration, double interfPower)
+    {
+        auto params = MakeMimoInterfererParams(duration, interfPower);
+        Simulator::Schedule(at - Simulator::Now(), &NrSpectrumPhy::StartRx, dlSpecPhy, params);
+    }
+
+    /**
+     * Schedule a DL CTRL frame arrival on DL SpectrumPhy.
+     *
+     * @param at Wall-clock arrival time.
+     * @param duration DL CTRL frame duration.
+     * @param cellId Transmitting cell ID (CELL_ID for serving, NEIGHBOR_CELL for neighbor).
+     * @param pss Whether the DL CTRL frame carries PSS.
+     * @param includeMib True to include an NrMibMessage in ctrlMsgList.
+     * @param includeDlDci True to include a UE-addressed DL_DCI in ctrlMsgList.
+     * @param power Linear per-RB PSD power.
+     */
+    void ScheduleDlCtrlRx(Time at,
+                          Time duration,
+                          uint16_t cellId,
+                          bool pss,
+                          bool includeMib,
+                          bool includeDlDci,
+                          double power = 1000.0)
+    {
+        auto params = Create<NrSpectrumSignalParametersDlCtrlFrame>();
+        params->duration = duration;
+        params->psd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+        *(params->psd) = power;
+        params->cellId = cellId;
+        params->pss = pss;
+
+        if (includeMib)
+        {
+            Ptr<NrMibMessage> mib = Create<NrMibMessage>();
+            mib->SetSourceBwpArfcn(dlPhy->DoGetArfcn());
+            NrRrcSap::MasterInformationBlock mibBody{};
+            mibBody.dlBandwidth = 50;
+            mibBody.systemFrameNumber = 0;
+            mibBody.numerology = 0;
+            mib->SetMib(mibBody);
+            params->ctrlMsgList.push_back(mib);
+        }
+        if (includeDlDci)
+        {
+            auto dci = std::make_shared<DciInfoElementTdma>(UE_RNTI,
+                                                            DciInfoElementTdma::DL,
+                                                            1,
+                                                            12,
+                                                            MCS,
+                                                            1,
+                                                            nullptr,
+                                                            TB_SIZE,
+                                                            1,
+                                                            0,
+                                                            DciInfoElementTdma::DATA,
+                                                            1,
+                                                            0);
+            dci->m_rbgBitmask.assign(dlPhy->GetRbNum(), true);
+            Ptr<NrDlDciMessage> dciMsg = Create<NrDlDciMessage>(dci);
+            dciMsg->SetSourceBwpArfcn(dlPhy->DoGetArfcn());
+            dciMsg->SetKDelay(0);
+            dciMsg->SetK1Delay(2);
+            params->ctrlMsgList.push_back(dciMsg);
+        }
+
+        Simulator::Schedule(at - Simulator::Now(), &NrSpectrumPhy::StartRx, dlSpecPhy, params);
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify that NrSpectrumPhy aborts interference evaluation instead of invoking EndRx,
+ *        chunk-processor CQI/SNR/MIMO callbacks, or PSS callbacks when an HD-FDD UE has an
+ *        active UL TX or switching-guard conflict (3GPP TS 38.213 Sec. 11.1, TS 38.101-1).
+ */
+class NrSpectrumPhyHdFddConflictAbortTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrSpectrumPhyHdFddConflictAbortTestCase()
+        : TestCase("NrSpectrumPhy aborts interference evaluation instead of invoking EndRx and "
+                   "PSS callbacks on HD-FDD UL TX conflicts (TS 38.213 Sec. 11.1, TS 38.101-1)")
+    {
+    }
+
+  private:
+    /**
+     * Sub-test 1: SISO DL DATA aborted in EndRxDataInternal() (direct UL TX overlap, Rx-to-Tx
+     * switching guard violation, and Doppler-contracted early completion) must call AbortRx()
+     * instead of EndRx(), suppressing ReportWbDlDataSnrPerceived, GenerateDlCqiReport, chunk
+     * processors, and spurious PUCCH DL_CQI reports while recovering cleanly on subsequent bursts.
+     */
+    void RunEndRxDataSisoAbortAndRecovery()
+    {
+        const Time guard = MicroSeconds(25);
+
+        // (a)+(b)+(c)+(d) HD-FDD UE SISO abort, non-induction of PUCCH collisions, clean recovery,
+        //                 and Doppler-contracted EndRxDataInternal(true) abort.
+        {
+            HdFddConflictInterferenceRig rig(true /* hdFdd */, guard, false /* enableMimo */);
+            rig.StartSlotLoops();
+
+            // (a) Mid-reception direct UL TX overlap: DL DATA [2.100, 2.600] ms vs UL TX
+            //     [2.300, 2.500] ms.
+            rig.ScheduleDlDataRx(MicroSeconds(2100),
+                                 MicroSeconds(500),
+                                 0,
+                                 SfnSf(0, 2, 0, 0),
+                                 1000.0,
+                                 false);
+            Simulator::Schedule(MicroSeconds(2300), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(2300), MicroSeconds(2500));
+            });
+
+            // (b) Rx-to-Tx switching guard violation: DL DATA [6.100, 6.600] ms vs UL TX
+            //     [6.610, 6.800] ms committed at 6.500 ms (gap = 10 us < 25 us guard).
+            rig.ScheduleDlDataRx(MicroSeconds(6100),
+                                 MicroSeconds(500),
+                                 1,
+                                 SfnSf(0, 6, 0, 0),
+                                 1000.0,
+                                 false);
+            Simulator::Schedule(MicroSeconds(6500), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(6610), MicroSeconds(6800));
+            });
+
+            // Run past L1L2CtrlLatency slots (slots 5 and 9 sym 13) to observe any spurious PUCCH
+            // DL_CQI transmitted as a result of EndRx() firing GenerateDlCqiReport().
+            Simulator::Stop(MicroSeconds(11500));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDeliveredPackets,
+                                  0u,
+                                  "Aborted SISO DL DATA must deliver zero packets");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFbs.size(),
+                                  0u,
+                                  "Aborted SISO DL DATA must emit zero DL HARQ feedback");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataSinrChunkCount,
+                                  0u,
+                                  "EndRxDataInternal() must invoke AbortRx(), not EndRx(), so "
+                                  "data SINR chunk processors do not fire on HD-FDD conflict");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataPowerChunkCount,
+                                  0u,
+                                  "EndRxDataInternal() must invoke AbortRx(), not EndRx(), so "
+                                  "data RS power chunk processors do not fire on HD-FDD conflict");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataInterfSnrTraceCount,
+                                  0u,
+                                  "Aborted HD-FDD DL DATA must not emit "
+                                  "m_interferenceData SnrPerProcessedChunk");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSnrTraceCount,
+                                  0u,
+                                  "Aborted HD-FDD DL DATA must not invoke "
+                                  "ReportWbDlDataSnrPerceived() / DlDataSnrTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSinrTraceCount,
+                                  0u,
+                                  "Aborted HD-FDD DL DATA must not invoke GenerateDlCqiReport() / "
+                                  "DlDataSinr trace");
+            NS_TEST_EXPECT_MSG_EQ(rig.cqiFeedbackCount,
+                                  0u,
+                                  "Aborted HD-FDD DL DATA must not emit CqiFeedbackTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxDlCqiCount,
+                                  0u,
+                                  "Aborted HD-FDD DL DATA must not generate spurious PUCCH DL_CQI "
+                                  "reports on the paired UL BWP");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxCtrlIntervals.size(),
+                                  0u,
+                                  "Aborted HD-FDD DL DATA must not trigger spurious UL CTRL "
+                                  "transmissions");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MicroSeconds(5940), MicroSeconds(5990)),
+                false,
+                "Aborted HD-FDD DL DATA must not induce spurious PUCCH UL TX conflict on slot 5");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MicroSeconds(10940), MicroSeconds(10990)),
+                false,
+                "Aborted HD-FDD DL DATA must not induce spurious PUCCH UL TX conflict on slot 10");
+
+            // (c) Conflict-free SISO DL DATA at [12.100, 12.600] ms must recover cleanly and
+            //     emit exactly one SNR, SINR, CQI, and PUCCH DL_CQI report (proving AbortRx()
+            //     reset m_interferenceData cleanly rather than leaving m_receiving stuck true).
+            const uint32_t sinrChunksBefore = rig.dataSinrChunkCount;
+            const uint32_t powerChunksBefore = rig.dataPowerChunkCount;
+            const uint32_t dlSnrBefore = rig.dlDataSnrTraceCount;
+            const uint32_t dlSinrBefore = rig.dlDataSinrTraceCount;
+            const uint32_t cqiBefore = rig.cqiFeedbackCount;
+            const uint32_t ulCqiBefore = rig.ulTxDlCqiCount;
+
+            rig.ScheduleDlDataRx(MicroSeconds(12100),
+                                 MicroSeconds(500),
+                                 2,
+                                 SfnSf(1, 2, 0, 0),
+                                 1000.0,
+                                 false);
+            Simulator::Stop(MicroSeconds(17500) - Simulator::Now());
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDeliveredPackets,
+                                  1u,
+                                  "Conflict-free DL DATA after HD-FDD AbortRx() must decode");
+            NS_TEST_EXPECT_MSG_EQ(rig.CountDlHarqAcks(),
+                                  1u,
+                                  "Conflict-free DL DATA after HD-FDD AbortRx() must ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataSinrChunkCount - sinrChunksBefore,
+                                  1u,
+                                  "Conflict-free DL DATA must fire data SINR chunk processor once");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataPowerChunkCount - powerChunksBefore,
+                                  1u,
+                                  "Conflict-free DL DATA must fire data RS power processor once");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSnrTraceCount - dlSnrBefore,
+                                  1u,
+                                  "Conflict-free DL DATA must fire DlDataSnrTrace once");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSinrTraceCount - dlSinrBefore,
+                                  1u,
+                                  "Conflict-free DL DATA must fire DlDataSinr once");
+            NS_TEST_EXPECT_MSG_EQ(rig.cqiFeedbackCount - cqiBefore,
+                                  1u,
+                                  "Conflict-free DL DATA must emit CqiFeedbackTrace once");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxDlCqiCount - ulCqiBefore,
+                                  1u,
+                                  "Conflict-free DL DATA must transmit one PUCCH DL_CQI report");
+
+            // (d) Doppler-contracted early completion EndRxDataInternal(true) on HD-FDD conflict:
+            //     DL DATA [18.100, 18.600] ms conflicts mid-reception with UL TX [18.200, 18.400];
+            //     conflict-free serving DL CTRL arrives 2 us early at 18.598 ms (< normal CP ~4.7
+            //     us, gap from UL TX = 198 us > 25 us), invoking EndRxDataInternal(true).
+            const uint32_t deliveredBeforeEarly = rig.dlDeliveredPackets;
+            const uint32_t sinrChunksBeforeEarly = rig.dataSinrChunkCount;
+            const uint32_t dlSnrBeforeEarly = rig.dlDataSnrTraceCount;
+            const uint32_t dlSinrBeforeEarly = rig.dlDataSinrTraceCount;
+            const uint32_t cqiBeforeEarly = rig.cqiFeedbackCount;
+            const uint32_t ulCqiBeforeEarly = rig.ulTxDlCqiCount;
+            const uint32_t ctrlSinrBeforeEarly = rig.dlCtrlSinrTraceCount;
+
+            rig.ScheduleDlDataRx(MicroSeconds(18100),
+                                 MicroSeconds(500),
+                                 3,
+                                 SfnSf(1, 8, 0, 0),
+                                 1000.0,
+                                 false);
+            Simulator::Schedule(MicroSeconds(18200) - Simulator::Now(), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(18200), MicroSeconds(18400));
+            });
+            rig.ScheduleDlCtrlRx(MicroSeconds(18598),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 false,
+                                 true,
+                                 false);
+
+            Simulator::Stop(MicroSeconds(23000) - Simulator::Now());
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDeliveredPackets - deliveredBeforeEarly,
+                                  0u,
+                                  "Early-completed HD-FDD conflicted DL DATA must deliver 0 pkts");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataSinrChunkCount - sinrChunksBeforeEarly,
+                                  0u,
+                                  "EndRxDataInternal(true) on HD-FDD conflict must invoke AbortRx()"
+                                  " without firing data SINR chunk processors");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSnrTraceCount - dlSnrBeforeEarly,
+                                  0u,
+                                  "EndRxDataInternal(true) on HD-FDD conflict must not fire "
+                                  "ReportWbDlDataSnrPerceived()");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSinrTraceCount - dlSinrBeforeEarly,
+                                  0u,
+                                  "EndRxDataInternal(true) on HD-FDD conflict must not fire "
+                                  "GenerateDlCqiReport()");
+            NS_TEST_EXPECT_MSG_EQ(rig.cqiFeedbackCount - cqiBeforeEarly,
+                                  0u,
+                                  "EndRxDataInternal(true) on HD-FDD conflict must not emit CQI");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxDlCqiCount - ulCqiBeforeEarly,
+                                  0u,
+                                  "EndRxDataInternal(true) on HD-FDD conflict must not emit PUCCH "
+                                  "DL_CQI");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrTraceCount - ctrlSinrBeforeEarly,
+                                  1u,
+                                  "Conflict-free DL CTRL arriving 2 us early must still be "
+                                  "received cleanly after EndRxDataInternal(true) HD-FDD abort");
+        }
+
+        // (e) Full-duplex control (HalfDuplexFdd=false): mid-reception UL TX must NOT abort
+        //     interference evaluation or CQI/SNR callbacks.
+        {
+            HdFddConflictInterferenceRig rig(false /* hdFdd */, guard, false /* enableMimo */);
+            rig.StartSlotLoops();
+
+            rig.ScheduleDlDataRx(MicroSeconds(2100),
+                                 MicroSeconds(500),
+                                 0,
+                                 SfnSf(0, 2, 0, 0),
+                                 1000.0,
+                                 false);
+            Simulator::Schedule(MicroSeconds(2300), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(2300), MicroSeconds(2500));
+            });
+
+            Simulator::Stop(MicroSeconds(7500));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDeliveredPackets,
+                                  1u,
+                                  "Full-duplex UE must decode DL DATA concurrent with UL TX");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSnrTraceCount,
+                                  1u,
+                                  "Full-duplex UE must emit DlDataSnrTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSinrTraceCount,
+                                  1u,
+                                  "Full-duplex UE must emit DlDataSinr");
+            NS_TEST_EXPECT_MSG_EQ(rig.cqiFeedbackCount,
+                                  1u,
+                                  "Full-duplex UE must emit CqiFeedbackTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxDlCqiCount,
+                                  1u,
+                                  "Full-duplex UE must transmit PUCCH DL_CQI");
+        }
+    }
+
+    /**
+     * Sub-test 2: MIMO DL DATA aborted in EndRxDataInternal() (both mid-reception overlap and
+     * switching guard violation) must not invoke PdschMimoReceived() or ReportWbDlDataSnrPerceived,
+     * preserving m_avgIntCovMat from interference corruption, keeping WB/SB PMI update timers
+     * unadvanced, and emitting zero spurious PUCCH DL_CQI reports.
+     */
+    void RunEndRxDataMimoAbortCovMatAndPmiTimers()
+    {
+        const Time guard = MicroSeconds(25);
+        constexpr double alphaCov = 0.5;
+        const Time wbPmiInterval = MilliSeconds(9);
+        const Time sbPmiInterval = MilliSeconds(5);
+
+        // (a) HD-FDD MIMO mid-reception UL TX conflict: preserve m_avgIntCovMat, PMI timers,
+        //     and suppress spurious PUCCH DL_CQI.
+        {
+            HdFddConflictInterferenceRig rig(true /* hdFdd */,
+                                             guard,
+                                             true /* enableMimo */,
+                                             alphaCov,
+                                             wbPmiInterval,
+                                             sbPmiInterval);
+            rig.StartSlotLoops();
+
+            // Step 1: Clean baseline MIMO DL DATA at [10.100, 10.600] ms (noise cov = 1.0).
+            // m_avgIntCovMat(0,0,0) = 0.5 * 1.0 + 0.5 * 0.0 = 0.5; WB and SB PMI timers set
+            // to 10.600 ms; legitimate DL_CQI transmits on UL slot 13 sym 13 (~13.93 ms).
+            rig.ScheduleDlDataRx(MicroSeconds(10100),
+                                 MicroSeconds(500),
+                                 0,
+                                 SfnSf(1, 0, 0, 0),
+                                 1000.0,
+                                 true);
+
+            // Step 2: Conflicted MIMO DL DATA at [20.100, 20.600] ms (> 9 ms after Step 1 so
+            // both WB and SB PMI timers are eligible to fire!) with heavy neighbor-cell
+            // interferer (power = 1000.0 -> instantaneous cov(0,0,0) = 1001.0) AND mid-reception
+            // UL TX [20.300, 20.500] ms.
+            rig.ScheduleMimoInterfererRx(MicroSeconds(20100), MicroSeconds(500), 1000.0);
+            rig.ScheduleDlDataRx(MicroSeconds(20100),
+                                 MicroSeconds(500),
+                                 1,
+                                 SfnSf(2, 0, 0, 0),
+                                 1000.0,
+                                 true);
+            Simulator::Schedule(MicroSeconds(20300), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(20300), MicroSeconds(20500));
+            });
+
+            // Stop at 24.200 ms (after UL slot 23 sym 13 where a spurious DL_CQI from Step 2
+            // would have transmitted).
+            Simulator::Stop(MicroSeconds(24200));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.dlDeliveredPackets,
+                                  1u,
+                                  "Step 1 must decode and Step 2 must abort (0 extra packets)");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyPmSearch->calls.size(),
+                                  1u,
+                                  "Aborted MIMO DL DATA must not invoke PdschMimoReceived() / "
+                                  "CreateCqiFeedbackMimo()");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataMimoSinrChunkCount,
+                                  1u,
+                                  "Aborted MIMO DL DATA must not fire MIMO SINR chunk callbacks");
+            NS_TEST_EXPECT_MSG_EQ(rig.dataMimoSignalChunkCount,
+                                  1u,
+                                  "Aborted MIMO DL DATA must not fire MIMO signal chunk callbacks");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSnrTraceCount,
+                                  1u,
+                                  "Aborted MIMO DL DATA must not fire ReportWbDlDataSnrPerceived");
+            NS_TEST_EXPECT_MSG_EQ(rig.cqiFeedbackCount,
+                                  1u,
+                                  "Aborted MIMO DL DATA must not emit spurious CqiFeedbackTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxDlCqiCount,
+                                  1u,
+                                  "Aborted MIMO DL DATA must not transmit spurious PUCCH DL_CQI");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.dlPhy->HasHdFddUlTxConflict(MicroSeconds(23940), MicroSeconds(23990)),
+                false,
+                "Aborted MIMO DL DATA must not induce a spurious PUCCH UL TX interval on slot 23");
+
+            // Step 3: Clean conflict-free MIMO DL DATA at [24.300, 24.800] ms (noise cov = 1.0).
+            // Time since Step 2 = 4.2 ms (< sbPmiInterval 5 ms and < wbPmiInterval 9 ms), while
+            // time since Step 1 = 14.2 ms (> both). If Step 2 did not corrupt m_avgIntCovMat or
+            // advance PMI timers, Step 3 must see covDiag00 == 0.5*1.0 + 0.5*0.5 = 0.75 and BOTH
+            // updateWb == true and updateSb == true.
+            rig.ScheduleDlDataRx(MicroSeconds(24300),
+                                 MicroSeconds(500),
+                                 2,
+                                 SfnSf(2, 4, 0, 0),
+                                 1000.0,
+                                 true);
+
+            Simulator::Stop(MicroSeconds(28500) - Simulator::Now());
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDeliveredPackets,
+                                  2u,
+                                  "Step 3 conflict-free MIMO DL DATA must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSnrTraceCount,
+                                  2u,
+                                  "Only Step 1 and Step 3 must emit DlDataSnrTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.cqiFeedbackCount,
+                                  2u,
+                                  "Only Step 1 and Step 3 must emit CqiFeedbackTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxDlCqiCount,
+                                  2u,
+                                  "Only Step 1 and Step 3 must transmit PUCCH DL_CQI");
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(rig.spyPmSearch->calls.size(),
+                                        2u,
+                                        "Step 3 must invoke CreateCqiFeedbackMimo()");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyPmSearch->calls.size(),
+                                  2u,
+                                  "Exactly Step 1 and Step 3 must invoke PdschMimoReceived()");
+            const auto& step3Call = rig.spyPmSearch->calls.back();
+            NS_TEST_EXPECT_MSG_EQ(step3Call.pmiUpdate.updateWb,
+                                  true,
+                                  "Aborted Step 2 must not have advanced m_wbPmiLastUpdate timer");
+            NS_TEST_EXPECT_MSG_EQ(step3Call.pmiUpdate.updateSb,
+                                  true,
+                                  "Aborted Step 2 must not have advanced m_sbPmiLastUpdate timer");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                step3Call.covDiag00,
+                0.75,
+                1e-3,
+                "Aborted Step 2 interferer must not have corrupted m_avgIntCovMat (expected 0.75)");
+        }
+
+        // (b) HD-FDD MIMO switching guard violation (gap = 10 us < 25 us) must likewise abort
+        //     interference evaluation without corrupting m_avgIntCovMat or PMI timers.
+        {
+            HdFddConflictInterferenceRig rig(true /* hdFdd */,
+                                             guard,
+                                             true /* enableMimo */,
+                                             alphaCov,
+                                             wbPmiInterval,
+                                             sbPmiInterval);
+            rig.StartSlotLoops();
+
+            rig.ScheduleDlDataRx(MicroSeconds(10100),
+                                 MicroSeconds(500),
+                                 0,
+                                 SfnSf(1, 0, 0, 0),
+                                 1000.0,
+                                 true);
+
+            // Step 2: DL DATA [20.100, 20.600] ms vs UL TX [20.610, 20.900] ms committed at
+            // 20.500 ms (gap = 10 us < 25 us switching guard) with strong interferer.
+            rig.ScheduleMimoInterfererRx(MicroSeconds(20100), MicroSeconds(500), 1000.0);
+            rig.ScheduleDlDataRx(MicroSeconds(20100),
+                                 MicroSeconds(500),
+                                 1,
+                                 SfnSf(2, 0, 0, 0),
+                                 1000.0,
+                                 true);
+            Simulator::Schedule(MicroSeconds(20500), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(20610), MicroSeconds(20900));
+            });
+
+            rig.ScheduleDlDataRx(MicroSeconds(24300),
+                                 MicroSeconds(500),
+                                 2,
+                                 SfnSf(2, 4, 0, 0),
+                                 1000.0,
+                                 true);
+
+            Simulator::Stop(MicroSeconds(28500));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.spyPmSearch->calls.size(),
+                                  2u,
+                                  "Guard-aborted MIMO DL DATA must not invoke PdschMimoReceived()");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlDataSnrTraceCount,
+                                  2u,
+                                  "Guard-aborted MIMO DL DATA must not fire DlDataSnrTrace");
+            NS_TEST_EXPECT_MSG_EQ(rig.ulTxDlCqiCount,
+                                  2u,
+                                  "Guard-aborted MIMO DL DATA must not emit spurious PUCCH DL_CQI");
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(rig.spyPmSearch->calls.size(),
+                                        2u,
+                                        "Step 3 MIMO burst must invoke CreateCqiFeedbackMimo()");
+            const auto& step3Call = rig.spyPmSearch->calls.back();
+            NS_TEST_EXPECT_MSG_EQ(step3Call.pmiUpdate.updateWb,
+                                  true,
+                                  "Guard-aborted Step 2 must not advance m_wbPmiLastUpdate");
+            NS_TEST_EXPECT_MSG_EQ(step3Call.pmiUpdate.updateSb,
+                                  true,
+                                  "Guard-aborted Step 2 must not advance m_sbPmiLastUpdate");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                step3Call.covDiag00,
+                0.75,
+                1e-3,
+                "Guard-aborted Step 2 must not corrupt m_avgIntCovMat (expected 0.75)");
+        }
+
+        // (c) Full-duplex MIMO control (HalfDuplexFdd=false): Step 2 executes normally, updating
+        //     m_avgIntCovMat and advancing PMI timers as expected when HD-FDD is disabled.
+        {
+            HdFddConflictInterferenceRig rig(false /* hdFdd */,
+                                             guard,
+                                             true /* enableMimo */,
+                                             alphaCov,
+                                             wbPmiInterval,
+                                             sbPmiInterval);
+            rig.StartSlotLoops();
+
+            rig.ScheduleDlDataRx(MicroSeconds(10100),
+                                 MicroSeconds(500),
+                                 0,
+                                 SfnSf(1, 0, 0, 0),
+                                 1000.0,
+                                 true);
+            rig.ScheduleMimoInterfererRx(MicroSeconds(20100), MicroSeconds(500), 1000.0);
+            rig.ScheduleDlDataRx(MicroSeconds(20100),
+                                 MicroSeconds(500),
+                                 1,
+                                 SfnSf(2, 0, 0, 0),
+                                 1000.0,
+                                 true);
+            Simulator::Schedule(MicroSeconds(20300), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(20300), MicroSeconds(20500));
+            });
+            rig.ScheduleDlDataRx(MicroSeconds(24300),
+                                 MicroSeconds(500),
+                                 2,
+                                 SfnSf(2, 4, 0, 0),
+                                 1000.0,
+                                 true);
+
+            Simulator::Stop(MicroSeconds(28500));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.spyPmSearch->calls.size(),
+                                  3u,
+                                  "Full-duplex UE must evaluate PdschMimoReceived() on all 3 steps");
+            NS_TEST_ASSERT_MSG_EQ(rig.spyPmSearch->calls.size(),
+                                  3u,
+                                  "Full-duplex control expects 3 MIMO PM search calls");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyPmSearch->calls[2].pmiUpdate.updateWb,
+                                  false,
+                                  "Full-duplex Step 2 legitimately advances WB PMI timer");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyPmSearch->calls[2].pmiUpdate.updateSb,
+                                  false,
+                                  "Full-duplex Step 2 legitimately advances SB PMI timer");
+            NS_TEST_EXPECT_MSG_GT(rig.spyPmSearch->calls[2].covDiag00,
+                                  200.0,
+                                  "Full-duplex Step 2 legitimately averages the interferer covMat");
+        }
+    }
+
+    /**
+     * Sub-test 3: NrSpectrumPhy::StartRx() receiving DL CTRL during active HD-FDD UL TX or
+     * switching guard (serving cell and neighbor cell, both Rx-to-Tx and Tx-to-Rx guards) must
+     * NOT invoke m_phyRxPssCallback or m_interferenceCtrl->StartRxMimo(), suppressing RSRP
+     * measurement corruption and DL CTRL SINR/RS-power chunk callbacks while recovering cleanly
+     * after UL TX + guard clears.
+     */
+    void RunStartRxDlCtrlAndPssConflictSuppression()
+    {
+        const Time guard = MicroSeconds(25);
+
+        // (a)-(d) HD-FDD UE DL CTRL / PSS conflict suppression and clean recovery.
+        {
+            HdFddConflictInterferenceRig rig(true /* hdFdd */, guard, false /* enableMimo */);
+
+            // Active UL TX window [2.000, 2.900] ms on the shared HD-FDD UE RF state.
+            rig.ulPhy->RecordHdFddUlTx(MilliSeconds(2), MicroSeconds(2900));
+
+            // (c2) Neighbor-cell DL CTRL + PSS violating pre-TX Rx-to-Tx guard [1.920, 1.990] ms
+            //      (gap = 10 us < 25 us before UL TX at 2.000 ms).
+            rig.ScheduleDlCtrlRx(MicroSeconds(1920),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::NEIGHBOR_CELL,
+                                 true,
+                                 false,
+                                 false);
+
+            // (a) Serving-cell DL CTRL + PSS + MIB + DL_DCI directly overlapping UL TX
+            //     [2.200, 2.270] ms.
+            rig.ScheduleDlCtrlRx(MicroSeconds(2200),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 true,
+                                 true,
+                                 true);
+
+            // (b) Neighbor-cell DL CTRL + PSS directly overlapping UL TX [2.400, 2.470] ms.
+            rig.ScheduleDlCtrlRx(MicroSeconds(2400),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::NEIGHBOR_CELL,
+                                 true,
+                                 false,
+                                 false);
+
+            // (c1) Serving-cell DL CTRL + PSS + MIB violating post-TX Tx-to-Rx guard
+            //      [2.910, 2.980] ms (gap = 10 us < 25 us after UL TX ends at 2.900 ms).
+            rig.ScheduleDlCtrlRx(MicroSeconds(2910),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 true,
+                                 true,
+                                 false);
+
+            // Run through t = 6.0 ms (past the first 5 ms UeMeasurementsFilterPeriod report).
+            Simulator::Stop(MilliSeconds(6));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.pssCallbacks.size(),
+                                  0u,
+                                  "StartRx() must not invoke m_phyRxPssCallback for serving or "
+                                  "neighbor DL CTRL during HD-FDD UL TX or switching guard");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCphyUser.reportedMeasCellIds.size(),
+                                  0u,
+                                  "Suppressed HD-FDD PSS must not populate NrUePhy L1 RSRP "
+                                  "measurements");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrChunkCount,
+                                  0u,
+                                  "StartRx() must not invoke m_interferenceCtrl->StartRxMimo() "
+                                  "(DL CTRL SINR chunk processor must not fire on HD-FDD conflict)");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrTraceCount,
+                                  0u,
+                                  "Conflicted HD-FDD DL CTRL must not fire ReportDlCtrlSinr() / "
+                                  "DlCtrlSinr trace");
+            NS_TEST_EXPECT_MSG_EQ(rig.rsPowerChunkCount,
+                                  0u,
+                                  "Conflicted HD-FDD DL CTRL must not fire RS power chunk "
+                                  "processor / ReportRsReceivedPower()");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCphyUser.rxMibCount,
+                                  0u,
+                                  "Conflicted HD-FDD DL CTRL must not deliver MIB");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlRxCtrlMsgCount,
+                                  0u,
+                                  "Conflicted HD-FDD DL CTRL must not deliver DL_DCI");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ulPhy->HasHdFddDlRxConflict(MicroSeconds(2200), MicroSeconds(2270)),
+                false,
+                "Conflicted HD-FDD DL CTRL must not record phantom DL RX in HdFddUeRfState");
+
+            // (d) Conflict-free serving-cell and neighbor-cell DL CTRL + PSS after UL TX + guard
+            //     clears must work cleanly and populate L1 RSRP measurements.
+            const uint32_t pssBefore = static_cast<uint32_t>(rig.pssCallbacks.size());
+            const uint32_t ctrlSinrChunksBefore = rig.dlCtrlSinrChunkCount;
+            const uint32_t ctrlSinrTraceBefore = rig.dlCtrlSinrTraceCount;
+            const uint32_t rsPowerBefore = rig.rsPowerChunkCount;
+            const uint32_t mibBefore = rig.dlCphyUser.rxMibCount;
+            const size_t measBefore = rig.dlCphyUser.reportedMeasCellIds.size();
+
+            rig.ScheduleDlCtrlRx(MilliSeconds(7),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 true,
+                                 true,
+                                 false);
+            rig.ScheduleDlCtrlRx(MicroSeconds(7200),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::NEIGHBOR_CELL,
+                                 true,
+                                 false,
+                                 false);
+
+            Simulator::Stop(MilliSeconds(11) - Simulator::Now());
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rig.pssCallbacks.size()) - pssBefore,
+                                  2u,
+                                  "Conflict-free serving and neighbor PSS must invoke "
+                                  "m_phyRxPssCallback");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrChunkCount - ctrlSinrChunksBefore,
+                                  1u,
+                                  "Conflict-free serving DL CTRL must evaluate DL CTRL SINR");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrTraceCount - ctrlSinrTraceBefore,
+                                  1u,
+                                  "Conflict-free serving DL CTRL must fire DlCtrlSinr trace");
+            NS_TEST_EXPECT_MSG_EQ(rig.rsPowerChunkCount - rsPowerBefore,
+                                  1u,
+                                  "Conflict-free serving DL CTRL must evaluate RS power");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCphyUser.rxMibCount - mibBefore,
+                                  1u,
+                                  "Conflict-free serving DL CTRL must deliver MIB");
+            bool sawServingMeas = false;
+            bool sawNeighborMeas = false;
+            for (size_t i = measBefore; i < rig.dlCphyUser.reportedMeasCellIds.size(); ++i)
+            {
+                if (rig.dlCphyUser.reportedMeasCellIds[i] == HdFddConflictInterferenceRig::CELL_ID)
+                {
+                    sawServingMeas = true;
+                }
+                if (rig.dlCphyUser.reportedMeasCellIds[i] ==
+                    HdFddConflictInterferenceRig::NEIGHBOR_CELL)
+                {
+                    sawNeighborMeas = true;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(sawServingMeas,
+                                  true,
+                                  "Conflict-free serving PSS must be reported in L1 measurements");
+            NS_TEST_EXPECT_MSG_EQ(sawNeighborMeas,
+                                  true,
+                                  "Conflict-free neighbor PSS must be reported in L1 measurements");
+        }
+
+        // (e) Full-duplex control (HalfDuplexFdd=false): overlapping DL CTRL / PSS must proceed.
+        {
+            HdFddConflictInterferenceRig rig(false /* hdFdd */, guard, false /* enableMimo */);
+            rig.ulPhy->RecordHdFddUlTx(MilliSeconds(2), MicroSeconds(2900));
+
+            rig.ScheduleDlCtrlRx(MicroSeconds(2200),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 true,
+                                 true,
+                                 false);
+            rig.ScheduleDlCtrlRx(MicroSeconds(2400),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::NEIGHBOR_CELL,
+                                 true,
+                                 false,
+                                 false);
+
+            Simulator::Stop(MilliSeconds(6));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.pssCallbacks.size(),
+                                  2u,
+                                  "Full-duplex UE must invoke m_phyRxPssCallback during UL TX");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrChunkCount,
+                                  1u,
+                                  "Full-duplex UE must evaluate DL CTRL SINR during UL TX");
+            NS_TEST_EXPECT_MSG_EQ(rig.rsPowerChunkCount,
+                                  1u,
+                                  "Full-duplex UE must evaluate RS power during UL TX");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCphyUser.rxMibCount,
+                                  1u,
+                                  "Full-duplex UE must deliver MIB during UL TX");
+        }
+    }
+
+    /**
+     * Sub-test 4: DL CTRL reception started before an UL TX conflict (no conflict at StartRx)
+     * that subsequently incurs a mid-reception UL TX overlap or Rx-to-Tx switching guard violation
+     * before EndRxCtrlInternal() must abort m_interferenceCtrl via AbortRx() instead of invoking
+     * EndRx(), and recover cleanly for subsequent conflict-free DL CTRL.
+     */
+    void RunEndRxCtrlMidReceptionAbort()
+    {
+        const Time guard = MicroSeconds(25);
+
+        // (a)+(b)+(c) HD-FDD UE mid-DL-CTRL UL TX overlap, switching guard violation, and recovery.
+        {
+            HdFddConflictInterferenceRig rig(true /* hdFdd */, guard, false /* enableMimo */);
+
+            // (a) Serving DL CTRL [2.000, 2.070] ms starts conflict-free; UL TX [2.030, 2.500] ms
+            //     begins mid-reception before EndRxCtrl at 2.070 ms.
+            rig.ScheduleDlCtrlRx(MilliSeconds(2),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 false,
+                                 false,
+                                 false);
+            Simulator::Schedule(MicroSeconds(2030), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(2030), MicroSeconds(2500));
+            });
+
+            // (b) Serving DL CTRL [4.000, 4.070] ms starts conflict-free; UL TX [4.080, 4.500] ms
+            //     is committed at 4.050 ms (gap = 10 us < 25 us switching guard).
+            rig.ScheduleDlCtrlRx(MilliSeconds(4),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 false,
+                                 false,
+                                 false);
+            Simulator::Schedule(MicroSeconds(4050), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(4080), MicroSeconds(4500));
+            });
+
+            Simulator::Stop(MilliSeconds(5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrChunkCount,
+                                  0u,
+                                  "Mid-reception HD-FDD UL TX conflict during DL CTRL must call "
+                                  "m_interferenceCtrl->AbortRx() instead of EndRx()");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrTraceCount,
+                                  0u,
+                                  "Mid-reception aborted DL CTRL must not fire DlCtrlSinr trace");
+            NS_TEST_EXPECT_MSG_EQ(rig.rsPowerChunkCount,
+                                  0u,
+                                  "Mid-reception aborted DL CTRL must not fire RS power processor");
+
+            // (c) Subsequent conflict-free DL CTRL at [6.000, 6.070] ms must succeed cleanly.
+            const uint32_t ctrlSinrBefore = rig.dlCtrlSinrChunkCount;
+            const uint32_t rsPowerBefore = rig.rsPowerChunkCount;
+            const uint32_t mibBefore = rig.dlCphyUser.rxMibCount;
+
+            rig.ScheduleDlCtrlRx(MilliSeconds(6),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 false,
+                                 true,
+                                 false);
+
+            Simulator::Stop(MilliSeconds(7) - Simulator::Now());
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrChunkCount - ctrlSinrBefore,
+                                  1u,
+                                  "Conflict-free DL CTRL after EndRxCtrl AbortRx() must succeed");
+            NS_TEST_EXPECT_MSG_EQ(rig.rsPowerChunkCount - rsPowerBefore,
+                                  1u,
+                                  "Conflict-free DL CTRL after EndRxCtrl AbortRx() must evaluate "
+                                  "RS power");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCphyUser.rxMibCount - mibBefore,
+                                  1u,
+                                  "Conflict-free DL CTRL after EndRxCtrl AbortRx() must deliver "
+                                  "MIB");
+        }
+
+        // (d) Full-duplex control (HalfDuplexFdd=false): mid-DL-CTRL UL TX must not abort EndRx.
+        {
+            HdFddConflictInterferenceRig rig(false /* hdFdd */, guard, false /* enableMimo */);
+
+            rig.ScheduleDlCtrlRx(MilliSeconds(2),
+                                 MicroSeconds(70),
+                                 HdFddConflictInterferenceRig::CELL_ID,
+                                 false,
+                                 true,
+                                 false);
+            Simulator::Schedule(MicroSeconds(2030), [&rig]() {
+                rig.ulPhy->RecordHdFddUlTx(MicroSeconds(2030), MicroSeconds(2500));
+            });
+
+            Simulator::Stop(MilliSeconds(3));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCtrlSinrChunkCount,
+                                  1u,
+                                  "Full-duplex UE must evaluate DL CTRL SINR on mid-reception UL");
+            NS_TEST_EXPECT_MSG_EQ(rig.rsPowerChunkCount,
+                                  1u,
+                                  "Full-duplex UE must evaluate RS power on mid-reception UL");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlCphyUser.rxMibCount,
+                                  1u,
+                                  "Full-duplex UE must deliver MIB on mid-reception UL");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunEndRxDataSisoAbortAndRecovery();
+        RunEndRxDataMimoAbortCovMatAndPmiTimers();
+        RunStartRxDlCtrlAndPssConflictSuppression();
+        RunEndRxCtrlMidReceptionAbort();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -39316,6 +40891,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrNtnClosedLoopTaNumerologyHdFddAndRarTrackingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnDisabledHarqInflightBsrTestCase(), Duration::QUICK);
         AddTestCase(new NrUePhyCrossSlotK0DeferredNdiTestCase(), Duration::QUICK);
+        AddTestCase(new NrSpectrumPhyHdFddConflictAbortTestCase(), Duration::QUICK);
     }
 };
 
