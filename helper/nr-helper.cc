@@ -1326,8 +1326,6 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
         // The UE PHY is found by frequency: a UE with more carriers than the
         // gNB (e.g. for inter-frequency handover) has them in another order.
         ueNetDev->GetPhy(ueBwpId)->RegisterToGnb(gnbNetDev->GetCellId());
-        // Synchronize UE MAC HARQ process count with the gNB MAC (e.g., 32 processes for NTN)
-        ueNetDev->GetMac(ueBwpId)->SetNumHarqProcess(gnbNetDev->GetMac(i)->GetNumHarqProcess());
 
         // Propagate cell-wide HD-FDD scheduling policy and switching guard to attaching UE PHY.
         if (auto nrSched = DynamicCast<NrMacSchedulerNs3>(gnbSched))
@@ -1350,7 +1348,8 @@ NrHelper::DoAttachToGnb(const Ptr<NetDevice>& ueDevice, const Ptr<NetDevice>& gn
                                                 gnbPhy->GetSymbolsPerSlot(),
                                                 gnbPhy->GetNumerology(),
                                                 gnbPhy->GetPattern(),
-                                                gnbPhy->GetNumRbPerRbg());
+                                                gnbPhy->GetNumRbPerRbg(),
+                                                gnbNetDev->GetMac(i)->GetNumHarqProcess());
 
         Ptr<NrEpcUeNas> ueNas = ueNetDev->GetNas();
         ueNas->Connect(gnbNetDev->GetCellId(), gnbNetDev->GetBwpArfcn(i));

@@ -59,6 +59,9 @@
 #include "ns3/packet-burst.h"
 #include "ns3/phased-array-spectrum-propagation-loss-model.h"
 #include "ns3/propagation-delay-model.h"
+#include "ns3/nr-handover-management-sap.h"
+#include "ns3/propagation-loss-model.h"
+#include <stdexcept>
 #include "ns3/test.h"
 #include "ns3/uniform-planar-array.h"
 
@@ -39844,6 +39847,1703 @@ class NrNtnGnbUlNTaOffsetBindingTestCase : public TestCase
     }
 };
 
+
+/**
+ * @ingroup tests
+ * @brief Verify 3GPP Rel-17 NTN 32-process UL HARQ table propagation and dynamic capacity in
+ *        NrUeMac across direct 5-bit UL DCI reception, TN-to-NTN X2 handover, inter-frequency HO
+ *        onto unconfigured UE BWPs, autonomous CHO, and real idle-mode initial cell selection
+ *        (3GPP TS 38.321 Sec. 5.4.2.1, TS 38.212 Sec. 7.3.1.1, TS 38.331
+ *        nrofHARQ-ProcessesForPUSCH-r17).
+ *
+ * Sub-tests:
+ *  (1) Direct NrUeMac 5-bit UL HARQ process IDs (0..31) on default 16-HARQ NrUeMac:
+ *      - New TX (SendNewData + DoTransmitPdu) across PIDs {0, 7, 15, 16, 23, 31} without
+ *        std::out_of_range;
+ *      - Buffered RETX (TransmitRetx) replaying the exact TB per PID with zero modulo-16 aliasing
+ *        (PID 16 != PID 0, PID 31 != PID 15);
+ *      - Zero-used BSR-only New TX cleanup and subsequent empty RETX on PIDs 20 and 31;
+ *      - SlotIndication (RefreshHarqProcessesPacketBuffer) and Reset (FlushUlHarqBuffers) across
+ *        all 32 processes, plus immediate unbuffered RETX on PID 27 of a fresh 16-entry MAC;
+ *      - Shrink-then-grow lifecycle (SetNumHarqProcess(32) -> SetNumHarqProcess(16) -> PID 30/31).
+ *  (2) Full-stack TN (16-HARQ) -> NTN (32-HARQ) X2 Handover on FDD paired carriers (Real RRC and
+ *      Ideal RRC): verifies NrUeMac UL HARQ count updates to 32 on the FDD UL BWP across HO, real
+ *      5-bit UL DCIs with HARQ PID >= 16 are scheduled and processed without std::out_of_range,
+ *      and post-HO UL UDP traffic is delivered cleanly.
+ *  (3) Full-stack Inter-Frequency X2 Handover onto unconfigured UE BWPs (Band 0 FDD BWPs 0/1 ->
+ *      Band 1 FDD BWPs 2/3, Real RRC): even when the source cell uses 32 HARQ processes,
+ *      DoAttachToGnb() leaves Band 1 UE BWPs 2/3 at default 16; verifies HO onto Band 1 updates
+ *      UE BWP 3 UL MAC to 32 processes and sustains 5-bit UL HARQ PIDs >= 16 without crashing.
+ *  (4) Full-stack Autonomous CondEventT1 CHO from TN (16-HARQ) -> NTN (32-HARQ) on FDD paired
+ *      carriers (Real RRC): verifies CHO reconfiguration updates UE UL MAC to 32 processes and
+ *      sustains 5-bit UL HARQ PIDs >= 16 without std::out_of_range.
+ *  (5) Full-stack Real Idle-Mode Initial Cell Selection (NrEpcUeNas::StartCellSelection(), never
+ *      calling NrHelper::AttachToGnb()) onto a 32-HARQ Rel-17 NTN FDD gNB: verifies SIB1/RRC cell
+ *      selection updates UE UL MAC to 32 processes and sustains 5-bit UL HARQ PIDs >= 16 with UL
+ *      UDP delivery.
+ */
+class NrNtnUeMac32HarqProcessesHoAndCellSelectionTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NrNtnUeMac32HarqProcessesHoAndCellSelectionTestCase()
+        : TestCase("NrUeMac 32-process UL HARQ propagation and resizing across 5-bit UL DCI, "
+                   "TN-to-NTN HO, inter-frequency HO, CHO, and idle cell selection (TS 38.321 "
+                   "Sec. 5.4.2.1, TS 38.212 Sec. 7.3.1.1, TS 38.331 "
+                   "nrofHARQ-ProcessesForPUSCH-r17)")
+    {
+    }
+
+  private:
+    /**
+     * @brief Per-gNB configurable propagation delay model (service + per-gNB feeder delay) so TN
+     *        (0 ms feeder) and NTN (4 ms one-way LEO delay) cells coexist with symmetric Friis
+     *        pathloss and zero aerospace dependency.
+     */
+    class PerGnbFeederDelayModel : public PropagationDelayModel
+    {
+      public:
+        /**
+         * @brief Configure fixed one-way feeder delay for a gNB mobility model.
+         *
+         * @param gnbMob gNB MobilityModel pointer.
+         * @param feederOneWay Extra one-way delay added for links involving @p gnbMob.
+         */
+        void SetGnbFeederDelay(Ptr<const MobilityModel> gnbMob, Time feederOneWay)
+        {
+            m_feederByGnb[PeekPointer(gnbMob)] = feederOneWay;
+        }
+
+        Time GetDelay(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const override
+        {
+            const double d = a->GetDistanceFrom(b);
+            Time feeder(0);
+            auto itA = m_feederByGnb.find(PeekPointer(a));
+            if (itA != m_feederByGnb.end())
+            {
+                feeder = itA->second;
+            }
+            else
+            {
+                auto itB = m_feederByGnb.find(PeekPointer(b));
+                if (itB != m_feederByGnb.end())
+                {
+                    feeder = itB->second;
+                }
+            }
+            return Seconds(d / nr_ntn::SPEED_OF_LIGHT_MPS) + feeder;
+        }
+
+      private:
+        int64_t DoAssignStreams(int64_t) override
+        {
+            return 0;
+        }
+
+        std::map<const MobilityModel*, Time> m_feederByGnb; ///< Per-gNB feeder delay map
+    };
+
+    /**
+     * @brief Captured UL MAC PDU handed from NrUeMac to NrPhySapProvider::SendMacPdu().
+     */
+    struct CapturedUlPdu
+    {
+        bool isShortBsr{false}; ///< True if sub-PDU is LCID 61 SHORT_BSR
+        uint8_t lcid{0};        ///< Decoded MAC subheader LCID
+        uint8_t tagByte{0};     ///< First payload byte for variable-size data sub-PDUs
+        uint32_t payloadLen{0}; ///< Data payload size after stripping NrMacHeaderVs
+    };
+
+    /**
+     * @brief Minimal mock NrPhySapProvider recording transmitted UL MAC sub-PDUs.
+     */
+    class Harq32MockPhySapProvider : public NrPhySapProvider
+    {
+      public:
+        void SendMacPdu(const Ptr<Packet>& p,
+                        const SfnSf& /*sfnSf*/,
+                        uint8_t /*symStart*/,
+                        uint16_t /*rnti*/) override
+        {
+            CapturedUlPdu rec{};
+            if (p && p->GetSize() > 0)
+            {
+                std::vector<uint8_t> raw(p->GetSize());
+                p->CopyData(raw.data(), static_cast<uint32_t>(raw.size()));
+                const uint8_t leadingLcid = static_cast<uint8_t>(raw[0] & 0x3Fu);
+                if (leadingLcid == NrMacHeaderFsUl::SHORT_BSR)
+                {
+                    rec.isShortBsr = true;
+                    rec.lcid = NrMacHeaderFsUl::SHORT_BSR;
+                }
+                else
+                {
+                    Ptr<Packet> copy = p->Copy();
+                    NrMacHeaderVs hdr;
+                    copy->RemoveHeader(hdr);
+                    rec.lcid = hdr.GetLcId();
+                    rec.payloadLen = copy->GetSize();
+                    if (rec.payloadLen > 0)
+                    {
+                        uint8_t first = 0;
+                        copy->CopyData(&first, 1);
+                        rec.tagByte = first;
+                    }
+                }
+            }
+            txPdus.push_back(rec);
+        }
+
+        void SendControlMessage(Ptr<NrControlMessage> /*msg*/) override
+        {
+        }
+
+        void SendRachPreamble(uint8_t /*preambleId*/, uint8_t /*raRnti*/) override
+        {
+        }
+
+        void SetSlotAllocInfo(const SlotAllocInfo& /*slotAllocInfo*/) override
+        {
+        }
+
+        void NotifyConnectionSuccessful() override
+        {
+        }
+
+        BeamId GetBeamId(uint8_t /*rnti*/) const override
+        {
+            return BeamId(0, 0);
+        }
+
+        Ptr<const SpectrumModel> GetSpectrumModel() override
+        {
+            return nullptr;
+        }
+
+        uint16_t GetBwpId() const override
+        {
+            return 0;
+        }
+
+        uint16_t GetCellId() const override
+        {
+            return 1;
+        }
+
+        uint32_t GetSymbolsPerSlot() const override
+        {
+            return 14;
+        }
+
+        Time GetSlotPeriod() const override
+        {
+            return MilliSeconds(1);
+        }
+
+        Time GetNtnRaWindowOffset() const override
+        {
+            return Time(0);
+        }
+
+        uint32_t GetRbNum() const override
+        {
+            return 50;
+        }
+
+        void RegisterToGnb(uint16_t /*cellId*/) override
+        {
+        }
+
+        uint32_t GetArfcn() const override
+        {
+            return 100;
+        }
+
+        std::vector<CapturedUlPdu> txPdus; ///< Captured UL MAC sub-PDUs
+    };
+
+    /**
+     * @brief Minimal mock NrUeCmacSapUser for direct NrUeMac testing.
+     */
+    class Harq32MockCmacSapUser : public NrUeCmacSapUser
+    {
+      public:
+        void SetTemporaryCellRnti(uint16_t /*rnti*/) override
+        {
+        }
+
+        void NotifyRandomAccessSuccessful() override
+        {
+        }
+
+        void NotifyRandomAccessFailed() override
+        {
+        }
+    };
+
+    /**
+     * @brief Mock NrMacSapUser that emits a uniquely tagged data PDU per TxOpportunity.
+     */
+    class Harq32TaggedMacSapUser : public NrMacSapUser
+    {
+      public:
+        /**
+         * @brief Constructor.
+         *
+         * @param provider Target NrMacSapProvider to call TransmitPdu() on.
+         */
+        explicit Harq32TaggedMacSapUser(NrMacSapProvider* provider)
+            : m_provider(provider)
+        {
+        }
+
+        void NotifyTxOpportunity(TxOpportunityParameters params) override
+        {
+            lastHarqIds.push_back(params.harqId);
+            if (!emitPdu || !m_provider)
+            {
+                return;
+            }
+            const uint32_t pduBytes = std::min<uint32_t>(params.bytes, 20u);
+            if (pduBytes == 0)
+            {
+                return;
+            }
+            const uint8_t tag = static_cast<uint8_t>(0x80u | (params.harqId & 0x3Fu));
+            std::vector<uint8_t> payload(pduBytes, tag);
+            NrMacSapProvider::TransmitPduParameters tx{};
+            tx.pdu = Create<Packet>(payload.data(), static_cast<uint32_t>(payload.size()));
+            tx.rnti = params.rnti;
+            tx.lcid = params.lcid;
+            tx.layer = params.layer;
+            tx.harqProcessId = params.harqId;
+            tx.componentCarrierId = params.componentCarrierId;
+            m_provider->TransmitPdu(tx);
+        }
+
+        void ReceivePdu(ReceivePduParameters /*params*/) override
+        {
+        }
+
+        void NotifyHarqDeliveryFailure() override
+        {
+        }
+
+        bool emitPdu{true};               ///< Whether to emit a data PDU on TxOpportunity
+        std::vector<uint8_t> lastHarqIds; ///< Observed HARQ IDs offered via NotifyTxOpportunity
+
+      private:
+        NrMacSapProvider* m_provider{nullptr}; ///< Target UE MAC SAP provider
+    };
+
+    /**
+     * @brief RAII guard that disposes owned ns-3 Objects and destroys Simulator state before
+     *        stack-allocated mocks unwind.
+     */
+    struct MacUnitCleanupGuard
+    {
+        std::vector<Ptr<Object>> objects; ///< Objects to Dispose() on scope exit
+
+        ~MacUnitCleanupGuard()
+        {
+            for (auto& obj : objects)
+            {
+                if (obj)
+                {
+                    obj->Dispose();
+                }
+            }
+            objects.clear();
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * @brief Build a logical channel config for direct NrUeMac unit testing.
+     *
+     * @return Populated LogicalChannelConfig.
+     */
+    static NrUeCmacSapProvider::LogicalChannelConfig MakeLcConfig()
+    {
+        NrUeCmacSapProvider::LogicalChannelConfig cfg{};
+        cfg.priority = 1;
+        cfg.fiveQi = NrQosFlow::NGBR_LOW_LAT_EMBB;
+        cfg.prioritizedBitRateKbps = 0;
+        cfg.bucketSizeDurationMs = 0;
+        cfg.logicalChannelGroup = 1;
+        return cfg;
+    }
+
+    /**
+     * @brief Build a BSR parameters struct with pending TX queue bytes.
+     *
+     * @param rnti UE C-RNTI.
+     * @param lcid Logical channel ID.
+     * @param txBytes Pending TX queue bytes.
+     * @return Populated BufferStatusReportParameters.
+     */
+    static NrMacSapProvider::BufferStatusReportParameters MakeTxBsr(uint16_t rnti,
+                                                                    uint8_t lcid,
+                                                                    uint32_t txBytes)
+    {
+        NrMacSapProvider::BufferStatusReportParameters bsr{};
+        bsr.rnti = rnti;
+        bsr.lcid = lcid;
+        bsr.txQueueSize = txBytes;
+        bsr.txQueueHolDelay = 0;
+        bsr.retxQueueSize = 0;
+        bsr.retxQueueHolDelay = 0;
+        bsr.statusPduSize = 0;
+        bsr.expBsrTimer = false;
+        return bsr;
+    }
+
+    /**
+     * @brief Build a 5-bit Rel-17 UL DATA DCI message.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param harqPid 5-bit UL HARQ process ID (0..31).
+     * @param hasNdiToggle True to use 1-bit toggling NDI, false for legacy m_ndi semantics.
+     * @param ndiToggle 1-bit NDI toggle value (0 or 1).
+     * @param legacyNdi Legacy NDI flag (1 = new TX, 0 = RETX).
+     * @param tbSize Transport block size in bytes.
+     * @return Constructed NrUlDciMessage.
+     */
+    static Ptr<NrUlDciMessage> MakeUlDataDci(uint16_t rnti,
+                                             uint8_t harqPid,
+                                             bool hasNdiToggle,
+                                             uint8_t ndiToggle,
+                                             uint8_t legacyNdi,
+                                             uint32_t tbSize = 64)
+    {
+        auto dci = std::make_shared<DciInfoElementTdma>(rnti,
+                                                        DciInfoElementTdma::UL,
+                                                        1,
+                                                        12,
+                                                        10,
+                                                        1,
+                                                        nullptr,
+                                                        tbSize,
+                                                        legacyNdi,
+                                                        0,
+                                                        DciInfoElementTdma::DATA,
+                                                        0,
+                                                        0);
+        dci->m_harqProcess = harqPid;
+        dci->m_hasNdiToggle = hasNdiToggle;
+        dci->m_ndiToggle = ndiToggle;
+        Ptr<NrUlDciMessage> msg = Create<NrUlDciMessage>(dci);
+        msg->SetKDelay(2);
+        return msg;
+    }
+
+    /**
+     * @brief Count data sub-PDUs and SHORT_BSR sub-PDUs emitted since @p startIdx and return the
+     *        first captured data sub-PDU tag byte (if any).
+     *
+     * @param pdus Vector of captured UL MAC sub-PDUs.
+     * @param startIdx Starting index in @p pdus.
+     * @param outDataCount Output count of variable-size data sub-PDUs.
+     * @param outBsrCount Output count of SHORT_BSR sub-PDUs.
+     * @param outFirstTag Output first payload byte of first data sub-PDU.
+     */
+    static void SummarizeCapturedPdus(const std::vector<CapturedUlPdu>& pdus,
+                                      std::size_t startIdx,
+                                      uint32_t* outDataCount,
+                                      uint32_t* outBsrCount,
+                                      uint8_t* outFirstTag)
+    {
+        *outDataCount = 0;
+        *outBsrCount = 0;
+        *outFirstTag = 0;
+        for (std::size_t i = startIdx; i < pdus.size(); ++i)
+        {
+            if (pdus[i].isShortBsr)
+            {
+                ++(*outBsrCount);
+            }
+            else
+            {
+                if (*outDataCount == 0)
+                {
+                    *outFirstTag = pdus[i].tagByte;
+                }
+                ++(*outDataCount);
+            }
+        }
+    }
+
+    /**
+     * @brief Tracker for UL DATA DCIs received by an active NrUeMac via UeMacRxedCtrlMsgsTrace.
+     */
+    struct UlHarqDciTracker
+    {
+        bool active{false};            ///< Gate flag (e.g., set true after HO/CHO/cell selection)
+        uint32_t totalUlDciCount{0};   ///< Total UL DATA DCIs observed while active
+        uint32_t ulDciGe16Count{0};    ///< Count of UL DATA DCIs with harqProcess in 16..31
+        uint8_t maxHarqPid{0};         ///< Maximum observed UL HARQ process ID while active
+        std::set<uint8_t> observedIds; ///< Distinct observed UL HARQ process IDs while active
+
+        /**
+         * @brief Record a control message observed on UeMacRxedCtrlMsgsTrace.
+         *
+         * @param msg Received MAC control message.
+         */
+        void Record(Ptr<const NrControlMessage> msg)
+        {
+            if (!active || !msg || msg->GetMessageType() != NrControlMessage::UL_DCI)
+            {
+                return;
+            }
+            Ptr<NrUlDciMessage> ulDci =
+                DynamicCast<NrUlDciMessage>(ConstCast<NrControlMessage>(msg));
+            if (!ulDci || !ulDci->GetDciInfoElement())
+            {
+                return;
+            }
+            const auto& dci = ulDci->GetDciInfoElement();
+            if (dci->m_type != DciInfoElementTdma::DATA)
+            {
+                return;
+            }
+            ++totalUlDciCount;
+            observedIds.insert(dci->m_harqProcess);
+            if (dci->m_harqProcess > maxHarqPid)
+            {
+                maxHarqPid = dci->m_harqProcess;
+            }
+            if (dci->m_harqProcess >= 16u)
+            {
+                ++ulDciGe16Count;
+            }
+        }
+    };
+
+    /**
+     * @brief Sub-test 1: Direct NrUeMac 5-bit UL HARQ process table safety and isolation across
+     *        PIDs 0..31 without manual SetNumHarqProcess(32).
+     */
+    void RunDirectUeMac5BitHarqPidCheck()
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        Harq32MockPhySapProvider phyMock;
+        Harq32MockCmacSapUser cmacUserMock;
+        Ptr<NrUeMac> ueMac = CreateObject<NrUeMac>();
+        Harq32TaggedMacSapUser rlcUserMock(ueMac->GetUeMacSapProvider());
+
+        Harq32MockPhySapProvider freshPhyMock;
+        Harq32MockCmacSapUser freshCmacUserMock;
+        Ptr<NrUeMac> freshMac = CreateObject<NrUeMac>();
+        Harq32TaggedMacSapUser freshRlcUserMock(freshMac->GetUeMacSapProvider());
+
+        // Dispose both NrUeMac instances before stack-allocated mocks unwind.
+        MacUnitCleanupGuard cleanup;
+        cleanup.objects.push_back(ueMac);
+        cleanup.objects.push_back(freshMac);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ueMac->GetNumHarqProcess(),
+            16u,
+            "Sub-test 1 precondition: Default CreateObject<NrUeMac>() must start at 16 HARQ "
+            "processes");
+
+        constexpr uint16_t kRnti = 10;
+        constexpr uint8_t kLcid = 3;
+        ueMac->SetPhySapProvider(&phyMock);
+        ueMac->SetUeCmacSapUser(&cmacUserMock);
+        ueMac->GetUeCmacSapProvider()->SetRnti(kRnti);
+        ueMac->GetUeCmacSapProvider()->AddLc(kLcid, MakeLcConfig(), &rlcUserMock);
+        ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+
+        // Phase 1A: New TX across 4-bit PIDs {0, 7, 15} and 5-bit Rel-17 PIDs {16, 23, 31}.
+        const std::array<uint8_t, 6> testPids = {0, 7, 15, 16, 23, 31};
+        bool newTxThrew = false;
+        std::string newTxErr;
+        for (uint8_t pid : testPids)
+        {
+            ueMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(kRnti, kLcid, 20));
+            const std::size_t before = phyMock.txPdus.size();
+            try
+            {
+                ueMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDataDci(kRnti, pid, true, 1, 1, 64));
+            }
+            catch (const std::exception& e)
+            {
+                newTxThrew = true;
+                newTxErr = std::string("PID ") + std::to_string(pid) + ": " + e.what();
+                break;
+            }
+            uint32_t dataCount = 0;
+            uint32_t bsrCount = 0;
+            uint8_t tagByte = 0;
+            SummarizeCapturedPdus(phyMock.txPdus, before, &dataCount, &bsrCount, &tagByte);
+            const uint8_t expectedTag = static_cast<uint8_t>(0x80u | (pid & 0x3Fu));
+            NS_TEST_EXPECT_MSG_EQ(dataCount,
+                                  1u,
+                                  "Sub-test 1A: New TX on 5-bit HARQ PID "
+                                      << static_cast<uint32_t>(pid) << " must emit 1 data sub-PDU");
+            NS_TEST_EXPECT_MSG_EQ(bsrCount,
+                                  1u,
+                                  "Sub-test 1A: New TX on 5-bit HARQ PID "
+                                      << static_cast<uint32_t>(pid) << " must emit 1 SHORT_BSR");
+            NS_TEST_EXPECT_MSG_EQ(tagByte,
+                                  expectedTag,
+                                  "Sub-test 1A: New TX payload tag mismatch on HARQ PID "
+                                      << static_cast<uint32_t>(pid));
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            newTxThrew,
+            false,
+            "Sub-test 1A: Default 16-entry NrUeMac must handle 5-bit Rel-17 UL DCI PIDs 16..31 "
+            "without throwing std::out_of_range (caught: "
+                << newTxErr << ")");
+
+        if (!newTxThrew)
+        {
+            // Phase 1B: Buffered UL HARQ RETX verifying exact TB replay and zero modulo-16
+            // aliasing between PID 0 and 16, and between PID 15 and 31.
+            const std::array<uint8_t, 5> retxPids = {16, 0, 31, 15, 23};
+            bool retxThrew = false;
+            std::string retxErr;
+            for (uint8_t pid : retxPids)
+            {
+                const std::size_t before = phyMock.txPdus.size();
+                try
+                {
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(
+                        MakeUlDataDci(kRnti, pid, true, 1, 0, 64));
+                }
+                catch (const std::exception& e)
+                {
+                    retxThrew = true;
+                    retxErr = std::string("RETX PID ") + std::to_string(pid) + ": " + e.what();
+                    break;
+                }
+                uint32_t dataCount = 0;
+                uint32_t bsrCount = 0;
+                uint8_t tagByte = 0;
+                SummarizeCapturedPdus(phyMock.txPdus, before, &dataCount, &bsrCount, &tagByte);
+                const uint8_t expectedTag = static_cast<uint8_t>(0x80u | (pid & 0x3Fu));
+                NS_TEST_EXPECT_MSG_EQ(dataCount,
+                                      1u,
+                                      "Sub-test 1B: RETX on HARQ PID "
+                                          << static_cast<uint32_t>(pid)
+                                          << " must replay 1 buffered data sub-PDU");
+                NS_TEST_EXPECT_MSG_EQ(tagByte,
+                                      expectedTag,
+                                      "Sub-test 1B: RETX on HARQ PID "
+                                          << static_cast<uint32_t>(pid)
+                                          << " must replay exact TB without modulo-16 aliasing");
+            }
+            NS_TEST_EXPECT_MSG_EQ(retxThrew,
+                                  false,
+                                  "Sub-test 1B: TransmitRetx on 5-bit UL HARQ PIDs 16..31 must not "
+                                  "throw std::out_of_range (caught: "
+                                      << retxErr << ")");
+
+            // Phase 1C: Zero-used BSR-only New TX path on PIDs 20 and 31 (SendNewData zero-used
+            // cleanup), followed by RETX seeing null burst and emitting zero stale data PDUs.
+            ueMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(kRnti, kLcid, 0));
+            bool zeroUsedThrew = false;
+            std::string zeroUsedErr;
+            for (uint8_t pid : {uint8_t{20}, uint8_t{31}})
+            {
+                const std::size_t beforeNew = phyMock.txPdus.size();
+                try
+                {
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(
+                        MakeUlDataDci(kRnti, pid, true, 0, 1, 64));
+                }
+                catch (const std::exception& e)
+                {
+                    zeroUsedThrew = true;
+                    zeroUsedErr = std::string("BSR-only NewTX PID ") + std::to_string(pid) + ": " +
+                                  e.what();
+                    break;
+                }
+                uint32_t dataCount = 0;
+                uint32_t bsrCount = 0;
+                uint8_t tagByte = 0;
+                SummarizeCapturedPdus(phyMock.txPdus, beforeNew, &dataCount, &bsrCount, &tagByte);
+                NS_TEST_EXPECT_MSG_EQ(dataCount,
+                                      0u,
+                                      "Sub-test 1C: BSR-only New TX on PID "
+                                          << static_cast<uint32_t>(pid)
+                                          << " must emit 0 data PDUs");
+                NS_TEST_EXPECT_MSG_EQ(bsrCount,
+                                      1u,
+                                      "Sub-test 1C: BSR-only New TX on PID "
+                                          << static_cast<uint32_t>(pid)
+                                          << " must emit 1 SHORT_BSR");
+
+                const std::size_t beforeRetx = phyMock.txPdus.size();
+                try
+                {
+                    ueMac->GetPhySapUser()->ReceiveControlMessage(
+                        MakeUlDataDci(kRnti, pid, true, 0, 0, 64));
+                }
+                catch (const std::exception& e)
+                {
+                    zeroUsedThrew = true;
+                    zeroUsedErr = std::string("BSR-only RETX PID ") + std::to_string(pid) + ": " +
+                                  e.what();
+                    break;
+                }
+                SummarizeCapturedPdus(phyMock.txPdus, beforeRetx, &dataCount, &bsrCount, &tagByte);
+                NS_TEST_EXPECT_MSG_EQ(dataCount,
+                                      0u,
+                                      "Sub-test 1C: RETX after BSR-only New TX on PID "
+                                          << static_cast<uint32_t>(pid)
+                                          << " must emit 0 stale data PDUs");
+            }
+            NS_TEST_EXPECT_MSG_EQ(zeroUsedThrew,
+                                  false,
+                                  "Sub-test 1C: Zero-used SendNewData / empty TransmitRetx on PIDs "
+                                  "20 and 31 must not throw (caught: "
+                                      << zeroUsedErr << ")");
+
+            // Phase 1D (part 1): SlotIndication (RefreshHarqProcessesPacketBuffer) and Reset
+            // (FlushUlHarqBuffers) across all 32 processes.
+            bool lifecycleThrew = false;
+            std::string lifecycleErr;
+            try
+            {
+                ueMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 2, 0));
+                ueMac->GetUeCmacSapProvider()->Reset();
+                ueMac->GetUeCmacSapProvider()->SetRnti(11);
+                ueMac->GetUeCmacSapProvider()->AddLc(kLcid, MakeLcConfig(), &rlcUserMock);
+                const std::size_t beforePostResetRetx = phyMock.txPdus.size();
+                ueMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDataDci(11, 31, false, 0, 0, 64));
+                uint32_t dataCount = 0;
+                uint32_t bsrCount = 0;
+                uint8_t tagByte = 0;
+                SummarizeCapturedPdus(phyMock.txPdus,
+                                      beforePostResetRetx,
+                                      &dataCount,
+                                      &bsrCount,
+                                      &tagByte);
+                NS_TEST_EXPECT_MSG_EQ(
+                    dataCount,
+                    0u,
+                    "Sub-test 1D: Post-Reset RETX on PID 31 must emit 0 stale PDUs");
+            }
+            catch (const std::exception& e)
+            {
+                lifecycleThrew = true;
+                lifecycleErr = std::string("SlotIndication/Reset: ") + e.what();
+            }
+            NS_TEST_EXPECT_MSG_EQ(lifecycleThrew,
+                                  false,
+                                  "Sub-test 1D: SlotIndication and Reset across 32 HARQ processes "
+                                  "must not throw (caught: "
+                                      << lifecycleErr << ")");
+        }
+
+        // Phase 1D (part 2): Immediate unbuffered RETX on PID 27 of a fresh 16-entry NrUeMac
+        // before any new TX on PID 27.
+        freshMac->SetPhySapProvider(&freshPhyMock);
+        freshMac->SetUeCmacSapUser(&freshCmacUserMock);
+        freshMac->GetUeCmacSapProvider()->SetRnti(12);
+        freshMac->GetUeCmacSapProvider()->AddLc(kLcid, MakeLcConfig(), &freshRlcUserMock);
+        freshMac->GetPhySapUser()->SlotIndication(SfnSf(0, 0, 1, 0));
+
+        bool unbufferedRetxThrew = false;
+        std::string unbufferedRetxErr;
+        try
+        {
+            const std::size_t before = freshPhyMock.txPdus.size();
+            freshMac->GetPhySapUser()->ReceiveControlMessage(
+                MakeUlDataDci(12, 27, false, 0, 0, 64));
+            uint32_t dataCount = 0;
+            uint32_t bsrCount = 0;
+            uint8_t tagByte = 0;
+            SummarizeCapturedPdus(freshPhyMock.txPdus, before, &dataCount, &bsrCount, &tagByte);
+            NS_TEST_EXPECT_MSG_EQ(
+                dataCount,
+                0u,
+                "Sub-test 1D: Unbuffered RETX on fresh 16-entry MAC PID 27 must emit 0 data PDUs");
+        }
+        catch (const std::exception& e)
+        {
+            unbufferedRetxThrew = true;
+            unbufferedRetxErr = e.what();
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            unbufferedRetxThrew,
+            false,
+            "Sub-test 1D: Unbuffered TransmitRetx on fresh 16-entry MAC PID 27 must not throw "
+            "std::out_of_range (caught: "
+                << unbufferedRetxErr << ")");
+
+        // Phase 1E: Shrink-then-grow lifecycle (32 -> 16 -> PID 30/31, modeling NTN -> TN -> NTN).
+        freshMac->SetNumHarqProcess(32);
+        freshMac->SetNumHarqProcess(16);
+        bool shrinkGrowThrew = false;
+        std::string shrinkGrowErr;
+        for (uint8_t pid : {uint8_t{30}, uint8_t{31}})
+        {
+            freshMac->GetUeMacSapProvider()->BufferStatusReport(MakeTxBsr(12, kLcid, 20));
+            const std::size_t beforeNew = freshPhyMock.txPdus.size();
+            try
+            {
+                freshMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDataDci(12, pid, true, 1, 1, 64));
+            }
+            catch (const std::exception& e)
+            {
+                shrinkGrowThrew = true;
+                shrinkGrowErr = std::string("NewTX PID ") + std::to_string(pid) + ": " + e.what();
+                break;
+            }
+            uint32_t dataCount = 0;
+            uint32_t bsrCount = 0;
+            uint8_t tagByte = 0;
+            SummarizeCapturedPdus(freshPhyMock.txPdus, beforeNew, &dataCount, &bsrCount, &tagByte);
+            const uint8_t expectedTag = static_cast<uint8_t>(0x80u | (pid & 0x3Fu));
+            NS_TEST_EXPECT_MSG_EQ(dataCount,
+                                  1u,
+                                  "Sub-test 1E: Post-shrink New TX on PID "
+                                      << static_cast<uint32_t>(pid) << " must emit 1 data PDU");
+            NS_TEST_EXPECT_MSG_EQ(tagByte,
+                                  expectedTag,
+                                  "Sub-test 1E: Post-shrink New TX tag mismatch on PID "
+                                      << static_cast<uint32_t>(pid));
+
+            const std::size_t beforeRetx = freshPhyMock.txPdus.size();
+            try
+            {
+                freshMac->GetPhySapUser()->ReceiveControlMessage(
+                    MakeUlDataDci(12, pid, true, 1, 0, 64));
+            }
+            catch (const std::exception& e)
+            {
+                shrinkGrowThrew = true;
+                shrinkGrowErr = std::string("RETX PID ") + std::to_string(pid) + ": " + e.what();
+                break;
+            }
+            SummarizeCapturedPdus(freshPhyMock.txPdus, beforeRetx, &dataCount, &bsrCount, &tagByte);
+            NS_TEST_EXPECT_MSG_EQ(dataCount,
+                                  1u,
+                                  "Sub-test 1E: Post-shrink RETX on PID "
+                                      << static_cast<uint32_t>(pid) << " must replay 1 data PDU");
+            NS_TEST_EXPECT_MSG_EQ(tagByte,
+                                  expectedTag,
+                                  "Sub-test 1E: Post-shrink RETX tag mismatch on PID "
+                                      << static_cast<uint32_t>(pid));
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            shrinkGrowThrew,
+            false,
+            "Sub-test 1E: NrUeMac shrink (32 -> 16) followed by 5-bit UL DCI PIDs 30..31 must not "
+            "throw std::out_of_range (caught: "
+                << shrinkGrowErr << ")");
+    }
+
+    /**
+     * @brief Sub-test 2 & 4 shared runner: Full-stack TN (16-HARQ) -> NTN (32-HARQ) FDD handover
+     *        or autonomous CondEventT1 CHO, verifying UE UL MAC HARQ propagation to 32, real
+     *        5-bit UL HARQ PIDs >= 16 without std::out_of_range, and post-HO/CHO UL UDP delivery.
+     *
+     * @param label Descriptive scenario label for failure messages.
+     * @param useIdealRrc True for Ideal RRC, false for Real RRC.
+     * @param useCho True for autonomous CondEventT1 CHO, false for reactive X2 HandoverRequest.
+     */
+    void RunTnToNtnFddMobilityScenario(const std::string& label, bool useIdealRrc, bool useCho)
+    {
+        NtnTaSimulatorCleanupGuard cleanup;
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        constexpr uint8_t kMu = 0;
+        constexpr uint32_t kNtnKoffsetSlots = 28;
+        constexpr uint32_t kNtnHarqTimeoutSlots = 72;
+        const Time kNtnFeederOneWay = MilliSeconds(4); // 8 ms NTN RTT
+        const Time kMaxRtt = kNtnFeederOneWay * 2;
+
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(1024 * 1024));
+        Config::SetDefault("ns3::NrRlcAm::MaxTxBufferSize", UintegerValue(1024 * 1024));
+        Config::SetDefault("ns3::NrUePhy::EnableUplinkPowerControl", BooleanValue(false));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(5)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(kMaxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(kMaxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(kMaxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(kMaxRtt * 3 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::HandoverJoiningTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::HandoverLeavingTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::EnableRachLessHandover", BooleanValue(false));
+        Config::SetDefault("ns3::NrUeRrc::EnableRachLessHandover", BooleanValue(false));
+
+        NodeContainer gnbNodes;
+        gnbNodes.Create(2);
+        Ptr<ConstantPositionMobilityModel> tnMob = CreateObject<ConstantPositionMobilityModel>();
+        tnMob->SetPosition(Vector(-500.0, 0.0, 30.0));
+        gnbNodes.Get(0)->AggregateObject(tnMob);
+
+        Ptr<ConstantPositionMobilityModel> ntnMob = CreateObject<ConstantPositionMobilityModel>();
+        ntnMob->SetPosition(Vector(500.0, 0.0, 30.0));
+        gnbNodes.Get(1)->AggregateObject(ntnMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<ConstantPositionMobilityModel> ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 1.5));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<PerGnbFeederDelayModel> delayModel = CreateObject<PerGnbFeederDelayModel>();
+        delayModel->SetGnbFeederDelay(tnMob, Time(0));
+        delayModel->SetGnbFeederDelay(ntnMob, kNtnFeederOneWay);
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 5e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 5e6, 1));
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigurePropagationFactory(FriisPropagationLossModel::GetTypeId());
+        chHelper->SetPropagationDelayModel(delayModel);
+        chHelper->AssignChannelsToBands({bandDl, bandUl}, NrChannelHelper::INIT_PROPAGATION);
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(useIdealRrc));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kNtnHarqTimeoutSlots));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(15.0))));
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(10.0))));
+
+        // Leave NrUeMac at default NumHarqProcess = 16 (never pre-set to 32).
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+
+        // Install Source TN gNB 0 with 16 HARQ processes.
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(16));
+        nrHelper->SetGnbMacAttribute("NumberOfRaPreambles", UintegerValue(52));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(20));
+        NetDeviceContainer tnDevs = nrHelper->InstallGnbDevice(gnbNodes.Get(0), allBwps);
+
+        // Install Target Rel-17 NTN gNB 1 with 32 HARQ processes.
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("NumberOfRaPreambles", UintegerValue(52));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        NetDeviceContainer ntnDevs = nrHelper->InstallGnbDevice(gnbNodes.Get(1), allBwps);
+
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> tnGnb = DynamicCast<NrGnbNetDevice>(tnDevs.Get(0));
+        Ptr<NrGnbNetDevice> ntnGnb = DynamicCast<NrGnbNetDevice>(ntnDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        // Configure FDD DL/UL patterns and K_offset (TN = 0, NTN = 28 slots).
+        auto configureFddGnb = [](Ptr<NrGnbNetDevice> gnb, uint32_t kOffset) {
+            gnb->GetPhy(0)->SetAttribute("Numerology", UintegerValue(kMu));
+            gnb->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+            gnb->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            gnb->GetPhy(0)->SetTxPower(40.0);
+            gnb->GetPhy(1)->SetAttribute("Numerology", UintegerValue(kMu));
+            gnb->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+            gnb->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            gnb->GetPhy(1)->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                           TimeValue(NanoSeconds(4700)));
+        };
+        configureFddGnb(tnGnb, 0);
+        configureFddGnb(ntnGnb, kNtnKoffsetSlots);
+
+        ueDev->GetPhy(0)->SetTxPower(30.0);
+        ueDev->GetPhy(1)->SetTxPower(30.0);
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(tnMob);
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+        nrHelper->AddX2Interface(gnbNodes);
+        if (!ntnGnb->IsCellConfigured())
+        {
+            ntnGnb->ConfigureCell();
+        }
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+
+        nrHelper->AttachToGnb(ueDevs.Get(0), tnDevs.Get(0));
+
+        const uint8_t preHoUeUlHarqCount = ueDev->GetMac(1)->GetNumHarqProcess();
+        NS_TEST_EXPECT_MSG_EQ(
+            preHoUeUlHarqCount,
+            16u,
+            label << ": Precondition failed: UE UL MAC must start at 16 HARQ processes on TN gNB");
+
+        uint32_t hoEndOkCount = 0;
+        uint16_t hoTargetCellId = 0;
+        uint8_t postHoHarqCountBeforeUlBurst = 0;
+        UlHarqDciTracker postHoUlTracker;
+
+        ueDev->GetRrc()->TraceConnectWithoutContext(
+            "HandoverEndOk",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    uint16_t* cidOut,
+                    UlHarqDciTracker* tracker,
+                    uint64_t,
+                    uint16_t cid,
+                    uint16_t) {
+                    ++(*cnt);
+                    *cidOut = cid;
+                    tracker->active = true;
+                },
+                &hoEndOkCount,
+                &hoTargetCellId,
+                &postHoUlTracker));
+
+        ueDev->GetMac(1)->TraceConnectWithoutContext(
+            "UeMacRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](UlHarqDciTracker* tracker,
+                    uint64_t,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) { tracker->Record(msg); },
+                &postHoUlTracker));
+
+        // Pre-HO sanity UL UDP flow on TN gNB 0 (16-HARQ).
+        constexpr uint32_t kPreHoPkts = 4;
+        constexpr uint32_t kPreHoPktBytes = 200;
+        PacketSinkHelper preHoSinkHelper("ns3::UdpSocketFactory",
+                                         InetSocketAddress(Ipv4Address::GetAny(), 9200));
+        ApplicationContainer preHoSinkApps = preHoSinkHelper.Install(remoteHost);
+        preHoSinkApps.Start(MilliSeconds(50));
+        preHoSinkApps.Stop(MilliSeconds(190));
+        Ptr<PacketSink> preHoUlSink = DynamicCast<PacketSink>(preHoSinkApps.Get(0));
+
+        UdpClientHelper preHoClient(remoteHostAddr, 9200);
+        preHoClient.SetAttribute("MaxPackets", UintegerValue(kPreHoPkts));
+        preHoClient.SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+        preHoClient.SetAttribute("PacketSize", UintegerValue(kPreHoPktBytes));
+        ApplicationContainer preHoClientApps = preHoClient.Install(ueNodes.Get(0));
+        preHoClientApps.Start(MilliSeconds(100));
+        preHoClientApps.Stop(MilliSeconds(180));
+
+        // Trigger mobility from TN (16-HARQ) -> NTN (32-HARQ).
+        if (useCho)
+        {
+            const Time choPrepTime = MilliSeconds(180);
+            const Time choExecTime = MilliSeconds(240);
+            Simulator::Schedule(choPrepTime, [tnGnb, ntnGnb, ueDev, choExecTime]() {
+                const uint16_t srcRnti = ueDev->GetRrc()->GetRnti();
+                if (srcRnti == 0 || !tnGnb->GetRrc()->HasUeManager(srcRnti))
+                {
+                    return;
+                }
+                NrHandoverManagementSapUser::ChoCandidateConfig cand{};
+                cand.targetCellId = ntnGnb->GetCellId();
+                NrRrcSap::CondTriggerConfig t1{};
+                t1.eventType = NrRrcSap::CondTriggerConfig::COND_EVENT_T1;
+                t1.t1Threshold = choExecTime;
+                t1.t1Duration = MilliSeconds(400);
+                cand.condExecutionCond.push_back(t1);
+                tnGnb->GetRrc()->GetUeManager(srcRnti)->PrepareConditionalHandover({cand});
+            });
+        }
+        else
+        {
+            nrHelper->HandoverRequest(MilliSeconds(200), ueDev, tnGnb, ntnGnb);
+        }
+
+        // Snapshot UE UL MAC HARQ count after HO/CHO completion and BEFORE post-HO UL burst.
+        const Time probeTime = useCho ? MilliSeconds(330) : MilliSeconds(290);
+        const Time postHoBurstStart = useCho ? MilliSeconds(350) : MilliSeconds(310);
+        const Time simStop = postHoBurstStart + MilliSeconds(380);
+        Simulator::Schedule(probeTime, [&postHoHarqCountBeforeUlBurst, ueDev]() {
+            postHoHarqCountBeforeUlBurst = ueDev->GetMac(1)->GetNumHarqProcess();
+        });
+
+        // Sustained post-HO/CHO UL UDP burst across 30-slot K2 so the 32-HARQ NTN scheduler
+        // allocates concurrent UL HARQ process IDs in 16..31.
+        constexpr uint32_t kPostHoPkts = 80;
+        constexpr uint32_t kPostHoPktBytes = 1200;
+        PacketSinkHelper postHoSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), 9201));
+        ApplicationContainer postHoSinkApps = postHoSinkHelper.Install(remoteHost);
+        postHoSinkApps.Start(MilliSeconds(200));
+        postHoSinkApps.Stop(simStop);
+        Ptr<PacketSink> postHoUlSink = DynamicCast<PacketSink>(postHoSinkApps.Get(0));
+
+        UdpClientHelper postHoClient(remoteHostAddr, 9201);
+        postHoClient.SetAttribute("MaxPackets", UintegerValue(kPostHoPkts));
+        postHoClient.SetAttribute("Interval", TimeValue(MicroSeconds(300)));
+        postHoClient.SetAttribute("PacketSize", UintegerValue(kPostHoPktBytes));
+        ApplicationContainer postHoClientApps = postHoClient.Install(ueNodes.Get(0));
+        postHoClientApps.Start(postHoBurstStart);
+        postHoClientApps.Stop(simStop - MilliSeconds(40));
+
+        bool threwException = false;
+        std::string exceptionMsg;
+        Simulator::Stop(simStop);
+        try
+        {
+            Simulator::Run();
+        }
+        catch (const std::out_of_range& e)
+        {
+            threwException = true;
+            exceptionMsg = std::string("std::out_of_range: ") + e.what();
+        }
+        catch (const std::exception& e)
+        {
+            threwException = true;
+            exceptionMsg = std::string("std::exception: ") + e.what();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(
+            threwException,
+            false,
+            label << ": Post-HO/CHO 5-bit UL HARQ DCI (16..31) must not throw std::out_of_range "
+                     "(caught: "
+                  << exceptionMsg << ", maxHarqPid="
+                  << static_cast<uint32_t>(postHoUlTracker.maxHarqPid) << ")");
+        NS_TEST_EXPECT_MSG_GT(preHoUlSink->GetTotalRx(),
+                              0u,
+                              label << ": Pre-HO UL UDP traffic on 16-HARQ TN gNB must succeed");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount,
+                              1u,
+                              label << ": TN (16-HARQ) -> NTN (32-HARQ) mobility must complete");
+        NS_TEST_EXPECT_MSG_EQ(hoTargetCellId,
+                              ntnGnb->GetCellId(),
+                              label << ": UE must hand over to the 32-HARQ NTN cell");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              label << ": UE must remain CONNECTED_NORMALLY on 32-HARQ NTN cell");
+        NS_TEST_EXPECT_MSG_EQ(
+            static_cast<uint32_t>(postHoHarqCountBeforeUlBurst),
+            32u,
+            label << ": UE FDD UL MAC NumHarqProcess must be propagated to 32 upon HO/CHO onto "
+                     "32-HARQ Rel-17 NTN cell (TS 38.331 nrofHARQ-ProcessesForPUSCH-r17)");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(postHoUlTracker.maxHarqPid),
+            16u,
+            label << ": Target 32-HARQ NTN scheduler must actually allocate UL HARQ PIDs >= 16 "
+                     "during post-HO UL burst");
+        NS_TEST_EXPECT_MSG_GT(postHoUlTracker.ulDciGe16Count,
+                              0u,
+                              label << ": UE UL MAC must process at least one UL DCI with PID >= "
+                                       "16 after HO/CHO");
+        NS_TEST_EXPECT_MSG_EQ(postHoUlSink->GetTotalRx(),
+                              kPostHoPkts * kPostHoPktBytes,
+                              label << ": All post-HO/CHO UL UDP packets must be delivered over "
+                                       "the 32-HARQ NTN link");
+    }
+
+    /**
+     * @brief Sub-test 3: Full-stack Inter-Frequency X2 Handover onto unconfigured UE BWPs (Band 0
+     *        FDD BWPs 0/1 -> Band 1 FDD BWPs 2/3, Real RRC), where DoAttachToGnb() only synced
+     *        Band 0 BWPs 0/1 to 32 and left Band 1 BWPs 2/3 at default 16.
+     */
+    void RunInterFreqHoOntoUnconfiguredBwpCheck()
+    {
+        NtnTaSimulatorCleanupGuard cleanup;
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        const std::string label = "Sub-test 3 (Inter-Freq FDD HO onto unconfigured BWPs, Real RRC)";
+        constexpr uint8_t kMu = 0;
+        constexpr uint32_t kNtnKoffsetSlots = 28;
+        constexpr uint32_t kNtnHarqTimeoutSlots = 72;
+        const Time kNtnFeederOneWay = MilliSeconds(4);
+        const Time kMaxRtt = kNtnFeederOneWay * 2;
+
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(1024 * 1024));
+        Config::SetDefault("ns3::NrRlcAm::MaxTxBufferSize", UintegerValue(1024 * 1024));
+        Config::SetDefault("ns3::NrUePhy::EnableUplinkPowerControl", BooleanValue(false));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(5)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(kMaxRtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(kMaxRtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(kMaxRtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(kMaxRtt * 3 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::HandoverJoiningTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::HandoverLeavingTimeoutDuration", TimeValue(Seconds(2)));
+        Config::SetDefault("ns3::NrGnbRrc::EnableRachLessHandover", BooleanValue(false));
+        Config::SetDefault("ns3::NrUeRrc::EnableRachLessHandover", BooleanValue(false));
+
+        NodeContainer gnbNodes;
+        gnbNodes.Create(2);
+        Ptr<ConstantPositionMobilityModel> gnb0Mob = CreateObject<ConstantPositionMobilityModel>();
+        gnb0Mob->SetPosition(Vector(-500.0, 0.0, 30.0));
+        gnbNodes.Get(0)->AggregateObject(gnb0Mob);
+
+        Ptr<ConstantPositionMobilityModel> gnb1Mob = CreateObject<ConstantPositionMobilityModel>();
+        gnb1Mob->SetPosition(Vector(500.0, 0.0, 30.0));
+        gnbNodes.Get(1)->AggregateObject(gnb1Mob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<ConstantPositionMobilityModel> ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 1.5));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<PerGnbFeederDelayModel> delayModel = CreateObject<PerGnbFeederDelayModel>();
+        delayModel->SetGnbFeederDelay(gnb0Mob, Time(0));
+        delayModel->SetGnbFeederDelay(gnb1Mob, kNtnFeederOneWay);
+
+        // Two distinct FDD carrier pairs: Band 0 (DL 2.17 GHz / UL 1.98 GHz) and Band 1
+        // (DL 2.19 GHz / UL 2.00 GHz).
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo band0Dl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.17e9, 5e6, 1));
+        OperationBandInfo band0Ul = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.98e9, 5e6, 1));
+        OperationBandInfo band1Dl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.19e9, 5e6, 1));
+        OperationBandInfo band1Ul = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.00e9, 5e6, 1));
+
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigurePropagationFactory(FriisPropagationLossModel::GetTypeId());
+        chHelper->SetPropagationDelayModel(delayModel);
+        chHelper->AssignChannelsToBands({band0Dl, band0Ul, band1Dl, band1Ul},
+                                        NrChannelHelper::INIT_PROPAGATION);
+        BandwidthPartInfoPtrVector bwps0 = CcBwpCreator::GetAllBwps({band0Dl, band0Ul});
+        BandwidthPartInfoPtrVector bwps1 = CcBwpCreator::GetAllBwps({band1Dl, band1Ul});
+        BandwidthPartInfoPtrVector ueBwps = {bwps0[0], bwps0[1], bwps1[0], bwps1[1]};
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(false));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kNtnHarqTimeoutSlots));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("NumberOfRaPreambles", UintegerValue(52));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        // Leave NrUeMac at default NumHarqProcess = 16.
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(4));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(15.0))));
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(2));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(10.0))));
+
+        NetDeviceContainer gnb0Devs = nrHelper->InstallGnbDevice(gnbNodes.Get(0), bwps0);
+        NetDeviceContainer gnb1Devs = nrHelper->InstallGnbDevice(gnbNodes.Get(1), bwps1);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, ueBwps);
+
+        Ptr<NrGnbNetDevice> gnb0 = DynamicCast<NrGnbNetDevice>(gnb0Devs.Get(0));
+        Ptr<NrGnbNetDevice> gnb1 = DynamicCast<NrGnbNetDevice>(gnb1Devs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        auto configureFddGnb = [](Ptr<NrGnbNetDevice> gnb, uint32_t kOffset) {
+            gnb->GetPhy(0)->SetAttribute("Numerology", UintegerValue(kMu));
+            gnb->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+            gnb->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            gnb->GetPhy(0)->SetTxPower(40.0);
+            gnb->GetPhy(1)->SetAttribute("Numerology", UintegerValue(kMu));
+            gnb->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+            gnb->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kOffset));
+            gnb->GetPhy(1)->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                           TimeValue(NanoSeconds(4700)));
+        };
+        configureFddGnb(gnb0, 0);
+        configureFddGnb(gnb1, kNtnKoffsetSlots);
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(gnb0Mob);
+        ueTa->SetPropagationDelayModel(delayModel);
+        for (uint32_t b = 0; b < 4; ++b)
+        {
+            ueDev->GetPhy(b)->SetTxPower(30.0);
+            ueDev->GetPhy(b)->SetNtnTimingAdvance(ueTa);
+        }
+
+        gnb0->GetRrc()->AddNeighbourMeasFrequency(gnb1->GetBwpArfcn(0), gnb1->GetBwpDlBandwidth(0));
+        gnb1->GetRrc()->AddNeighbourMeasFrequency(gnb0->GetBwpArfcn(0), gnb0->GetBwpDlBandwidth(0));
+
+        nrHelper->AddX2Interface(gnbNodes);
+        if (!gnb1->IsCellConfigured())
+        {
+            gnb1->ConfigureCell();
+        }
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+
+        nrHelper->AttachToGnb(ueDevs.Get(0), gnb0Devs.Get(0));
+
+        // Precondition: DoAttachToGnb() synced Band 0 BWPs 0/1 to 32, leaving Band 1 BWPs 2/3
+        // unconfigured at default 16.
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetMac(0)->GetNumHarqProcess(),
+                              32u,
+                              label << ": Precondition: attached Band 0 DL BWP 0 must be 32");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetMac(1)->GetNumHarqProcess(),
+                              32u,
+                              label << ": Precondition: attached Band 0 UL BWP 1 must be 32");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetMac(2)->GetNumHarqProcess(),
+                              16u,
+                              label << ": Precondition: unconfigured Band 1 DL BWP 2 starts at 16");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetMac(3)->GetNumHarqProcess(),
+                              16u,
+                              label << ": Precondition: unconfigured Band 1 UL BWP 3 starts at 16");
+
+        uint32_t hoEndOkCount = 0;
+        uint16_t hoTargetCellId = 0;
+        uint8_t bwp3HarqCountBeforeUlBurst = 0;
+        UlHarqDciTracker bwp3UlTracker;
+
+        ueDev->GetRrc()->TraceConnectWithoutContext(
+            "HandoverEndOk",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    uint16_t* cidOut,
+                    UlHarqDciTracker* tracker,
+                    uint64_t,
+                    uint16_t cid,
+                    uint16_t) {
+                    ++(*cnt);
+                    *cidOut = cid;
+                    tracker->active = true;
+                },
+                &hoEndOkCount,
+                &hoTargetCellId,
+                &bwp3UlTracker));
+
+        ueDev->GetMac(3)->TraceConnectWithoutContext(
+            "UeMacRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](UlHarqDciTracker* tracker,
+                    uint64_t,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) { tracker->Record(msg); },
+                &bwp3UlTracker));
+
+        nrHelper->HandoverRequest(MilliSeconds(200), ueDev, gnb0, gnb1);
+
+        const Time probeTime = MilliSeconds(290);
+        const Time postHoBurstStart = MilliSeconds(310);
+        const Time simStop = MilliSeconds(690);
+        Simulator::Schedule(probeTime, [&bwp3HarqCountBeforeUlBurst, ueDev]() {
+            bwp3HarqCountBeforeUlBurst = ueDev->GetMac(3)->GetNumHarqProcess();
+        });
+
+        constexpr uint32_t kPostHoPkts = 80;
+        constexpr uint32_t kPostHoPktBytes = 1200;
+        PacketSinkHelper postHoSinkHelper("ns3::UdpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), 9210));
+        ApplicationContainer postHoSinkApps = postHoSinkHelper.Install(remoteHost);
+        postHoSinkApps.Start(MilliSeconds(200));
+        postHoSinkApps.Stop(simStop);
+        Ptr<PacketSink> postHoUlSink = DynamicCast<PacketSink>(postHoSinkApps.Get(0));
+
+        UdpClientHelper postHoClient(remoteHostAddr, 9210);
+        postHoClient.SetAttribute("MaxPackets", UintegerValue(kPostHoPkts));
+        postHoClient.SetAttribute("Interval", TimeValue(MicroSeconds(300)));
+        postHoClient.SetAttribute("PacketSize", UintegerValue(kPostHoPktBytes));
+        ApplicationContainer postHoClientApps = postHoClient.Install(ueNodes.Get(0));
+        postHoClientApps.Start(postHoBurstStart);
+        postHoClientApps.Stop(simStop - MilliSeconds(40));
+
+        bool threwException = false;
+        std::string exceptionMsg;
+        Simulator::Stop(simStop);
+        try
+        {
+            Simulator::Run();
+        }
+        catch (const std::out_of_range& e)
+        {
+            threwException = true;
+            exceptionMsg = std::string("std::out_of_range: ") + e.what();
+        }
+        catch (const std::exception& e)
+        {
+            threwException = true;
+            exceptionMsg = std::string("std::exception: ") + e.what();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(
+            threwException,
+            false,
+            label << ": Inter-frequency HO onto previously unconfigured BWP 3 must not throw "
+                     "std::out_of_range on 5-bit UL HARQ PIDs 16..31 (caught: "
+                  << exceptionMsg << ", maxHarqPid="
+                  << static_cast<uint32_t>(bwp3UlTracker.maxHarqPid) << ")");
+        NS_TEST_EXPECT_MSG_EQ(hoEndOkCount, 1u, label << ": Inter-frequency X2 HO must complete");
+        NS_TEST_EXPECT_MSG_EQ(hoTargetCellId,
+                              gnb1->GetCellId(),
+                              label << ": UE must hand over to target Band 1 gNB");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetRrc()->GetPrimaryDlIndex(),
+                              2u,
+                              label << ": Primary DL BWP must switch to Band 1 BWP 2");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetRrc()->GetPrimaryUlIndex(),
+                              3u,
+                              label << ": Primary UL BWP must switch to Band 1 BWP 3");
+        NS_TEST_EXPECT_MSG_EQ(
+            static_cast<uint32_t>(bwp3HarqCountBeforeUlBurst),
+            32u,
+            label << ": Target Band 1 UL MAC (BWP 3) NumHarqProcess must be propagated to 32 "
+                     "upon inter-frequency HO");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(bwp3UlTracker.maxHarqPid),
+            16u,
+            label << ": Target Band 1 32-HARQ NTN scheduler must allocate UL HARQ PIDs >= 16");
+        NS_TEST_EXPECT_MSG_GT(bwp3UlTracker.ulDciGe16Count,
+                              0u,
+                              label << ": Band 1 UL MAC (BWP 3) must process UL DCIs with PID >= "
+                                       "16");
+        NS_TEST_EXPECT_MSG_EQ(postHoUlSink->GetTotalRx(),
+                              kPostHoPkts * kPostHoPktBytes,
+                              label << ": All post-HO UL UDP packets on Band 1 must be delivered");
+    }
+
+    /**
+     * @brief Sub-test 5: Full-stack real idle-mode initial cell selection
+     *        (NrEpcUeNas::StartCellSelection(), never calling NrHelper::AttachToGnb()) onto a
+     *        32-HARQ Rel-17 NTN FDD gNB.
+     */
+    void RunRealIdleCellSelection32HarqScenario()
+    {
+        NtnTaSimulatorCleanupGuard cleanup;
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        const std::string label =
+            "Sub-test 5 (Idle Cell Selection onto 32-HARQ NTN FDD gNB, Ideal RRC)";
+        constexpr uint8_t kMu = 0;
+        constexpr uint32_t kNtnKoffsetSlots = 28;
+        constexpr uint32_t kNtnHarqTimeoutSlots = 72;
+
+        // Real 600 km LEO altitude (~2 ms one-way / ~4 ms RTT).
+        NodeContainer satNodes;
+        satNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> satMob = CreateObject<GeocentricEcefMobilityModel>();
+        satMob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+        satNodes.Get(0)->AggregateObject(satMob);
+
+        NodeContainer ueNodes;
+        ueNodes.Create(1);
+        Ptr<GeocentricEcefMobilityModel> ueMob = CreateObject<GeocentricEcefMobilityModel>();
+        ueMob->SetGeographicPosition(Vector(0.0, 0.0, 0.0));
+        ueNodes.Get(0)->AggregateObject(ueMob);
+
+        Ptr<ConstantSpeedPropagationDelayModel> delayModel =
+            CreateObject<ConstantSpeedPropagationDelayModel>();
+        const Time oneWay = delayModel->GetDelay(satMob, ueMob);
+        const Time rtt = oneWay * 2;
+
+        Config::SetDefault("ns3::NrRlcUm::MaxTxBufferSize", UintegerValue(1024 * 1024));
+        Config::SetDefault("ns3::NrRlcAm::MaxTxBufferSize", UintegerValue(1024 * 1024));
+        Config::SetDefault("ns3::NrUePhy::EnableUplinkPowerControl", BooleanValue(false));
+        Config::SetDefault("ns3::NrUeRrc::T310", TimeValue(Seconds(5)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionRequestTimeoutDuration",
+                           TimeValue(rtt * 2 + MilliSeconds(200)));
+        Config::SetDefault("ns3::NrGnbRrc::ConnectionSetupTimeoutDuration",
+                           TimeValue(rtt * 3 + MilliSeconds(300)));
+        Config::SetDefault("ns3::NrUeRrc::T300", TimeValue(rtt * 4 + MilliSeconds(400)));
+        Config::SetDefault("ns3::NrUeRrc::NtnRachLockOffset",
+                           TimeValue(rtt * 3 + MilliSeconds(200)));
+
+        CcBwpCreator ccBwpCreator;
+        OperationBandInfo bandDl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(2.185e9, 5e6, 1));
+        OperationBandInfo bandUl = ccBwpCreator.CreateOperationBandContiguousCc(
+            CcBwpCreator::SimpleOperationBandConf(1.995e9, 5e6, 1));
+        Config::SetDefault("ns3::ThreeGppChannelModel::LosRayOnly", BooleanValue(true));
+        Ptr<NrChannelHelper> chHelper = CreateObject<NrChannelHelper>();
+        chHelper->ConfigureFactories("NTN-Rural", "LOS", "ThreeGpp");
+        chHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(false));
+        chHelper->SetPropagationDelayModel(delayModel);
+        chHelper->AssignChannelsToBands({bandDl, bandUl},
+                                        NrChannelHelper::INIT_PROPAGATION |
+                                            NrChannelHelper::INIT_FADING);
+        BandwidthPartInfoPtrVector allBwps = CcBwpCreator::GetAllBwps({bandDl, bandUl});
+
+        Ptr<NrPointToPointEpcHelper> epcHelper = CreateObject<NrPointToPointEpcHelper>();
+        epcHelper->SetAttribute("S1uLinkDelay", TimeValue(MilliSeconds(0)));
+        Ptr<IdealBeamformingHelper> bfHelper = CreateObject<IdealBeamformingHelper>();
+        bfHelper->SetAttribute("BeamformingMethod",
+                               TypeIdValue(DirectPathBeamforming::GetTypeId()));
+
+        Ptr<NrHelper> nrHelper = CreateObject<NrHelper>();
+        nrHelper->SetEpcHelper(epcHelper);
+        nrHelper->SetBeamformingHelper(bfHelper);
+        nrHelper->SetAttribute("UseIdealRrc", BooleanValue(true));
+        nrHelper->SetSchedulerTypeId(NrMacSchedulerTdmaRR::GetTypeId());
+        nrHelper->SetSchedulerAttribute("HarqTimeoutSlots", UintegerValue(kNtnHarqTimeoutSlots));
+        nrHelper->SetSchedulerAttribute("EnableNtnInflightBsrAccounting", BooleanValue(true));
+
+        // 32-HARQ Rel-17 NTN gNB; UE MAC deliberately stays at default 16.
+        nrHelper->SetGnbMacAttribute("NumHarqProcess", UintegerValue(32));
+        nrHelper->SetGnbMacAttribute("NumberOfRaPreambles", UintegerValue(52));
+        nrHelper->SetGnbMacAttribute("RaResponseWindowSize", UintegerValue(40));
+        nrHelper->SetUeMacAttribute("SrProhibitTimer", TimeValue(MilliSeconds(10)));
+
+        // Single-element isotropic arrays provide omnidirectional high-margin gain during idle
+        // cell search before RegisterUeAtGnb() runs on ConnectionEstablished.
+        nrHelper->SetGnbAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetGnbAntennaAttribute("NumRows", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(1));
+        nrHelper->SetGnbAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(55.0))));
+        nrHelper->SetUeAntennaTypeId("ns3::UniformPlanarArray");
+        nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute("NumColumns", UintegerValue(1));
+        nrHelper->SetUeAntennaAttribute(
+            "AntennaElement",
+            PointerValue(
+                CreateObjectWithAttributes<IsotropicAntennaModel>("Gain", DoubleValue(45.0))));
+
+        NetDeviceContainer gnbDevs = nrHelper->InstallGnbDevice(satNodes, allBwps);
+        NetDeviceContainer ueDevs = nrHelper->InstallUeDevice(ueNodes, allBwps);
+
+        Ptr<NrGnbNetDevice> gnbDev = DynamicCast<NrGnbNetDevice>(gnbDevs.Get(0));
+        Ptr<NrUeNetDevice> ueDev = DynamicCast<NrUeNetDevice>(ueDevs.Get(0));
+
+        gnbDev->GetPhy(0)->SetAttribute("Numerology", UintegerValue(kMu));
+        gnbDev->GetPhy(0)->SetAttribute("Pattern", StringValue("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|"));
+        gnbDev->GetPhy(0)->SetAttribute("CellSpecificKoffset", UintegerValue(kNtnKoffsetSlots));
+        gnbDev->GetPhy(0)->SetTxPower(46.0);
+        gnbDev->GetPhy(1)->SetAttribute("Numerology", UintegerValue(kMu));
+        gnbDev->GetPhy(1)->SetAttribute("Pattern", StringValue("UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|"));
+        gnbDev->GetPhy(1)->SetAttribute("CellSpecificKoffset", UintegerValue(kNtnKoffsetSlots));
+        gnbDev->GetPhy(1)->GetSpectrumPhy()->SetAttribute("MaxTaResidualTolerance",
+                                                          TimeValue(NanoSeconds(4700)));
+
+        Ptr<NrNtnTimingAdvance> ueTa = CreateObject<NrNtnTimingAdvance>();
+        ueTa->SetUeMobility(ueMob);
+        ueTa->SetSatelliteMobility(satMob);
+        ueTa->SetPropagationDelayModel(delayModel);
+        ueDev->GetPhy(0)->SetTxPower(45.0);
+        ueDev->GetPhy(1)->SetTxPower(45.0);
+        ueDev->GetPhy(0)->SetNtnTimingAdvance(ueTa);
+        ueDev->GetPhy(1)->SetNtnTimingAdvance(ueTa);
+
+        // Configure gNB cell without calling NrHelper::AttachToGnb().
+        gnbDev->ConfigureCell();
+
+        auto [remoteHost, remoteHostAddr] =
+            epcHelper->SetupRemoteHost("100Gb/s", 2500, MilliSeconds(0));
+        InternetStackHelper internet;
+        internet.Install(ueNodes);
+        epcHelper->AssignUeIpv4Address(ueDevs);
+        epcHelper->ActivateQosFlow(ueDevs.Get(0),
+                                   ueDev->GetImsi(),
+                                   NrQosRule::Default(),
+                                   NrQosFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT));
+
+        NS_TEST_EXPECT_MSG_EQ(
+            ueDev->GetMac(1)->GetNumHarqProcess(),
+            16u,
+            label << ": Precondition: UE UL MAC must start at default 16 before cell selection");
+
+        uint32_t cellSelectionOkCount = 0;
+        uint32_t connEstCount = 0;
+        uint8_t ulHarqCountBeforeUlBurst = 0;
+        UlHarqDciTracker ulTracker;
+
+        ueDev->GetRrc()->TraceConnectWithoutContext(
+            "InitialCellSelectionEndOk",
+            MakeBoundCallback(
+                +[](uint32_t* cnt, uint64_t, uint16_t) { ++(*cnt); },
+                &cellSelectionOkCount));
+        ueDev->GetRrc()->TraceConnectWithoutContext(
+            "ConnectionEstablished",
+            MakeBoundCallback(
+                +[](uint32_t* cnt,
+                    UlHarqDciTracker* tracker,
+                    uint64_t,
+                    uint16_t,
+                    uint16_t) {
+                    ++(*cnt);
+                    tracker->active = true;
+                },
+                &connEstCount,
+                &ulTracker));
+        ueDev->GetMac(1)->TraceConnectWithoutContext(
+            "UeMacRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](UlHarqDciTracker* tracker,
+                    uint64_t,
+                    SfnSf,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) { tracker->Record(msg); },
+                &ulTracker));
+
+        // Real idle-mode cell selection via SIB1/SIB2/RACH/RRCSetup (no AttachToGnb).
+        Simulator::Schedule(MilliSeconds(20),
+                            &NrEpcUeNas::StartCellSelection,
+                            ueDev->GetNas(),
+                            gnbDev->GetBwpArfcn(0));
+
+        const Time probeTime = MilliSeconds(380);
+        const Time ulBurstStart = MilliSeconds(400);
+        const Time simStop = MilliSeconds(780);
+        Simulator::Schedule(probeTime, [&ulHarqCountBeforeUlBurst, ueDev]() {
+            ulHarqCountBeforeUlBurst = ueDev->GetMac(1)->GetNumHarqProcess();
+        });
+
+        constexpr uint32_t kUlPkts = 60;
+        constexpr uint32_t kUlPktBytes = 1200;
+        PacketSinkHelper ulSinkHelper("ns3::UdpSocketFactory",
+                                      InetSocketAddress(Ipv4Address::GetAny(), 9220));
+        ApplicationContainer ulSinkApps = ulSinkHelper.Install(remoteHost);
+        ulSinkApps.Start(MilliSeconds(200));
+        ulSinkApps.Stop(simStop);
+        Ptr<PacketSink> ulSink = DynamicCast<PacketSink>(ulSinkApps.Get(0));
+
+        UdpClientHelper ulClient(remoteHostAddr, 9220);
+        ulClient.SetAttribute("MaxPackets", UintegerValue(kUlPkts));
+        ulClient.SetAttribute("Interval", TimeValue(MicroSeconds(500)));
+        ulClient.SetAttribute("PacketSize", UintegerValue(kUlPktBytes));
+        ApplicationContainer ulClientApps = ulClient.Install(ueNodes.Get(0));
+        ulClientApps.Start(ulBurstStart);
+        ulClientApps.Stop(simStop - MilliSeconds(40));
+
+        bool threwException = false;
+        std::string exceptionMsg;
+        Simulator::Stop(simStop);
+        try
+        {
+            Simulator::Run();
+        }
+        catch (const std::out_of_range& e)
+        {
+            threwException = true;
+            exceptionMsg = std::string("std::out_of_range: ") + e.what();
+        }
+        catch (const std::exception& e)
+        {
+            threwException = true;
+            exceptionMsg = std::string("std::exception: ") + e.what();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(
+            threwException,
+            false,
+            label << ": Real idle cell selection onto 32-HARQ NTN gNB must not throw "
+                     "std::out_of_range on 5-bit UL HARQ PIDs 16..31 (caught: "
+                  << exceptionMsg << ", maxHarqPid="
+                  << static_cast<uint32_t>(ulTracker.maxHarqPid) << ")");
+        NS_TEST_EXPECT_MSG_EQ(cellSelectionOkCount,
+                              1u,
+                              label << ": InitialCellSelectionEndOk must succeed once");
+        NS_TEST_EXPECT_MSG_EQ(connEstCount,
+                              1u,
+                              label << ": ConnectionEstablished must succeed once");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetRrc()->GetState(),
+                              NrUeRrc::CONNECTED_NORMALLY,
+                              label << ": UE must reach CONNECTED_NORMALLY via cell selection");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetRrc()->GetPrimaryDlIndex(),
+                              0u,
+                              label << ": Primary DL BWP must be BWP 0");
+        NS_TEST_EXPECT_MSG_EQ(ueDev->GetRrc()->GetPrimaryUlIndex(),
+                              1u,
+                              label << ": Primary UL BWP must be discovered as BWP 1 from SIB1");
+        NS_TEST_EXPECT_MSG_EQ(
+            static_cast<uint32_t>(ulHarqCountBeforeUlBurst),
+            32u,
+            label << ": UE FDD UL MAC NumHarqProcess must be propagated to 32 upon real idle cell "
+                     "selection onto 32-HARQ Rel-17 NTN gNB");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            static_cast<uint32_t>(ulTracker.maxHarqPid),
+            16u,
+            label << ": 32-HARQ NTN scheduler must actually allocate UL HARQ PIDs >= 16 after "
+                     "idle cell selection");
+        NS_TEST_EXPECT_MSG_GT(ulTracker.ulDciGe16Count,
+                              0u,
+                              label << ": UE UL MAC must process UL DCIs with PID >= 16");
+        NS_TEST_EXPECT_MSG_EQ(ulSink->GetTotalRx(),
+                              kUlPkts * kUlPktBytes,
+                              label << ": All post-cell-selection UL UDP packets must be "
+                                       "delivered over the 32-HARQ NTN link");
+    }
+
+    void DoRun() override
+    {
+        RunDirectUeMac5BitHarqPidCheck();
+        RunTnToNtnFddMobilityScenario("Sub-test 2A (TN 16-HARQ -> NTN 32-HARQ FDD HO, Real RRC)",
+                                      false,
+                                      false);
+        RunTnToNtnFddMobilityScenario("Sub-test 2B (TN 16-HARQ -> NTN 32-HARQ FDD HO, Ideal RRC)",
+                                      true,
+                                      false);
+        RunInterFreqHoOntoUnconfiguredBwpCheck();
+        RunTnToNtnFddMobilityScenario(
+            "Sub-test 4 (TN 16-HARQ -> NTN 32-HARQ FDD CondEventT1 CHO, Real RRC)",
+            false,
+            true);
+        RunRealIdleCellSelection32HarqScenario();
+    }
+};
+
 class NrNtnTimingSyncTestSuite : public TestSuite
 {
   public:
@@ -39942,6 +41642,7 @@ class NrNtnTimingSyncTestSuite : public TestSuite
         AddTestCase(new NrNtnConnectedSrTransMaxFallbackRachTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnSpectrumPhyContractedRxBwSwitchTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnGnbUlNTaOffsetBindingTestCase(), Duration::QUICK);
+        AddTestCase(new NrNtnUeMac32HarqProcessesHoAndCellSelectionTestCase(), Duration::QUICK);
     }
 };
 

@@ -1722,6 +1722,13 @@ NrUeManager::GetRrcConnectionReconfigurationForHandover(uint8_t componentCarrier
         targetComponentCarrier->GetPhy()->GetPattern();
     result.mobilityControlInfo.servingCellConfigCommon.rbgSize =
         targetComponentCarrier->GetPhy()->GetNumRbPerRbg();
+    result.mobilityControlInfo.servingCellConfigCommon.numHarqProcesses =
+        targetComponentCarrier->GetMac() ? targetComponentCarrier->GetMac()->GetNumHarqProcess()
+                                         : 0;
+    result.mobilityControlInfo.servingCellConfigCommon.ulNumHarqProcesses =
+        ulComponentCarrier->GetMac()
+            ? ulComponentCarrier->GetMac()->GetNumHarqProcess()
+            : result.mobilityControlInfo.servingCellConfigCommon.numHarqProcesses;
 
     // 3GPP TS 38.331 Sec. 5.3.5.5.2 (ReconfigurationWithSync, ntn-Config-r17):
     // Embed a fresh snapshot of this target cell's NTN assistance (common TA
@@ -3005,15 +3012,20 @@ BuildServingCellConfigCommon(const Ptr<BandwidthPartGnb>& cc,
 {
     NrRrcSap::ServingCellConfigCommon scc;
     scc.numerology = cc->GetPhy()->GetNumerology();
+    scc.numHarqProcesses = cc->GetMac() ? cc->GetMac()->GetNumHarqProcess() : 0;
     if (!cc->GetPhy()->HasUlSlot() && fddUlCarrier)
     {
         scc.ulNumerology = fddUlCarrier->GetPhy()->GetNumerology();
         scc.ulCarrierFreq = fddUlCarrier->GetArfcn();
+        scc.ulNumHarqProcesses = fddUlCarrier->GetMac()
+                                     ? fddUlCarrier->GetMac()->GetNumHarqProcess()
+                                     : scc.numHarqProcesses;
     }
     else
     {
         scc.ulNumerology = cc->GetPhy()->GetNumerology();
         scc.ulCarrierFreq = cc->GetArfcn();
+        scc.ulNumHarqProcesses = scc.numHarqProcesses;
     }
     scc.symbolsPerSlot = cc->GetPhy()->GetSymbolsPerSlot();
     scc.dlCtrlSymsNum = cc->GetMac()->GetDlCtrlSyms();
@@ -3080,6 +3092,11 @@ NrUeManager::BuildRadioResourceConfigDedicated()
                 if (cc.second->GetArfcn() == pairIt->second)
                 {
                     bwpConfig.config.ulNumerology = cc.second->GetPhy()->GetNumerology();
+                    if (cc.second->GetMac())
+                    {
+                        bwpConfig.config.ulNumHarqProcesses =
+                            cc.second->GetMac()->GetNumHarqProcess();
+                    }
                     break;
                 }
             }

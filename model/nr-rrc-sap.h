@@ -321,6 +321,16 @@ class NR_EXPORT NrRrcSap
         // config2. We avoid it here because we have flexible rbOverhead numbers that cause weird
         // rounding issues.
         uint8_t rbgSize;
+
+        // Number of HARQ processes configured on this carrier (0 = unspecified;
+        // e.g., 16 for TN, 32 for 3GPP Rel-17 NTN).
+        uint8_t numHarqProcesses{0};
+
+        // Number of UL HARQ processes on the cell's UL carrier (3GPP TS 38.331
+        // nrofHARQ-ProcessesForPUSCH-r17; 0 = unspecified). Equal to
+        // numHarqProcesses for TDD; carries the paired UL-only carrier's HARQ
+        // count for FDD.
+        uint8_t ulNumHarqProcesses{0};
     };
 
     /// BwpConfig structure: describes one BWP/carrier of the serving cell

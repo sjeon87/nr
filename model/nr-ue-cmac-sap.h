@@ -112,6 +112,18 @@ class NR_EXPORT NrUeCmacSapProvider
     virtual void SetImsi(uint64_t imsi) = 0;
 
     virtual void RegisterToGnb(uint16_t cellId) = 0;
+
+    /**
+     * @brief Configure the number of UL HARQ processes for this serving cell BWP
+     *        (3GPP TS 38.331 nrofHARQ-ProcessesForPUSCH-r17).
+     *
+     * @param numHarqProcess Number of concurrent HARQ processes (e.g., 16 for TN, 32 for Rel-17
+     *        NTN).
+     */
+    virtual void SetNumHarqProcess(uint8_t numHarqProcess)
+    {
+        (void)numHarqProcess;
+    }
 };
 
 /**

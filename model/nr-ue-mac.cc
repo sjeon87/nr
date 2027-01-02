@@ -127,6 +127,7 @@ class UeMemberNrUeCmacSapProvider : public NrUeCmacSapProvider
     void NotifyConnectionSuccessful() override;
     void SetImsi(uint64_t imsi) override;
     void RegisterToGnb(uint16_t cellId) override;
+    void SetNumHarqProcess(uint8_t numHarqProcess) override;
 
   private:
     NrUeMac* m_mac;
@@ -197,6 +198,12 @@ void
 UeMemberNrUeCmacSapProvider::RegisterToGnb(uint16_t cellId)
 {
     m_mac->m_phySapProvider->RegisterToGnb(cellId);
+}
+
+void
+UeMemberNrUeCmacSapProvider::SetNumHarqProcess(uint8_t numHarqProcess)
+{
+    m_mac->SetNumHarqProcess(numHarqProcess);
 }
 
 class UeMemberNrMacSapProvider : public NrMacSapProvider
@@ -473,25 +480,38 @@ NrUeMac::GetTotalBufSize() const
     return ret;
 }
 
-/**
- * @brief Sets the number of HARQ processes
- * @param numHarqProcesses the maximum number of harq processes
- */
 void
 NrUeMac::SetNumHarqProcess(uint8_t numHarqProcess)
 {
     m_numHarqProcess = numHarqProcess;
 
     m_miUlHarqProcessesPacket.resize(GetNumHarqProcess());
-    for (auto& i : m_miUlHarqProcessesPacket)
+    m_miUlHarqProcessesPacketTimer.resize(GetNumHarqProcess(), 0);
+    for (auto it = m_ulHarqLastNdi.begin(); it != m_ulHarqLastNdi.end();)
     {
-        if (i.m_pktBurst == nullptr)
+        if (it->first >= m_numHarqProcess)
         {
-            Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
-            i.m_pktBurst = pb;
+            it = m_ulHarqLastNdi.erase(it);
+        }
+        else
+        {
+            ++it;
         }
     }
-    m_miUlHarqProcessesPacketTimer.resize(GetNumHarqProcess(), 0);
+}
+
+void
+NrUeMac::EnsureUlHarqProcessCapacity(uint8_t harqProcessId)
+{
+    const std::size_t requiredSize = static_cast<std::size_t>(harqProcessId) + 1u;
+    if (requiredSize > m_miUlHarqProcessesPacket.size())
+    {
+        m_miUlHarqProcessesPacket.resize(requiredSize);
+    }
+    if (requiredSize > m_miUlHarqProcessesPacketTimer.size())
+    {
+        m_miUlHarqProcessesPacketTimer.resize(requiredSize, 0);
+    }
 }
 
 /**
@@ -521,6 +541,7 @@ NrUeMac::DoTransmitPdu(NrMacSapProvider::TransmitPduParameters params)
     }
     NS_ASSERT(m_ulDci);
     NS_ASSERT(m_ulDci->m_harqProcess == params.harqProcessId);
+    EnsureUlHarqProcessCapacity(params.harqProcessId);
 
     m_miUlHarqProcessesPacket.at(params.harqProcessId).m_lcidList.push_back(params.lcid);
 
@@ -538,7 +559,11 @@ NrUeMac::DoTransmitPdu(NrMacSapProvider::TransmitPduParameters params)
         m_miUlHarqProcessesPacket.at(params.harqProcessId).m_pktBurst = CreateObject<PacketBurst>();
     }
     m_miUlHarqProcessesPacket.at(params.harqProcessId).m_pktBurst->AddPacket(params.pdu);
-    m_miUlHarqProcessesPacketTimer.at(params.harqProcessId) = GetNumHarqProcess();
+    const uint8_t harqTimer = std::max<uint8_t>(
+        GetNumHarqProcess(),
+        static_cast<uint8_t>(std::min<std::size_t>(m_miUlHarqProcessesPacket.size(),
+                                                   std::numeric_limits<uint8_t>::max())));
+    m_miUlHarqProcessesPacketTimer.at(params.harqProcessId) = harqTimer;
 
     m_ulDciTotalUsed += params.pdu->GetSize();
 
@@ -790,7 +815,9 @@ NrUeMac::RefreshHarqProcessesPacketBuffer()
 {
     NS_LOG_FUNCTION(this);
 
-    for (std::size_t i = 0; i < m_miUlHarqProcessesPacketTimer.size(); i++)
+    const std::size_t harqCount =
+        std::min(m_miUlHarqProcessesPacketTimer.size(), m_miUlHarqProcessesPacket.size());
+    for (std::size_t i = 0; i < harqCount; i++)
     {
         if (m_miUlHarqProcessesPacketTimer.at(i) == 0 && m_miUlHarqProcessesPacket.at(i).m_pktBurst)
         {
@@ -798,8 +825,7 @@ NrUeMac::RefreshHarqProcessesPacketBuffer()
             {
                 // timer expired: drop packets in buffer for this process
                 NS_LOG_INFO("HARQ Proc Id " << i << " packets buffer expired");
-                Ptr<PacketBurst> emptyPb = CreateObject<PacketBurst>();
-                m_miUlHarqProcessesPacket.at(i).m_pktBurst = emptyPb;
+                m_miUlHarqProcessesPacket.at(i).m_pktBurst = nullptr;
                 m_miUlHarqProcessesPacket.at(i).m_lcidList.clear();
             }
         }
@@ -1106,6 +1132,9 @@ NrUeMac::RecvRaResponse(NrBuildRarListElement_s raResponse, const SfnSf& rxSfnSf
         {
             m_miUlHarqProcessesPacket.at(msg3HarqId).m_pktBurst = nullptr;
             m_miUlHarqProcessesPacket.at(msg3HarqId).m_lcidList.clear();
+        }
+        if (msg3HarqId < m_miUlHarqProcessesPacketTimer.size())
+        {
             m_miUlHarqProcessesPacketTimer.at(msg3HarqId) = 0;
         }
         m_ulHarqLastNdi.erase(msg3HarqId);
@@ -1303,9 +1332,17 @@ NrUeMac::TransmitRetx()
 {
     NS_LOG_FUNCTION(this);
 
-    Ptr<PacketBurst> pb = m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_pktBurst;
+    const uint8_t harqProcess = m_ulDci->m_harqProcess;
+    if (harqProcess >= m_miUlHarqProcessesPacket.size())
+    {
+        NS_LOG_WARN("No buffered UL HARQ TB for process "
+                    << +harqProcess << " (table size " << m_miUlHarqProcessesPacket.size() << ")");
+        return;
+    }
 
-    if (pb == nullptr)
+    Ptr<PacketBurst> pb = m_miUlHarqProcessesPacket.at(harqProcess).m_pktBurst;
+
+    if (pb == nullptr || pb->GetNPackets() == 0)
     {
         NS_LOG_WARN(
             "The previous transmission did not contain any new data; "
@@ -1315,9 +1352,7 @@ NrUeMac::TransmitRetx()
         return;
     }
 
-    NS_LOG_DEBUG("UE MAC RETX HARQ " << +m_ulDci->m_harqProcess);
-
-    NS_ASSERT(pb->GetNPackets() > 0);
+    NS_LOG_DEBUG("UE MAC RETX HARQ " << +harqProcess);
 
     for (auto j = pb->Begin(); j != pb->End(); ++j)
     {
@@ -1330,7 +1365,12 @@ NrUeMac::TransmitRetx()
         m_phySapProvider->SendMacPdu(pkt, m_ulDciSfnsf, m_ulDci->m_symStart, m_ulDci->m_rnti);
     }
 
-    m_miUlHarqProcessesPacketTimer.at(m_ulDci->m_harqProcess) = GetNumHarqProcess();
+    EnsureUlHarqProcessCapacity(harqProcess);
+    const uint8_t harqTimer = std::max<uint8_t>(
+        GetNumHarqProcess(),
+        static_cast<uint8_t>(std::min<std::size_t>(m_miUlHarqProcessesPacket.size(),
+                                                   std::numeric_limits<uint8_t>::max())));
+    m_miUlHarqProcessesPacketTimer.at(harqProcess) = harqTimer;
 }
 
 void
@@ -1587,21 +1627,23 @@ void
 NrUeMac::SendNewData()
 {
     NS_LOG_FUNCTION(this);
+    const uint8_t harqProcess = m_ulDci->m_harqProcess;
+    EnsureUlHarqProcessCapacity(harqProcess);
     // New transmission -> empty pkt buffer queue (for deleting eventual pkts not acked )
     Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
-    m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_pktBurst = pb;
-    m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_lcidList.clear();
-    NS_LOG_INFO("Reset HARQP " << +m_ulDci->m_harqProcess);
+    m_miUlHarqProcessesPacket.at(harqProcess).m_pktBurst = pb;
+    m_miUlHarqProcessesPacket.at(harqProcess).m_lcidList.clear();
+    NS_LOG_INFO("Reset HARQP " << +harqProcess);
 
     // Send STATUS first, reserving its MAC subheader and the SHORT_BSR.
     SendNewStatusData();
 
     if (m_rnti == 0)
     {
-        if (m_ulDciTotalUsed == 0)
+        if (m_ulDciTotalUsed == 0 && harqProcess < m_miUlHarqProcessesPacket.size())
         {
-            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_pktBurst = nullptr;
-            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_lcidList.clear();
+            m_miUlHarqProcessesPacket.at(harqProcess).m_pktBurst = nullptr;
+            m_miUlHarqProcessesPacket.at(harqProcess).m_lcidList.clear();
         }
         return;
     }
@@ -1653,10 +1695,10 @@ NrUeMac::SendNewData()
 
     if (m_rnti == 0)
     {
-        if (m_ulDciTotalUsed == 0)
+        if (m_ulDciTotalUsed == 0 && harqProcess < m_miUlHarqProcessesPacket.size())
         {
-            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_pktBurst = nullptr;
-            m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_lcidList.clear();
+            m_miUlHarqProcessesPacket.at(harqProcess).m_pktBurst = nullptr;
+            m_miUlHarqProcessesPacket.at(harqProcess).m_lcidList.clear();
         }
         return;
     }
@@ -1682,10 +1724,10 @@ NrUeMac::SendNewData()
 
     // If we did not used the packet burst, explicitly signal it to the HARQ
     // retx, if any.
-    if (m_ulDciTotalUsed == 0)
+    if (m_ulDciTotalUsed == 0 && harqProcess < m_miUlHarqProcessesPacket.size())
     {
-        m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_pktBurst = nullptr;
-        m_miUlHarqProcessesPacket.at(m_ulDci->m_harqProcess).m_lcidList.clear();
+        m_miUlHarqProcessesPacket.at(harqProcess).m_pktBurst = nullptr;
+        m_miUlHarqProcessesPacket.at(harqProcess).m_lcidList.clear();
     }
 }
 

@@ -1771,6 +1771,10 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
         const NrRrcSap::ServingCellConfigCommon& targetScc =
             mci.haveServingCellConfigCommon ? mci.servingCellConfigCommon
                                             : m_lastSib1.servingCellConfigCommon;
+        const uint8_t targetDlHarq = targetScc.numHarqProcesses;
+        const uint8_t targetUlHarq = targetScc.ulNumHarqProcesses > 0
+                                         ? targetScc.ulNumHarqProcesses
+                                         : targetScc.numHarqProcesses;
         ReconfigureFromSib1(dlBwp,
                             mci.targetPhysCellId,
                             targetScc.dlCtrlSymsNum,
@@ -1778,7 +1782,8 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
                             targetScc.symbolsPerSlot,
                             targetScc.numerology,
                             targetScc.tddPattern,
-                            targetScc.rbgSize);
+                            targetScc.rbgSize,
+                            ulBwp == dlBwp ? targetUlHarq : targetDlHarq);
         if (ulBwp != dlBwp)
         {
             ReconfigureFromSib1(ulBwp,
@@ -1788,7 +1793,8 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
                                 targetScc.symbolsPerSlot,
                                 targetScc.ulNumerology,
                                 "UL",
-                                targetScc.rbgSize);
+                                targetScc.rbgSize,
+                                targetUlHarq);
         }
         if (m_clearBwpOutputLinksFn)
         {
@@ -1796,6 +1802,26 @@ NrUeRrc::ApplyMobilityControlInfoReconfiguration(const NrRrcSap::RrcConnectionRe
         }
         SetPrimaryDlIndex(std::distance(m_cphySapProvider.begin(), dlIt));
         SetPrimaryUlIndex(std::distance(m_cphySapProvider.begin(), ulIt));
+    }
+    else if (mci.haveServingCellConfigCommon)
+    {
+        const uint16_t dlBwp = GetPrimaryDlIndex();
+        const uint16_t ulBwp = GetPrimaryUlIndex();
+        const uint8_t targetDlHarq = mci.servingCellConfigCommon.numHarqProcesses;
+        const uint8_t targetUlHarq = mci.servingCellConfigCommon.ulNumHarqProcesses > 0
+                                         ? mci.servingCellConfigCommon.ulNumHarqProcesses
+                                         : targetDlHarq;
+        const uint8_t dlApply = (ulBwp == dlBwp) ? targetUlHarq : targetDlHarq;
+        if (dlApply > 0 && dlBwp < m_cmacSapProvider.size() &&
+            m_cmacSapProvider.at(dlBwp) != nullptr)
+        {
+            m_cmacSapProvider.at(dlBwp)->SetNumHarqProcess(dlApply);
+        }
+        if (ulBwp != dlBwp && targetUlHarq > 0 && ulBwp < m_cmacSapProvider.size() &&
+            m_cmacSapProvider.at(ulBwp) != nullptr)
+        {
+            m_cmacSapProvider.at(ulBwp)->SetNumHarqProcess(targetUlHarq);
+        }
     }
     m_cphySapProvider.at(GetPrimaryDlIndex())
         ->SynchronizeWithGnb(m_cellId, mci.carrierFreq.dlCarrierFreq);
@@ -2553,6 +2579,10 @@ NrUeRrc::EvaluateCellForSelection()
         m_initialCellSelectionEndOkTrace(m_imsi, cellId);
         auto dlBwpIndex = GetPrimaryDlIndex();
         auto ulBwpIndex = GetPrimaryUlIndex();
+        const uint8_t sib1DlHarq = m_lastSib1.servingCellConfigCommon.numHarqProcesses;
+        const uint8_t sib1UlHarq = m_lastSib1.servingCellConfigCommon.ulNumHarqProcesses > 0
+                                       ? m_lastSib1.servingCellConfigCommon.ulNumHarqProcesses
+                                       : m_lastSib1.servingCellConfigCommon.numHarqProcesses;
         ReconfigureFromSib1(dlBwpIndex,
                             m_cellId,
                             m_lastSib1.servingCellConfigCommon.dlCtrlSymsNum,
@@ -2560,7 +2590,8 @@ NrUeRrc::EvaluateCellForSelection()
                             m_lastSib1.servingCellConfigCommon.symbolsPerSlot,
                             m_lastSib1.servingCellConfigCommon.numerology,
                             m_lastSib1.servingCellConfigCommon.tddPattern,
-                            m_lastSib1.servingCellConfigCommon.rbgSize);
+                            m_lastSib1.servingCellConfigCommon.rbgSize,
+                            ulBwpIndex == dlBwpIndex ? sib1UlHarq : sib1DlHarq);
 
         if (ulBwpIndex != dlBwpIndex)
         {
@@ -2571,7 +2602,8 @@ NrUeRrc::EvaluateCellForSelection()
                                 m_lastSib1.servingCellConfigCommon.symbolsPerSlot,
                                 m_lastSib1.servingCellConfigCommon.ulNumerology,
                                 "UL",
-                                m_lastSib1.servingCellConfigCommon.rbgSize);
+                                m_lastSib1.servingCellConfigCommon.rbgSize,
+                                sib1UlHarq);
             m_cphySapProvider.at(ulBwpIndex)->SynchronizeWithGnb(m_cellId, sib1UlArfcn);
         }
         m_cmacSapProvider.at(ulBwpIndex)->RegisterToGnb(m_cellId);
@@ -2687,6 +2719,14 @@ NrUeRrc::ApplyServingCellBwpConfig(const NrRrcSap::RadioResourceConfigDedicated&
             continue;
         }
         auto bwpId = std::distance(m_cphySapProvider.begin(), phyIt);
+        const bool isDlOnlyFddCarrier = bwpConfig.config.ulCarrierFreq != 0 &&
+                                        bwpConfig.config.ulCarrierFreq != bwpConfig.arfcn;
+        const uint8_t bwpHarqCount =
+            isDlOnlyFddCarrier
+                ? (bwpConfig.config.numHarqProcesses > 0 ? bwpConfig.config.numHarqProcesses
+                                                         : bwpConfig.config.ulNumHarqProcesses)
+                : (bwpConfig.config.ulNumHarqProcesses > 0 ? bwpConfig.config.ulNumHarqProcesses
+                                                           : bwpConfig.config.numHarqProcesses);
         ReconfigureFromSib1(bwpId,
                             m_cellId,
                             bwpConfig.config.dlCtrlSymsNum,
@@ -2694,11 +2734,11 @@ NrUeRrc::ApplyServingCellBwpConfig(const NrRrcSap::RadioResourceConfigDedicated&
                             bwpConfig.config.symbolsPerSlot,
                             bwpConfig.config.numerology,
                             bwpConfig.config.tddPattern,
-                            bwpConfig.config.rbgSize);
+                            bwpConfig.config.rbgSize,
+                            bwpHarqCount);
         // A DL-only (FDD) carrier sends its outgoing control messages through
         // the UL carrier it is paired with
-        if (bwpConfig.config.ulCarrierFreq != 0 &&
-            bwpConfig.config.ulCarrierFreq != bwpConfig.arfcn && m_updateBwpOutputLinkFn)
+        if (isDlOnlyFddCarrier && m_updateBwpOutputLinkFn)
         {
             auto ulIt = std::find_if(m_cphySapProvider.begin(),
                                      m_cphySapProvider.end(),
@@ -5133,7 +5173,8 @@ NrUeRrc::ReconfigureFromSib1(const uint8_t bwpId,
                              const uint32_t symPerSlot,
                              const uint16_t numerology,
                              const std::string& tddPattern,
-                             const uint8_t numRbsPerRbg)
+                             const uint8_t numRbsPerRbg,
+                             const uint8_t numHarqProcesses)
 {
     NS_LOG_FUNCTION(this << "IMSI " << m_imsi << ", cellId " << m_cellId << ", primary UL "
                          << GetPrimaryUlIndex() << ", primary DL " << GetPrimaryDlIndex());
@@ -5148,6 +5189,11 @@ NrUeRrc::ReconfigureFromSib1(const uint8_t bwpId,
     m_cphySapProvider.at(bwpId)->SetNumerology(numerology);
     m_cphySapProvider.at(bwpId)->SetPattern(tddPattern);
     m_cphySapProvider.at(bwpId)->SetNumRbPerRbg(numRbsPerRbg);
+    if (numHarqProcesses > 0 && bwpId < m_cmacSapProvider.size() &&
+        m_cmacSapProvider.at(bwpId) != nullptr)
+    {
+        m_cmacSapProvider.at(bwpId)->SetNumHarqProcess(numHarqProcesses);
+    }
 }
 
 void
