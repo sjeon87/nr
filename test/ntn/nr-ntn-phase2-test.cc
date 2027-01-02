@@ -37462,6 +37462,1823 @@ class NrNtnDisabledHarqInflightBsrTestCase : public TestCase
     }
 };
 
+// -----------------------------------------------------------------------------
+// Case 31: Cross-slot DL scheduling (K0 >= 1) deferred NotifyDlDciNdi until
+//          scheduled PDSCH slot execution (3GPP TS 38.321 Sec. 5.3.2.2)
+// -----------------------------------------------------------------------------
+
+/**
+ * @ingroup tests
+ * @brief Read-only NrSpectrumPhy observer subclass exposing protected GetState() so tests can
+ *        assert NrSpectrumPhy is in RX_DL_CTRL when NrUePhy::PhyCtrlMessagesReceived() runs.
+ */
+class CrossSlotStateSpySpectrumPhy : public NrSpectrumPhy
+{
+  public:
+    /**
+     * Get the TypeId.
+     *
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId()
+    {
+        static TypeId tid = TypeId("ns3::CrossSlotStateSpySpectrumPhy")
+                                .SetParent<NrSpectrumPhy>()
+                                .AddConstructor<CrossSlotStateSpySpectrumPhy>();
+        return tid;
+    }
+
+    /**
+     * Return the current NrSpectrumPhy state.
+     *
+     * @return Current NrSpectrumPhy::State.
+     */
+    State GetCurrentState() const
+    {
+        return GetState();
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief RAII rig wiring a real NrMacSchedulerTdmaRR to a real paired FDD NrUePhy, NrSpectrumPhy,
+ *        and NrUeNetDevice::RouteIngoingCtrlMsgs for cross-slot (K0 >= 1) DL HARQ NDI deferral
+ *        tests, delivering every DL DCI via NrSpectrumSignalParametersDlCtrlFrame so
+ *        NrUePhy::PhyCtrlMessagesReceived() executes while NrSpectrumPhy is in RX_DL_CTRL.
+ */
+struct CrossSlotDlHarqNdiRig
+{
+    static constexpr uint16_t CELL_ID = 1; ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 5; ///< Connected UE RNTI
+    static constexpr uint64_t UE_IMSI = 1; ///< UE IMSI
+    static constexpr uint8_t LCID = 3;     ///< Logical channel ID for DL data
+
+    /**
+     * Captured DL_DCI delivery record observed inside NrUePhy::PhyCtrlMessagesReceived().
+     */
+    struct RxDlDciRecord
+    {
+        SfnSf rxSlot;                   ///< UE slot when DL_DCI was received
+        uint32_t k0Delay{0};            ///< K0 slot delay carried by NrDlDciMessage
+        uint8_t harqProcess{0};         ///< HARQ process ID in DCI
+        NrSpectrumPhy::State specState; ///< NrSpectrumPhy state at PhyCtrlMessagesReceived()
+    };
+
+    UeHdFddTestPhySapUser dlPhySapUser;                     ///< DL UE PHY SAP user stub
+    UeHdFddTestPhySapUser ulPhySapUser;                     ///< UL UE PHY SAP user stub
+    UeHdFddTestCphySapUser dlCphySapUser;                   ///< DL UE CPHY SAP user stub
+    UeHdFddTestCphySapUser ulCphySapUser;                   ///< UL UE CPHY SAP user stub
+    HdFddTestCschedSapUser cschedSapUser;                   ///< Scheduler CSCHED SAP user stub
+    std::unique_ptr<PartialHarqTestSchedSapUser> schedUser; ///< Scheduler SCHED SAP user stub
+    SlotAllocInfo lastAlloc{SfnSf(0, 0, 0, 0)};             ///< Latest DL scheduler allocation
+
+    uint32_t deliveredPackets{0};            ///< Count of packets delivered via RxDataEndOk
+    std::vector<DlHarqInfo> dlHarqFeedbacks; ///< Recorded DL HARQ feedbacks
+    std::vector<RxDlDciRecord> rxDlDcis;     ///< Observed DL_DCI receptions at UE PHY
+    uint32_t nextSlotIdx{0};                 ///< Current UE PHY slot index
+    uint32_t nextSchedSlotIdx{1};            ///< Next scheduler trigger slot index
+
+    Ptr<Node> node;                              ///< UE host node
+    Ptr<NrUeNetDevice> ueDev;                    ///< UE net device
+    Ptr<BandwidthPartUe> bwpDl;                  ///< BWP 0 (DL)
+    Ptr<BandwidthPartUe> bwpUl;                  ///< BWP 1 (UL)
+    Ptr<MultiModelSpectrumChannel> dlChan;       ///< DL channel
+    Ptr<MultiModelSpectrumChannel> ulChan;       ///< UL channel
+    Ptr<NrUePhy> dlPhy;                          ///< Under-test DL NrUePhy
+    Ptr<NrUePhy> ulPhy;                          ///< Paired UL NrUePhy (for HD-FDD state)
+    Ptr<CrossSlotStateSpySpectrumPhy> dlSpecPhy; ///< Under-test DL NrSpectrumPhy
+    Ptr<NrSpectrumPhy> ulSpecPhy;                ///< Paired UL NrSpectrumPhy
+    Ptr<BlindHarqSpyErrorModel> spyEm;           ///< Spy error model wrapping NrEesmIrT1
+    Ptr<NrMacSchedulerTdmaRR> sched;             ///< Real DL scheduler
+
+    /**
+     * Construct the cross-slot DL scheduler-to-UE-PHY test rig.
+     *
+     * @param numHarq Number of HARQ processes in the scheduler.
+     * @param maxHarqReTx Maximum HARQ retransmissions.
+     * @param disableDlFb DisableDlHarqFeedback attribute value.
+     * @param blindRetxCount BlindHarqRetxCount attribute value.
+     * @param harqTimeoutSlots HarqTimeoutSlots attribute value.
+     * @param hdFddEnable Enable UE-side Half-Duplex FDD enforcement.
+     * @param switchGuard UE-side HD-FDD switching guard duration.
+     */
+    CrossSlotDlHarqNdiRig(uint8_t numHarq,
+                          uint8_t maxHarqReTx,
+                          bool disableDlFb,
+                          uint8_t blindRetxCount,
+                          uint32_t harqTimeoutSlots = 200,
+                          bool hdFddEnable = false,
+                          Time switchGuard = MicroSeconds(10))
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        node = CreateObject<Node>();
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(node);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+        ueDev->SetAttribute("NrUeComponentCarrierManager",
+                            PointerValue(CreateObject<BwpManagerUe>()));
+
+        dlChan = CreateObject<MultiModelSpectrumChannel>();
+        ulChan = CreateObject<MultiModelSpectrumChannel>();
+        dlSpecPhy = CreateObject<CrossSlotStateSpySpectrumPhy>();
+        ulSpecPhy = CreateObject<NrSpectrumPhy>();
+        dlPhy = CreateObject<NrUePhy>();
+        ulPhy = CreateObject<NrUePhy>();
+
+        auto configurePhy = [&](Ptr<NrUePhy> phy,
+                                Ptr<NrSpectrumPhy> specPhy,
+                                Ptr<MultiModelSpectrumChannel> chan,
+                                UeHdFddTestPhySapUser* phyUser,
+                                UeHdFddTestCphySapUser* cphyUser,
+                                uint8_t bwpId,
+                                double freqHz,
+                                const std::string& pattern) {
+            specPhy->SetIsGnb(false);
+            specPhy->InstallPhy(phy);
+            specPhy->SetDevice(ueDev);
+            specPhy->SetChannel(chan);
+            specPhy->SetDataErrorModelEnabled(true);
+            specPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+            specPhy->AssignStreams(1);
+
+            phy->InstallSpectrumPhy(specPhy);
+            phy->SetDevice(ueDev);
+            phy->SetBwpId(bwpId);
+            phy->InstallCentralFrequency(freqHz);
+            phy->SetNumerology(0);
+            phy->GetUeCphySapProvider()->SetDlBandwidth(50);
+            phy->SetNumRbPerRbg(1);
+            phy->SetTxPower(23.0);
+            phy->SetPattern(pattern);
+            phy->SetDlCtrlSyms(1);
+            phy->SetUlCtrlSyms(1);
+            phy->SetDlAmc(CreateObject<NrAmc>());
+            phy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+            phy->SetPhySapUser(phyUser);
+            phy->SetUeCphySapUser(cphyUser);
+            phy->RegisterToGnb(CELL_ID);
+            phy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+            phy->SetHalfDuplexFdd(hdFddEnable);
+            phy->SetHdFddSwitchGuard(switchGuard);
+        };
+
+        configurePhy(dlPhy,
+                     dlSpecPhy,
+                     dlChan,
+                     &dlPhySapUser,
+                     &dlCphySapUser,
+                     0,
+                     2.0e9,
+                     "DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        configurePhy(ulPhy,
+                     ulSpecPhy,
+                     ulChan,
+                     &ulPhySapUser,
+                     &ulCphySapUser,
+                     1,
+                     1.9e9,
+                     "UL|UL|UL|UL|UL|UL|UL|UL|UL|UL|");
+
+        bwpDl = CreateObject<BandwidthPartUe>();
+        bwpDl->SetPhy(dlPhy);
+        bwpDl->SetMac(CreateObject<NrUeMac>());
+        bwpDl->SetArfcn(dlPhy->DoGetArfcn());
+        bwpUl = CreateObject<BandwidthPartUe>();
+        bwpUl->SetPhy(ulPhy);
+        bwpUl->SetMac(CreateObject<NrUeMac>());
+        bwpUl->SetArfcn(ulPhy->DoGetArfcn());
+        ueDev->SetCcMap({{0, bwpDl}, {1, bwpUl}});
+
+        spyEm = CreateObject<BlindHarqSpyErrorModel>(CreateObject<NrEesmIrT1>());
+        dlSpecPhy->SetErrorModel(spyEm);
+
+        auto noisePsd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+        *noisePsd = 1.0;
+        dlSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, dlSpecPhy));
+        dlSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        dlSpecPhy->SetPhyRxCtrlEndOkCallback(std::bind(&NrUeNetDevice::RouteIngoingCtrlMsgs,
+                                                       ueDev,
+                                                       std::placeholders::_1,
+                                                       dlPhy->DoGetArfcn()));
+        dlSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](CrossSlotDlHarqNdiRig* rig, const Ptr<Packet>&) { ++rig->deliveredPackets; },
+            this));
+        dlSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](CrossSlotDlHarqNdiRig* rig, const DlHarqInfo& info) {
+                rig->dlHarqFeedbacks.push_back(info);
+            },
+            this));
+
+        dlPhy->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](CrossSlotDlHarqNdiRig* rig,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (msg && msg->GetMessageType() == NrControlMessage::DL_DCI)
+                    {
+                        auto dciMsg = DynamicCast<const NrDlDciMessage>(msg);
+                        auto dci =
+                            const_cast<NrDlDciMessage*>(PeekPointer(dciMsg))->GetDciInfoElement();
+                        rig->rxDlDcis.push_back({sfn,
+                                                 dciMsg->GetKDelay(),
+                                                 dci->m_harqProcess,
+                                                 rig->dlSpecPhy->GetCurrentState()});
+                    }
+                },
+                this));
+
+        schedUser = std::make_unique<PartialHarqTestSchedSapUser>(
+            0,
+            numHarq,
+            [this](const NrMacSchedSapUser::SchedConfigIndParameters& p) {
+                lastAlloc = p.m_slotAllocInfo;
+            });
+        sched = CreateHarqNdiScheduler(schedUser.get(),
+                                       &cschedSapUser,
+                                       static_cast<uint16_t>(dlPhy->GetRbNum()),
+                                       maxHarqReTx,
+                                       disableDlFb,
+                                       false,
+                                       blindRetxCount,
+                                       {UE_RNTI});
+        sched->SetAttribute("HarqTimeoutSlots", UintegerValue(harqTimeoutSlots));
+
+        // Start DL UE PHY slot event loop and pause 2 us inside slot 0 symbol 0 DL CTRL.
+        dlPhy->ScheduleStartEventLoop(node->GetId(), 0, 0, 0);
+        Simulator::Stop(MicroSeconds(2));
+        Simulator::Run();
+    }
+
+    /**
+     * RAII destructor: detaches callbacks/SAPs, disposes objects, and calls Simulator::Destroy()
+     * before stack members unwind.
+     */
+    ~CrossSlotDlHarqNdiRig()
+    {
+        if (sched)
+        {
+            sched->SetMacSchedSapUser(nullptr);
+            sched->SetMacCschedSapUser(nullptr);
+            sched->Dispose();
+            sched = nullptr;
+        }
+        if (dlSpecPhy)
+        {
+            dlSpecPhy->SetErrorModel(nullptr);
+            dlSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            dlSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            dlSpecPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            dlSpecPhy->SetDevice(nullptr);
+            dlSpecPhy->Dispose();
+            dlSpecPhy = nullptr;
+        }
+        if (ulSpecPhy)
+        {
+            ulSpecPhy->SetDevice(nullptr);
+            ulSpecPhy->Dispose();
+            ulSpecPhy = nullptr;
+        }
+        if (dlPhy)
+        {
+            dlPhy->SetPhySapUser(nullptr);
+            dlPhy->SetUeCphySapUser(nullptr);
+            dlPhy->SetDevice(nullptr);
+            dlPhy->Dispose();
+            dlPhy = nullptr;
+        }
+        if (ulPhy)
+        {
+            ulPhy->SetPhySapUser(nullptr);
+            ulPhy->SetUeCphySapUser(nullptr);
+            ulPhy->SetDevice(nullptr);
+            ulPhy->Dispose();
+            ulPhy = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        spyEm = nullptr;
+        bwpDl = nullptr;
+        bwpUl = nullptr;
+        dlChan = nullptr;
+        ulChan = nullptr;
+        node = nullptr;
+        Simulator::Destroy();
+    }
+
+    CrossSlotDlHarqNdiRig(const CrossSlotDlHarqNdiRig&) = delete;
+    CrossSlotDlHarqNdiRig& operator=(const CrossSlotDlHarqNdiRig&) = delete;
+
+    /**
+     * Trigger one DL slot in the real scheduler with optional feedback and RLC buffer bytes.
+     *
+     * @param feedbacks DL HARQ feedbacks to feed before scheduling.
+     * @param bufBytes Pending DL RLC TX queue bytes (0 to skip buffer update).
+     * @return Scheduled DL DATA DCI for UE_RNTI, or nullptr if none scheduled.
+     */
+    std::shared_ptr<DciInfoElementTdma> ScheduleDlSlot(const std::vector<DlHarqInfo>& feedbacks,
+                                                       uint32_t bufBytes)
+    {
+        if (bufBytes > 0)
+        {
+            NrMacSchedSapProvider::SchedDlRlcBufferReqParameters buf{};
+            buf.m_rnti = UE_RNTI;
+            buf.m_logicalChannelIdentity = LCID;
+            buf.m_rlcTransmissionQueueSize = bufBytes;
+            sched->GetMacSchedSapProvider()->SchedDlRlcBufferReq(buf);
+        }
+
+        const uint32_t s = nextSchedSlotIdx++;
+        SfnSf sfn(s / 10, static_cast<uint8_t>(s % 10), 0, 0);
+        lastAlloc = SlotAllocInfo(sfn);
+        NrMacSchedSapProvider::SchedDlTriggerReqParameters trig{};
+        trig.m_snfSf = sfn;
+        trig.m_dlHarqInfoList = feedbacks;
+        trig.m_slotType = LteNrTddSlotType::DL;
+        sched->GetMacSchedSapProvider()->SchedDlTriggerReq(trig);
+        return FindHarqNdiDataDci(lastAlloc, true, UE_RNTI);
+    }
+
+    /**
+     * Execute one UE DL slot, optionally delivering a DL_DCI in symbol 0 over a real
+     * NrSpectrumSignalParametersDlCtrlFrame (so NrSpectrumPhy is in RX_DL_CTRL during
+     * NrUePhy::PhyCtrlMessagesReceived()) and optionally delivering a PDSCH RF burst in symbol
+     * pdschDci->m_symStart.
+     *
+     * @param ctrlDci Optional DL DATA DCI carried in this slot's symbol 0 DL CTRL.
+     * @param ctrlK0Delay K0 slot delay carried by ctrlDci (0 for same-slot, >= 1 for cross-slot).
+     * @param pdschDci Optional DL DATA DCI whose PDSCH executes in this slot.
+     * @param deliverBurst If true and pdschDci is non-null, deliver PDSCH RF burst.
+     * @param sinrDb Per-RB SINR in dB for the PDSCH burst.
+     * @param customPkt Optional packet to place inside the burst (defaults to fresh 100 B packet).
+     * @param hdFddUlConflictOnPdsch If true, record HD-FDD UL TX on symbols 3..12 (no DL CTRL
+     *        conflict on symbol 0, but suppresses NrUePhy::DlData() before AddExpectedTb()).
+     * @param endOfSlotAction Optional action invoked near the end of this slot (tSlot + 995 us),
+     *        before StartSlot() of the next slot runs.
+     */
+    void StepCrossSlot(const std::shared_ptr<DciInfoElementTdma>& ctrlDci,
+                       uint32_t ctrlK0Delay,
+                       const std::shared_ptr<DciInfoElementTdma>& pdschDci,
+                       bool deliverBurst,
+                       double sinrDb,
+                       Ptr<Packet> customPkt = nullptr,
+                       bool hdFddUlConflictOnPdsch = false,
+                       std::function<void()> endOfSlotAction = nullptr)
+    {
+        const uint32_t slotIdx = nextSlotIdx++;
+        const Time tSlot = MilliSeconds(slotIdx);
+        const Time symPeriod = dlPhy->GetSymbolPeriod();
+
+        if (hdFddUlConflictOnPdsch)
+        {
+            ulPhy->RecordHdFddUlTx(tSlot + symPeriod * 3, tSlot + symPeriod * 12);
+        }
+
+        if (ctrlDci)
+        {
+            Ptr<NrDlDciMessage> dciMsg = Create<NrDlDciMessage>(ctrlDci);
+            dciMsg->SetSourceBwpArfcn(dlPhy->DoGetArfcn());
+            dciMsg->SetKDelay(ctrlK0Delay);
+            dciMsg->SetK1Delay(2);
+
+            auto ctrlParams = Create<NrSpectrumSignalParametersDlCtrlFrame>();
+            ctrlParams->duration = MicroSeconds(25);
+            ctrlParams->psd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+            *(ctrlParams->psd) = 100.0;
+            ctrlParams->cellId = CELL_ID;
+            ctrlParams->pss = false;
+            ctrlParams->ctrlMsgList.push_back(dciMsg);
+
+            Simulator::Schedule(tSlot + MicroSeconds(5) - Simulator::Now(),
+                                &NrSpectrumPhy::StartRx,
+                                dlSpecPhy,
+                                ctrlParams);
+        }
+
+        if (deliverBurst && pdschDci)
+        {
+            Ptr<Packet> pkt = customPkt ? customPkt : Create<Packet>(100);
+            NrRadioBearerTag existingTag;
+            if (!pkt->PeekPacketTag(existingTag))
+            {
+                pkt->AddPacketTag(NrRadioBearerTag(pdschDci->m_rnti, LCID, pkt->GetSize()));
+            }
+            Ptr<PacketBurst> pb = CreateObject<PacketBurst>();
+            pb->AddPacket(pkt);
+
+            auto dataParams = Create<NrSpectrumSignalParametersDataFrame>();
+            dataParams->duration = symPeriod * pdschDci->m_numSym - MicroSeconds(20);
+            dataParams->psd = Create<SpectrumValue>(dlPhy->GetSpectrumModel());
+            *(dataParams->psd) = std::pow(10.0, sinrDb / 10.0);
+            dataParams->cellId = CELL_ID;
+            dataParams->rnti = pdschDci->m_rnti;
+            dataParams->packetBurst = pb;
+
+            const Time rxStart = tSlot + symPeriod * pdschDci->m_symStart + MicroSeconds(5);
+            Simulator::Schedule(rxStart - Simulator::Now(),
+                                &NrSpectrumPhy::StartRx,
+                                dlSpecPhy,
+                                dataParams);
+        }
+
+        if (endOfSlotAction)
+        {
+            Simulator::Schedule(tSlot + MicroSeconds(995) - Simulator::Now(),
+                                [fn = std::move(endOfSlotAction)]() { fn(); });
+        }
+
+        const Time nextPause = MilliSeconds(slotIdx + 1) + MicroSeconds(2);
+        Simulator::Stop(nextPause - Simulator::Now());
+        Simulator::Run();
+    }
+
+    /**
+     * Build a DlHarqInfo feedback item for UE_RNTI and a given HARQ process ID.
+     *
+     * @param pid HARQ process ID.
+     * @param ack True for ACK, false for NACK.
+     * @param rv Redundancy version / retx count.
+     * @return Populated DlHarqInfo.
+     */
+    static DlHarqInfo MakeDlFb(uint8_t pid, bool ack, uint8_t rv)
+    {
+        DlHarqInfo fb{};
+        fb.m_rnti = UE_RNTI;
+        fb.m_harqProcessId = pid;
+        fb.m_bwpIndex = 0;
+        fb.m_harqStatus = ack ? DlHarqInfo::ACK : DlHarqInfo::NACK;
+        fb.m_numRetx = rv;
+        return fb;
+    }
+};
+
+/**
+ * @ingroup tests
+ * @brief Minimal NrMacSapUser mock generating a finite count of DL transport blocks on real
+ *        NrGnbMac for integrated NrGnbPhy (N0Delay >= 1) to NrUePhy cross-slot tests.
+ */
+class CrossSlotDlGnbMockRlcUser : public NrMacSapUser
+{
+  public:
+    /**
+     * Construct a finite-TB DL RLC source.
+     *
+     * @param macSapProvider gNB MAC SAP provider.
+     * @param rnti Target UE RNTI.
+     * @param lcid Logical channel ID.
+     * @param totalTbs Number of new transport blocks to transmit.
+     */
+    CrossSlotDlGnbMockRlcUser(NrMacSapProvider* macSapProvider,
+                              uint16_t rnti,
+                              uint8_t lcid,
+                              uint32_t totalTbs)
+        : m_macSapProvider(macSapProvider),
+          m_rnti(rnti),
+          m_lcid(lcid),
+          m_remainingTbs(totalTbs)
+    {
+    }
+
+    /**
+     * Report initial pending RLC queue bytes so the scheduler begins allocating TBs.
+     */
+    void PrimeBuffer()
+    {
+        ReportQueue(m_remainingTbs > 0 ? 50000u : 0u);
+    }
+
+    /**
+     * Return the number of initial transport blocks transmitted via NotifyTxOpportunity().
+     *
+     * @return Count of initial TBs transmitted.
+     */
+    uint32_t GetInitialTbsTxed() const
+    {
+        return m_initialTbsTxed;
+    }
+
+    void NotifyTxOpportunity(TxOpportunityParameters txOpParams) override
+    {
+        if (m_remainingTbs == 0 || !m_macSapProvider)
+        {
+            return;
+        }
+        --m_remainingTbs;
+        ++m_initialTbsTxed;
+
+        const uint32_t pduBytes =
+            std::min<uint32_t>(100u, (txOpParams.bytes > 4u) ? (txOpParams.bytes - 4u) : 1u);
+        NrMacSapProvider::TransmitPduParameters pduParams{};
+        pduParams.pdu = Create<Packet>(pduBytes);
+        pduParams.rnti = txOpParams.rnti;
+        pduParams.lcid = txOpParams.lcid;
+        pduParams.layer = txOpParams.layer;
+        pduParams.harqProcessId = txOpParams.harqId;
+        pduParams.componentCarrierId = txOpParams.componentCarrierId;
+        m_macSapProvider->TransmitPdu(pduParams);
+
+        ReportQueue(m_remainingTbs > 0 ? 50000u : 0u);
+    }
+
+    void ReceivePdu([[maybe_unused]] ReceivePduParameters rxPduParams) override
+    {
+    }
+
+    void NotifyHarqDeliveryFailure() override
+    {
+    }
+
+  private:
+    /**
+     * Push a DL buffer status update to gNB MAC.
+     *
+     * @param queueBytes Reported RLC TX queue size in bytes.
+     */
+    void ReportQueue(uint32_t queueBytes)
+    {
+        if (!m_macSapProvider)
+        {
+            return;
+        }
+        NrMacSapProvider::BufferStatusReportParameters bsr{};
+        bsr.rnti = m_rnti;
+        bsr.lcid = m_lcid;
+        bsr.txQueueSize = queueBytes;
+        m_macSapProvider->BufferStatusReport(bsr);
+    }
+
+    NrMacSapProvider* m_macSapProvider{nullptr}; ///< Non-owning gNB MAC SAP provider
+    uint16_t m_rnti{0};                          ///< Target UE RNTI
+    uint8_t m_lcid{0};                           ///< Logical channel ID
+    uint32_t m_remainingTbs{0};                  ///< Remaining initial TBs to generate
+    uint32_t m_initialTbsTxed{0};                ///< Count of initial TBs emitted
+};
+
+/**
+ * @ingroup tests
+ * @brief Integrated RAII rig wiring real NrGnbPhy (N0Delay >= 1) + NrGnbMac +
+ *        NrMacSchedulerTdmaRR (DisableDlHarqFeedback=true, BlindHarqRetxCount=1) over a real
+ *        MultiModelSpectrumChannel to real NrUePhy + NrSpectrumPhy.
+ */
+struct CrossSlotGnbToUeN0DelayRig
+{
+    static constexpr uint16_t CELL_ID = 1;   ///< Serving cell ID
+    static constexpr uint16_t UE_RNTI = 5;   ///< Connected UE RNTI
+    static constexpr uint64_t UE_IMSI = 1;   ///< UE IMSI
+    static constexpr uint8_t LCID = 3;       ///< Logical channel ID
+    static constexpr uint8_t FIXED_MCS = 14; ///< Fixed DL MCS index
+
+    ClosedLoopTaTestGnbCmacSapUser gnbCmacSapUser;  ///< gNB CMAC SAP user stub
+    ClosedLoopTaTestCcmMacSapUser gnbCcmSapUser;    ///< gNB CCM MAC SAP user stub
+    UeHdFddTestPhySapUser uePhySapUser;             ///< UE PHY SAP user stub
+    UeHdFddTestCphySapUser ueCphySapUser;           ///< UE CPHY SAP user stub
+    std::unique_ptr<CrossSlotDlGnbMockRlcUser> rlc; ///< Finite-TB mock DL RLC source
+
+    uint32_t deliveredPackets{0};            ///< Count of UE packets delivered via RxDataEndOk
+    std::vector<DlHarqInfo> dlHarqFeedbacks; ///< Recorded UE DL HARQ feedbacks
+    uint32_t rxDlDciCount{0};                ///< Total DL DATA DCIs received by UE PHY
+    uint32_t rxDlDciK0MatchCount{0};         ///< Received DL DATA DCIs matching configured N0Delay
+    uint32_t rxDlDciInRxDlCtrlCount{0};      ///< Received DL DATA DCIs observed in RX_DL_CTRL
+    uint32_t crossSlotNewOnPendingRetxCount{
+        0}; ///< New-TB K0>=1 DCIs arriving while a blind RETX on the same PID is queued
+    uint32_t observedTbSize{0};   ///< Observed m_tbSize from real gNB DL DCIs
+    uint32_t calibratedTbSize{0}; ///< Calibrated TB size used for SINR selection
+    HarqNdiSinrPoints sinrPts{};  ///< Calibrated NrEesmIrT1 SINR operating points
+
+    Ptr<Node> gnbNode;                           ///< gNB host node
+    Ptr<Node> ueNode;                            ///< UE host node
+    Ptr<ConstantPositionMobilityModel> gnbMob;   ///< Static gNB mobility
+    Ptr<ConstantPositionMobilityModel> ueMob;    ///< Static UE mobility
+    Ptr<MultiModelSpectrumChannel> dlChan;       ///< Shared DL spectrum channel
+    Ptr<NrGnbNetDevice> gnbDev;                  ///< gNB net device
+    Ptr<BwpManagerGnb> gnbBwpMgr;                ///< gNB BWP manager
+    Ptr<BandwidthPartGnb> gnbBwp;                ///< gNB BWP 0
+    Ptr<NrGnbPhy> gnbPhy;                        ///< Under-test cross-slot gNB PHY
+    Ptr<NrSpectrumPhy> gnbSpecPhy;               ///< gNB SpectrumPhy
+    Ptr<NrGnbMac> gnbMac;                        ///< Real gNB MAC
+    Ptr<NrMacSchedulerTdmaRR> gnbSched;          ///< Real DL scheduler
+    Ptr<NrUeNetDevice> ueDev;                    ///< UE net device
+    Ptr<BandwidthPartUe> ueBwp;                  ///< UE BWP 0
+    Ptr<NrUePhy> uePhy;                          ///< Under-test UE PHY
+    Ptr<CrossSlotStateSpySpectrumPhy> ueSpecPhy; ///< Under-test UE SpectrumPhy
+    Ptr<BlindHarqSpyErrorModel> spyEm;           ///< Spy error model wrapping NrEesmIrT1
+
+    /**
+     * Construct and configure the integrated gNB (N0Delay) -> UE cross-slot rig.
+     *
+     * @param n0Delay Configured NrGnbPhy::N0Delay in slots (>= 1).
+     * @param useFail1Pass2Sinr If true, calibrate UE noise PSD to fail1Pass2Db; if false, highDb.
+     * @param totalTbs Number of new DL TBs to generate.
+     */
+    CrossSlotGnbToUeN0DelayRig(uint32_t n0Delay, bool useFail1Pass2Sinr, uint32_t totalTbs)
+    {
+        Config::Reset();
+        RngSeedManager::SetSeed(1);
+        RngSeedManager::SetRun(1);
+
+        gnbNode = CreateObject<Node>();
+        ueNode = CreateObject<Node>();
+        gnbMob = CreateObject<ConstantPositionMobilityModel>();
+        gnbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        gnbNode->AggregateObject(gnbMob);
+        ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueNode->AggregateObject(ueMob);
+
+        dlChan = CreateObject<MultiModelSpectrumChannel>();
+
+        // --- gNB stack ---
+        gnbDev = CreateObject<NrGnbNetDevice>();
+        gnbDev->SetNode(gnbNode);
+        gnbDev->SetCellId(CELL_ID);
+        gnbDev->SetRrc(CreateObject<NrGnbRrc>());
+        gnbBwpMgr = CreateObject<BwpManagerGnb>();
+        gnbDev->SetAttribute("NrGnbComponentCarrierManager", PointerValue(gnbBwpMgr));
+
+        gnbSpecPhy = CreateObject<NrSpectrumPhy>();
+        gnbPhy = CreateObject<NrGnbPhy>();
+        gnbMac = CreateObject<NrGnbMac>();
+        gnbSched = CreateObject<NrMacSchedulerTdmaRR>();
+
+        gnbSpecPhy->SetIsGnb(true);
+        gnbSpecPhy->InstallPhy(gnbPhy);
+        gnbSpecPhy->SetDevice(gnbDev);
+        gnbSpecPhy->SetChannel(dlChan);
+        gnbSpecPhy->SetMobility(gnbMob);
+        gnbSpecPhy->SetAntenna(CreateObject<IsotropicAntennaModel>());
+        gnbSpecPhy->AssignStreams(1);
+
+        gnbPhy->InstallSpectrumPhy(gnbSpecPhy);
+        gnbPhy->SetDevice(gnbDev);
+        gnbPhy->SetBwpId(0);
+        gnbPhy->DoSetCellId(CELL_ID);
+        gnbPhy->InstallCentralFrequency(2.0e9);
+        gnbPhy->SetNumerology(0);
+        gnbPhy->GetGnbCphySapProvider()->SetBandwidth(50, 50);
+        gnbPhy->SetAttribute("N0Delay", UintegerValue(n0Delay));
+        gnbPhy->SetPattern("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        gnbPhy->SetTxPower(46.0);
+        gnbPhy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+        gnbPhy->SetPhySapUser(gnbMac->GetPhySapUser());
+        gnbPhy->GetGnbCphySapProvider()->AddUe(UE_RNTI);
+
+        Ptr<NrAmc> dlAmc = CreateObject<NrAmc>();
+        dlAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+        Ptr<NrAmc> ulAmc = CreateObject<NrAmc>();
+        ulAmc->SetAttribute("ErrorModelType", TypeIdValue(NrEesmIrT1::GetTypeId()));
+
+        gnbSched->SetAttribute("FixedMcsDl", BooleanValue(true));
+        gnbSched->SetAttribute("StartingMcsDl", UintegerValue(FIXED_MCS));
+        gnbSched->SetAttribute("FixedMcsUl", BooleanValue(true));
+        gnbSched->SetAttribute("StartingMcsUl", UintegerValue(FIXED_MCS));
+        gnbSched->SetAttribute("EnableHarqReTx", BooleanValue(true));
+        gnbSched->SetAttribute("MaxHarqReTx", UintegerValue(3));
+        gnbSched->SetAttribute("HarqTimeoutSlots", UintegerValue(200));
+        gnbSched->SetAttribute("DisableDlHarqFeedback", BooleanValue(true));
+        gnbSched->SetAttribute("DisableUlHarqFeedback", BooleanValue(false));
+        gnbSched->SetAttribute("BlindHarqRetxCount", UintegerValue(1));
+        gnbSched->SetAttribute("EnableSrsInUlSlots", BooleanValue(false));
+        gnbSched->SetAttribute("EnableSrsInFSlots", BooleanValue(false));
+        gnbSched->InstallDlAmc(dlAmc);
+        gnbSched->InstallUlAmc(ulAmc);
+        gnbSched->SetDlCtrlSyms(1);
+        gnbSched->SetUlCtrlSyms(1);
+        gnbSched->SetMacSchedSapUser(gnbMac->GetNrMacSchedSapUser());
+        gnbSched->SetMacCschedSapUser(gnbMac->GetNrMacCschedSapUser());
+
+        gnbMac->SetAttribute("NumHarqProcess", UintegerValue(1));
+        gnbMac->SetPhySapProvider(gnbPhy->GetPhySapProvider());
+        gnbMac->SetNumRbPerRbg(1);
+        gnbMac->SetNrMacSchedSapProvider(gnbSched->GetMacSchedSapProvider());
+        gnbMac->SetNrMacCschedSapProvider(gnbSched->GetMacCschedSapProvider());
+        gnbMac->SetGnbCmacSapUser(&gnbCmacSapUser);
+        gnbMac->SetNrCcmMacSapUser(&gnbCcmSapUser);
+        gnbMac->GetGnbCmacSapProvider()->ConfigureMac(50, 50);
+        gnbMac->GetGnbCmacSapProvider()->AddUe(UE_RNTI);
+
+        gnbBwp = CreateObject<BandwidthPartGnb>();
+        gnbBwp->SetPhy(gnbPhy);
+        gnbBwp->SetMac(gnbMac);
+        gnbBwp->SetNrMacScheduler(gnbSched);
+        gnbBwp->SetBwpId(0);
+        gnbBwp->SetCellId(CELL_ID);
+        gnbBwp->SetArfcn(gnbPhy->DoGetArfcn());
+        gnbDev->SetCcMap({{0, gnbBwp}});
+
+        rlc = std::make_unique<CrossSlotDlGnbMockRlcUser>(gnbMac->GetMacSapProvider(),
+                                                          UE_RNTI,
+                                                          LCID,
+                                                          totalTbs);
+        NrGnbCmacSapProvider::LcInfo lcInfo{};
+        lcInfo.rnti = UE_RNTI;
+        lcInfo.lcId = LCID;
+        lcInfo.lcGroup = 1;
+        lcInfo.fiveQi = 9;
+        lcInfo.resourceType =
+            static_cast<uint8_t>(nr::LogicalChannelConfigListElement_s::QBT_NON_GBR);
+        gnbMac->GetGnbCmacSapProvider()->AddLc(lcInfo, rlc.get());
+
+        // --- UE stack ---
+        ueDev = CreateObject<NrUeNetDevice>();
+        ueDev->SetNode(ueNode);
+        ueDev->SetImsi(UE_IMSI);
+        ueDev->SetAttribute("NrUeRrc", PointerValue(CreateObject<NrUeRrc>()));
+        ueDev->SetAttribute("NrEpcUeNas", PointerValue(CreateObject<NrEpcUeNas>()));
+        ueDev->SetAttribute("NrUeComponentCarrierManager",
+                            PointerValue(CreateObject<BwpManagerUe>()));
+
+        ueSpecPhy = CreateObject<CrossSlotStateSpySpectrumPhy>();
+        uePhy = CreateObject<NrUePhy>();
+
+        ueSpecPhy->SetIsGnb(false);
+        ueSpecPhy->InstallPhy(uePhy);
+        ueSpecPhy->SetDevice(ueDev);
+        ueSpecPhy->SetChannel(dlChan);
+        ueSpecPhy->SetMobility(ueMob);
+        ueSpecPhy->SetAntenna(CreateObject<IsotropicAntennaModel>());
+        ueSpecPhy->SetDataErrorModelEnabled(true);
+        ueSpecPhy->SetErrorModelType(NrEesmIrT1::GetTypeId());
+        ueSpecPhy->AssignStreams(1);
+
+        uePhy->InstallSpectrumPhy(ueSpecPhy);
+        uePhy->SetDevice(ueDev);
+        uePhy->SetBwpId(0);
+        uePhy->InstallCentralFrequency(2.0e9);
+        uePhy->SetNumerology(0);
+        uePhy->GetUeCphySapProvider()->SetDlBandwidth(50);
+        uePhy->SetNumRbPerRbg(1);
+        uePhy->SetTxPower(23.0);
+        uePhy->SetPattern("DL|DL|DL|DL|DL|DL|DL|DL|DL|DL|");
+        uePhy->SetDlCtrlSyms(1);
+        uePhy->SetUlCtrlSyms(1);
+        uePhy->SetDlAmc(CreateObject<NrAmc>());
+        uePhy->SetCam(CreateObject<NrAlwaysOnAccessManager>());
+        uePhy->SetPhySapUser(&uePhySapUser);
+        uePhy->SetUeCphySapUser(&ueCphySapUser);
+        uePhy->RegisterToGnb(CELL_ID);
+        uePhy->GetUeCphySapProvider()->SetRnti(UE_RNTI);
+
+        ueBwp = CreateObject<BandwidthPartUe>();
+        ueBwp->SetPhy(uePhy);
+        ueBwp->SetMac(CreateObject<NrUeMac>());
+        ueBwp->SetArfcn(uePhy->DoGetArfcn());
+        ueDev->SetCcMap({{0, ueBwp}});
+
+        spyEm = CreateObject<BlindHarqSpyErrorModel>(CreateObject<NrEesmIrT1>());
+        ueSpecPhy->SetErrorModel(spyEm);
+
+        // Calibrate UE noise PSD relative to exact gNB TX PSD so every over-the-air PDSCH burst
+        // hits the deterministic NrEesmIrT1 operating point (fail1Pass2Db or highDb).
+        const uint32_t numRbs = uePhy->GetRbNum();
+        calibratedTbSize = dlAmc->CalculateTbSize(FIXED_MCS, 1, numRbs * 13);
+        sinrPts = CalibrateHarqNdiSinrPoints(uePhy->GetSpectrumModel(),
+                                             numRbs,
+                                             calibratedTbSize,
+                                             FIXED_MCS);
+        NS_ABORT_MSG_IF(!sinrPts.ok, "Integrated gNB-to-UE NrEesmIrT1 SINR calibration failed");
+
+        std::vector<int> allRbs(numRbs);
+        std::iota(allRbs.begin(), allRbs.end(), 0);
+        Ptr<SpectrumValue> txPsd =
+            NrSpectrumValueHelper::CreateTxPowerSpectralDensity(gnbPhy->GetTxPower(),
+                                                                allRbs,
+                                                                gnbPhy->GetSpectrumModel(),
+                                                                gnbPhy->GetPowerAllocationType());
+        const double targetSinrDb = useFail1Pass2Sinr ? sinrPts.fail1Pass2Db : sinrPts.highDb;
+        const double targetSinrLin = std::pow(10.0, targetSinrDb / 10.0);
+        auto noisePsd = Create<SpectrumValue>(uePhy->GetSpectrumModel());
+        *noisePsd = txPsd->ValuesAt(0) / targetSinrLin;
+        ueSpecPhy->SetNoisePowerSpectralDensity(noisePsd);
+
+        Ptr<NrChunkProcessor> dataSinrProc = Create<NrChunkProcessor>();
+        dataSinrProc->AddCallback(MakeCallback(&NrSpectrumPhy::UpdateSinrPerceived, ueSpecPhy));
+        ueSpecPhy->AddDataSinrChunkProcessor(dataSinrProc);
+
+        ueSpecPhy->SetPhyRxCtrlEndOkCallback(std::bind(&NrUeNetDevice::RouteIngoingCtrlMsgs,
+                                                       ueDev,
+                                                       std::placeholders::_1,
+                                                       uePhy->DoGetArfcn()));
+        ueSpecPhy->SetPhyRxDataEndOkCallback(MakeBoundCallback(
+            +[](CrossSlotGnbToUeN0DelayRig* rig, const Ptr<Packet>&) { ++rig->deliveredPackets; },
+            this));
+        ueSpecPhy->SetPhyDlHarqFeedbackCallback(MakeBoundCallback(
+            +[](CrossSlotGnbToUeN0DelayRig* rig, const DlHarqInfo& info) {
+                rig->dlHarqFeedbacks.push_back(info);
+            },
+            this));
+
+        // Track scheduled retx target slots so we prove real overlap: a new-TB K0>=1 DCI arriving
+        // in slot N while a blind RETX on the same PID is queued for slot N symbol 1.
+        auto pendingRetxSlots = std::make_shared<std::set<std::pair<uint64_t, uint8_t>>>();
+        uePhy->TraceConnectWithoutContext(
+            "UePhyRxedCtrlMsgsTrace",
+            MakeBoundCallback(
+                +[](CrossSlotGnbToUeN0DelayRig* rig,
+                    uint32_t expectedK0,
+                    std::shared_ptr<std::set<std::pair<uint64_t, uint8_t>>> retxSlots,
+                    SfnSf sfn,
+                    uint16_t,
+                    uint16_t,
+                    uint8_t,
+                    Ptr<const NrControlMessage> msg) {
+                    if (!msg || msg->GetMessageType() != NrControlMessage::DL_DCI)
+                    {
+                        return;
+                    }
+                    auto dciMsg = DynamicCast<const NrDlDciMessage>(msg);
+                    auto dci =
+                        const_cast<NrDlDciMessage*>(PeekPointer(dciMsg))->GetDciInfoElement();
+                    if (!dci || dci->m_type != DciInfoElementTdma::DATA || dci->m_rnti != UE_RNTI)
+                    {
+                        return;
+                    }
+                    ++rig->rxDlDciCount;
+                    if (rig->observedTbSize == 0)
+                    {
+                        rig->observedTbSize = dci->m_tbSize;
+                    }
+                    if (dciMsg->GetKDelay() == expectedK0)
+                    {
+                        ++rig->rxDlDciK0MatchCount;
+                    }
+                    if (rig->ueSpecPhy->GetCurrentState() == NrSpectrumPhy::RX_DL_CTRL)
+                    {
+                        ++rig->rxDlDciInRxDlCtrlCount;
+                    }
+                    SfnSf targetSfn = sfn;
+                    targetSfn.Add(dciMsg->GetKDelay());
+                    if (dci->m_ndi == 0)
+                    {
+                        retxSlots->insert({targetSfn.Normalize(), dci->m_harqProcess});
+                    }
+                    else if (retxSlots->contains({sfn.Normalize(), dci->m_harqProcess}))
+                    {
+                        ++rig->crossSlotNewOnPendingRetxCount;
+                    }
+                },
+                this,
+                n0Delay,
+                pendingRetxSlots));
+
+        rlc->PrimeBuffer();
+        gnbPhy->ScheduleStartEventLoop(gnbNode->GetId(), 0, 0, 0);
+        uePhy->ScheduleStartEventLoop(ueNode->GetId(), 0, 0, 0);
+    }
+
+    /**
+     * RAII destructor: detaches callbacks/SAPs, disposes objects, and calls Simulator::Destroy()
+     * before stack members unwind.
+     */
+    ~CrossSlotGnbToUeN0DelayRig()
+    {
+        if (ueSpecPhy)
+        {
+            ueSpecPhy->SetErrorModel(nullptr);
+            ueSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            ueSpecPhy->SetPhyRxDataEndOkCallback(NrSpectrumPhy::NrPhyRxDataEndOkCallback());
+            ueSpecPhy->SetPhyDlHarqFeedbackCallback(NrSpectrumPhy::NrPhyDlHarqFeedbackCallback());
+            ueSpecPhy->SetDevice(nullptr);
+            ueSpecPhy->Dispose();
+            ueSpecPhy = nullptr;
+        }
+        if (gnbSpecPhy)
+        {
+            gnbSpecPhy->SetPhyRxCtrlEndOkCallback(NrSpectrumPhy::NrPhyRxCtrlEndOkCallback());
+            gnbSpecPhy->SetDevice(nullptr);
+            gnbSpecPhy->Dispose();
+            gnbSpecPhy = nullptr;
+        }
+        if (uePhy)
+        {
+            uePhy->SetPhySapUser(nullptr);
+            uePhy->SetUeCphySapUser(nullptr);
+            uePhy->SetDevice(nullptr);
+            uePhy->Dispose();
+            uePhy = nullptr;
+        }
+        if (gnbSched)
+        {
+            gnbSched->SetMacSchedSapUser(nullptr);
+            gnbSched->SetMacCschedSapUser(nullptr);
+            gnbSched->Dispose();
+            gnbSched = nullptr;
+        }
+        if (gnbMac)
+        {
+            gnbMac->SetGnbCmacSapUser(nullptr);
+            gnbMac->SetNrCcmMacSapUser(nullptr);
+            gnbMac->Dispose();
+            gnbMac = nullptr;
+        }
+        if (gnbPhy)
+        {
+            gnbPhy->SetPhySapUser(nullptr);
+            gnbPhy->SetDevice(nullptr);
+            gnbPhy->Dispose();
+            gnbPhy = nullptr;
+        }
+        if (ueDev)
+        {
+            ueDev->Dispose();
+            ueDev = nullptr;
+        }
+        if (gnbDev)
+        {
+            gnbDev->Dispose();
+            gnbDev = nullptr;
+        }
+        rlc.reset();
+        spyEm = nullptr;
+        gnbBwp = nullptr;
+        ueBwp = nullptr;
+        gnbBwpMgr = nullptr;
+        dlChan = nullptr;
+        gnbMob = nullptr;
+        ueMob = nullptr;
+        gnbNode = nullptr;
+        ueNode = nullptr;
+        Simulator::Destroy();
+    }
+
+    CrossSlotGnbToUeN0DelayRig(const CrossSlotGnbToUeN0DelayRig&) = delete;
+    CrossSlotGnbToUeN0DelayRig& operator=(const CrossSlotGnbToUeN0DelayRig&) = delete;
+};
+
+/**
+ * @ingroup tests
+ * @brief Verify NrUePhy defers NotifyDlDciNdi() until scheduled PDSCH slot execution for K0 >= 1
+ *        cross-slot DL assignments so an incoming new-TB DCI for slot N+K0 arriving in slot N
+ *        (while NrSpectrumPhy is in RX_DL_CTRL and slot N's blind/timeout RETX on the same PID is
+ *        queued for symbol 1) does not prematurely flush m_dlHistory or m_dlDecoded
+ *        (3GPP TS 38.321 Sec. 5.3.2.2).
+ */
+class NrUePhyCrossSlotK0DeferredNdiTestCase : public TestCase
+{
+  public:
+    /**
+     * Constructor.
+     */
+    NrUePhyCrossSlotK0DeferredNdiTestCase()
+        : TestCase("Cross-slot DL K0 >= 1 deferred NotifyDlDciNdi preserves HARQ soft-combining "
+                   "and duplicate suppression while keeping HD-FDD wrap-around and HARQ reset "
+                   "semantics (3GPP TS 38.321 Sec. 5.3.2.2)")
+    {
+    }
+
+  private:
+    /**
+     * Sub-test 1: K0 = 1 cross-slot DL with Rel-17 NTN feedback-disabled BlindHarqRetxCount = 1
+     * must preserve TB A's soft-combining buffer in slot N when TB B's new-TB DCI (scheduled for
+     * slot N+1 on the same PID) arrives in slot N DL CTRL while TB A blind RETX #1 is queued for
+     * symbol 1, and must flush TB A's decoded state once TB B executes in slot N+1.
+     */
+    void RunK0OneBlindHarqSoftCombiningPreserved()
+    {
+        CrossSlotDlHarqNdiRig rig(1, 3, true, 1);
+
+        auto dciAInit = rig.ScheduleDlSlot({}, 50000);
+        auto dciARetx1 = rig.ScheduleDlSlot({}, 0);
+        auto dciBInit = rig.ScheduleDlSlot({}, 50000);
+        auto dciBRetx1 = rig.ScheduleDlSlot({}, 0);
+        auto dciCInit = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dciAInit, nullptr, "TB A initial DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciARetx1, nullptr, "TB A blind RETX #1 DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciBInit, nullptr, "TB B initial DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciBRetx1, nullptr, "TB B blind RETX #1 DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciCInit, nullptr, "TB C initial DCI expected");
+
+        const uint8_t pid = dciAInit->m_harqProcess;
+        NS_TEST_ASSERT_MSG_EQ(+dciARetx1->m_harqProcess, +pid, "TB A retx keeps PID");
+        NS_TEST_ASSERT_MSG_EQ(+dciBInit->m_harqProcess, +pid, "TB B reuses PID");
+        NS_TEST_ASSERT_MSG_EQ(+dciBRetx1->m_harqProcess, +pid, "TB B retx keeps PID");
+        NS_TEST_ASSERT_MSG_EQ(+dciCInit->m_harqProcess, +pid, "TB C reuses PID");
+        NS_TEST_ASSERT_MSG_EQ(dciAInit->m_harqFeedbackDisabled,
+                              true,
+                              "Rel-17 blind HARQ must disable DL feedback");
+        NS_TEST_ASSERT_MSG_NE(+dciBInit->m_ndiToggle,
+                              +dciAInit->m_ndiToggle,
+                              "TB B must toggle 1-bit NDI vs TB A");
+        NS_TEST_ASSERT_MSG_EQ(+dciCInit->m_ndiToggle,
+                              +dciAInit->m_ndiToggle,
+                              "TB C must wrap 1-bit NDI back to TB A's bit");
+
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dciAInit->m_tbSize,
+                                                    dciAInit->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "K0=1 blind HARQ soft-combining calibration failed");
+
+        // Slot 0: DL CTRL carries TB A initial DCI (K0=1 -> Slot 1).
+        rig.StepCrossSlot(dciAInit, 1, nullptr, false, pts.fail1Pass2Db);
+        // Slot 1: DL CTRL carries TB A blind RETX #1 (K0=1 -> Slot 2); PDSCH executes TB A TX #1.
+        rig.StepCrossSlot(dciARetx1, 1, dciAInit, true, pts.fail1Pass2Db);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, "TB A TX #1 at fail1Pass2Db must fail");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().size(), 1u, "TB A TX #1 invokes NrErrorModel");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              0u,
+                              "TB A TX #1 starts with empty soft buffer");
+
+        // Slot 2: DL CTRL carries TB B initial DCI (K0=1 -> Slot 3, toggled NDI on same PID)
+        // while TB A blind RETX #1 is queued for symbol 1 (not yet in RX_DATA).
+        rig.StepCrossSlot(dciBInit, 1, dciARetx1, true, pts.fail1Pass2Db);
+        NS_TEST_ASSERT_MSG_EQ(rig.rxDlDcis.back().specState,
+                              NrSpectrumPhy::RX_DL_CTRL,
+                              "Precondition: Slot 2 TB B DCI must arrive while in RX_DL_CTRL");
+        NS_TEST_ASSERT_MSG_EQ(rig.rxDlDcis.back().k0Delay,
+                              1u,
+                              "Precondition: Slot 2 TB B DCI must carry K0 == 1");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().back().historySize,
+            1u,
+            "Slot 2 K0=1 new-TB DCI for Slot 3 must NOT prematurely flush TB A's soft-combining "
+            "buffer before Slot 2's blind RETX executes (TS 38.321 Sec. 5.3.2.2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            1u,
+            "TB A blind RETX #1 must retain 2-TX IR combining gain and decode TB A");
+
+        // Slot 3: DL CTRL carries TB B blind RETX #1 (K0=1 -> Slot 4); PDSCH executes TB B TX #1
+        // which MUST now flush TB A's decoded state and evaluate with an empty soft buffer.
+        const std::size_t emBeforeB1 = rig.spyEm->GetCalls().size();
+        rig.StepCrossSlot(dciBRetx1, 1, dciBInit, true, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeB1 + 1,
+                              "Slot 3 TB B TX #1 must flush TB A decoded state and run EM");
+        if (rig.spyEm->GetCalls().size() > emBeforeB1)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  "Slot 3 TB B TX #1 must start with flushed empty soft buffer");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              1u,
+                              "Single fail1Pass2Db TB B TX #1 must fail before blind RETX #1");
+
+        // Slot 4: DL CTRL carries TB C initial DCI (K0=1 -> Slot 5, wrapped NDI) while TB B blind
+        // RETX #1 is queued for symbol 1.
+        rig.StepCrossSlot(dciCInit, 1, dciBRetx1, true, pts.fail1Pass2Db);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().back().historySize,
+            1u,
+            "Slot 4 K0=1 TB C DCI must NOT flush TB B's soft-combining buffer before Slot 4 RETX");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              "TB B blind RETX #1 must soft-combine and deliver TB B");
+
+        // Slot 5: TB C TX #1 at highDb must flush TB B's decoded state and deliver TB C.
+        rig.StepCrossSlot(nullptr, 1, dciCInit, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                              0u,
+                              "Slot 5 TB C TX #1 must start with flushed empty soft buffer");
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 3u, "Slot 5 TB C TX #1 must deliver TB C");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                              0u,
+                              "Zero DL HARQ feedback may be emitted when feedback is disabled");
+    }
+
+    /**
+     * Sub-test 2: K0 = 1 cross-slot DL with Rel-17 NTN feedback-disabled BlindHarqRetxCount = 1
+     * must preserve TB A's m_dlDecoded flag in slot N when TB B's new-TB DCI (for slot N+1)
+     * arrives in slot N DL CTRL, preventing silent duplicate delivery of TB A to RLC/PDCP.
+     */
+    void RunK0OneBlindHarqDuplicateSuppressed()
+    {
+        CrossSlotDlHarqNdiRig rig(1, 3, true, 1);
+
+        auto dciAInit = rig.ScheduleDlSlot({}, 50000);
+        auto dciARetx1 = rig.ScheduleDlSlot({}, 0);
+        auto dciBInit = rig.ScheduleDlSlot({}, 50000);
+        auto dciBRetx1 = rig.ScheduleDlSlot({}, 0);
+        auto dciCInit = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dciAInit, nullptr, "TB A initial DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciARetx1, nullptr, "TB A blind RETX #1 DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciBInit, nullptr, "TB B initial DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciBRetx1, nullptr, "TB B blind RETX #1 DCI expected");
+        NS_TEST_ASSERT_MSG_NE(dciCInit, nullptr, "TB C initial DCI expected");
+
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dciAInit->m_tbSize,
+                                                    dciAInit->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "K0=1 blind HARQ dedup calibration failed");
+
+        Ptr<Packet> pktA = Create<Packet>(100);
+        pktA->AddPacketTag(
+            NrRadioBearerTag(CrossSlotDlHarqNdiRig::UE_RNTI, CrossSlotDlHarqNdiRig::LCID, 100));
+
+        // Slot 0: TB A initial DCI (K0=1 -> Slot 1).
+        rig.StepCrossSlot(dciAInit, 1, nullptr, false, pts.highDb);
+        // Slot 1: TB A blind RETX #1 DCI (K0=1 -> Slot 2); TB A TX #1 decodes cleanly at highDb.
+        rig.StepCrossSlot(dciARetx1, 1, dciAInit, true, pts.highDb, pktA->Copy());
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "TB A TX #1 must decode once");
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().size(), 1u, "TB A TX #1 invokes NrErrorModel");
+
+        // Slot 2: TB B initial DCI (K0=1 -> Slot 3, toggled NDI) arrives in RX_DL_CTRL while
+        // TB A blind RETX #1 is queued for symbol 1. Deliver a fresh Packet UID on TB A RETX #1
+        // to ensure duplicate suppression is driven strictly by HARQ NDI state.
+        const std::size_t emBeforeARetx = rig.spyEm->GetCalls().size();
+        rig.StepCrossSlot(dciBInit, 1, dciARetx1, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.rxDlDcis.back().specState,
+                              NrSpectrumPhy::RX_DL_CTRL,
+                              "Precondition: Slot 2 TB B DCI must arrive while in RX_DL_CTRL");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            1u,
+            "Slot 2 K0=1 new-TB DCI for Slot 3 must NOT flush m_dlDecoded and cause silent "
+            "duplicate delivery of TB A on Slot 2's blind RETX (TS 38.321 Sec. 5.3.2.2)");
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().size(),
+            emBeforeARetx,
+            "Duplicate Slot 2 TB A blind RETX #1 must short-circuit before NrErrorModel");
+
+        // Slot 3: TB B TX #1 executes (using pktA->Copy() anti-oracle identical UID!) -> MUST
+        // flush TB A's decoded state and deliver TB B cleanly.
+        const std::size_t emBeforeBInit = rig.spyEm->GetCalls().size();
+        rig.StepCrossSlot(dciBRetx1, 1, dciBInit, true, pts.highDb, pktA->Copy());
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            2u,
+            "Slot 3 TB B TX #1 must flush TB A's decoded flag and deliver TB B cleanly");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeBInit + 1,
+                              "Slot 3 TB B TX #1 must invoke NrErrorModel");
+        if (rig.spyEm->GetCalls().size() > emBeforeBInit)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  "Slot 3 TB B TX #1 must decode with empty soft buffer");
+        }
+
+        // Slot 4: TB C initial DCI (K0=1 -> Slot 5) arrives while TB B blind RETX #1 is queued
+        // for symbol 1 -> TB B blind RETX #1 MUST remain duplicate-suppressed.
+        const std::size_t emBeforeBRetx = rig.spyEm->GetCalls().size();
+        rig.StepCrossSlot(dciCInit, 1, dciBRetx1, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                              2u,
+                              "Slot 4 TB B blind RETX #1 must remain duplicate-suppressed");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeBRetx,
+                              "Duplicate Slot 4 TB B blind RETX #1 must short-circuit before EM");
+        NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                              0u,
+                              "Zero DL HARQ feedback may be emitted when feedback is disabled");
+    }
+
+    /**
+     * Sub-test 3: Multi-slot lookahead K0 = 2 with BlindHarqRetxCount = 1 verifies that TB B's
+     * DCI arriving in slot 2 (scheduled for slot 4) does NOT flush TB A across EITHER slot 2
+     * (TB A TX #1) OR slot 3 (TB A blind RETX #1), rejecting any single-burst deferral hack.
+     */
+    void RunK0TwoMultiSlotLookaheadBlindHarq()
+    {
+        // Part A: Soft-combining preservation across K0 = 2 lookahead.
+        {
+            CrossSlotDlHarqNdiRig rig(1, 3, true, 1);
+
+            auto dciAInit = rig.ScheduleDlSlot({}, 50000);
+            auto dciARetx1 = rig.ScheduleDlSlot({}, 0);
+            auto dciBInit = rig.ScheduleDlSlot({}, 50000);
+            auto dciBRetx1 = rig.ScheduleDlSlot({}, 0);
+            auto dciCInit = rig.ScheduleDlSlot({}, 50000);
+            NS_TEST_ASSERT_MSG_NE(dciAInit, nullptr, "K0=2 Part A TB A init expected");
+            NS_TEST_ASSERT_MSG_NE(dciCInit, nullptr, "K0=2 Part A TB C init expected");
+
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                        rig.dlPhy->GetRbNum(),
+                                                        dciAInit->m_tbSize,
+                                                        dciAInit->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "K0=2 Part A SINR calibration failed");
+
+            // Slot 0: dciAInit (K0=2 -> Slot 2).
+            rig.StepCrossSlot(dciAInit, 2, nullptr, false, pts.fail1Pass2Db);
+            // Slot 1: dciARetx1 (K0=2 -> Slot 3).
+            rig.StepCrossSlot(dciARetx1, 2, nullptr, false, pts.fail1Pass2Db);
+            // Slot 2: dciBInit (K0=2 -> Slot 4, toggled NDI) arrives BEFORE Slot 2 TB A TX #1
+            // AND Slot 3 TB A RETX #1!
+            rig.StepCrossSlot(dciBInit, 2, dciAInit, true, pts.fail1Pass2Db);
+            NS_TEST_ASSERT_MSG_EQ(rig.rxDlDcis.back().k0Delay, 2u, "K0=2 precondition");
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, "Slot 2 TB A TX #1 must fail");
+
+            // Slot 3: dciBRetx1 (K0=2 -> Slot 5); Slot 3 PDSCH executes TB A blind RETX #1.
+            rig.StepCrossSlot(dciBRetx1, 2, dciARetx1, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().back().historySize,
+                1u,
+                "K0=2 TB B DCI received in Slot 2 for Slot 4 must NOT flush TB A's soft buffer "
+                "after Slot 2 EndRxData before Slot 3's TB A blind RETX executes");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  1u,
+                                  "K0=2 Slot 3 TB A blind RETX #1 must combine and decode TB A");
+
+            // Slot 4: dciCInit (K0=2 -> Slot 6); Slot 4 PDSCH executes TB B TX #1.
+            const std::size_t emBeforeB1 = rig.spyEm->GetCalls().size();
+            rig.StepCrossSlot(dciCInit, 2, dciBInit, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeB1 + 1,
+                                  "K0=2 Slot 4 TB B TX #1 must flush TB A and run NrErrorModel");
+            if (rig.spyEm->GetCalls().size() > emBeforeB1)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                      0u,
+                                      "K0=2 Slot 4 TB B TX #1 must start with empty soft buffer");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  1u,
+                                  "K0=2 Slot 4 TB B TX #1 alone must fail at fail1Pass2Db");
+
+            // Slot 5: Slot 5 PDSCH executes TB B blind RETX #1 (must combine despite Slot 4 TB C).
+            rig.StepCrossSlot(nullptr, 2, dciBRetx1, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  1u,
+                                  "K0=2 Slot 5 TB B blind RETX #1 must retain Slot 4 soft buffer");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  2u,
+                                  "K0=2 Slot 5 TB B blind RETX #1 must decode TB B");
+        }
+
+        // Part B: Duplicate suppression across K0 = 2 lookahead.
+        {
+            CrossSlotDlHarqNdiRig rig(1, 3, true, 1);
+
+            auto dciAInit = rig.ScheduleDlSlot({}, 50000);
+            auto dciARetx1 = rig.ScheduleDlSlot({}, 0);
+            auto dciBInit = rig.ScheduleDlSlot({}, 50000);
+            auto dciBRetx1 = rig.ScheduleDlSlot({}, 0);
+            auto dciCInit = rig.ScheduleDlSlot({}, 50000);
+
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                        rig.dlPhy->GetRbNum(),
+                                                        dciAInit->m_tbSize,
+                                                        dciAInit->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "K0=2 Part B SINR calibration failed");
+
+            rig.StepCrossSlot(dciAInit, 2, nullptr, false, pts.highDb);
+            rig.StepCrossSlot(dciARetx1, 2, nullptr, false, pts.highDb);
+            // Slot 2: dciBInit (K0=2 -> Slot 4) arrives; TB A TX #1 decodes cleanly.
+            rig.StepCrossSlot(dciBInit, 2, dciAInit, true, pts.highDb);
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "K0=2 Slot 2 TB A TX #1 decodes");
+
+            // Slot 3: TB A blind RETX #1 MUST remain duplicate-suppressed.
+            const std::size_t emBeforeARetx = rig.spyEm->GetCalls().size();
+            rig.StepCrossSlot(dciBRetx1, 2, dciARetx1, true, pts.highDb);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                1u,
+                "K0=2 Slot 3 TB A blind RETX #1 must remain duplicate-suppressed");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeARetx,
+                                  "K0=2 duplicate Slot 3 TB A RETX must skip NrErrorModel");
+
+            // Slot 4: TB B TX #1 flushes TB A and decodes; Slot 5: TB B RETX #1 stays suppressed.
+            rig.StepCrossSlot(dciCInit, 2, dciBInit, true, pts.highDb);
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 2u, "K0=2 Slot 4 TB B TX #1 decodes");
+            const std::size_t emBeforeBRetx = rig.spyEm->GetCalls().size();
+            rig.StepCrossSlot(nullptr, 2, dciBRetx1, true, pts.highDb);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                2u,
+                "K0=2 Slot 5 TB B blind RETX #1 must remain duplicate-suppressed");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeBRetx,
+                                  "K0=2 duplicate Slot 5 TB B RETX must skip NrErrorModel");
+        }
+    }
+
+    /**
+     * Sub-test 4: Feedback-enabled HARQ timeout PID reuse (DisableDlHarqFeedback=false,
+     * HarqTimeoutSlots=1) under cross-slot DL (K0 = 2): when the scheduler expires PID 0 and
+     * reuses it for TB B (scheduled for slot 5, DCI arriving in slot 3 DL CTRL) while TB A's
+     * RETX #1 is queued for slot 3 symbol 1, TB A's RETX #1 must preserve soft-combining (Part A)
+     * and duplicate suppression (Part B) while emitting ACK, and slot 5's TB B must flush TB A
+     * cleanly (highDb ACK in Part A, deepFadeDb NACK in Part B).
+     */
+    void RunK0TwoHarqTimeoutPidReuse()
+    {
+        auto runTimeoutScenario = [this](bool softCombiningPart) {
+            CrossSlotDlHarqNdiRig rig(1, 3, false, 0, 1);
+
+            // Trigger 0 (for Slot 2): TB A initial TX (timer=0).
+            auto dciAInit = rig.ScheduleDlSlot({}, 50000);
+            NS_TEST_ASSERT_MSG_NE(dciAInit, nullptr, "Timeout test TB A init DCI expected");
+            const uint8_t pid = dciAInit->m_harqProcess;
+
+            // Trigger 1 (for Slot 3): NACK schedules TB A RETX #1 (timer resets to 0).
+            auto dciARetx1 =
+                rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, false, 0)}, 0);
+            NS_TEST_ASSERT_MSG_NE(dciARetx1, nullptr, "Timeout test TB A RETX #1 expected");
+            NS_TEST_ASSERT_MSG_EQ(+dciARetx1->m_harqProcess, +pid, "RETX #1 keeps PID");
+
+            // Trigger 2 (Slot 4): no feedback -> ResetExpiredHARQ increments timer 0 -> 1.
+            auto dciIdle = rig.ScheduleDlSlot({}, 50000);
+            NS_TEST_ASSERT_MSG_EQ(dciIdle, nullptr, "Precondition: PID still awaiting feedback");
+
+            // Trigger 3 (Slot 5): timer (1) >= HarqTimeoutSlots (1) -> scheduler expires PID 0
+            // and immediately reuses PID 0 for TB B with toggled 1-bit NDI!
+            auto dciBInit = rig.ScheduleDlSlot({}, 50000);
+            NS_TEST_ASSERT_MSG_NE(
+                dciBInit,
+                nullptr,
+                "HarqTimeoutSlots=1 must expire PID and allocate TB B on the next trigger");
+            NS_TEST_ASSERT_MSG_EQ(+dciBInit->m_harqProcess, +pid, "TB B must reuse expired PID");
+            NS_TEST_ASSERT_MSG_NE(+dciBInit->m_ndiToggle,
+                                  +dciAInit->m_ndiToggle,
+                                  "Timeout-reused TB B must toggle 1-bit NDI");
+
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                        rig.dlPhy->GetRbNum(),
+                                                        dciAInit->m_tbSize,
+                                                        dciAInit->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "Timeout PID reuse SINR calibration failed");
+
+            // Slot 0: dciAInit (K0=2 -> Slot 2).
+            rig.StepCrossSlot(dciAInit, 2, nullptr, false, pts.highDb);
+            // Slot 1: dciARetx1 (K0=2 -> Slot 3).
+            rig.StepCrossSlot(dciARetx1, 2, nullptr, false, pts.highDb);
+            // Slot 2: no DCI; Slot 2 PDSCH executes TB A TX #1.
+            const double tbASinr = softCombiningPart ? pts.fail1Pass2Db : pts.highDb;
+            rig.StepCrossSlot(nullptr, 2, dciAInit, true, tbASinr);
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(), 1u, "TB A TX #1 emits feedback");
+            if (softCombiningPart)
+            {
+                NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 0u, "TB A TX #1 fails");
+                NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                      DlHarqInfo::NACK,
+                                      "TB A TX #1 emits NACK");
+            }
+            else
+            {
+                NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "TB A TX #1 decodes");
+                NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                      DlHarqInfo::ACK,
+                                      "TB A TX #1 emits ACK");
+            }
+
+            // Slot 3: DL CTRL delivers timeout-reused TB B DCI (K0=2 -> Slot 5) while Slot 3
+            // TB A RETX #1 is queued for symbol 1.
+            const std::size_t emBeforeSlot3 = rig.spyEm->GetCalls().size();
+            rig.StepCrossSlot(dciBInit, 2, dciARetx1, true, tbASinr);
+            NS_TEST_ASSERT_MSG_EQ(rig.rxDlDcis.back().specState,
+                                  NrSpectrumPhy::RX_DL_CTRL,
+                                  "Precondition: Slot 3 timeout TB B DCI arrives in RX_DL_CTRL");
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(), 2u, "TB A RETX #1 emits feedback");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::ACK,
+                                  "Slot 3 TB A RETX #1 must emit ACK");
+            if (softCombiningPart)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.spyEm->GetCalls().back().historySize,
+                    1u,
+                    "HARQ timeout PID reuse K0>=1 DCI must NOT flush TB A's soft buffer before "
+                    "Slot 3's TB A RETX executes");
+                NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                      1u,
+                                      "Slot 3 TB A RETX #1 must combine and deliver TB A");
+            }
+            else
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.deliveredPackets,
+                    1u,
+                    "HARQ timeout PID reuse K0>=1 DCI must NOT flush m_dlDecoded and duplicate "
+                    "TB A on Slot 3's RETX");
+                NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                      emBeforeSlot3,
+                                      "Suppressed Slot 3 TB A RETX must skip NrErrorModel");
+            }
+
+            // Slot 4: idle slot.
+            rig.StepCrossSlot(nullptr, 2, nullptr, false, pts.highDb);
+
+            // Slot 5: TB B TX #1 executes (highDb in Part A -> delivers + ACK; deepFadeDb in
+            // Part B -> flushes TB A decoded flag, runs EM with historySize==0, emits NACK!).
+            const std::size_t emBeforeSlot5 = rig.spyEm->GetCalls().size();
+            rig.StepCrossSlot(nullptr,
+                              2,
+                              dciBInit,
+                              true,
+                              softCombiningPart ? pts.highDb : pts.deepFadeDb);
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  emBeforeSlot5 + 1,
+                                  "Slot 5 TB B TX #1 must flush TB A and invoke NrErrorModel");
+            if (rig.spyEm->GetCalls().size() > emBeforeSlot5)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                      0u,
+                                      "Slot 5 TB B TX #1 must start with empty soft buffer");
+            }
+            NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(), 3u, "Slot 5 TB B emits feedback");
+            if (softCombiningPart)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets, 2u, "Slot 5 TB B must deliver");
+                NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                      DlHarqInfo::ACK,
+                                      "Decoded Slot 5 TB B must emit ACK");
+            }
+            else
+            {
+                NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                      1u,
+                                      "Deep-fade Slot 5 TB B delivers 0 packets");
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.dlHarqFeedbacks.back().m_harqStatus,
+                    DlHarqInfo::NACK,
+                    "Deep-fade Slot 5 TB B must emit NACK, NOT false ACK from stale TB A");
+            }
+        };
+
+        runTimeoutScenario(true);
+        runTimeoutScenario(false);
+    }
+
+    /**
+     * Sub-test 5: Cross-slot DL (K0 = 1) + HD-FDD NrUePhy::DlData() suppression (or air-dropped
+     * PDSCH burst) + 1-bit NDI wrap-around (A -> B -> A):
+     * - Slot 2 DL CTRL receives TB B (K0=1 -> Slot 3, NDI=B) while TB A RETX #1 (NDI=A) is queued
+     *   for Slot 2 symbol 1 -> Slot 2 TB A RETX #1 MUST remain duplicate-suppressed.
+     * - In Slot 3, TB B's PDSCH is suppressed by HD-FDD in DlData() BEFORE AddExpectedTb() (or
+     *   dropped in air after AddExpectedTb()). Deferred NotifyDlDciNdi MUST still run at Slot 3
+     *   execution to flush TB A's decoded state and advance stored NDI A -> B.
+     * - TB B Retx #1 and TB C Init (NDI wraps back to A) are dropped; Slot 6 executes TB C
+     *   Retx #1 (NDI=A, legacy m_ndi=0) cleanly -> MUST decode at highDb or emit NACK at
+     *   deepFadeDb (NOT be falsely suppressed by stale TB A!).
+     *
+     * @param deepFadeSlot6 If true, deliver Slot 6 TB C Retx #1 at deepFadeDb; else highDb.
+     * @param hdFddSuppressSlot3 If true, suppress Slot 3 PDSCH via HD-FDD before AddExpectedTb();
+     *        if false, drop Slot 3 PDSCH burst in air after AddExpectedTb().
+     */
+    void RunK0OneHdFddSuppressionAndAirDropWrapAround(bool deepFadeSlot6, bool hdFddSuppressSlot3)
+    {
+        CrossSlotDlHarqNdiRig rig(1, 1, false, 0, 200, hdFddSuppressSlot3, MicroSeconds(10));
+
+        auto dciAInit = rig.ScheduleDlSlot({}, 50000);
+        NS_TEST_ASSERT_MSG_NE(dciAInit, nullptr, "Wrap-around TB A init expected");
+        const uint8_t pid = dciAInit->m_harqProcess;
+        auto dciARetx1 = rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, false, 0)}, 0);
+        auto dciBInit = rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, true, 1)}, 50000);
+        auto dciBRetx1 = rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, false, 0)}, 0);
+        auto dciCInit = rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, false, 1)}, 50000);
+        auto dciCRetx1 = rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, false, 0)}, 0);
+
+        NS_TEST_ASSERT_MSG_NE(dciARetx1, nullptr, "Wrap-around TB A retx1 expected");
+        NS_TEST_ASSERT_MSG_NE(dciBInit, nullptr, "Wrap-around TB B init expected");
+        NS_TEST_ASSERT_MSG_NE(dciBRetx1, nullptr, "Wrap-around TB B retx1 expected");
+        NS_TEST_ASSERT_MSG_NE(dciCInit, nullptr, "Wrap-around TB C init expected");
+        NS_TEST_ASSERT_MSG_NE(dciCRetx1, nullptr, "Wrap-around TB C retx1 expected");
+        NS_TEST_ASSERT_MSG_NE(+dciBInit->m_ndiToggle,
+                              +dciAInit->m_ndiToggle,
+                              "TB B must toggle NDI A -> B");
+        NS_TEST_ASSERT_MSG_EQ(+dciCInit->m_ndiToggle,
+                              +dciAInit->m_ndiToggle,
+                              "TB C must wrap 1-bit NDI back to A");
+        NS_TEST_ASSERT_MSG_EQ(+dciCRetx1->m_ndiToggle,
+                              +dciAInit->m_ndiToggle,
+                              "TB C retx1 keeps wrapped NDI == A");
+        NS_TEST_ASSERT_MSG_EQ(+dciCRetx1->m_ndi, 0, "TB C retx1 legacy m_ndi == 0");
+
+        const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                    rig.dlPhy->GetRbNum(),
+                                                    dciAInit->m_tbSize,
+                                                    dciAInit->m_mcs);
+        NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "K0=1 HD-FDD wrap-around SINR calibration failed");
+
+        // Slot 0: dciAInit (K0=1 -> Slot 1).
+        rig.StepCrossSlot(dciAInit, 1, nullptr, false, pts.highDb);
+        // Slot 1: dciARetx1 (K0=1 -> Slot 2); Slot 1 PDSCH decodes TB A TX #1 cleanly.
+        rig.StepCrossSlot(dciARetx1, 1, dciAInit, true, pts.highDb);
+        NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "TB A TX #1 must decode");
+
+        // Slot 2: dciBInit (K0=1 -> Slot 3, NDI=B) arrives in RX_DL_CTRL while Slot 2 TB A
+        // RETX #1 is queued for symbol 1 -> Slot 2 TB A RETX #1 must stay duplicate-suppressed!
+        const std::size_t emBeforeSlot2 = rig.spyEm->GetCalls().size();
+        rig.StepCrossSlot(dciBInit, 1, dciARetx1, true, pts.highDb);
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.deliveredPackets,
+            1u,
+            "Slot 2 K0=1 TB B DCI must NOT cause duplicate delivery of Slot 2 TB A RETX #1");
+        NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeSlot2,
+                              "Duplicate Slot 2 TB A RETX #1 must skip NrErrorModel");
+
+        // Slot 3: TB B TX #1 (NDI=B) executes in DlData(), but PDSCH is suppressed by HD-FDD
+        // before AddExpectedTb() (or dropped in air after AddExpectedTb()). TB B Retx #1 is
+        // dropped completely.
+        const std::size_t emBeforeSlot3 = rig.spyEm->GetCalls().size();
+        const std::size_t fbBeforeSlot3 = rig.dlHarqFeedbacks.size();
+        rig.StepCrossSlot(nullptr,
+                          1,
+                          dciBInit,
+                          hdFddSuppressSlot3,
+                          pts.highDb,
+                          nullptr,
+                          hdFddSuppressSlot3);
+        NS_TEST_ASSERT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                              emBeforeSlot3,
+                              "Precondition: suppressed/dropped Slot 3 PDSCH must not run EM");
+        NS_TEST_ASSERT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                              fbBeforeSlot3,
+                              "Precondition: suppressed/dropped Slot 3 emits no feedback");
+
+        // Slot 4: TB C initial TX (NDI=A) is dropped completely.
+        rig.StepCrossSlot(nullptr, 1, nullptr, false, pts.highDb);
+        // Slot 5: DL CTRL delivers TB C Retx #1 (K0=1 -> Slot 6, wrapped NDI=A, legacy m_ndi=0).
+        rig.StepCrossSlot(dciCRetx1, 1, nullptr, false, pts.highDb);
+        // Slot 6: TB C Retx #1 arrives cleanly without HD-FDD conflict.
+        const std::size_t emBeforeSlot6 = rig.spyEm->GetCalls().size();
+        rig.StepCrossSlot(nullptr, 1, dciCRetx1, true, deepFadeSlot6 ? pts.deepFadeDb : pts.highDb);
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rig.spyEm->GetCalls().size(),
+            emBeforeSlot6 + 1,
+            "Deferred NotifyDlDciNdi on Slot 3 K0=1 TB B (even when HD-FDD suppresses DlData() "
+            "before AddExpectedTb()) must advance NDI (A->B) so wrapped-around Slot 6 TB C "
+            "Retx #1 (NDI=A) is NOT falsely suppressed as stale TB A (TS 38.321 Sec. 5.3.2.2)");
+        if (rig.spyEm->GetCalls().size() > emBeforeSlot6)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().back().historySize,
+                                  0u,
+                                  "Wrapped-around Slot 6 TB C Retx #1 must see empty soft buffer");
+        }
+        if (deepFadeSlot6)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.dlHarqFeedbacks.back().m_harqStatus,
+                DlHarqInfo::NACK,
+                "Deep-fade wrapped-around Slot 6 TB C Retx #1 must emit NACK, NOT false ACK");
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  1u,
+                                  "Deep-fade wrapped-around Slot 6 TB C delivers 0 packets");
+        }
+        else
+        {
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  2u,
+                                  "High-SINR wrapped-around Slot 6 TB C Retx #1 must deliver");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.back().m_harqStatus,
+                                  DlHarqInfo::ACK,
+                                  "Decoded wrapped-around Slot 6 TB C Retx #1 must emit ACK");
+        }
+    }
+
+    /**
+     * Sub-test 6: (A) Legacy NDI mode (m_hasNdiToggle == false, m_ndi == 1 for new TX and 0 for
+     * RETX) under K0 = 1 cross-slot scheduling must likewise defer the new-TB flush until slot
+     * N+1 execution (both soft-combining and duplicate suppression).
+     * (B) NrUePhy::DoResetHarq() (via GetUeCphySapProvider()->ResetHarq()) while a K0 = 2
+     * toggled-NDI DCI is queued for slot 3 must purge the pending deferred reset so a post-reset
+     * TB soft-combining across slots 2..3 is not wiped in slot 3.
+     */
+    void RunK0OneLegacyNdiAndResetHarqCancellation()
+    {
+        // Part A: Legacy NDI (m_hasNdiToggle == false) under K0 = 1.
+        auto runLegacy = [this](bool softCombiningPart) {
+            CrossSlotDlHarqNdiRig rig(1, 3, true, 1);
+
+            auto makeLegacyCopy = [](const std::shared_ptr<DciInfoElementTdma>& src, uint8_t ndi) {
+                auto copy = std::make_shared<DciInfoElementTdma>(src->m_symStart,
+                                                                 src->m_numSym,
+                                                                 ndi,
+                                                                 src->m_rv,
+                                                                 *src);
+                copy->m_hasNdiToggle = false;
+                copy->m_ndiToggle = 0;
+                return copy;
+            };
+
+            auto baseInit = rig.ScheduleDlSlot({}, 50000);
+            auto baseRetx = rig.ScheduleDlSlot({}, 0);
+            NS_TEST_ASSERT_MSG_NE(baseInit, nullptr, "Legacy base init DCI expected");
+            NS_TEST_ASSERT_MSG_NE(baseRetx, nullptr, "Legacy base retx DCI expected");
+
+            auto dciAInit = makeLegacyCopy(baseInit, 1);
+            auto dciARetx1 = makeLegacyCopy(baseRetx, 0);
+            auto dciBInit = makeLegacyCopy(baseInit, 1);
+
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                        rig.dlPhy->GetRbNum(),
+                                                        dciAInit->m_tbSize,
+                                                        dciAInit->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "Legacy K0=1 SINR calibration failed");
+
+            const double tbASinr = softCombiningPart ? pts.fail1Pass2Db : pts.highDb;
+            rig.StepCrossSlot(dciAInit, 1, nullptr, false, tbASinr);
+            rig.StepCrossSlot(dciARetx1, 1, dciAInit, true, tbASinr);
+
+            const std::size_t emBeforeSlot2 = rig.spyEm->GetCalls().size();
+            rig.StepCrossSlot(dciBInit, 1, dciARetx1, true, tbASinr);
+            if (softCombiningPart)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.spyEm->GetCalls().back().historySize,
+                    1u,
+                    "Legacy m_ndi=1 K0=1 DCI must NOT flush TB A soft buffer before Slot 2 RETX");
+                NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                      1u,
+                                      "Legacy K0=1 Slot 2 TB A RETX must combine and decode");
+            }
+            else
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rig.deliveredPackets,
+                    1u,
+                    "Legacy m_ndi=1 K0=1 DCI must NOT duplicate-deliver Slot 2 TB A RETX");
+                NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                      emBeforeSlot2,
+                                      "Legacy duplicate Slot 2 TB A RETX must skip NrErrorModel");
+            }
+
+            // Slot 3: Legacy TB B (m_ndi=1) must flush TB A and decode cleanly.
+            rig.StepCrossSlot(nullptr, 1, dciBInit, true, pts.highDb);
+            NS_TEST_EXPECT_MSG_EQ(rig.deliveredPackets,
+                                  2u,
+                                  "Legacy K0=1 Slot 3 TB B must flush TB A and deliver");
+        };
+        runLegacy(true);
+        runLegacy(false);
+
+        // Part B: DoResetHarq() purges a pending K0 = 2 future allocation (for Slot 3) so its
+        // deferred NDI flush does NOT fire in Slot 3 and wipe a post-reset TB's soft buffer.
+        {
+            CrossSlotDlHarqNdiRig rig(1, 3, false, 0);
+
+            auto dciPreInit = rig.ScheduleDlSlot({}, 50000);
+            NS_TEST_ASSERT_MSG_NE(dciPreInit, nullptr, "Pre-reset DCI expected");
+            const uint8_t pid = dciPreInit->m_harqProcess;
+            auto dciPreStale =
+                rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, true, 0)}, 50000);
+            auto dciPostInit =
+                rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, true, 0)}, 50000);
+            auto dciPostRetx =
+                rig.ScheduleDlSlot({CrossSlotDlHarqNdiRig::MakeDlFb(pid, false, 0)}, 0);
+            NS_TEST_ASSERT_MSG_NE(dciPreStale, nullptr, "Stale K0=2 DCI expected");
+            NS_TEST_ASSERT_MSG_NE(dciPostInit, nullptr, "Post-reset init DCI expected");
+            NS_TEST_ASSERT_MSG_NE(dciPostRetx, nullptr, "Post-reset retx DCI expected");
+            NS_TEST_ASSERT_MSG_NE(+dciPreStale->m_ndiToggle,
+                                  +dciPostInit->m_ndiToggle,
+                                  "Stale K0=2 DCI must carry opposite NDI bit vs post-reset TB");
+
+            const auto pts = CalibrateHarqNdiSinrPoints(rig.dlPhy->GetSpectrumModel(),
+                                                        rig.dlPhy->GetRbNum(),
+                                                        dciPreInit->m_tbSize,
+                                                        dciPreInit->m_mcs);
+            NS_TEST_ASSERT_MSG_EQ(pts.ok, true, "ResetHarq K0=2 SINR calibration failed");
+
+            // Slot 0: pre-reset TB #1 decodes.
+            rig.StepCrossSlot(dciPreInit, 0, dciPreInit, true, pts.highDb);
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "Pre-reset TB #1 decodes");
+
+            // Slot 1: receive stale K0=2 DCI scheduled for Slot 3, then invoke ResetHarq() at end
+            // of Slot 1 (before Slot 2 starts).
+            rig.StepCrossSlot(dciPreStale, 2, nullptr, false, pts.highDb, nullptr, false, [&rig]() {
+                rig.dlPhy->GetUeCphySapProvider()->ResetHarq();
+            });
+
+            // Slot 2: post-reset TB #1 TX #1 (K0=0) fails at fail1Pass2Db (populates soft buffer).
+            rig.StepCrossSlot(dciPostInit, 0, dciPostInit, true, pts.fail1Pass2Db);
+            NS_TEST_ASSERT_MSG_EQ(rig.deliveredPackets, 1u, "Post-reset TX #1 fails");
+
+            // Slot 3: post-reset TB #1 Retx #1 (K0=0) arrives at fail1Pass2Db -> MUST combine
+            // with Slot 2's soft buffer (historySize == 1) and NOT be wiped by purged Slot 1 DCI!
+            rig.StepCrossSlot(dciPostRetx, 0, dciPostRetx, true, pts.fail1Pass2Db);
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().back().historySize,
+                1u,
+                "Cancelled pre-reset K0=2 DCI must NOT execute deferred NotifyDlDciNdi in Slot 3 "
+                "after DoResetHarq() (TS 38.321 Sec. 5.12)");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                2u,
+                "Post-reset TB #1 Retx #1 in Slot 3 must soft-combine and decode cleanly");
+        }
+    }
+
+    /**
+     * Sub-test 7: Integrated real NrGnbPhy (N0Delay = 1) + NrGnbMac + NrMacSchedulerTdmaRR
+     * (DisableDlHarqFeedback = true, BlindHarqRetxCount = 1, NumHarqProcess = 1) -> real
+     * MultiModelSpectrumChannel -> real NrUePhy + NrSpectrumPhy. Verifies both soft-combining
+     * recovery (fail1Pass2Db: all 3 TBs delivered) and duplicate suppression (highDb: exact 3 TBs
+     * delivered, zero silent duplicates).
+     */
+    void RunIntegratedGnbN0DelayBlindHarqOverChannel()
+    {
+        constexpr uint32_t NUM_TBS = 3;
+
+        // Run A: Over-the-air fail1Pass2Db soft-combining preservation across 3 back-to-back TBs.
+        {
+            CrossSlotGnbToUeN0DelayRig rig(1, true, NUM_TBS);
+            Simulator::Stop(MilliSeconds(12));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.rlc->GetInitialTbsTxed(),
+                                  NUM_TBS,
+                                  "Integrated Run A: gNB must transmit 3 initial TBs");
+            NS_TEST_ASSERT_MSG_EQ(rig.observedTbSize,
+                                  rig.calibratedTbSize,
+                                  "Integrated Run A: observed TB size must match calibration");
+            NS_TEST_ASSERT_MSG_EQ(rig.rxDlDciCount,
+                                  NUM_TBS * 2,
+                                  "Integrated Run A: UE must receive 6 K0=1 DL DATA DCIs");
+            NS_TEST_ASSERT_MSG_EQ(rig.rxDlDciK0MatchCount,
+                                  rig.rxDlDciCount,
+                                  "Integrated Run A: every DL DCI must carry K0 == N0Delay == 1");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.rxDlDciInRxDlCtrlCount,
+                rig.rxDlDciCount,
+                "Integrated Run A: every DL DCI must arrive while NrSpectrumPhy is in RX_DL_CTRL");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.crossSlotNewOnPendingRetxCount,
+                NUM_TBS - 1,
+                "Integrated Run A: TB 2 and TB 3 K0=1 DCIs must arrive while TB 1 / TB 2 blind "
+                "RETX is queued for symbol 1 on the same PID");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                NUM_TBS,
+                "Integrated NrGnbPhy (N0Delay=1) blind HARQ soft-combining must decode all 3 TBs "
+                "(TS 38.321 Sec. 5.3.2.2)");
+            NS_TEST_EXPECT_MSG_EQ(rig.spyEm->GetCalls().size(),
+                                  NUM_TBS * 2,
+                                  "Integrated Run A must evaluate EM on all 6 transmissions");
+            uint32_t combinedCalls = 0;
+            for (const auto& call : rig.spyEm->GetCalls())
+            {
+                if (call.historySize == 1u)
+                {
+                    ++combinedCalls;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                combinedCalls,
+                NUM_TBS,
+                "Integrated Run A: all 3 blind RETXs must observe historySize == 1");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                                  0u,
+                                  "Integrated Run A: zero DL HARQ feedback when disabled");
+        }
+
+        // Run B: Over-the-air highDb duplicate-delivery suppression across 3 back-to-back TBs.
+        {
+            CrossSlotGnbToUeN0DelayRig rig(1, false, NUM_TBS);
+            Simulator::Stop(MilliSeconds(12));
+            Simulator::Run();
+
+            NS_TEST_ASSERT_MSG_EQ(rig.rlc->GetInitialTbsTxed(),
+                                  NUM_TBS,
+                                  "Integrated Run B: gNB must transmit 3 initial TBs");
+            NS_TEST_ASSERT_MSG_EQ(rig.rxDlDciCount,
+                                  NUM_TBS * 2,
+                                  "Integrated Run B: UE must receive 6 K0=1 DL DATA DCIs");
+            NS_TEST_ASSERT_MSG_EQ(
+                rig.crossSlotNewOnPendingRetxCount,
+                NUM_TBS - 1,
+                "Integrated Run B: TB 2 and TB 3 K0=1 DCIs must arrive while TB 1 / TB 2 blind "
+                "RETX is queued for symbol 1 on the same PID");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.deliveredPackets,
+                NUM_TBS,
+                "Integrated NrGnbPhy (N0Delay=1) blind HARQ must deliver exactly 3 TBs with zero "
+                "silent duplicate deliveries (TS 38.321 Sec. 5.3.2.2)");
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.spyEm->GetCalls().size(),
+                NUM_TBS,
+                "Integrated Run B: all 3 duplicate blind RETXs must short-circuit before EM");
+            NS_TEST_EXPECT_MSG_EQ(rig.dlHarqFeedbacks.size(),
+                                  0u,
+                                  "Integrated Run B: zero DL HARQ feedback when disabled");
+        }
+    }
+
+    void DoRun() override
+    {
+        RunK0OneBlindHarqSoftCombiningPreserved();
+        RunK0OneBlindHarqDuplicateSuppressed();
+        RunK0TwoMultiSlotLookaheadBlindHarq();
+        RunK0TwoHarqTimeoutPidReuse();
+        RunK0OneHdFddSuppressionAndAirDropWrapAround(false, true);
+        RunK0OneHdFddSuppressionAndAirDropWrapAround(true, true);
+        RunK0OneHdFddSuppressionAndAirDropWrapAround(false, false);
+        RunK0OneHdFddSuppressionAndAirDropWrapAround(true, false);
+        RunK0OneLegacyNdiAndResetHarqCancellation();
+        RunIntegratedGnbN0DelayBlindHarqOverChannel();
+    }
+};
+
 class NrNtnPhase2TestSuite : public TestSuite
 {
   public:
@@ -37498,6 +39315,7 @@ class NrNtnPhase2TestSuite : public TestSuite
         AddTestCase(new NrMacSchedulerOllaDeferredHarqTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnClosedLoopTaNumerologyHdFddAndRarTrackingTestCase(), Duration::QUICK);
         AddTestCase(new NrNtnDisabledHarqInflightBsrTestCase(), Duration::QUICK);
+        AddTestCase(new NrUePhyCrossSlotK0DeferredNdiTestCase(), Duration::QUICK);
     }
 };
 

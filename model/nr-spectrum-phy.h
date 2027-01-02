@@ -496,10 +496,10 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
                                     Time appliedTaOffset);
 
     /**
-     * @brief Process the 1-bit toggling NDI carried on a received DL DATA DCI immediately upon
-     *        PDCCH reception, flushing stale HARQ soft-combining history and decoded status if
-     *        NDI toggled even when the scheduled PDSCH is later dropped or HD-FDD-suppressed
-     *        before AddExpectedTb() (3GPP TS 38.321 Sec. 5.3.2.2).
+     * @brief Process the 1-bit toggling NDI carried on a scheduled DL DATA DCI upon PDSCH slot
+     *        execution, flushing stale HARQ soft-combining history and decoded status if NDI
+     *        toggled even when the scheduled PDSCH is dropped or HD-FDD-suppressed before
+     *        AddExpectedTb() (3GPP TS 38.321 Sec. 5.3.2.2).
      *
      * @param rnti UE RNTI addressed by the DL DCI.
      * @param harqProcessId HARQ process identifier.

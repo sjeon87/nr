@@ -774,16 +774,6 @@ NrUePhy::PhyCtrlMessagesReceived(const Ptr<NrControlMessage>& msg)
             return; // DCI not for me
         }
 
-        if (m_spectrumPhy && dciInfoElem->m_type == DciInfoElementTdma::DATA &&
-            dciInfoElem->m_rnti != 0 && dciInfoElem->m_rnti == m_rnti)
-        {
-            m_spectrumPhy->NotifyDlDciNdi(dciInfoElem->m_rnti,
-                                          dciInfoElem->m_harqProcess,
-                                          dciInfoElem->m_hasNdiToggle,
-                                          dciInfoElem->m_ndiToggle,
-                                          dciInfoElem->m_ndi);
-        }
-
         SfnSf dciSfn = m_currentSlot;
         uint32_t k0Delay = dciMsg->GetKDelay();
         dciSfn.Add(k0Delay);
@@ -1580,6 +1570,18 @@ NrUePhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
     {
         NS_LOG_DEBUG("Transmission scheduled before the UE disconnected");
         return varTtiDuration;
+    }
+
+    // 3GPP TS 38.321 Sec. 5.3.2.2: evaluate DL DCI NDI upon scheduled PDSCH execution (before
+    // HD-FDD suppression can skip AddExpectedTb()) so cross-slot K0 >= 1 assignments do not
+    // flush an earlier TB's soft-combining buffer or decoded state while it is still queued.
+    if (m_spectrumPhy && dci->m_type == DciInfoElementTdma::DATA && dci->m_rnti != 0)
+    {
+        m_spectrumPhy->NotifyDlDciNdi(dci->m_rnti,
+                                      dci->m_harqProcess,
+                                      dci->m_hasNdiToggle,
+                                      dci->m_ndiToggle,
+                                      dci->m_ndi);
     }
 
     if (m_halfDuplexFdd)
