@@ -1915,6 +1915,19 @@ class NR_EXPORT NrGnbRrc : public Object
     bool IsRntiReservedForSnStatusTransfer(uint16_t rnti) const;
 
     /**
+     * @brief Check whether @p rnti is currently reserved because a removed UE context had an
+     *        interrupted outgoing reactive handover in progress (HANDOVER_PREPARATION or
+     *        HANDOVER_LEAVING).
+     *
+     * Autonomous CHO completion or sibling CHO preparation cleanup must not release such a
+     * reservation early while reactive X2 responses naming @p rnti may still be in flight.
+     *
+     * @param rnti The C-RNTI to query.
+     * @return True if @p rnti has an active reservation held for an outgoing reactive handover.
+     */
+    bool IsRntiReservedForReactiveHo(uint16_t rnti) const;
+
+    /**
      *
      * @param flow the specification of a QoS flow
      *
@@ -2109,6 +2122,8 @@ class NR_EXPORT NrGnbRrc : public Object
         EventId expiryEvent; ///< Timer releasing the RNTI after #m_rntiReservationDuration
         bool awaitingSnStatusTransfer{
             false}; ///< True when held for an in-flight incoming X2 SN STATUS TRANSFER
+        bool awaitingReactiveHo{
+            false}; ///< True when held for an interrupted outgoing reactive handover
     };
 
     /**

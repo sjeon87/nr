@@ -1938,7 +1938,7 @@ NrUeManager::RecvChoPreparationFailure(uint16_t cellId, uint16_t sourceX2apId)
 {
     NS_LOG_FUNCTION(this << cellId << sourceX2apId);
     auto choIt = m_choCandidates.find(cellId);
-    if (m_state != HANDOVER_LEAVING && choIt != m_choCandidates.end() &&
+    if (choIt != m_choCandidates.end() &&
         (sourceX2apId == 0 || choIt->second.sourceX2apId == sourceX2apId) &&
         !choIt->second.deliveredToUe)
     {
@@ -1982,8 +1982,7 @@ NrUeManager::HandleChoExecutionFailure(uint16_t cellId)
                                       "departed source UE context");
     m_handoverPreparationTimeout.Cancel();
     m_handoverLeavingTimeout.Cancel();
-    if ((m_state == HANDOVER_PREPARATION || m_state == HANDOVER_LEAVING) && m_targetCellId != 0 &&
-        m_targetCellId != cellId)
+    if ((m_state == HANDOVER_PREPARATION || m_state == HANDOVER_LEAVING) && m_targetCellId != 0)
     {
         NrEpcX2Sap::HandoverCancelParams cancelMsg = BuildHoCancelMsg();
         if (!m_rrc->HasCellId(m_targetCellId))
@@ -1993,7 +1992,7 @@ NrUeManager::HandleChoExecutionFailure(uint16_t cellId)
                 m_rrc->m_x2SapProvider->SendHandoverCancel(cancelMsg);
             }
         }
-        else if (m_targetX2apId != 0)
+        else
         {
             m_rrc->DoRecvHandoverCancel(cancelMsg);
         }
@@ -2158,7 +2157,7 @@ NrUeManager::RecvUeContextRelease(NrEpcX2SapUser::UeContextReleaseParams params,
     if (isCho)
     {
         if ((m_state == HANDOVER_PREPARATION || m_state == HANDOVER_LEAVING) &&
-            m_targetCellId != 0 && m_targetCellId != params.targetCellId)
+            m_targetCellId != 0 && params.oldGnbUeX2apId != m_rnti)
         {
             NrEpcX2Sap::HandoverCancelParams cancelMsg = BuildHoCancelMsg();
             if (!m_rrc->HasCellId(m_targetCellId))
@@ -2168,7 +2167,7 @@ NrUeManager::RecvUeContextRelease(NrEpcX2SapUser::UeContextReleaseParams params,
                     m_rrc->m_x2SapProvider->SendHandoverCancel(cancelMsg);
                 }
             }
-            else if (m_targetX2apId != 0)
+            else
             {
                 m_rrc->DoRecvHandoverCancel(cancelMsg);
             }
@@ -4859,7 +4858,7 @@ NrGnbRrc::EraseChoPrepTransaction(uint16_t sourceX2apId)
     it->second.cleanupEvent.Cancel();
     m_choPrepTransactions.erase(it);
     if (rnti != 0 && !HasUeManager(rnti) && !HasPendingChoPrepForRnti(rnti) &&
-        !IsRntiReservedForSnStatusTransfer(rnti))
+        !IsRntiReservedForSnStatusTransfer(rnti) && !IsRntiReservedForReactiveHo(rnti))
     {
         ReleaseRntiReservation(rnti);
     }
@@ -4943,6 +4942,30 @@ NrGnbRrc::DoRecvHandoverRequestAck(NrEpcX2SapUser::HandoverRequestAckParams para
     {
         NS_LOG_WARN("DoRecvHandoverRequestAck: no UeManager for RNTI "
                     << rnti << " (UE already released/handed over)");
+        if (rnti != 0 && IsRntiReservedForReactiveHo(rnti) && params.newGnbUeX2apId != 0 &&
+            params.targetCellId != 0)
+        {
+            // 3GPP TS 38.423 Sec. 8.2.4: cancel orphaned target-side HANDOVER_JOINING context
+            // when a late reactive HANDOVER REQUEST ACK arrives for a released/reserved UE
+            // context (e.g. crossing in flight with an earlier HANDOVER CANCEL).
+            NrEpcX2Sap::HandoverCancelParams cancelParams{};
+            cancelParams.oldGnbUeX2apId = rnti;
+            cancelParams.newGnbUeX2apId = params.newGnbUeX2apId;
+            cancelParams.sourceCellId = params.sourceCellId;
+            cancelParams.targetCellId = params.targetCellId;
+            cancelParams.cause = 0;
+            if (!HasCellId(params.targetCellId))
+            {
+                if (m_x2SapProvider != nullptr)
+                {
+                    m_x2SapProvider->SendHandoverCancel(cancelParams);
+                }
+            }
+            else
+            {
+                DoRecvHandoverCancel(cancelParams);
+            }
+        }
         return;
     }
     Ptr<NrUeManager> ueManager = GetUeManager(rnti);
@@ -5007,16 +5030,30 @@ NrGnbRrc::DoRecvHandoverPreparationFailure(NrEpcX2SapUser::HandoverPreparationFa
         // The source UE context released on a failure received in HANDOVER_LEAVING concludes
         // the outgoing handover, so the RNTI it names may be handed out again unless still
         // referenced by pending CHO preparations or an in-flight incoming X2 SN STATUS TRANSFER.
-        if (!HasUeManager(rnti) && !HasPendingChoPrepForRnti(rnti) &&
-            !IsRntiReservedForSnStatusTransfer(rnti))
+        if (!HasUeManager(rnti))
+        {
+            auto resIt = m_reservedRntis.find(rnti);
+            if (resIt != m_reservedRntis.end())
+            {
+                resIt->second.awaitingReactiveHo = false;
+            }
+            if (!HasPendingChoPrepForRnti(rnti) && !IsRntiReservedForSnStatusTransfer(rnti))
+            {
+                ReleaseRntiReservation(rnti);
+            }
+        }
+    }
+    else if (rnti != 0)
+    {
+        auto resIt = m_reservedRntis.find(rnti);
+        if (resIt != m_reservedRntis.end())
+        {
+            resIt->second.awaitingReactiveHo = false;
+        }
+        if (!HasPendingChoPrepForRnti(rnti) && !IsRntiReservedForSnStatusTransfer(rnti))
         {
             ReleaseRntiReservation(rnti);
         }
-    }
-    else if (rnti != 0 && !HasPendingChoPrepForRnti(rnti) &&
-             !IsRntiReservedForSnStatusTransfer(rnti))
-    {
-        ReleaseRntiReservation(rnti);
     }
 }
 
@@ -5093,15 +5130,30 @@ NrGnbRrc::DoRecvUeContextRelease(NrEpcX2SapUser::UeContextReleaseParams params)
     }
 
     // check if the RNTI to be removed is not stale
+    bool hadActiveReactiveHo = false;
     if (rnti != 0 && HasUeManager(rnti))
     {
-        GetUeManager(rnti)->RecvUeContextRelease(params, isChoRelease);
+        Ptr<NrUeManager> ueManager = GetUeManager(rnti);
+        const NrUeManager::State preReleaseState = ueManager->GetState();
+        hadActiveReactiveHo = (preReleaseState == NrUeManager::HANDOVER_PREPARATION ||
+                               preReleaseState == NrUeManager::HANDOVER_LEAVING);
+        ueManager->RecvUeContextRelease(params, isChoRelease);
         RemoveUe(rnti);
     }
+    if (!isChoRelease)
+    {
+        auto resIt = m_reservedRntis.find(rnti);
+        if (resIt != m_reservedRntis.end())
+        {
+            resIt->second.awaitingReactiveHo = false;
+        }
+    }
     // The outgoing handover this message concludes is over, so the RNTI it names may be handed out
-    // again unless in-flight CHO preparations for other candidates or a pending incoming X2 SN
-    // STATUS TRANSFER still reference this RNTI.
-    if (rnti != 0 && !HasPendingChoPrepForRnti(rnti) && !IsRntiReservedForSnStatusTransfer(rnti))
+    // again unless an autonomous CHO completion interrupted a concurrent reactive handover (whose
+    // X2 responses still name this RNTI), in-flight CHO preparations for other candidates remain,
+    // or a pending incoming X2 SN STATUS TRANSFER still references this RNTI.
+    if (rnti != 0 && !(isChoRelease && hadActiveReactiveHo) && !HasPendingChoPrepForRnti(rnti) &&
+        !IsRntiReservedForSnStatusTransfer(rnti) && !IsRntiReservedForReactiveHo(rnti))
     {
         ReleaseRntiReservation(rnti);
     }
@@ -5189,8 +5241,12 @@ NrGnbRrc::DoRecvHandoverCancel(NrEpcX2SapUser::HandoverCancelParams params)
     NS_LOG_LOGIC("targetCellId = " << params.targetCellId);
     NS_LOG_LOGIC("cause = " << params.cause);
 
+    // Per 3GPP TS 38.423 Sec. 8.2.4 / Sec. 9.1.1.7, New NG-RAN node UE XnAP ID is optional
+    // when cancelling during handover preparation before HANDOVER REQUEST ACK is received;
+    // resolve the target HANDOVER_JOINING context by (sourceCellId, oldGnbUeX2apId, targetCellId)
+    // for both reactive handovers and CHO.
     uint16_t rnti = params.newGnbUeX2apId;
-    if (rnti == 0 && params.cause == NrEpcX2Sap::ConditionalHandover && params.oldGnbUeX2apId != 0)
+    if (rnti == 0 && params.oldGnbUeX2apId != 0)
     {
         for (const auto& [candRnti, candMgr] : m_ueMap)
         {
@@ -5485,6 +5541,13 @@ NrGnbRrc::IsRntiReservedForSnStatusTransfer(uint16_t rnti) const
     return it != m_reservedRntis.end() && it->second.awaitingSnStatusTransfer;
 }
 
+bool
+NrGnbRrc::IsRntiReservedForReactiveHo(uint16_t rnti) const
+{
+    auto it = m_reservedRntis.find(rnti);
+    return it != m_reservedRntis.end() && it->second.awaitingReactiveHo;
+}
+
 void
 NrGnbRrc::RemoveUe(uint16_t rnti)
 {
@@ -5502,14 +5565,16 @@ NrGnbRrc::RemoveUe(uint16_t rnti)
     NrUeManager::State state = ueManager->GetState();
     const bool hasPendingChoPrepForRnti = HasPendingChoPrepForRnti(rnti);
     const bool awaitingSnStatusTransfer = ueManager->IsAwaitingSnStatusTransfer();
-    if (state == NrUeManager::HANDOVER_PREPARATION || state == NrUeManager::HANDOVER_JOINING ||
-        state == NrUeManager::HANDOVER_PATH_SWITCH || state == NrUeManager::HANDOVER_LEAVING ||
-        hasPendingChoPrepForRnti || awaitingSnStatusTransfer)
+    const bool awaitingReactiveHo =
+        (state == NrUeManager::HANDOVER_PREPARATION || state == NrUeManager::HANDOVER_LEAVING);
+    if (awaitingReactiveHo || state == NrUeManager::HANDOVER_JOINING ||
+        state == NrUeManager::HANDOVER_PATH_SWITCH || hasPendingChoPrepForRnti ||
+        awaitingSnStatusTransfer)
     {
         NS_LOG_INFO("Reserving RNTI " << rnti << " removed in state " << ToString(state)
                                       << " (pendingChoPrep=" << hasPendingChoPrepForRnti
                                       << ", awaitingSnStatusTransfer=" << awaitingSnStatusTransfer
-                                      << ")");
+                                      << ", awaitingReactiveHo=" << awaitingReactiveHo << ")");
         ReleaseRntiReservation(rnti);
         RntiReservation reservation;
         reservation.expiryEvent = Simulator::Schedule(m_rntiReservationDuration,
@@ -5517,6 +5582,7 @@ NrGnbRrc::RemoveUe(uint16_t rnti)
                                                       this,
                                                       rnti);
         reservation.awaitingSnStatusTransfer = awaitingSnStatusTransfer;
+        reservation.awaitingReactiveHo = awaitingReactiveHo;
         m_reservedRntis[rnti] = reservation;
     }
     // Drop any pending handover-trigger timestamp for a UE that leaves without
