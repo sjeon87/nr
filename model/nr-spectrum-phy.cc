@@ -954,47 +954,65 @@ NrSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
 
         if (!m_isGnb)
         {
-            if (dlCtrlRxParams->pss)
+            bool hdFddConflict = false;
+            if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
             {
+                const Time rxStart = Simulator::Now();
+                const Time rxEnd = rxStart + duration;
+                if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
+                {
+                    NS_LOG_DEBUG("HD-FDD UE RF switch in UL TX/guard; ignoring overlapping DL "
+                                 "CTRL/PSS signal from cellId="
+                                 << dlCtrlRxParams->cellId);
+                    hdFddConflict = true;
+                }
+            }
+
+            if (!hdFddConflict)
+            {
+                if (dlCtrlRxParams->pss)
+                {
+                    if (dlCtrlRxParams->cellId == GetCellId())
+                    {
+                        NS_LOG_DEBUG(
+                            "Receiving PSS from Serving Cell with Id: " << dlCtrlRxParams->cellId);
+                    }
+                    else
+                    {
+                        NS_LOG_DEBUG(
+                            "Receiving PSS from Neighbor Cell with Id: " << dlCtrlRxParams->cellId);
+                    }
+
+                    if (!m_phyRxPssCallback.IsNull())
+                    {
+                        m_phyRxPssCallback(dlCtrlRxParams->cellId, dlCtrlRxParams->psd);
+                    }
+                }
+
                 if (dlCtrlRxParams->cellId == GetCellId())
                 {
-                    NS_LOG_DEBUG(
-                        "Receiving PSS from Serving Cell with Id: " << dlCtrlRxParams->cellId);
+                    m_interferenceCtrl->StartRxMimo(params);
+                    StartRxDlCtrl(dlCtrlRxParams);
+
+                    if (m_enableDlCtrlPathlossTrace)
+                    {
+                        Ptr<const SpectrumValue> txPsd =
+                            DynamicCast<NrSpectrumPhy>(dlCtrlRxParams->txPhy)
+                                ->GetTxPowerSpectralDensity();
+                        Ptr<const SpectrumValue> rxPsd = dlCtrlRxParams->psd;
+                        double pathloss =
+                            10 * log10(Integral(*txPsd)) - 10 * log10(Integral(*rxPsd));
+                        m_dlCtrlPathlossTrace(GetCellId(),
+                                              GetBwpId(),
+                                              GetMobility()->GetObject<Node>()->GetId(),
+                                              pathloss);
+                    }
                 }
                 else
                 {
-                    NS_LOG_DEBUG(
-                        "Receiving PSS from Neighbor Cell with Id: " << dlCtrlRxParams->cellId);
+                    NS_LOG_INFO("Received DL CTRL, but not in sync with this signal (cellId="
+                                << dlCtrlRxParams->cellId << ", m_cellId=" << GetCellId() << ")");
                 }
-
-                if (!m_phyRxPssCallback.IsNull())
-                {
-                    m_phyRxPssCallback(dlCtrlRxParams->cellId, dlCtrlRxParams->psd);
-                }
-            }
-
-            if (dlCtrlRxParams->cellId == GetCellId())
-            {
-                m_interferenceCtrl->StartRxMimo(params);
-                StartRxDlCtrl(dlCtrlRxParams);
-
-                if (m_enableDlCtrlPathlossTrace)
-                {
-                    Ptr<const SpectrumValue> txPsd =
-                        DynamicCast<NrSpectrumPhy>(dlCtrlRxParams->txPhy)
-                            ->GetTxPowerSpectralDensity();
-                    Ptr<const SpectrumValue> rxPsd = dlCtrlRxParams->psd;
-                    double pathloss = 10 * log10(Integral(*txPsd)) - 10 * log10(Integral(*rxPsd));
-                    m_dlCtrlPathlossTrace(GetCellId(),
-                                          GetBwpId(),
-                                          GetMobility()->GetObject<Node>()->GetId(),
-                                          pathloss);
-                }
-            }
-            else
-            {
-                NS_LOG_INFO("Received DL CTRL, but not in sync with this signal (cellId="
-                            << dlCtrlRxParams->cellId << ", m_cellId=" << GetCellId() << ")");
             }
         }
         else
@@ -2230,14 +2248,11 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
             return;
         }
 
-        if (isIntendedDlData)
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
         {
-            if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+            if (uePhy->HasHdFddUlTxConflict(now, now + duration))
             {
-                if (uePhy->HasHdFddUlTxConflict(now, now + duration))
-                {
-                    return;
-                }
+                return;
             }
         }
 
@@ -3532,6 +3547,7 @@ void
 NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
 {
     NS_LOG_FUNCTION(this << endSignalsEarly);
+    NS_ASSERT(m_state == RX_DATA);
     struct ScopedEndRxDataGuard
     {
         bool& flag;
@@ -3547,7 +3563,26 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
     auto activeSignals = std::move(m_activeRxDataSignals);
     m_activeRxDataSignals.clear();
 
-    m_interferenceData->EndRx();
+    bool hdFddConflict = false;
+    Time hdFddRxEnd;
+    if (!m_isGnb)
+    {
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            hdFddRxEnd =
+                endSignalsEarly ? Simulator::Now() : (m_firstRxStart + m_firstRxDuration);
+            hdFddConflict = uePhy->HasHdFddUlTxConflict(m_firstRxStart, hdFddRxEnd);
+        }
+    }
+
+    if (hdFddConflict)
+    {
+        m_interferenceData->AbortRx();
+    }
+    else
+    {
+        m_interferenceData->EndRx();
+    }
 
     if (endSignalsEarly)
     {
@@ -3561,48 +3596,39 @@ NrSpectrumPhy::EndRxDataInternal(bool endSignalsEarly)
         }
     }
 
-    NS_ASSERT(m_state == RX_DATA);
-
-    if (!m_isGnb)
+    if (hdFddConflict)
     {
-        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        NS_LOG_DEBUG("HD-FDD UE aborting DL DATA reception ["
+                     << m_firstRxStart.As(Time::US) << ", " << hdFddRxEnd.As(Time::US)
+                     << "] due to overlapping UL TX or switching guard violation");
+        m_rxPacketBurstList.clear();
+        m_rxControlMessageList.clear();
+        m_transportBlocks.clear();
+        m_pendingTbArmTimes.clear();
+        m_mimoSinrPerceived.clear();
+        if (!m_deferredNdiHarqResets.empty())
         {
-            const Time rxEnd =
-                endSignalsEarly ? Simulator::Now() : (m_firstRxStart + m_firstRxDuration);
-            if (uePhy->HasHdFddUlTxConflict(m_firstRxStart, rxEnd))
+            auto deferredResets = std::move(m_deferredNdiHarqResets);
+            m_deferredNdiHarqResets.clear();
+            for (const auto& [key, deferredReset] : deferredResets)
             {
-                NS_LOG_DEBUG("HD-FDD UE aborting DL DATA reception ["
-                             << m_firstRxStart.As(Time::US) << ", " << rxEnd.As(Time::US)
-                             << "] due to overlapping UL TX or switching guard violation");
-                m_rxPacketBurstList.clear();
-                m_rxControlMessageList.clear();
-                m_transportBlocks.clear();
-                m_pendingTbArmTimes.clear();
-                if (!m_deferredNdiHarqResets.empty())
-                {
-                    auto deferredResets = std::move(m_deferredNdiHarqResets);
-                    m_deferredNdiHarqResets.clear();
-                    for (const auto& [key, deferredReset] : deferredResets)
-                    {
-                        const auto& [isDl, resetRnti, resetPid] = key;
-                        ResetHarqProcess(isDl,
-                                         resetRnti,
-                                         resetPid,
-                                         deferredReset.hasNdiToggle,
-                                         deferredReset.ndiToggle);
-                    }
-                }
-                if (m_unlicensedMode)
-                {
-                    MaybeCcaBusy();
-                }
-                else
-                {
-                    ChangeState(IDLE, Seconds(0));
-                }
-                return;
+                const auto& [isDl, resetRnti, resetPid] = key;
+                ResetHarqProcess(isDl,
+                                 resetRnti,
+                                 resetPid,
+                                 deferredReset.hasNdiToggle,
+                                 deferredReset.ndiToggle);
             }
         }
+        if (m_unlicensedMode)
+        {
+            MaybeCcaBusy();
+        }
+        else
+        {
+            ChangeState(IDLE, Seconds(0));
+        }
+        return;
     }
 
     // check if transport blocks are corrupted
@@ -3665,7 +3691,26 @@ NrSpectrumPhy::EndRxCtrlInternal(bool endSignalsEarly)
     m_activeRxCtrlSignals.clear();
     const bool wasDlCtrl = (m_state == RX_DL_CTRL);
 
-    m_interferenceCtrl->EndRx();
+    bool hdFddConflict = false;
+    Time hdFddRxEnd;
+    if (wasDlCtrl && !m_isGnb)
+    {
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            hdFddRxEnd =
+                endSignalsEarly ? Simulator::Now() : (m_firstRxStart + m_firstRxDuration);
+            hdFddConflict = uePhy->HasHdFddUlTxConflict(m_firstRxStart, hdFddRxEnd);
+        }
+    }
+
+    if (hdFddConflict)
+    {
+        m_interferenceCtrl->AbortRx();
+    }
+    else
+    {
+        m_interferenceCtrl->EndRx();
+    }
 
     if (endSignalsEarly)
     {
@@ -3689,6 +3734,22 @@ NrSpectrumPhy::EndRxCtrlInternal(bool endSignalsEarly)
 
     auto rxControlMessageList = std::move(m_rxControlMessageList);
     m_rxControlMessageList.clear();
+
+    if (hdFddConflict)
+    {
+        NS_LOG_DEBUG("HD-FDD UE aborting DL CTRL reception ["
+                     << m_firstRxStart.As(Time::US) << ", " << hdFddRxEnd.As(Time::US)
+                     << "] due to overlapping UL TX or switching guard violation");
+        if (m_unlicensedMode)
+        {
+            MaybeCcaBusy();
+        }
+        else
+        {
+            ChangeState(IDLE, Seconds(0));
+        }
+        return;
+    }
 
     // control error model not supported
     // forward control messages of this frame to NrPhy
@@ -3891,6 +3952,20 @@ NrSpectrumPhy::StartRxCsiRs(const Ptr<NrSpectrumSignalParametersCsiRs>& csiRsPar
     // A UE without an RNTI (not connected yet) is not the target of any CSI-RS
     if (m_rnti != 0 && csiRsParams->rnti == m_rnti)
     {
+        if (!m_isGnb)
+        {
+            if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+            {
+                const Time rxStart = Simulator::Now();
+                const Time rxEnd = rxStart + csiRsParams->duration;
+                if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
+                {
+                    NS_LOG_DEBUG("HD-FDD UE RF switch in UL TX/guard; ignoring overlapping "
+                                 "CSI-RS signal");
+                    return;
+                }
+            }
+        }
         if (m_endRxCsiRsEvent.IsPending())
         {
             Simulator::Cancel(m_endRxCsiRsEvent);
@@ -3974,6 +4049,22 @@ NrSpectrumPhy::ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams)
 {
     NS_LOG_FUNCTION(this);
     NS_ASSERT(m_interferenceCsiIm);
+    const Time csiImDuration =
+        m_phy->GetSymbolPeriod() * (DynamicCast<NrUePhy>(m_phy))->GetCsiImDuration();
+    if (!m_isGnb)
+    {
+        if (auto uePhy = DynamicCast<NrUePhy>(m_phy); uePhy && uePhy->IsHalfDuplexFdd())
+        {
+            const Time rxStart = Simulator::Now();
+            const Time rxEnd = rxStart + csiImDuration;
+            if (uePhy->HasHdFddUlTxConflict(rxStart, rxEnd))
+            {
+                NS_LOG_DEBUG("HD-FDD UE RF switch in UL TX/guard; skipping overlapping "
+                             "CSI-IM measurement");
+                return;
+            }
+        }
+    }
     if (m_endRxCsiImEvent.IsPending())
     {
         Simulator::Cancel(m_endRxCsiImEvent);
@@ -3986,8 +4077,7 @@ NrSpectrumPhy::ScheduleCsiIm(Ptr<SpectrumSignalParameters> csiRsParams)
     // add fake signal to trigger NrInterference calculation for the duration of the fake CSI-IM
     // signal, simulating device wake-up triggered by CSI-RS for interference measurement of channel
     Ptr<SpectrumSignalParameters> fakeCsiImSignal = Create<SpectrumSignalParameters>();
-    fakeCsiImSignal->duration =
-        m_phy->GetSymbolPeriod() * (DynamicCast<NrUePhy>(m_phy))->GetCsiImDuration();
+    fakeCsiImSignal->duration = csiImDuration;
     fakeCsiImSignal->psd = csiRsParams->psd;
     fakeCsiImSignal->spectrumChannelMatrix = csiRsParams->spectrumChannelMatrix;
     m_activeCsiImSignal = fakeCsiImSignal;
