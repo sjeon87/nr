@@ -482,6 +482,20 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     void AddExpectedTb(ExpectedTb expectedTb);
 
     /**
+     * @brief Instruct the Spectrum Model of an incoming transmission with an explicit unshifted
+     *        DL slot/symbol reference timestamp and applied cell-wide N_TA_offset
+     *        (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2).
+     *
+     * @param expectedTb Expected transport block.
+     * @param expectedDlRefTime Unshifted DL slot/symbol reference timestamp
+     *        (N * T_slot + symStart * T_sym), or Time::Min() to use Simulator::Now().
+     * @param appliedTaOffset Cell-wide N_TA_offset * Tc applied by gNB PHY when arming.
+     */
+    void AddExpectedTbWithTimingRef(ExpectedTb expectedTb,
+                                    Time expectedDlRefTime,
+                                    Time appliedTaOffset);
+
+    /**
      * @brief Process the 1-bit toggling NDI carried on a received DL DATA DCI immediately upon
      *        PDCCH reception, flushing stale HARQ soft-combining history and decoded status if
      *        NDI toggled even when the scheduled PDSCH is later dropped or HD-FDD-suppressed
@@ -930,23 +944,47 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     Time GetUlTbBindingTolerance() const;
 
     /**
-     * @brief Check whether a UL data burst's timing is compatible with a pending UL ExpectedTb
-     *        armed at @p armTime.
+     * Timing reference recorded when an ExpectedTb is armed.
+     */
+    struct TbTimingRef
+    {
+        Time armTime{Seconds(0)};      ///< Simulation time when ExpectedTb was armed
+        Time dlRefTime{Seconds(0)};    ///< Unshifted DL slot/symbol reference timestamp
+        Time appliedTaOffset{Time(0)}; ///< Cell-wide N_TA_offset * Tc applied at arming
+    };
+
+    /**
+     * @brief Resolve the effective cell-wide N_TA_offset * Tc for an incoming UL burst
+     *        (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2).
      *
-     * Accepts bursts whose physical arrival time @p origSignalStart is within
-     * GetUlTbBindingTolerance() of @p armTime, and also accepts non-TA terrestrial UE bursts
-     * whose physical transmit timestamp aligns with @p armTime within GetUlTaTolerance() even
-     * when one-way propagation delay exceeds one OFDM symbol.
+     * @param params Received UL data frame parameters.
+     * @param appliedTaOffset Fixed N_TA_offset * Tc applied by gNB PHY when arming.
+     * @return Effective N_TA_offset * Tc duration.
+     */
+    Time GetEffectiveUlTaOffset(const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
+                                Time appliedTaOffset) const;
+
+    /**
+     * @brief Check whether a UL data burst's timing is compatible with a pending UL ExpectedTb
+     *        referenced by @p timingRef.
+     *
+     * Centers the UL binding window on (timingRef.dlRefTime - effectiveTaOffset) per 3GPP
+     * TS 38.213 Sec. 4.2 and TS 38.133 Table 7.1.2-2 so cell-wide N_TA_offset neither causes
+     * false rejection nor consumes residual TA tolerance budget. Accepts bursts whose physical
+     * arrival time @p origSignalStart is within GetUlTbBindingTolerance() of that expected UL
+     * reception instant, and also accepts non-TA terrestrial UE bursts whose physical transmit
+     * timestamp aligns with @p timingRef.dlRefTime within GetUlTaTolerance() even when one-way
+     * propagation delay exceeds one OFDM symbol.
      *
      * @param params Received UL data frame parameters.
      * @param origSignalStart Original physical arrival time of the RF data burst.
-     * @param armTime Simulation time when NrGnbPhy armed the ExpectedTb.
+     * @param timingRef Timing reference recorded when the ExpectedTb was armed.
      * @return True if the burst timing matches the armed ExpectedTb.
      */
     bool IsUlExpectedTbTimingCompatible(
         const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
         Time origSignalStart,
-        Time armTime) const;
+        const TbTimingRef& timingRef) const;
 
     /**
      * @brief Check whether an ExpectedTb symbol span is compatible with a received signal's
@@ -1198,12 +1236,12 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
     std::unordered_map<uint16_t, TransportBlockInfo>
         m_transportBlocks; //!< Transport block map per RNTI of TBs which are expected to be
                            //!< received by reading DL or UL DCIs
-    std::unordered_map<uint16_t, Time>
-        m_pendingTbArmTimes; ///< Arming timestamps for pending entries in m_transportBlocks
+    std::unordered_map<uint16_t, TbTimingRef>
+        m_pendingTbArmTimes; ///< Timing references for pending entries in m_transportBlocks
     std::unordered_map<uint16_t, TransportBlockInfo>
         m_activeRxTransportBlocks; ///< Bound UL transport blocks for the open RX_DATA window
-    std::unordered_map<uint16_t, Time>
-        m_activeRxTbArmTimes; ///< Arming timestamps for bound entries in m_activeRxTransportBlocks
+    std::unordered_map<uint16_t, TbTimingRef>
+        m_activeRxTbArmTimes; ///< Timing references for bound entries in m_activeRxTransportBlocks
     /**
      * Metadata for a deferred NDI-triggered HARQ process reset waiting for an in-flight burst on
      * the same (isDownlink, rnti, harqProcessId) to finish.

@@ -221,9 +221,15 @@ NrNtnTimingAdvance::GetNTaOffsetTc() const
 }
 
 Time
+NrNtnTimingAdvance::TaOffsetFromTc(uint32_t nTaOffsetTc)
+{
+    return Seconds(static_cast<double>(nTaOffsetTc) * NR_TC_SECONDS);
+}
+
+Time
 NrNtnTimingAdvance::GetTaOffset() const
 {
-    return Seconds(static_cast<double>(m_nTaOffsetTc) * NR_TC_SECONDS);
+    return TaOffsetFromTc(m_nTaOffsetTc);
 }
 
 void

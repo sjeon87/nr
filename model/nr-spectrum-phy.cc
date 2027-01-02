@@ -1685,9 +1685,19 @@ NrSpectrumPhy::ResetHarqForRnti(uint16_t rnti)
 void
 NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
 {
+    AddExpectedTbWithTimingRef(std::move(expectedTb), Time::Min(), Time(0));
+}
+
+void
+NrSpectrumPhy::AddExpectedTbWithTimingRef(ExpectedTb expectedTb,
+                                          Time expectedDlRefTime,
+                                          Time appliedTaOffset)
+{
     NS_LOG_FUNCTION(this);
 
     const Time now = Simulator::Now();
+    const Time dlRefTime = (expectedDlRefTime != Time::Min()) ? expectedDlRefTime : now;
+    const TbTimingRef timingRef{now, dlRefTime, appliedTaOffset};
 
     if (!IsGnb())
     {
@@ -1724,7 +1734,7 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
         }
 
         m_transportBlocks.emplace(expectedTb.m_rnti, expectedTb);
-        m_pendingTbArmTimes[expectedTb.m_rnti] = now;
+        m_pendingTbArmTimes[expectedTb.m_rnti] = TbTimingRef{now, now, Time(0)};
         NS_LOG_INFO("Add expected TB for rnti "
                     << expectedTb.m_rnti << " size=" << expectedTb.m_tbSize
                     << " mcs=" << static_cast<uint32_t>(expectedTb.m_mcs)
@@ -1749,7 +1759,7 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
             }
 
             const bool newAgeOk =
-                IsUlExpectedTbTimingCompatible(activeData, activeSig.origSignalStart, now);
+                IsUlExpectedTbTimingCompatible(activeData, activeSig.origSignalStart, timingRef);
             const bool newDurOk = IsExpectedTbDurationCompatible(expectedTb, activeData->duration);
             auto activeTbIt = m_activeRxTransportBlocks.find(expectedTb.m_rnti);
 
@@ -1792,7 +1802,7 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
                 }
                 m_activeRxTransportBlocks.erase(expectedTb.m_rnti);
                 m_activeRxTransportBlocks.emplace(expectedTb.m_rnti, expectedTb);
-                m_activeRxTbArmTimes[expectedTb.m_rnti] = now;
+                m_activeRxTbArmTimes[expectedTb.m_rnti] = timingRef;
                 m_transportBlocks.erase(expectedTb.m_rnti);
                 m_pendingTbArmTimes.erase(expectedTb.m_rnti);
                 NS_LOG_INFO("Late-bound expected UL TB for rnti "
@@ -1850,7 +1860,7 @@ NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
     }
 
     m_transportBlocks.emplace(expectedTb.m_rnti, expectedTb);
-    m_pendingTbArmTimes[expectedTb.m_rnti] = now;
+    m_pendingTbArmTimes[expectedTb.m_rnti] = timingRef;
     NS_LOG_INFO("Add expected TB for rnti "
                 << expectedTb.m_rnti << " size=" << expectedTb.m_tbSize
                 << " mcs=" << static_cast<uint32_t>(expectedTb.m_mcs)
@@ -1993,36 +2003,68 @@ NrSpectrumPhy::GetUlTbBindingTolerance() const
     return std::max(GetUlTaTolerance(), symPeriod);
 }
 
+Time
+NrSpectrumPhy::GetEffectiveUlTaOffset(const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
+                                      Time appliedTaOffset) const
+{
+    if (params)
+    {
+        auto txSpecPhy = DynamicCast<NrSpectrumPhy>(params->txPhy);
+        auto txUePhy = txSpecPhy ? DynamicCast<NrUePhy>(txSpecPhy->GetPhy()) : nullptr;
+        if (txUePhy)
+        {
+            Ptr<NrNtnTimingAdvance> ntnTa = txUePhy->GetNtnTimingAdvance();
+            return ntnTa ? ntnTa->GetTaOffset() : Time(0);
+        }
+    }
+    if (appliedTaOffset.IsStrictlyPositive())
+    {
+        return appliedTaOffset;
+    }
+    if (auto gnbPhy = DynamicCast<NrGnbPhy>(m_phy))
+    {
+        return gnbPhy->GetCellUlTaOffset();
+    }
+    return Time(0);
+}
+
 bool
 NrSpectrumPhy::IsUlExpectedTbTimingCompatible(
     const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
     Time origSignalStart,
-    Time armTime) const
+    const TbTimingRef& timingRef) const
 {
+    const Time effectiveTaOffset = GetEffectiveUlTaOffset(params, timingRef.appliedTaOffset);
+    const Time expectedUlRxTime = (timingRef.dlRefTime >= effectiveTaOffset)
+                                      ? (timingRef.dlRefTime - effectiveTaOffset)
+                                      : Time(0);
     const Time bindTol = GetUlTbBindingTolerance();
-    const Time arrivalDiff = (origSignalStart >= armTime) ? (origSignalStart - armTime)
-                                                          : (armTime - origSignalStart);
+    const Time arrivalDiff = (origSignalStart >= expectedUlRxTime)
+                                 ? (origSignalStart - expectedUlRxTime)
+                                 : (expectedUlRxTime - origSignalStart);
     if (arrivalDiff <= bindTol)
     {
         return true;
     }
 
     // On a non-TA terrestrial link (NrUePhy without NrNtnTimingAdvance), the UE transmits at the
-    // scheduled gNB symbol boundary (txTime near armTime) and one-way propagation delay shifts
+    // scheduled gNB symbol boundary (txTime near dlRefTime) and one-way propagation delay shifts
     // arrival strictly forward (origSignalStart >= txTime). Accept the pending TB when txTime
-    // aligns with armTime within GetUlTaTolerance() even if cell radius exceeds c * T_sym.
+    // aligns with dlRefTime within GetUlTaTolerance() even if cell radius exceeds c * T_sym.
     if (params && params->txTime != Time::Min() && params->txTime <= origSignalStart)
     {
         auto txSpecPhy = DynamicCast<NrSpectrumPhy>(params->txPhy);
         auto txUePhy = txSpecPhy ? DynamicCast<NrUePhy>(txSpecPhy->GetPhy()) : nullptr;
         const bool isNonTaRealUe = txUePhy && !txUePhy->GetNtnTimingAdvance();
         const bool isNonTaStubWithinSlot =
-            !txUePhy && (!m_phy || !m_phy->GetSlotPeriod().IsStrictlyPositive() ||
-                         arrivalDiff < m_phy->GetSlotPeriod());
+            !txUePhy && effectiveTaOffset.IsZero() &&
+            (!m_phy || !m_phy->GetSlotPeriod().IsStrictlyPositive() ||
+             arrivalDiff < m_phy->GetSlotPeriod());
         if (isNonTaRealUe || isNonTaStubWithinSlot)
         {
-            const Time txDiff = (params->txTime >= armTime) ? (params->txTime - armTime)
-                                                            : (armTime - params->txTime);
+            const Time txDiff = (params->txTime >= timingRef.dlRefTime)
+                                    ? (params->txTime - timingRef.dlRefTime)
+                                    : (timingRef.dlRefTime - params->txTime);
             if (txDiff <= GetUlTaTolerance())
             {
                 return true;
@@ -2109,8 +2151,11 @@ NrSpectrumPhy::BindPendingTbToActiveRx(const Ptr<const NrSpectrumSignalParameter
     }
 
     auto armIt = m_pendingTbArmTimes.find(rnti);
-    const Time armTime = (armIt != m_pendingTbArmTimes.end()) ? armIt->second : origSignalStart;
-    const bool ageOk = IsUlExpectedTbTimingCompatible(params, origSignalStart, armTime);
+    const bool hasTimingRef = (armIt != m_pendingTbArmTimes.end());
+    const TbTimingRef timingRef =
+        hasTimingRef ? armIt->second : TbTimingRef{origSignalStart, origSignalStart, Time(0)};
+    const bool ageOk =
+        !hasTimingRef || IsUlExpectedTbTimingCompatible(params, origSignalStart, timingRef);
     const bool durOk = IsExpectedTbDurationCompatible(pendIt->second.m_expected, nominalDuration);
 
     if (!ageOk || !durOk)
@@ -2118,12 +2163,14 @@ NrSpectrumPhy::BindPendingTbToActiveRx(const Ptr<const NrSpectrumSignalParameter
         NS_LOG_INFO("Discarding " << (!ageOk ? "expired" : "duration-incompatible")
                                   << " pending UL ExpectedTb for RNTI " << rnti
                                   << " (origSignalStart=" << origSignalStart.As(Time::US)
-                                  << " armTime=" << armTime.As(Time::US)
+                                  << " armTime=" << timingRef.armTime.As(Time::US)
+                                  << " dlRefTime=" << timingRef.dlRefTime.As(Time::US)
+                                  << " appliedTaOffset=" << timingRef.appliedTaOffset.As(Time::US)
                                   << " bindTol=" << GetUlTbBindingTolerance().As(Time::US)
                                   << " numSym=" << +pendIt->second.m_expected.m_numSym
                                   << " nominalDur=" << nominalDuration.As(Time::US) << ")");
         m_transportBlocks.erase(pendIt);
-        if (armIt != m_pendingTbArmTimes.end())
+        if (hasTimingRef)
         {
             m_pendingTbArmTimes.erase(armIt);
         }
@@ -2132,9 +2179,9 @@ NrSpectrumPhy::BindPendingTbToActiveRx(const Ptr<const NrSpectrumSignalParameter
 
     m_activeRxTransportBlocks.erase(rnti);
     m_activeRxTransportBlocks.emplace(rnti, std::move(pendIt->second));
-    m_activeRxTbArmTimes[rnti] = armTime;
+    m_activeRxTbArmTimes[rnti] = timingRef;
     m_transportBlocks.erase(pendIt);
-    if (armIt != m_pendingTbArmTimes.end())
+    if (hasTimingRef)
     {
         m_pendingTbArmTimes.erase(armIt);
     }
@@ -2262,9 +2309,9 @@ NrSpectrumPhy::MaybeCompleteContractedRx(
                 if (pendIt != m_transportBlocks.end() && !pendIt->second.m_expected.m_isDownlink)
                 {
                     auto armIt = m_pendingTbArmTimes.find(nrDataRxParams->rnti);
-                    const Time armTime = (armIt != m_pendingTbArmTimes.end()) ? armIt->second : now;
                     const bool ageOk =
-                        IsUlExpectedTbTimingCompatible(nrDataRxParams, now, armTime);
+                        (armIt == m_pendingTbArmTimes.end()) ||
+                        IsUlExpectedTbTimingCompatible(nrDataRxParams, now, armIt->second);
                     const bool durOk =
                         IsExpectedTbDurationCompatible(pendIt->second.m_expected, duration);
                     if (ageOk && durOk)
