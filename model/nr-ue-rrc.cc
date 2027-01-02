@@ -2719,9 +2719,14 @@ NrUeRrc::ApplyServingCellBwpConfig(const NrRrcSap::RadioResourceConfigDedicated&
             continue;
         }
         auto bwpId = std::distance(m_cphySapProvider.begin(), phyIt);
-        const uint8_t bwpHarqCount = bwpConfig.config.numHarqProcesses > 0
-                                         ? bwpConfig.config.numHarqProcesses
-                                         : bwpConfig.config.ulNumHarqProcesses;
+        const bool isDlOnlyFddCarrier = bwpConfig.config.ulCarrierFreq != 0 &&
+                                        bwpConfig.config.ulCarrierFreq != bwpConfig.arfcn;
+        const uint8_t bwpHarqCount =
+            isDlOnlyFddCarrier
+                ? (bwpConfig.config.numHarqProcesses > 0 ? bwpConfig.config.numHarqProcesses
+                                                         : bwpConfig.config.ulNumHarqProcesses)
+                : (bwpConfig.config.ulNumHarqProcesses > 0 ? bwpConfig.config.ulNumHarqProcesses
+                                                           : bwpConfig.config.numHarqProcesses);
         ReconfigureFromSib1(bwpId,
                             m_cellId,
                             bwpConfig.config.dlCtrlSymsNum,
@@ -2733,8 +2738,7 @@ NrUeRrc::ApplyServingCellBwpConfig(const NrRrcSap::RadioResourceConfigDedicated&
                             bwpHarqCount);
         // A DL-only (FDD) carrier sends its outgoing control messages through
         // the UL carrier it is paired with
-        if (bwpConfig.config.ulCarrierFreq != 0 &&
-            bwpConfig.config.ulCarrierFreq != bwpConfig.arfcn && m_updateBwpOutputLinkFn)
+        if (isDlOnlyFddCarrier && m_updateBwpOutputLinkFn)
         {
             auto ulIt = std::find_if(m_cphySapProvider.begin(),
                                      m_cphySapProvider.end(),
