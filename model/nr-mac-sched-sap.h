@@ -209,6 +209,23 @@ class NR_EXPORT NrMacSchedSapProvider
         return true;
     }
 
+    /**
+     * @brief Relocate pending UL slot bookkeeping from @p oldSfn to @p newSfn when PHY shifts
+     *        unsent UL allocations during a mid-simulation CellSpecificKoffset enlargement.
+     *
+     * @param oldSfn Original scheduled UL slot SfnSf.
+     * @param newSfn Destination UL slot SfnSf.
+     * @param keepOldUlCtrl True if @p oldSfn remains a DL-capable TDD slot whose upcoming
+     *                      ScheduleDl() must still reserve UL CTRL symbols at @p oldSfn.
+     * @return True if scheduler bookkeeping was migrated cleanly, false to decline migration.
+     */
+    virtual bool RelocateUlSlotAllocation([[maybe_unused]] const SfnSf& oldSfn,
+                                          [[maybe_unused]] const SfnSf& newSfn,
+                                          [[maybe_unused]] bool keepOldUlCtrl)
+    {
+        return true;
+    }
+
   private:
 };
 

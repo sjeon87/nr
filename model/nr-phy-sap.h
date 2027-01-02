@@ -416,6 +416,26 @@ class NR_EXPORT NrGnbPhySapUser
      */
     virtual void SlotUlIndication(const SfnSf& sfn, LteNrTddSlotType slotType) = 0;
 
+    /**
+     * @brief Relocate scheduler UL slot bookkeeping from @p oldSfn to @p newSfn when PHY shifts
+     *        unsent UL allocations due to a mid-simulation CellSpecificKoffset enlargement.
+     *
+     * Defaults to returning true for mock SAP users without a scheduler.
+     *
+     * @param oldSfn Original scheduled UL slot SfnSf.
+     * @param newSfn Destination UL slot SfnSf.
+     * @param keepOldUlCtrl True if @p oldSfn remains a DL-capable TDD slot whose upcoming
+     *                      ScheduleDl() must still reserve UL CTRL symbols at @p oldSfn.
+     * @return True if the relocation succeeded (or no scheduler state prevented it), false to
+     *         reject migration and keep the allocation at @p oldSfn.
+     */
+    virtual bool RelocateUlSlotAllocation([[maybe_unused]] const SfnSf& oldSfn,
+                                          [[maybe_unused]] const SfnSf& newSfn,
+                                          [[maybe_unused]] bool keepOldUlCtrl)
+    {
+        return true;
+    }
+
     // We do a DL and then manually add an UL CTRL if it's an S slot.
     // virtual void SlotSIndication (const SfnSf &sfn) = 0;
     // We do UL and then DL to model an F slot.

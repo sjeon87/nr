@@ -67,6 +67,13 @@ NrGnbPhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     m_scheduledCtrlMsgs.clear();
+    m_pendingToSendUlByDciSlot.clear();
+    m_scheduledUlTargetSlots.clear();
+    m_scheduledDlTargetSlots.clear();
+    m_hasStartedSlot = false;
+    m_startSlotFinished = false;
+    m_sib19EvaluatedInLastStartedSlot = false;
+    m_ctrlMsgsPoppedInLastStartedSlot = false;
     m_pendingSib19 = false;
     delete m_gnbCphySapProvider;
     delete m_nrFhPhySapUser;
@@ -559,6 +566,13 @@ NrGnbPhy::StartEventLoop(uint16_t frame, uint8_t subframe, uint16_t slot)
                  << "\t Channel central freq: " << GetCentralFrequency() << " Hz" << std::endl
                  << "\t Num. RB: " << GetRbNum());
     SfnSf startSlot(frame, subframe, slot, GetNumerology());
+    m_pendingToSendUlByDciSlot.clear();
+    m_scheduledUlTargetSlots.clear();
+    m_scheduledDlTargetSlots.clear();
+    m_hasStartedSlot = false;
+    m_startSlotFinished = false;
+    m_sib19EvaluatedInLastStartedSlot = false;
+    m_ctrlMsgsPoppedInLastStartedSlot = false;
     InitializeMessageList();
     StartSlot(startSlot);
 }
@@ -631,32 +645,40 @@ NrGnbPhy::SetN2Delay(uint32_t delay)
 void
 NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
 {
+    if (m_cellSpecificKoffset == kOffsetSlots)
+    {
+        return;
+    }
     const uint32_t oldKoffset = m_cellSpecificKoffset;
-    const auto oldToSendUl = m_toSendUl;
     m_cellSpecificKoffset = kOffsetSlots;
     if (!m_tddPattern.empty())
     {
         SetTddPattern(m_tddPattern);
     }
 
-    // When CellSpecificKoffset increases mid-simulation, UL allocations already generated for
-    // upcoming DCI transmission slots were placed at dciSlot + oldK2. Shift their unsent UL
-    // grants and RAR Msg3 allocations to dciSlot + newK2 so RetrieveMsgsFromDCIs() delivers
-    // them with the updated K2 instead of orphaning already-scheduled HARQ processes.
+    // When CellSpecificKoffset increases mid-simulation, attempt to migrate already-generated
+    // unsent UL allocations tracked in m_pendingToSendUlByDciSlot from dciSlot + oldK2 to a
+    // matching-type free slot dciSlot + newK2 while keeping NrMacSchedulerNs3::m_ulAllocationMap
+    // synchronized. Any grant that cannot safely migrate (e.g., mixed TDD slot-type mismatch or
+    // remapped DCI position) stays intact at oldTarget and drains via m_pendingToSendUlByDciSlot.
     if (!m_hasStartedSlot || kOffsetSlots <= oldKoffset || m_tddPattern.empty() || !HasUlSlot() ||
-        m_currentSlot.GetNumerology() != GetNumerology())
+        m_pendingToSendUlByDciSlot.empty())
     {
         return;
     }
 
-    const uint32_t patternSize = static_cast<uint32_t>(m_tddPattern.size());
-    const uint32_t l1l2 = GetL1L2CtrlLatency();
-    if (l1l2 == 0)
-    {
-        return;
-    }
-    const uint32_t startOffset = m_startSlotFinished ? 1u : 0u;
-    const uint32_t endOffset = startOffset + l1l2 - 1u;
+    const auto patternSize = static_cast<uint32_t>(m_tddPattern.size());
+    const bool isTdd = IsTdd(m_tddPattern);
+    const auto mu = static_cast<uint8_t>(GetNumerology());
+    const uint64_t slotsPerSubframe = 1ULL << mu;
+    const uint64_t slotsPerFrame = SfnSf::GetSubframesPerFrame() * slotsPerSubframe;
+
+    auto sfnFromIndex = [mu, slotsPerSubframe, slotsPerFrame](uint64_t idx) {
+        return SfnSf(static_cast<uint32_t>(idx / slotsPerFrame),
+                     static_cast<uint8_t>((idx % slotsPerFrame) / slotsPerSubframe),
+                     static_cast<uint16_t>(idx % slotsPerSubframe),
+                     mu);
+    };
 
     auto refreshSlotMeta = [](SlotAllocInfo& alloc) {
         std::stable_sort(alloc.m_varTtiAllocInfo.begin(), alloc.m_varTtiAllocInfo.end());
@@ -680,27 +702,57 @@ NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
                                         : SlotAllocInfo::NONE;
     };
 
-    for (uint32_t dciOffset = endOffset + 1; dciOffset-- > startOffset;)
+    // Track all UL target slots still referenced by any unsent DCI slot so no migration can
+    // alias another pending DCI slot's target and emit duplicate UL DCIs.
+    std::set<uint64_t> activePendingTargets;
+    for (const auto& [dciSlotIdx, k2List] : m_pendingToSendUlByDciSlot)
     {
-        SfnSf dciSlot = m_currentSlot;
-        dciSlot.Add(dciOffset);
-        const uint32_t dciPos = static_cast<uint32_t>(dciSlot.Normalize() % patternSize);
-        auto oldIt = oldToSendUl.find(dciPos);
-        auto newIt = m_toSendUl.find(dciPos);
-        if (oldIt == oldToSendUl.end() || newIt == m_toSendUl.end() ||
-            oldIt->second.size() != newIt->second.size())
+        for (const uint32_t k2 : k2List)
         {
-            continue;
+            activePendingTargets.insert(dciSlotIdx + k2);
+        }
+    }
+
+    // Iterate from largest pending dciSlot down so small K_offset increments (e.g., +1 slot)
+    // vacate later slots before earlier grants migrate into them.
+    for (auto dciIt = m_pendingToSendUlByDciSlot.rbegin();
+         dciIt != m_pendingToSendUlByDciSlot.rend();
+         ++dciIt)
+    {
+        const uint64_t dciSlotIdx = dciIt->first;
+        const SfnSf dciSlot = sfnFromIndex(dciSlotIdx);
+        const auto dciPos = static_cast<uint32_t>(dciSlotIdx % patternSize);
+        auto newIt = m_toSendUl.find(dciPos);
+
+        auto& pendingK2s = dciIt->second;
+        std::vector<bool> newK2Claimed;
+        if (newIt != m_toSendUl.end())
+        {
+            newK2Claimed.assign(newIt->second.size(), false);
+            for (size_t newIdx = 0; newIdx < newIt->second.size(); ++newIdx)
+            {
+                if (std::find(pendingK2s.begin(), pendingK2s.end(), newIt->second[newIdx]) !=
+                    pendingK2s.end())
+                {
+                    newK2Claimed[newIdx] = true;
+                }
+            }
         }
 
-        for (size_t idx = oldIt->second.size(); idx-- > 0;)
+        for (size_t idx = pendingK2s.size(); idx-- > 0;)
         {
-            SfnSf oldTarget = dciSlot;
-            oldTarget.Add(oldIt->second[idx]);
-            SfnSf newTarget = dciSlot;
-            newTarget.Add(newIt->second[idx]);
-            if (newTarget.Normalize() <= oldTarget.Normalize() || !SlotAllocInfoExists(oldTarget))
+            const uint32_t oldK2 = pendingK2s[idx];
+            if (oldK2 == 0 && dciSlotIdx == m_lastStartedSlot.Normalize())
             {
+                continue;
+            }
+            SfnSf oldTarget = dciSlot;
+            oldTarget.Add(oldK2);
+            const uint64_t oldTargetIdx = oldTarget.Normalize();
+            if (!SlotAllocInfoExists(oldTarget))
+            {
+                pendingK2s.erase(pendingK2s.begin() + static_cast<std::ptrdiff_t>(idx));
+                activePendingTargets.erase(oldTargetIdx);
                 continue;
             }
 
@@ -708,7 +760,6 @@ NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
             std::deque<VarTtiAllocInfo> ulGrantsToMove;
             std::deque<VarTtiAllocInfo> ulCtrlsToCopy;
             std::deque<VarTtiAllocInfo> keptInOld;
-
             for (const auto& varTti : oldAlloc.m_varTtiAllocInfo)
             {
                 if (varTti.m_dci->m_format == DciInfoElementTdma::UL)
@@ -728,56 +779,106 @@ NrGnbPhy::SetCellSpecificKoffset(uint32_t kOffsetSlots)
                     keptInOld.push_back(varTti);
                 }
             }
-
             if (ulGrantsToMove.empty() && oldAlloc.m_buildRarList.empty())
+            {
+                pendingK2s.erase(pendingK2s.begin() + static_cast<std::ptrdiff_t>(idx));
+                activePendingTargets.erase(oldTargetIdx);
+                continue;
+            }
+
+            if (newIt == m_toSendUl.end() || newIt->second.empty())
             {
                 continue;
             }
 
-            if (SlotAllocInfoExists(newTarget))
+            const LteNrTddSlotType oldType = m_tddPattern[oldTargetIdx % patternSize];
+
+            // Require exact TDD slot-type equality so pure-UL 13-symbol grants never move into
+            // F slots (or vice versa), and require the destination slot to hold at most UL CTRL.
+            size_t chosenNewIdx = newIt->second.size();
+            for (size_t candIdx = newIt->second.size(); candIdx-- > 0;)
             {
-                SlotAllocInfo& dstAlloc = PeekSlotAllocInfo(newTarget);
-                bool dstHasUlGrant = !dstAlloc.m_buildRarList.empty();
-                bool dstHasUlCtrl = false;
-                const uint8_t symPerSlot = static_cast<uint8_t>(GetSymbolsPerSlot());
-                std::vector<bool> dstUsedSyms(symPerSlot, false);
-                for (const auto& v : dstAlloc.m_varTtiAllocInfo)
+                if (newK2Claimed[candIdx])
                 {
-                    if (v.m_dci->m_format == DciInfoElementTdma::UL)
-                    {
-                        if (v.m_dci->m_type == DciInfoElementTdma::CTRL)
-                        {
-                            dstHasUlCtrl = true;
-                        }
-                        else
-                        {
-                            dstHasUlGrant = true;
-                        }
-                    }
-                    const uint8_t endSym =
-                        std::min<uint8_t>(symPerSlot, v.m_dci->m_symStart + v.m_dci->m_numSym);
-                    for (uint8_t s = v.m_dci->m_symStart; s < endSym; ++s)
-                    {
-                        dstUsedSyms[s] = true;
-                    }
+                    continue;
                 }
-                bool symConflict = false;
-                for (const auto& v : ulGrantsToMove)
+                const uint32_t candK2 = newIt->second[candIdx];
+                if (candK2 <= oldK2)
                 {
-                    const uint8_t endSym =
-                        std::min<uint8_t>(symPerSlot, v.m_dci->m_symStart + v.m_dci->m_numSym);
-                    for (uint8_t s = v.m_dci->m_symStart; s < endSym; ++s)
+                    continue;
+                }
+                SfnSf candTarget = dciSlot;
+                candTarget.Add(candK2);
+                const uint64_t candTargetIdx = candTarget.Normalize();
+                if (activePendingTargets.contains(candTargetIdx) ||
+                    m_tddPattern[candTargetIdx % patternSize] != oldType ||
+                    m_scheduledDlTargetSlots.contains(candTargetIdx))
+                {
+                    continue;
+                }
+                if (SlotAllocInfoExists(candTarget))
+                {
+                    const SlotAllocInfo& dstAlloc = PeekSlotAllocInfo(candTarget);
+                    bool onlyUlCtrl = dstAlloc.m_buildRarList.empty();
+                    for (const auto& v : dstAlloc.m_varTtiAllocInfo)
                     {
-                        if (dstUsedSyms[s])
+                        if (v.m_dci->m_format != DciInfoElementTdma::UL ||
+                            v.m_dci->m_type != DciInfoElementTdma::CTRL)
                         {
-                            symConflict = true;
+                            onlyUlCtrl = false;
                             break;
                         }
                     }
+                    if (!onlyUlCtrl)
+                    {
+                        continue;
+                    }
                 }
-                if (dstHasUlGrant || symConflict)
+                chosenNewIdx = candIdx;
+                break;
+            }
+
+            if (chosenNewIdx >= newIt->second.size())
+            {
+                continue;
+            }
+
+            const uint32_t newK2 = newIt->second[chosenNewIdx];
+            SfnSf newTarget = dciSlot;
+            newTarget.Add(newK2);
+            const uint64_t newTargetIdx = newTarget.Normalize();
+
+            // Preserve UL CTRL symbol reservation in NrMacSchedulerNs3::m_ulAllocationMap at
+            // oldTarget when oldTarget is a DL-capable TDD slot whose ScheduleDl() has not yet
+            // run, so ScheduleDl(oldTarget) never allocates DL DATA over keptInOld's UL CTRL.
+            const bool keepOldUlCtrlInSched = isTdd && IsDlCapableSlot(oldType) &&
+                                              !m_scheduledDlTargetSlots.contains(oldTargetIdx) &&
+                                              !ulCtrlsToCopy.empty();
+
+            if (m_phySapUser &&
+                !m_phySapUser->RelocateUlSlotAllocation(oldTarget, newTarget, keepOldUlCtrlInSched))
+            {
+                continue;
+            }
+
+            newK2Claimed[chosenNewIdx] = true;
+            activePendingTargets.erase(oldTargetIdx);
+            activePendingTargets.insert(newTargetIdx);
+            pendingK2s[idx] = newK2;
+            m_scheduledUlTargetSlots.insert(newTargetIdx);
+
+            if (SlotAllocInfoExists(newTarget))
+            {
+                SlotAllocInfo& dstAlloc = PeekSlotAllocInfo(newTarget);
+                bool dstHasUlCtrl = false;
+                for (const auto& v : dstAlloc.m_varTtiAllocInfo)
                 {
-                    continue;
+                    if (v.m_dci->m_format == DciInfoElementTdma::UL &&
+                        v.m_dci->m_type == DciInfoElementTdma::CTRL)
+                    {
+                        dstHasUlCtrl = true;
+                        break;
+                    }
                 }
                 for (const auto& v : ulGrantsToMove)
                 {
@@ -1036,7 +1137,9 @@ NrGnbPhy::GetNextCtrlMsgTxTime() const
     Time txTime = Simulator::Now() + slotPeriod * l1l2;
     if (m_hasStartedSlot && !slotPeriod.IsZero())
     {
-        const uint32_t offsetSlots = m_startSlotFinished ? (l1l2 + 1) : l1l2;
+        const bool currentSlotAlreadyPopped =
+            m_startSlotFinished || m_ctrlMsgsPoppedInLastStartedSlot;
+        const uint32_t offsetSlots = currentSlotAlreadyPopped ? (l1l2 + 1) : l1l2;
         txTime = m_lastSlotStart + slotPeriod * offsetSlots;
     }
     if (!HasDlSlot())
@@ -1096,6 +1199,26 @@ NrGnbPhy::HasScheduledCtrlMsgs(const SfnSf& sfn) const
     return it != m_scheduledCtrlMsgs.end() && !it->second.empty();
 }
 
+std::vector<uint32_t>
+NrGnbPhy::GetToSendUlForSlot(const SfnSf& slot) const
+{
+    if (auto it = m_pendingToSendUlByDciSlot.find(slot.Normalize());
+        it != m_pendingToSendUlByDciSlot.end())
+    {
+        return it->second;
+    }
+    if (m_tddPattern.empty())
+    {
+        return {};
+    }
+    const auto slotN = static_cast<uint32_t>(slot.Normalize() % m_tddPattern.size());
+    if (auto it = m_toSendUl.find(slotN); it != m_toSendUl.end())
+    {
+        return it->second;
+    }
+    return {};
+}
+
 bool
 NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
 {
@@ -1139,10 +1262,10 @@ NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
         // so Normalize() does not wrap at 10.24 s; derive dlTimeNs directly from slot index.
         int64_t dlTimeNs = 0;
         if (primary->m_hasStartedSlot &&
-            primary->m_currentSlot.GetNumerology() == dlSfn.GetNumerology())
+            primary->m_lastStartedSlot.GetNumerology() == dlSfn.GetNumerology())
         {
             const int64_t slotDelta = static_cast<int64_t>(dlSfn.Normalize()) -
-                                      static_cast<int64_t>(primary->m_currentSlot.Normalize());
+                                      static_cast<int64_t>(primary->m_lastStartedSlot.Normalize());
             dlTimeNs =
                 primary->m_lastSlotStart.GetNanoSeconds() + slotDelta * slotPeriod.GetNanoSeconds();
         }
@@ -1155,9 +1278,10 @@ NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
                                : primary->m_lastSib19TxTime.GetNanoSeconds();
         if (primary->m_pendingSib19)
         {
-            SfnSf cand = primary->m_hasStartedSlot ? primary->m_currentSlot
-                                                   : SfnSf(0, 0, 0, dlSfn.GetNumerology());
-            if (primary->m_hasStartedSlot && primary->m_startSlotFinished)
+            SfnSf cand = primary->m_hasStartedSlot
+                             ? primary->m_lastStartedSlot
+                             : SfnSf(0, 0, 0, static_cast<uint8_t>(primary->GetNumerology()));
+            if (primary->m_hasStartedSlot && primary->m_sib19EvaluatedInLastStartedSlot)
             {
                 cand.Add(1);
             }
@@ -1177,10 +1301,11 @@ NrGnbPhy::IsBroadcastDlCtrlSlot(const SfnSf& dlSfn) const
                 cand.Add(1);
             }
             if (primary->m_hasStartedSlot &&
-                primary->m_currentSlot.GetNumerology() == cand.GetNumerology())
+                primary->m_lastStartedSlot.GetNumerology() == cand.GetNumerology())
             {
-                const int64_t candDelta = static_cast<int64_t>(cand.Normalize()) -
-                                          static_cast<int64_t>(primary->m_currentSlot.Normalize());
+                const int64_t candDelta =
+                    static_cast<int64_t>(cand.Normalize()) -
+                    static_cast<int64_t>(primary->m_lastStartedSlot.Normalize());
                 anchorNs = primary->m_lastSlotStart.GetNanoSeconds() +
                            candDelta * slotPeriod.GetNanoSeconds();
             }
@@ -1495,35 +1620,90 @@ NrGnbPhy::CallMacForSlotIndication(const SfnSf& currentSlot)
 
     m_phySapUser->SetCurrentSfn(currentSlot);
 
-    uint64_t currentSlotN = currentSlot.Normalize() % m_tddPattern.size();
+    const uint64_t curSlotIdx = currentSlot.Normalize();
+    const uint32_t l1l2 = GetL1L2CtrlLatency();
+
+    while (!m_pendingToSendUlByDciSlot.empty() &&
+           m_pendingToSendUlByDciSlot.begin()->first < curSlotIdx)
+    {
+        m_pendingToSendUlByDciSlot.erase(m_pendingToSendUlByDciSlot.begin());
+    }
+    while (!m_scheduledUlTargetSlots.empty() && *m_scheduledUlTargetSlots.begin() < curSlotIdx)
+    {
+        m_scheduledUlTargetSlots.erase(m_scheduledUlTargetSlots.begin());
+    }
+    while (!m_scheduledDlTargetSlots.empty() && *m_scheduledDlTargetSlots.begin() < curSlotIdx)
+    {
+        m_scheduledDlTargetSlots.erase(m_scheduledDlTargetSlots.begin());
+    }
+
+    const auto currentSlotN = static_cast<uint32_t>(curSlotIdx % m_tddPattern.size());
+    const bool isTdd = IsTdd(m_tddPattern);
+
+    // Snapshot generation vectors before calling into MAC so re-entrant trace callbacks
+    // invoking SetCellSpecificKoffset() cannot invalidate iterators mid-loop.
+    std::vector<uint32_t> ulGenList;
+    if (auto it = m_generateUl.find(currentSlotN); it != m_generateUl.end())
+    {
+        ulGenList = it->second;
+    }
+    std::vector<uint32_t> dlGenList;
+    if (auto it = m_generateDl.find(currentSlotN); it != m_generateDl.end())
+    {
+        dlGenList = it->second;
+    }
 
     NS_LOG_DEBUG("Start Slot " << currentSlot << ". In position " << currentSlotN
                                << " there is a slot of type " << m_tddPattern[currentSlotN]);
 
-    for (const auto& k2WithLatency : m_generateUl[currentSlotN])
+    SfnSf dciSlot = currentSlot;
+    dciSlot.Add(l1l2);
+    const uint64_t dciSlotIdx = dciSlot.Normalize();
+    m_pendingToSendUlByDciSlot[dciSlotIdx].clear();
+
+    for (const auto& k2WithLatency : ulGenList)
     {
         SfnSf targetSlot = currentSlot;
         targetSlot.Add(k2WithLatency);
+        const uint64_t targetIdx = targetSlot.Normalize();
 
-        uint64_t pos = targetSlot.Normalize() % m_tddPattern.size();
+        // Skip UL generation if a prior larger K_offset already scheduled UL for targetSlot
+        // (or if DL was already scheduled on this TDD slot) to prevent double allocations.
+        if (m_scheduledUlTargetSlots.contains(targetIdx) ||
+            (isTdd && m_scheduledDlTargetSlots.contains(targetIdx)))
+        {
+            NS_LOG_DEBUG(" in slot " << currentSlot << " skipping UL for already-scheduled "
+                                     << targetSlot);
+            continue;
+        }
+
+        const uint64_t pos = targetIdx % m_tddPattern.size();
+        const LteNrTddSlotType targetType = m_tddPattern[pos];
+        m_scheduledUlTargetSlots.insert(targetIdx);
+        if (k2WithLatency >= l1l2)
+        {
+            m_pendingToSendUlByDciSlot[dciSlotIdx].push_back(k2WithLatency - l1l2);
+        }
 
         NS_LOG_DEBUG(" in slot " << currentSlot << " generate UL for " << targetSlot
-                                 << " which is of type " << m_tddPattern[pos]);
+                                 << " which is of type " << targetType);
 
-        m_phySapUser->SlotUlIndication(targetSlot, m_tddPattern[pos]);
+        m_phySapUser->SlotUlIndication(targetSlot, targetType);
     }
 
-    for (const auto& k0WithLatency : m_generateDl[currentSlotN])
+    for (const auto& k0WithLatency : dlGenList)
     {
         SfnSf targetSlot = currentSlot;
         targetSlot.Add(k0WithLatency);
-
-        uint64_t pos = targetSlot.Normalize() % m_tddPattern.size();
+        const uint64_t targetIdx = targetSlot.Normalize();
+        const uint64_t pos = targetIdx % m_tddPattern.size();
+        const LteNrTddSlotType targetType = m_tddPattern[pos];
+        m_scheduledDlTargetSlots.insert(targetIdx);
 
         NS_LOG_DEBUG(" in slot " << currentSlot << " generate DL for " << targetSlot
-                                 << " which is of type " << m_tddPattern[pos]);
+                                 << " which is of type " << targetType);
 
-        m_phySapUser->SlotDlIndication(targetSlot, m_tddPattern[pos]);
+        m_phySapUser->SlotDlIndication(targetSlot, targetType);
     }
 }
 
@@ -1534,9 +1714,12 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
     NS_ASSERT(m_channelStatus != TO_LOSE);
 
     m_currentSlot = startSlot;
+    m_lastStartedSlot = startSlot;
     m_lastSlotStart = Simulator::Now();
     m_hasStartedSlot = true;
     m_startSlotFinished = false;
+    m_sib19EvaluatedInLastStartedSlot = false;
+    m_ctrlMsgsPoppedInLastStartedSlot = false;
     m_dlCtrlScheduledInCurrentSlot = false;
     m_statsGeneratedInCurrentSlot = false;
 
@@ -1605,6 +1788,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
             }
         }
     }
+    m_sib19EvaluatedInLastStartedSlot = true;
 
     if (!m_ctrlMsgs.empty() && IsDlCapableSlot(GetCurrentSlotType()) &&
         !m_currSlotAllocInfo.ContainsDlCtrlAllocation())
@@ -1645,25 +1829,22 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
         }
         if (!hasFutureDci)
         {
-            if (auto ulIt = m_toSendUl.find(currentSlotN); ulIt != m_toSendUl.end())
+            for (const auto& k2delay : GetToSendUlForSlot(m_currentSlot))
             {
-                for (const auto& k2delay : ulIt->second)
+                if (k2delay == 0)
                 {
-                    if (k2delay == 0)
+                    continue;
+                }
+                SfnSf ulSfn = m_currentSlot;
+                ulSfn.Add(k2delay);
+                if (SlotAllocInfoExists(ulSfn))
+                {
+                    SlotAllocInfo& ulSlot = PeekSlotAllocInfo(ulSfn);
+                    if (ulSlot.ContainsDataAllocation() || ulSlot.ContainsUlCtrlAllocation() ||
+                        ulSlot.ContainsUlMsg3Allocation() || !ulSlot.m_buildRarList.empty())
                     {
-                        continue;
-                    }
-                    SfnSf ulSfn = m_currentSlot;
-                    ulSfn.Add(k2delay);
-                    if (SlotAllocInfoExists(ulSfn))
-                    {
-                        SlotAllocInfo& ulSlot = PeekSlotAllocInfo(ulSfn);
-                        if (ulSlot.ContainsDataAllocation() || ulSlot.ContainsUlCtrlAllocation() ||
-                            ulSlot.ContainsUlMsg3Allocation() || !ulSlot.m_buildRarList.empty())
-                        {
-                            hasFutureDci = true;
-                            break;
-                        }
+                        hasFutureDci = true;
+                        break;
                     }
                 }
             }
@@ -1709,6 +1890,43 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
             }
 
             PushFrontSlotAllocInfo(newSfnSf, slotAllocCopy);
+            const uint64_t curSlotIdx = m_currentSlot.Normalize();
+            if (!m_pendingToSendUlByDciSlot.empty())
+            {
+                std::map<uint64_t, std::vector<uint32_t>> shifted;
+                for (auto& [slotIdx, k2List] : m_pendingToSendUlByDciSlot)
+                {
+                    if (slotIdx >= curSlotIdx)
+                    {
+                        shifted.emplace(slotIdx + 1, std::move(k2List));
+                    }
+                }
+                m_pendingToSendUlByDciSlot = std::move(shifted);
+            }
+            if (!m_scheduledUlTargetSlots.empty())
+            {
+                std::set<uint64_t> shifted;
+                for (uint64_t slotIdx : m_scheduledUlTargetSlots)
+                {
+                    if (slotIdx >= curSlotIdx)
+                    {
+                        shifted.insert(slotIdx + 1);
+                    }
+                }
+                m_scheduledUlTargetSlots = std::move(shifted);
+            }
+            if (!m_scheduledDlTargetSlots.empty())
+            {
+                std::set<uint64_t> shifted;
+                for (uint64_t slotIdx : m_scheduledDlTargetSlots)
+                {
+                    if (slotIdx >= curSlotIdx)
+                    {
+                        shifted.insert(slotIdx + 1);
+                    }
+                }
+                m_scheduledDlTargetSlots = std::move(shifted);
+            }
         }
         else
         {
@@ -1716,6 +1934,12 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
             // and just let the current one go away
             NS_LOG_INFO("Empty slot, but asking MAC for SlotIndication for the future, maybe there "
                         "will be data");
+            const uint64_t curSlotIdx = m_currentSlot.Normalize();
+            while (!m_pendingToSendUlByDciSlot.empty() &&
+                   m_pendingToSendUlByDciSlot.begin()->first <= curSlotIdx)
+            {
+                m_pendingToSendUlByDciSlot.erase(m_pendingToSendUlByDciSlot.begin());
+            }
             CallMacForSlotIndication(m_currentSlot);
         }
         // If we have the UL CTRL, then schedule it (we are listening, so
@@ -1880,6 +2104,7 @@ NrGnbPhy::RetrievePrepareEncodeCtrlMsgs()
     // such as MIB and SIB1 first, then DL and UL DCIs); sorting Ptr lists
     // orders them by heap address, which differs from run to run
     auto ctrlMsgs = PopCurrentSlotCtrlMsgs();
+    m_ctrlMsgsPoppedInLastStartedSlot = true;
     const uint64_t curSlotIdx = m_currentSlot.Normalize();
     while (!m_scheduledCtrlMsgs.empty() && m_scheduledCtrlMsgs.begin()->first < curSlotIdx)
     {
@@ -2252,12 +2477,25 @@ std::list<Ptr<NrControlMessage>>
 NrGnbPhy::RetrieveMsgsFromDCIs(const SfnSf& currentSlot)
 {
     std::list<Ptr<NrControlMessage>> ctrlMsgs;
-    uint64_t currentSlotN = currentSlot.Normalize() % m_tddPattern.size();
+    const uint64_t curSlotIdx = currentSlot.Normalize();
+    const auto currentSlotN = static_cast<uint32_t>(curSlotIdx % m_tddPattern.size());
 
-    uint32_t k1delay = m_dlHarqfbPosition[currentSlotN];
+    uint32_t k1delay = 0;
+    if (auto k1It = m_dlHarqfbPosition.find(currentSlotN); k1It != m_dlHarqfbPosition.end())
+    {
+        k1delay = k1It->second;
+    }
+
+    std::vector<uint32_t> dlK0Delays;
+    if (auto dlIt = m_toSendDl.find(currentSlotN); dlIt != m_toSendDl.end())
+    {
+        dlK0Delays = dlIt->second;
+    }
+
+    const std::vector<uint32_t> ulK2Delays = GetToSendUlForSlot(currentSlot);
 
     // TODO: copy paste :(
-    for (const auto& k0delay : m_toSendDl[currentSlotN])
+    for (const auto& k0delay : dlK0Delays)
     {
         SfnSf targetSlot = currentSlot;
 
@@ -2289,7 +2527,7 @@ NrGnbPhy::RetrieveMsgsFromDCIs(const SfnSf& currentSlot)
         }
     }
 
-    for (const auto& k2delay : m_toSendUl[currentSlotN])
+    for (const auto& k2delay : ulK2Delays)
     {
         SfnSf targetSlot = currentSlot;
 
@@ -2320,6 +2558,13 @@ NrGnbPhy::RetrieveMsgsFromDCIs(const SfnSf& currentSlot)
             NS_LOG_DEBUG("No allocation found for slot " << targetSlot);
         }
     }
+
+    while (!m_pendingToSendUlByDciSlot.empty() &&
+           m_pendingToSendUlByDciSlot.begin()->first <= curSlotIdx)
+    {
+        m_pendingToSendUlByDciSlot.erase(m_pendingToSendUlByDciSlot.begin());
+    }
+
     return ctrlMsgs;
 }
 

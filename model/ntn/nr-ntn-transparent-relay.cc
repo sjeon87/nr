@@ -440,6 +440,7 @@ NrNtnTransparentRelay::RefreshSib19AndDelay()
         sib19.epochTime = Simulator::Now();
         sib19.taCommonSec = taCommon.GetSeconds();
         sib19.taCommonDriftSecPerSec = taDrift;
+        sib19.taCommonDriftVariantSecPerSec2 = 0.0;
         sib19.cellSpecificKoffsetSlots = primaryPhy->GetCellSpecificKoffset();
         sib19.kMacSlots = primaryPhy->GetKmac();
         sib19.ntnUlSyncValidityDuration = Seconds(60);

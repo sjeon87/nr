@@ -842,6 +842,19 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     bool HasScheduledCtrlMsgs(const SfnSf& sfn) const;
 
     /**
+     * @brief Return the UL K2 delay list to dispatch in @p slot.
+     *
+     * Prefers the exact per-slot K2 list recorded when CallMacForSlotIndication() generated
+     * allocations for @p slot so mid-simulation CellSpecificKoffset or N2Delay updates drain
+     * already-generated UL allocations without shifting them out of sync with the scheduler.
+     * Falls back to m_toSendUl for startup slots preceding the first MAC indication.
+     *
+     * @param slot On-air DCI slot SfnSf.
+     * @return Copy of the K2 delay list for @p slot.
+     */
+    std::vector<uint32_t> GetToSendUlForSlot(const SfnSf& slot) const;
+
+    /**
      * @brief Return the primary DL PHY belonging to this gNB device (or this PHY if standalone).
      *
      * @return Primary gNB PHY pointer.
@@ -1034,8 +1047,13 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     Sib19ProviderCallback m_sib19ProviderCallback;    //!< Optional custom SIB19 updater
     void QueueSib19();                                //!< Enqueue wireless SIB19 broadcast
     Time m_lastSlotStart;                         //!< Time at which the last slot started
+    SfnSf m_lastStartedSlot;                      ///< Slot most recently started by StartSlot()
     bool m_hasStartedSlot{false};                 ///< True once StartSlot has initialized m_currentSlot
     bool m_startSlotFinished{false}; ///< True once StartSlot has completed for the current slot
+    bool m_sib19EvaluatedInLastStartedSlot{
+        false}; ///< True once StartSlot() evaluated SIB19 eligibility for m_lastStartedSlot
+    bool m_ctrlMsgsPoppedInLastStartedSlot{
+        false}; ///< True once ctrl msgs were popped for m_lastStartedSlot
     bool m_dlCtrlScheduledInCurrentSlot{
         false}; ///< True once a DL CTRL VarTTI has been scheduled in the current slot
     bool m_statsGeneratedInCurrentSlot{
@@ -1104,6 +1122,14 @@ class NR_EXPORT NrGnbPhy : public NrPhy
 
     std::map<uint64_t, std::list<Ptr<NrControlMessage>>>
         m_scheduledCtrlMsgs; ///< Slot-pinned control messages keyed by normalized SfnSf index
+
+    std::map<uint64_t, std::vector<uint32_t>>
+        m_pendingToSendUlByDciSlot; ///< Exact K2 delays scheduled by CallMacForSlotIndication()
+                                    ///< for each upcoming DCI slot (keyed by normalized SfnSf)
+    std::set<uint64_t>
+        m_scheduledUlTargetSlots; ///< Normalized UL target slots already scheduled by MAC
+    std::set<uint64_t>
+        m_scheduledDlTargetSlots; ///< Normalized DL target slots already scheduled by MAC
 
     std::map<uint32_t, uint32_t> m_dlHarqfbPosition; //!< Map that indicates, for each DL slot,
                                                      //!< where the UE has to send the Harq Feedback

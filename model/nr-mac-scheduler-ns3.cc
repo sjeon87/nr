@@ -2458,10 +2458,14 @@ NrMacSchedulerNs3::ScheduleDl(const NrMacSchedSapProvider::SchedDlTriggerReqPara
                   "Invalid number of symbols: " << dlSlot.m_slotAllocInfo.m_numSymAlloc
                                                 << " symbols. ");
 
-    // In case of S slot, add UL CTRL and update the symbol used count
-    if (params.m_slotType == LteNrTddSlotType::S)
+    // In case of S slot, or an F slot that did not undergo a prior UL scheduling pass (e.g.,
+    // startup or gap slots created by a mid-simulation CellSpecificKoffset enlargement), reserve
+    // and append UL CTRL so DL DATA never occupies the UL CTRL symbols used for PUCCH HARQ/CQI/SR.
+    if (params.m_slotType == LteNrTddSlotType::S ||
+        (params.m_slotType == LteNrTddSlotType::F && ulAllocations.m_totUlSym == 0))
     {
-        NS_LOG_INFO("S slot, adding UL CTRL");
+        NS_LOG_INFO("Slot " << params.m_snfSf << " (" << params.m_slotType
+                            << "), adding UL CTRL");
         NS_ASSERT_MSG(symbolsPerSlot >= m_ulCtrlSymbols,
                       "UL CTRL symbols (" << static_cast<uint32_t>(m_ulCtrlSymbols)
                                           << ") exceed symbols per slot (" << symbolsPerSlot
@@ -4868,6 +4872,106 @@ NrMacSchedulerNs3::RecordHdFddAllocations(const SfnSf& sfnSf, const SlotAllocInf
             }
         }
     }
+}
+
+bool
+NrMacSchedulerNs3::DoRelocateUlSlotAllocation(const SfnSf& oldSfn,
+                                              const SfnSf& newSfn,
+                                              bool keepOldUlCtrl)
+{
+    NS_LOG_FUNCTION(this << oldSfn << newSfn << keepOldUlCtrl);
+
+    const uint64_t oldKey = oldSfn.GetEncoding();
+    const uint64_t newKey = newSfn.GetEncoding();
+    if (oldKey == newKey)
+    {
+        return true;
+    }
+
+    auto oldIt = m_ulAllocationMap.find(oldKey);
+    if (oldIt == m_ulAllocationMap.end())
+    {
+        return true;
+    }
+
+    auto newIt = m_ulAllocationMap.find(newKey);
+    if (newIt != m_ulAllocationMap.end() &&
+        (!newIt->second.m_ulAllocations.empty() || newIt->second.m_totUlSym > GetUlCtrlSyms()))
+    {
+        return false;
+    }
+
+    // Decline migration if relocating an HD-FDD UE's UL grant would conflict with its
+    // opposite-direction DL RX or switching guard reservations at newSfn.
+    for (const auto& elem : oldIt->second.m_ulAllocations)
+    {
+        if (IsUeHalfDuplexFdd(elem.m_rnti) && IsHdFddUlDataBlocked(elem.m_rnti, newSfn))
+        {
+            return false;
+        }
+    }
+
+    SlotElem movedElem = std::move(oldIt->second);
+    if (newIt != m_ulAllocationMap.end())
+    {
+        newIt->second = std::move(movedElem);
+    }
+    else
+    {
+        newIt = m_ulAllocationMap.emplace(newKey, std::move(movedElem)).first;
+    }
+
+    if (keepOldUlCtrl)
+    {
+        oldIt->second = SlotElem(GetUlCtrlSyms());
+    }
+    else
+    {
+        m_ulAllocationMap.erase(oldIt);
+    }
+
+    const uint64_t oldIdx = oldSfn.Normalize();
+    const uint64_t newIdx = newSfn.Normalize();
+    for (auto& [rnti, grants] : m_inflightDisabledUlGrants)
+    {
+        for (auto& grant : grants)
+        {
+            if (grant.m_arrivalSlotIdx == oldIdx)
+            {
+                grant.m_arrivalSlotIdx = newIdx;
+            }
+        }
+    }
+
+    if (m_hdFddReservationMap && m_macSchedSapUser)
+    {
+        const Time slotPeriod = m_macSchedSapUser->GetSlotPeriod();
+        const uint32_t symPerSlot = m_macSchedSapUser->GetSymbolsPerSlot();
+        if (!slotPeriod.IsZero() && symPerSlot > 0)
+        {
+            const Time symPeriod = slotPeriod / symPerSlot;
+            const Time newSlotStart = slotPeriod * newIdx;
+            const uint32_t ulDataEndSym =
+                (symPerSlot > m_ulCtrlSymbols) ? (symPerSlot - m_ulCtrlSymbols) : symPerSlot;
+            for (const auto& elem : newIt->second.m_ulAllocations)
+            {
+                if (!IsUeHalfDuplexFdd(elem.m_rnti))
+                {
+                    continue;
+                }
+                const Time ta = m_macSchedSapUser->GetUeTimingAdvance(elem.m_rnti);
+                const Time ulSlotStart = newSlotStart - ta;
+                AddHdFddReservation(elem.m_rnti,
+                                    {ulSlotStart, ulSlotStart + symPeriod * ulDataEndSym},
+                                    false,
+                                    ulSlotStart,
+                                    slotPeriod,
+                                    ta);
+            }
+        }
+    }
+
+    return true;
 }
 
 } // namespace ns3

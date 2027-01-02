@@ -142,6 +142,10 @@ class NrMacGnbMemberPhySapUser : public NrGnbPhySapUser
 
     void SlotUlIndication(const SfnSf&, LteNrTddSlotType) override;
 
+    bool RelocateUlSlotAllocation(const SfnSf& oldSfn,
+                                  const SfnSf& newSfn,
+                                  bool keepOldUlCtrl) override;
+
     void SetCurrentSfn(const SfnSf&) override;
 
     void UlCqiReport(NrMacSchedSapProvider::SchedUlCqiInfoReqParameters cqi) override;
@@ -194,6 +198,14 @@ void
 NrMacGnbMemberPhySapUser::SlotUlIndication(const SfnSf& sfn, LteNrTddSlotType type)
 {
     m_mac->DoSlotUlIndication(sfn, type);
+}
+
+bool
+NrMacGnbMemberPhySapUser::RelocateUlSlotAllocation(const SfnSf& oldSfn,
+                                                   const SfnSf& newSfn,
+                                                   bool keepOldUlCtrl)
+{
+    return m_mac->DoRelocateUlSlotAllocation(oldSfn, newSfn, keepOldUlCtrl);
 }
 
 void
@@ -1138,6 +1150,17 @@ NrGnbMac::DoSlotUlIndication(const SfnSf& sfnSf, LteNrTddSlotType type)
     }
 
     m_macSchedSapProvider->SchedUlTriggerReq(ulParams);
+}
+
+bool
+NrGnbMac::DoRelocateUlSlotAllocation(const SfnSf& oldSfn, const SfnSf& newSfn, bool keepOldUlCtrl)
+{
+    NS_LOG_FUNCTION(this << oldSfn << newSfn << keepOldUlCtrl);
+    if (!m_macSchedSapProvider)
+    {
+        return true;
+    }
+    return m_macSchedSapProvider->RelocateUlSlotAllocation(oldSfn, newSfn, keepOldUlCtrl);
 }
 
 void
