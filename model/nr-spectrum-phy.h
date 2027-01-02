@@ -948,21 +948,36 @@ class NR_EXPORT NrSpectrumPhy : public SpectrumPhy
      */
     struct TbTimingRef
     {
-        Time armTime{Seconds(0)};      ///< Simulation time when ExpectedTb was armed
-        Time dlRefTime{Seconds(0)};    ///< Unshifted DL slot/symbol reference timestamp
-        Time appliedTaOffset{Time(0)}; ///< Cell-wide N_TA_offset * Tc applied at arming
+        Time armTime{Seconds(0)};       ///< Simulation time when ExpectedTb was armed
+        Time dlRefTime{Seconds(0)};     ///< Unshifted DL slot/symbol reference timestamp
+        Time appliedTaOffset{Time(0)};  ///< Cell-wide N_TA_offset * Tc applied at arming
+        bool hasAppliedTaOffset{false}; ///< True when appliedTaOffset was supplied by gNB PHY
     };
 
     /**
-     * @brief Resolve the effective cell-wide N_TA_offset * Tc for an incoming UL burst
+     * @brief Internal implementation of AddExpectedTb() and AddExpectedTbWithTimingRef().
+     *
+     * @param expectedTb Expected transport block.
+     * @param expectedDlRefTime Unshifted DL slot/symbol reference timestamp, or Time::Min().
+     * @param appliedTaOffset Cell-wide N_TA_offset * Tc applied by gNB PHY when arming.
+     * @param hasAppliedTaOffset True if @p appliedTaOffset was explicitly supplied by gNB PHY.
+     */
+    void AddExpectedTbInternal(ExpectedTb expectedTb,
+                               Time expectedDlRefTime,
+                               Time appliedTaOffset,
+                               bool hasAppliedTaOffset);
+
+    /**
+     * @brief Resolve the gNB cell-wide N_TA_offset * Tc for UL ExpectedTb timing validation
      *        (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2).
      *
-     * @param params Received UL data frame parameters.
-     * @param appliedTaOffset Fixed N_TA_offset * Tc applied by gNB PHY when arming.
-     * @return Effective N_TA_offset * Tc duration.
+     * Uses timingRef.appliedTaOffset when explicitly supplied by NrGnbPhy, otherwise falls back
+     * to NrGnbPhy::GetCellUlTaOffset() without inspecting the transmitting UE's TA state.
+     *
+     * @param timingRef Timing reference recorded when the ExpectedTb was armed.
+     * @return Effective gNB cell-wide N_TA_offset * Tc duration.
      */
-    Time GetEffectiveUlTaOffset(const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
-                                Time appliedTaOffset) const;
+    Time GetEffectiveUlTaOffset(const TbTimingRef& timingRef) const;
 
     /**
      * @brief Check whether a UL data burst's timing is compatible with a pending UL ExpectedTb

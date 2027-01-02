@@ -65,6 +65,13 @@ NrGnbPhy::~NrGnbPhy()
 }
 
 void
+NrGnbPhy::NotifyConstructionCompleted()
+{
+    NrPhy::NotifyConstructionCompleted();
+    m_constructionCompleted = true;
+}
+
+void
 NrGnbPhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
@@ -179,7 +186,8 @@ NrGnbPhy::GetTypeId()
             .AddAttribute("NTaOffsetTc",
                           "Cell-wide fixed timing advance offset N_TA_offset in Tc units "
                           "(3GPP TS 38.213 Sec. 4.2 / TS 38.133 Table 7.1.2-2; "
-                          "e.g., 0, 13792, 25600, 39936; 0 infers from registered NTN UEs).",
+                          "e.g., 0, 13792, 25600, 39936; default auto-infers from registered "
+                          "NTN UEs until explicitly configured).",
                           UintegerValue(0),
                           MakeUintegerAccessor(&NrGnbPhy::SetNTaOffsetTc,
                                                &NrGnbPhy::GetNTaOffsetTc),
@@ -975,15 +983,34 @@ void
 NrGnbPhy::SetNTaOffsetTc(uint32_t nTaOffsetTc)
 {
     NS_LOG_FUNCTION(this << nTaOffsetTc);
-    if (m_nTaOffsetTc == nTaOffsetTc)
+    const bool explicitCall = m_constructionCompleted || (nTaOffsetTc > 0);
+    const bool changed =
+        (m_nTaOffsetTc != nTaOffsetTc) || (explicitCall && !m_hasExplicitNTaOffset);
+    m_nTaOffsetTc = nTaOffsetTc;
+    if (explicitCall)
+    {
+        m_hasExplicitNTaOffset = true;
+    }
+    if (!changed)
     {
         return;
     }
-    m_nTaOffsetTc = nTaOffsetTc;
-    if (m_hasStartedSlot && m_startSlotFinished)
+
+    RefreshPreSlotUlAllocations();
+    if (m_isPrimary || PeekPointer(GetPrimaryGnbPhy()) == this)
     {
-        CancelPendingPreScheduledUlVarTtis();
-        SchedulePreSlotUlAllocations();
+        if (auto gnbDev = DynamicCast<NrGnbNetDevice>(m_netDevice))
+        {
+            for (uint32_t cc = 0; cc < gnbDev->GetCcMapSize(); ++cc)
+            {
+                Ptr<NrGnbPhy> siblingPhy = gnbDev->GetPhy(static_cast<uint8_t>(cc));
+                if (siblingPhy && PeekPointer(siblingPhy) != this &&
+                    !siblingPhy->m_hasExplicitNTaOffset)
+                {
+                    siblingPhy->RefreshPreSlotUlAllocations();
+                }
+            }
+        }
     }
 }
 
@@ -991,6 +1018,12 @@ uint32_t
 NrGnbPhy::GetNTaOffsetTc() const
 {
     return m_nTaOffsetTc;
+}
+
+bool
+NrGnbPhy::HasExplicitNTaOffset() const
+{
+    return m_hasExplicitNTaOffset;
 }
 
 Ptr<NrUePhy>
@@ -1015,60 +1048,53 @@ NrGnbPhy::TryGetUePhyForCarrier(const Ptr<const NrUeNetDevice>& ueDev) const
 Time
 NrGnbPhy::GetCellUlTaOffset() const
 {
-    if (m_nTaOffsetTc > 0)
+    if (m_hasExplicitNTaOffset)
     {
         return NrNtnTimingAdvance::TaOffsetFromTc(m_nTaOffsetTc);
     }
     if (Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
-        primary && PeekPointer(primary) != this && primary->m_nTaOffsetTc > 0)
+        primary && PeekPointer(primary) != this && primary->m_hasExplicitNTaOffset)
     {
         return NrNtnTimingAdvance::TaOffsetFromTc(primary->m_nTaOffsetTc);
     }
 
-    // Derive cell-wide N_TA_offset from registered NTN UEs when NTaOffsetTc was configured on
-    // NrNtnTimingAdvance without duplicating it on NrGnbPhy (3GPP TS 38.213 Sec. 4.2,
-    // TS 38.133 Table 7.1.2-2).
+    // Auto-infer a single cell-wide N_TA_offset from registered NTN UEs when NTaOffsetTc was not
+    // explicitly configured on NrGnbPhy (3GPP TS 38.213 Sec. 4.2, TS 38.133 Table 7.1.2-2).
+    bool foundNtnUe = false;
+    uint32_t inferredOffsetTc = 0;
     for (const auto& ueDev : m_deviceMap)
     {
         if (Ptr<NrUePhy> uePhy = TryGetUePhyForCarrier(ueDev))
         {
-            if (Ptr<NrNtnTimingAdvance> ta = uePhy->GetNtnTimingAdvance();
-                ta && ta->GetNTaOffsetTc() > 0)
+            if (Ptr<NrNtnTimingAdvance> ta = uePhy->GetNtnTimingAdvance())
             {
-                return ta->GetTaOffset();
+                const uint32_t ueOffsetTc = ta->GetNTaOffsetTc();
+                if (!foundNtnUe)
+                {
+                    inferredOffsetTc = ueOffsetTc;
+                    foundNtnUe = true;
+                }
+                else if (ueOffsetTc != inferredOffsetTc)
+                {
+                    NS_LOG_WARN("Conflicting UE NTaOffsetTc ("
+                                << ueOffsetTc << " Tc) vs cell-wide inferred N_TA_offset ("
+                                << inferredOffsetTc
+                                << " Tc); enforcing single cell-wide N_TA_offset");
+                }
             }
         }
     }
-    return Time(0);
+    return foundNtnUe ? NrNtnTimingAdvance::TaOffsetFromTc(inferredOffsetTc) : Time(0);
 }
 
-Time
-NrGnbPhy::GetUlTaOffsetForRnti(uint16_t rnti) const
+void
+NrGnbPhy::RefreshPreSlotUlAllocations()
 {
-    if (m_nTaOffsetTc > 0)
+    if (m_hasStartedSlot && m_startSlotFinished)
     {
-        return NrNtnTimingAdvance::TaOffsetFromTc(m_nTaOffsetTc);
+        CancelPendingPreScheduledUlVarTtis();
+        SchedulePreSlotUlAllocations();
     }
-    if (Ptr<const NrGnbPhy> primary = GetPrimaryGnbPhy();
-        primary && PeekPointer(primary) != this && primary->m_nTaOffsetTc > 0)
-    {
-        return NrNtnTimingAdvance::TaOffsetFromTc(primary->m_nTaOffsetTc);
-    }
-
-    if (rnti != 0)
-    {
-        for (const auto& ueDev : m_deviceMap)
-        {
-            Ptr<NrUePhy> uePhy = TryGetUePhyForCarrier(ueDev);
-            if (uePhy && uePhy->GetRnti() == rnti)
-            {
-                Ptr<NrNtnTimingAdvance> ta = uePhy->GetNtnTimingAdvance();
-                return ta ? ta->GetTaOffset() : Time(0);
-            }
-        }
-    }
-
-    return GetCellUlTaOffset();
 }
 
 void
@@ -1195,6 +1221,12 @@ NrGnbPhy::SchedulePreSlotUlAllocations()
         return;
     }
 
+    const Time taOffset = GetCellUlTaOffset();
+    if (!taOffset.IsStrictlyPositive())
+    {
+        return;
+    }
+
     const Time now = Simulator::Now();
     const Time slotPeriod = GetSlotPeriod();
     const Time symPeriod = GetSymbolPeriod();
@@ -1217,11 +1249,6 @@ NrGnbPhy::SchedulePreSlotUlAllocations()
         for (const auto& varTti : alloc.m_varTtiAllocInfo)
         {
             if (!varTti.m_dci || varTti.m_dci->m_format != DciInfoElementTdma::UL)
-            {
-                continue;
-            }
-            const Time taOffset = GetUlTaOffsetForRnti(varTti.m_dci->m_rnti);
-            if (!taOffset.IsStrictlyPositive())
             {
                 continue;
             }
@@ -2250,6 +2277,7 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
 
         if (!m_currSlotAllocInfo.m_varTtiAllocInfo.empty())
         {
+            const Time taOffset = GetCellUlTaOffset();
             for (const auto& alloc : m_currSlotAllocInfo.m_varTtiAllocInfo)
             {
                 if (alloc.m_dci->m_type == DciInfoElementTdma::CTRL &&
@@ -2257,7 +2285,6 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
                 {
                     if (!IsPreScheduledUlVarTti(m_currentSlot, alloc.m_dci))
                     {
-                        const Time taOffset = GetUlTaOffsetForRnti(alloc.m_dci->m_rnti);
                         const Time nominalOffset = GetSymbolPeriod() * alloc.m_dci->m_symStart;
                         const Time start =
                             (nominalOffset > taOffset) ? (nominalOffset - taOffset) : Time(0);
@@ -2270,7 +2297,6 @@ NrGnbPhy::StartSlot(const SfnSf& startSlot)
                 {
                     if (!IsPreScheduledUlVarTti(m_currentSlot, alloc.m_dci))
                     {
-                        const Time taOffset = GetUlTaOffsetForRnti(alloc.m_dci->m_rnti);
                         const Time nominalOffset = GetSymbolPeriod() * alloc.m_dci->m_symStart;
                         const Time start =
                             (nominalOffset > taOffset) ? (nominalOffset - taOffset) : Time(0);
@@ -2668,6 +2694,7 @@ NrGnbPhy::FillTheEvent()
 {
     NS_LOG_FUNCTION(this);
 
+    const Time cellTaOffset = GetCellUlTaOffset();
     uint8_t lastSymStart = 0;
     for (const auto& allocation : m_currSlotAllocInfo.m_varTtiAllocInfo)
     {
@@ -2689,20 +2716,19 @@ NrGnbPhy::FillTheEvent()
             }
             else
             {
-                const Time taOffset = GetUlTaOffsetForRnti(allocation.m_dci->m_rnti);
                 const Time dlRefTime = m_lastSlotStart + nominalOffset;
                 const Time varTtiStart =
-                    (nominalOffset > taOffset) ? (nominalOffset - taOffset) : Time(0);
+                    (nominalOffset > cellTaOffset) ? (nominalOffset - cellTaOffset) : Time(0);
                 Simulator::Schedule(varTtiStart,
                                     &NrGnbPhy::StartUlVarTti,
                                     this,
                                     allocation.m_dci,
                                     m_currentSlot,
                                     dlRefTime,
-                                    taOffset);
+                                    cellTaOffset);
                 NS_LOG_INFO("Scheduled UL allocation "
                             << *(allocation.m_dci) << " at " << varTtiStart
-                            << " (N_TA_offset=" << taOffset.As(Time::US) << ")");
+                            << " (N_TA_offset=" << cellTaOffset.As(Time::US) << ")");
             }
         }
         else
@@ -3076,7 +3102,7 @@ NrGnbPhy::DlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 Time
 NrGnbPhy::UlData(const std::shared_ptr<DciInfoElementTdma>& dci)
 {
-    const Time taOffset = GetUlTaOffsetForRnti(dci->m_rnti);
+    const Time taOffset = GetCellUlTaOffset();
     const Time dlRefTime = m_lastSlotStart + GetSymbolPeriod() * dci->m_symStart;
     return UlDataWithTiming(dci, m_currentSlot, dlRefTime, taOffset);
 }
@@ -3519,6 +3545,10 @@ NrGnbPhy::DeregisterUe(uint64_t imsi)
         ues.erase(*it);
     }
     m_deviceMap.erase(it);
+    if (!m_hasExplicitNTaOffset)
+    {
+        RefreshPreSlotUlAllocations();
+    }
 }
 
 void

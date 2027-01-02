@@ -1685,7 +1685,7 @@ NrSpectrumPhy::ResetHarqForRnti(uint16_t rnti)
 void
 NrSpectrumPhy::AddExpectedTb(ExpectedTb expectedTb)
 {
-    AddExpectedTbWithTimingRef(std::move(expectedTb), Time::Min(), Time(0));
+    AddExpectedTbInternal(std::move(expectedTb), Time::Min(), Time(0), false);
 }
 
 void
@@ -1693,11 +1693,20 @@ NrSpectrumPhy::AddExpectedTbWithTimingRef(ExpectedTb expectedTb,
                                           Time expectedDlRefTime,
                                           Time appliedTaOffset)
 {
+    AddExpectedTbInternal(std::move(expectedTb), expectedDlRefTime, appliedTaOffset, true);
+}
+
+void
+NrSpectrumPhy::AddExpectedTbInternal(ExpectedTb expectedTb,
+                                     Time expectedDlRefTime,
+                                     Time appliedTaOffset,
+                                     bool hasAppliedTaOffset)
+{
     NS_LOG_FUNCTION(this);
 
     const Time now = Simulator::Now();
     const Time dlRefTime = (expectedDlRefTime != Time::Min()) ? expectedDlRefTime : now;
-    const TbTimingRef timingRef{now, dlRefTime, appliedTaOffset};
+    const TbTimingRef timingRef{now, dlRefTime, appliedTaOffset, hasAppliedTaOffset};
 
     if (!IsGnb())
     {
@@ -1734,7 +1743,7 @@ NrSpectrumPhy::AddExpectedTbWithTimingRef(ExpectedTb expectedTb,
         }
 
         m_transportBlocks.emplace(expectedTb.m_rnti, expectedTb);
-        m_pendingTbArmTimes[expectedTb.m_rnti] = TbTimingRef{now, now, Time(0)};
+        m_pendingTbArmTimes[expectedTb.m_rnti] = TbTimingRef{now, now, Time(0), false};
         NS_LOG_INFO("Add expected TB for rnti "
                     << expectedTb.m_rnti << " size=" << expectedTb.m_tbSize
                     << " mcs=" << static_cast<uint32_t>(expectedTb.m_mcs)
@@ -2004,22 +2013,11 @@ NrSpectrumPhy::GetUlTbBindingTolerance() const
 }
 
 Time
-NrSpectrumPhy::GetEffectiveUlTaOffset(const Ptr<const NrSpectrumSignalParametersDataFrame>& params,
-                                      Time appliedTaOffset) const
+NrSpectrumPhy::GetEffectiveUlTaOffset(const TbTimingRef& timingRef) const
 {
-    if (params)
+    if (timingRef.hasAppliedTaOffset)
     {
-        auto txSpecPhy = DynamicCast<NrSpectrumPhy>(params->txPhy);
-        auto txUePhy = txSpecPhy ? DynamicCast<NrUePhy>(txSpecPhy->GetPhy()) : nullptr;
-        if (txUePhy)
-        {
-            Ptr<NrNtnTimingAdvance> ntnTa = txUePhy->GetNtnTimingAdvance();
-            return ntnTa ? ntnTa->GetTaOffset() : Time(0);
-        }
-    }
-    if (appliedTaOffset.IsStrictlyPositive())
-    {
-        return appliedTaOffset;
+        return timingRef.appliedTaOffset;
     }
     if (auto gnbPhy = DynamicCast<NrGnbPhy>(m_phy))
     {
@@ -2034,7 +2032,7 @@ NrSpectrumPhy::IsUlExpectedTbTimingCompatible(
     Time origSignalStart,
     const TbTimingRef& timingRef) const
 {
-    const Time effectiveTaOffset = GetEffectiveUlTaOffset(params, timingRef.appliedTaOffset);
+    const Time effectiveTaOffset = GetEffectiveUlTaOffset(timingRef);
     const Time expectedUlRxTime = (timingRef.dlRefTime >= effectiveTaOffset)
                                       ? (timingRef.dlRefTime - effectiveTaOffset)
                                       : Time(0);
@@ -2047,19 +2045,20 @@ NrSpectrumPhy::IsUlExpectedTbTimingCompatible(
         return true;
     }
 
-    // On a non-TA terrestrial link (NrUePhy without NrNtnTimingAdvance), the UE transmits at the
-    // scheduled gNB symbol boundary (txTime near dlRefTime) and one-way propagation delay shifts
-    // arrival strictly forward (origSignalStart >= txTime). Accept the pending TB when txTime
-    // aligns with dlRefTime within GetUlTaTolerance() even if cell radius exceeds c * T_sym.
-    if (params && params->txTime != Time::Min() && params->txTime <= origSignalStart)
+    // On a non-TA terrestrial link (NrUePhy without NrNtnTimingAdvance) when cell-wide
+    // N_TA_offset is zero, the UE transmits at the scheduled gNB symbol boundary (txTime near
+    // dlRefTime) and one-way propagation delay shifts arrival strictly forward
+    // (origSignalStart >= txTime). Accept the pending TB when txTime aligns with dlRefTime within
+    // GetUlTaTolerance() even if cell radius exceeds c * T_sym.
+    if (effectiveTaOffset.IsZero() && params && params->txTime != Time::Min() &&
+        params->txTime <= origSignalStart)
     {
         auto txSpecPhy = DynamicCast<NrSpectrumPhy>(params->txPhy);
         auto txUePhy = txSpecPhy ? DynamicCast<NrUePhy>(txSpecPhy->GetPhy()) : nullptr;
         const bool isNonTaRealUe = txUePhy && !txUePhy->GetNtnTimingAdvance();
         const bool isNonTaStubWithinSlot =
-            !txUePhy && effectiveTaOffset.IsZero() &&
-            (!m_phy || !m_phy->GetSlotPeriod().IsStrictlyPositive() ||
-             arrivalDiff < m_phy->GetSlotPeriod());
+            !txUePhy && (!m_phy || !m_phy->GetSlotPeriod().IsStrictlyPositive() ||
+                         arrivalDiff < m_phy->GetSlotPeriod());
         if (isNonTaRealUe || isNonTaStubWithinSlot)
         {
             const Time txDiff = (params->txTime >= timingRef.dlRefTime)
@@ -2153,7 +2152,8 @@ NrSpectrumPhy::BindPendingTbToActiveRx(const Ptr<const NrSpectrumSignalParameter
     auto armIt = m_pendingTbArmTimes.find(rnti);
     const bool hasTimingRef = (armIt != m_pendingTbArmTimes.end());
     const TbTimingRef timingRef =
-        hasTimingRef ? armIt->second : TbTimingRef{origSignalStart, origSignalStart, Time(0)};
+        hasTimingRef ? armIt->second
+                     : TbTimingRef{origSignalStart, origSignalStart, Time(0), true};
     const bool ageOk =
         !hasTimingRef || IsUlExpectedTbTimingCompatible(params, origSignalStart, timingRef);
     const bool durOk = IsExpectedTbDurationCompatible(pendIt->second.m_expected, nominalDuration);

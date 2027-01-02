@@ -238,24 +238,22 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     /**
      * @brief Get effective cell-wide UL timing advance offset N_TA_offset * Tc.
      *
-     * Returns the explicitly configured cell offset when non-zero (checking this PHY and the
-     * primary gNB PHY), or infers the cell-wide offset from registered NTN UEs carrying
-     * NrNtnTimingAdvance when configured on the UE TA manager.
+     * Returns the explicitly configured cell offset (including explicit 0 / n0 per TS 38.331)
+     * when configured on this PHY or inherited from the primary gNB PHY, or infers a single
+     * cell-wide offset from registered NTN UEs carrying NrNtnTimingAdvance when left in
+     * auto-infer mode.
      *
      * @return Cell-wide N_TA_offset * Tc duration.
      */
     Time GetCellUlTaOffset() const;
 
     /**
-     * @brief Get effective UL timing advance offset N_TA_offset * Tc for @p rnti.
+     * @brief Check whether NTaOffsetTc was explicitly configured on this gNB PHY.
      *
-     * Prefers the explicitly configured cell-wide offset, then a registered UE matching @p rnti,
-     * falling back to GetCellUlTaOffset() for unattached RACH MSG3 TC-RNTIs or UL CTRL.
-     *
-     * @param rnti Target UE RNTI (or 0 for cell-wide UL CTRL).
-     * @return Effective N_TA_offset * Tc duration.
+     * @return True if SetNTaOffsetTc() or NTaOffsetTc attribute was explicitly set, false if in
+     *         auto-infer mode.
      */
-    Time GetUlTaOffsetForRnti(uint16_t rnti) const;
+    bool HasExplicitNTaOffset() const;
 
     Time GetUeTimingAdvance(uint16_t rnti) const override;
     Time GetCellCommonTa() const override;
@@ -639,6 +637,12 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     void DoDispose() override;
 
     /**
+     * @brief Mark attribute construction complete so subsequent SetNTaOffsetTc(0) calls
+     *        distinguish explicit n0 configuration from default construction.
+     */
+    void NotifyConstructionCompleted() override;
+
+    /**
      * @brief Returns a boolean indicating whether the current allocation can
      *        fit in the available FH bandwidth.
      *
@@ -880,6 +884,12 @@ class NR_EXPORT NrGnbPhy : public NrPhy
      *        slot window.
      */
     void SchedulePreSlotUlAllocations();
+
+    /**
+     * @brief Cancel still-pending pre-slot UL VarTTIs and reschedule them under the current
+     *        cell-wide N_TA_offset when this PHY's slot loop is active.
+     */
+    void RefreshPreSlotUlAllocations();
 
     /**
      * @brief Check whether @p dci for @p targetSfn was already pre-scheduled before StartSlot.
@@ -1290,6 +1300,8 @@ class NR_EXPORT NrGnbPhy : public NrPhy
     uint32_t m_cellSpecificKoffset{0}; //!< 3GPP Rel-17 NTN cell-specific K_offset [slots]
     uint32_t m_kMac{0};                //!< 3GPP Rel-17 NTN K_mac [slots] (UE side)
     uint32_t m_nTaOffsetTc{0};         ///< Cell-wide N_TA_offset in Tc units (TS 38.213 Sec. 4.2)
+    bool m_constructionCompleted{false}; ///< True after ObjectBase::ConstructSelf() completes
+    bool m_hasExplicitNTaOffset{false};  ///< True when NTaOffsetTc was explicitly configured
 
     /**
      * Tracking record for an uplink VarTTI pre-scheduled ahead of its DL slot boundary due to
